@@ -3679,6 +3679,8 @@ def _plan_core_workspace(
     exl3_roofline: bool | None = None,
     exl3_prefill_mode: str | None = None,
     w4a16_fast_math: bool = True,
+    w4a16_a4_prefill_enabled: bool = False,
+    w4a16_a4_prefill_terms: int = 1,
     apply_router_weight_on_input: bool = False,
     collect_activation_amax: bool = False,
     deterministic_output: bool = False,
@@ -4172,6 +4174,45 @@ def _plan_core_workspace(
             if use_prefill_fused_sum
             else routed_capacity * max(fc1_cols, int(k))
         )
+        if (
+            w4a16_a4_prefill_enabled
+            and not full_rotation
+            and route_E == weight_E
+            and not apply_router_weight_on_input
+        ):
+            from b12x.moe._shared.kernels.w4a16.prefill_a4 import (
+                A4_PREFILL_ROUTE_BLOCK,
+                a4_prefill_scratch_bytes,
+                a4_prefill_supported,
+            )
+
+            if routed_capacity >= A4_PREFILL_ROUTE_BLOCK and a4_prefill_supported(
+                prepared_layout=weight_layout,
+                scale_format=scale_format,
+                activation=activation,
+                is_gated=activation == "silu",
+                swiglu_limit=swiglu_limit,
+                dtype=dtype,
+                hidden_size=int(k),
+                intermediate_size=int(n),
+            ):
+                a4_cache2_nbytes = a4_prefill_scratch_bytes(
+                    tokens=token_capacity,
+                    topk=topk,
+                    hidden_size=int(k),
+                    intermediate_size=int(n),
+                    num_experts=route_E,
+                    terms=int(w4a16_a4_prefill_terms),
+                )
+                intermediate_cache2_elements = max(
+                    intermediate_cache2_elements,
+                    align_up(a4_cache2_nbytes, _dtype_nbytes(cache_dtype))
+                    // _dtype_nbytes(cache_dtype),
+                )
+                intermediate_cache13_elements = max(
+                    intermediate_cache13_elements,
+                    routed_capacity * int(k),
+                )
         tensor_specs = [
             _TensorAllocSpec(
                 "intermediate_cache13",
@@ -8776,6 +8817,8 @@ def plan_tp_moe_arena_layout(
     w4a16_block_size_m: int | None = None,
     w4a16_prefill_fused_sum: bool | None = None,
     w4a16_fast_math: bool = True,
+    w4a16_a4_prefill_enabled: bool = False,
+    w4a16_a4_prefill_terms: int = 1,
     exl3_roofline: bool | None = None,
     exl3_prefill_mode: str | None = None,
     decode_config: MoeDecodeConfig,
@@ -8889,6 +8932,8 @@ def plan_tp_moe_arena_layout(
             exl3_roofline=exl3_roofline,
             exl3_prefill_mode=exl3_prefill_mode,
             w4a16_fast_math=w4a16_fast_math,
+            w4a16_a4_prefill_enabled=w4a16_a4_prefill_enabled,
+            w4a16_a4_prefill_terms=w4a16_a4_prefill_terms,
             apply_router_weight_on_input=apply_router_weight_on_input,
             collect_activation_amax=collect_activation_amax,
             deterministic_output=plan.deterministic_output,
@@ -9722,6 +9767,8 @@ def _plan_tp_moe_arena_layout_from_caps(
         w4a16_block_size_m=_resolve_trellis_route_block_size(caps),
         w4a16_prefill_fused_sum=caps.w4a16_prefill_fused_sum,
         w4a16_fast_math=caps.w4a16_fast_math,
+        w4a16_a4_prefill_enabled=caps.w4a16_a4_prefill_enabled,
+        w4a16_a4_prefill_terms=caps.w4a16_a4_prefill_terms,
         exl3_roofline=caps.exl3_roofline,
         exl3_prefill_mode=caps.exl3_prefill_mode,
         decode_config=caps.decode_config,
@@ -9797,6 +9844,8 @@ def plan_tp_moe_scratch(
         exl3_roofline=caps.exl3_roofline,
         exl3_prefill_mode=caps.exl3_prefill_mode,
         w4a16_fast_math=caps.w4a16_fast_math,
+        w4a16_a4_prefill_enabled=caps.w4a16_a4_prefill_enabled,
+        w4a16_a4_prefill_terms=caps.w4a16_a4_prefill_terms,
         apply_router_weight_on_input=caps.apply_router_weight_on_input,
         collect_activation_amax=caps.collect_activation_amax,
         deterministic_output=launch_plan.deterministic_output,
@@ -10437,6 +10486,8 @@ def materialize_tp_moe_arena_workspaces(
             exl3_roofline=False,
             exl3_prefill_mode=caps.exl3_prefill_mode,
             w4a16_fast_math=caps.w4a16_fast_math,
+            w4a16_a4_prefill_enabled=caps.w4a16_a4_prefill_enabled,
+            w4a16_a4_prefill_terms=caps.w4a16_a4_prefill_terms,
             apply_router_weight_on_input=apply_router_weight_on_input,
             collect_activation_amax=collect_activation_amax,
             deterministic_output=plan.deterministic_output,

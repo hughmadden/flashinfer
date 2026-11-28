@@ -128,7 +128,11 @@ def _quant_mode(experts: PreparedExperts, config: MoeDecodeConfig) -> str:
     return non_a16[0]
 
 
-def _control_snapshot(a4_prefill: bool | None = None) -> FrozenMapping:
+def _control_snapshot(
+    a4_prefill: bool | None = None,
+    *,
+    a4_prefill_terms_override: int | None = None,
+) -> FrozenMapping:
     """Capture host controls once while declaring the immutable query."""
     from . import _impl
     from b12x.moe._shared.kernels.w4a16.host import (
@@ -154,6 +158,11 @@ def _control_snapshot(a4_prefill: bool | None = None) -> FrozenMapping:
     raw_materialized = _impl.os.environ.get(_impl._DYNAMIC_NVFP4_MATERIALIZED_ENV)
     a4_enabled = a4_prefill_enabled() if a4_prefill is None else a4_prefill
     roofline_on = exl3_roofline_enabled()
+    resolved_a4_terms = (
+        int(a4_prefill_terms_override)
+        if a4_enabled and a4_prefill_terms_override is not None
+        else (a4_prefill_terms() if a4_enabled and a4_prefill is None else 1)
+    )
     return FrozenMapping(
         {
             "exl3_roofline": roofline_on,
@@ -162,9 +171,7 @@ def _control_snapshot(a4_prefill: bool | None = None) -> FrozenMapping:
             "w4a16_small_m_occupancy": _w4a16_small_m_occupancy(),
             "w4a16_fp32_topk_weights": _FP32_TOPK_WEIGHTS,
             "w4a16_a4_prefill_enabled": a4_enabled,
-            "w4a16_a4_prefill_terms": (
-                a4_prefill_terms() if a4_enabled and a4_prefill is None else 1
-            ),
+            "w4a16_a4_prefill_terms": resolved_a4_terms,
             "w4a16_a4_prefill_warps": (
                 a4_prefill_warps() if a4_enabled and a4_prefill is None else 8
             ),
@@ -1547,13 +1554,27 @@ def plan(
         and type(invocation["a4_prefill"]) is not bool
     ):
         raise TypeError("a4_prefill must be a boolean or None")
+    a4_terms_override = invocation.get("a4_prefill_terms")
+    if a4_terms_override is not None:
+        if type(a4_terms_override) is not int or a4_terms_override not in (1, 2):
+            raise ValueError("a4_prefill_terms must be 1 or 2")
+        if (
+            invocation.get("a4_prefill") is False
+            or experts.plan.activation.a4_prefill is False
+        ):
+            raise ValueError("a4_prefill_terms requires A4 prefill capability")
     if activation_mode is not None:
-        if invocation.get("a4_prefill") is True:
+        if invocation.get("a4_prefill") is True or a4_terms_override is not None:
             raise ValueError(
                 "execution activation_mode cannot be combined with a4_prefill=True"
             )
         invocation = FrozenMapping({**invocation.to_dict(), "a4_prefill": False})
-    controls = _control_snapshot(experts.plan.activation.a4_prefill)
+    controls = _control_snapshot(
+        experts.plan.activation.a4_prefill,
+        a4_prefill_terms_override=a4_terms_override,
+    )
+    if a4_terms_override is not None and not controls["w4a16_a4_prefill_enabled"]:
+        raise ValueError("a4_prefill_terms requires A4 prefill capability")
     cutoff = (
         min(experts.plan.activation.a16_max_tokens, capacity.max_tokens)
         if activation_mode is None

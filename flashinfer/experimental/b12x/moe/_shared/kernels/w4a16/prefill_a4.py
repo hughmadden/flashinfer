@@ -1368,21 +1368,30 @@ def compile_w4a16_a4_prefill(
     )
 
 
-def _carve_layout(launches: W4A16A4PrefillLaunches, tokens: int):
-    """Byte offsets of the pipeline buffers inside ``intermediate_cache2``."""
-    h, i, e = launches.hidden_size, launches.intermediate_size, launches.num_experts
-    routes = tokens * launches.topk
-    planes = launches.terms
+def _carve_sizes(
+    *,
+    tokens: int,
+    topk: int,
+    hidden_size: int,
+    intermediate_size: int,
+    num_experts: int,
+    terms: int,
+    max_packed_routes: int,
+    max_route_blocks: int,
+):
+    """Byte offsets and total scratch size inside ``intermediate_cache2``."""
+    routes = int(tokens) * int(topk)
+    planes = int(terms)
     sizes = (
-        planes * tokens * h // 2,  # x_q (per plane)
-        planes * tokens * h // 16,  # x_sf
-        planes * routes * i // 2,  # act_q
-        planes * routes * i // 16,  # act_sf
-        launches.route_pack.max_packed_routes * 4,  # packed_route_indices
-        launches.route_pack.max_route_blocks * 4,  # block_expert_ids
+        planes * int(tokens) * int(hidden_size) // 2,  # x_q (per plane)
+        planes * int(tokens) * int(hidden_size) // 16,  # x_sf
+        planes * routes * int(intermediate_size) // 2,  # act_q
+        planes * routes * int(intermediate_size) // 16,  # act_sf
+        int(max_packed_routes) * 4,  # packed_route_indices
+        int(max_route_blocks) * 4,  # block_expert_ids
         4,  # packed_route_count
-        (e + 1) * 4,  # expert_offsets
-        e * 4,  # expert_counts
+        (int(num_experts) + 1) * 4,  # expert_offsets
+        int(num_experts) * 4,  # expert_counts
     )
     offsets = []
     offset = 0
@@ -1390,6 +1399,52 @@ def _carve_layout(launches: W4A16A4PrefillLaunches, tokens: int):
         offsets.append(offset)
         offset = (offset + size + 255) // 256 * 256
     return tuple(zip(offsets, sizes)), offset
+
+
+def a4_prefill_scratch_bytes(
+    *,
+    tokens: int,
+    topk: int,
+    hidden_size: int,
+    intermediate_size: int,
+    num_experts: int,
+    terms: int = 1,
+) -> int:
+    """Bytes of ``intermediate_cache2`` required by the A4 prefill pipeline."""
+    from b12x.moe._shared.kernels.w4a16.route_pack import route_pack_capacity
+
+    _, max_packed_routes, max_route_blocks = route_pack_capacity(
+        int(tokens) * int(topk),
+        A4_PREFILL_ROUTE_BLOCK,
+        int(num_experts),
+        topk=int(topk),
+        bucket_tokens=True,
+    )
+    _, total = _carve_sizes(
+        tokens=tokens,
+        topk=topk,
+        hidden_size=hidden_size,
+        intermediate_size=intermediate_size,
+        num_experts=num_experts,
+        terms=terms,
+        max_packed_routes=max(int(max_packed_routes), 1),
+        max_route_blocks=max(int(max_route_blocks), 1),
+    )
+    return total
+
+
+def _carve_layout(launches: W4A16A4PrefillLaunches, tokens: int):
+    """Byte offsets of the pipeline buffers inside ``intermediate_cache2``."""
+    return _carve_sizes(
+        tokens=tokens,
+        topk=launches.topk,
+        hidden_size=launches.hidden_size,
+        intermediate_size=launches.intermediate_size,
+        num_experts=launches.num_experts,
+        terms=launches.terms,
+        max_packed_routes=launches.route_pack.max_packed_routes,
+        max_route_blocks=launches.route_pack.max_route_blocks,
+    )
 
 
 def _planes(region: torch.Tensor, terms: int) -> tuple[torch.Tensor, torch.Tensor]:
@@ -1562,6 +1617,7 @@ __all__ = [
     "W4A16A4PrefillLaunches",
     "a4_prefill_fits",
     "a4_prefill_enabled",
+    "a4_prefill_scratch_bytes",
     "a4_prefill_supported",
     "compile_w4a16_a4_prefill",
     "run_w4a16_a4_prefill",

@@ -1006,3 +1006,73 @@ def test_a4_csf_scale_readers_preserve_dense_graph_output(
                     )
     finally:
         graph.reset()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("explicit", [False, True])
+def test_a4_prefill_terms2_sizes_cache2_for_high_hidden_to_intermediate_ratio(
+    explicit, monkeypatch
+):
+    """terms=2 sizes intermediate_cache2 for 2x activation planes when H / (top_k * I) >= 1.
+
+    Previously, intermediate_cache2 was sized only as routed_rows * I * 2 bytes,
+    which is smaller than terms=2 scratch bytes at H / (top_k * I) = 1.0 (e.g.
+    GLM-5.3 TP4: H=4096, I=512, top_k=8), causing fits_buffers() to silently
+    fall back to W4A16.
+    """
+    require_b12x()
+    from b12x.moe import fused_moe as moe
+
+    hidden_size, intermediate_size, num_experts, top_k, tokens = 2048, 256, 16, 8, 128
+    _env(monkeypatch, True, 2)
+    case = _make_case(31, intermediate_size, hidden_size, num_experts, top_k)
+    invocation = {"fast_math": True}
+    if explicit:
+        case["plan"] = moe.plan_weights(
+            source=case["plan"].source,
+            activation=replace(case["plan"].activation, a4_prefill=True),
+            geometry=case["plan"].geometry,
+        )
+        for name in (
+            "B12X_W4A16_A4_PREFILL",
+            "B12X_W4A16_A4_PREFILL_TERMS",
+            "B12X_W4A16_A4_PREFILL_WARPS",
+        ):
+            monkeypatch.setenv(name, "invalid")
+        invocation["a4_prefill"] = True
+        invocation["a4_prefill_terms"] = 2
+
+    a1g, a2g = _scales(case)
+    experts = _prepare(case, a1g, a2g)
+    xp = moe.plan_execution(
+        experts=experts,
+        capacity=moe.ExecutionCapacity(max_tokens=tokens, top_k=top_k),
+        invocation=invocation,
+    )
+    x, ids, wts = _inputs(tokens, 32, hidden_size, num_experts, top_k)
+    scratch = tuple(
+        torch.empty(s.shape, dtype=s.dtype, device=x.device) for s in xp.scratch_specs()
+    )
+    out = torch.empty_like(x)
+    binding = _bind(xp, x, ids, wts, out, scratch, a4_prefill=True)
+    launches = getattr(binding, "_impl", binding).a4_prefill_launches
+    assert launches is not None and launches.terms == 2
+    moe.run(binding=binding)
+    torch.cuda.synchronize()
+    ref = _emulate(case, x, ids, wts, a1g, a2g, 2)
+    rel = ((out.double() - ref).norm() / ref.norm()).item()
+    assert rel < 4e-3, rel
+
+    for bad in (0, 3, True):
+        with pytest.raises(ValueError, match="a4_prefill_terms"):
+            moe.plan_execution(
+                experts=experts,
+                capacity=moe.ExecutionCapacity(max_tokens=tokens, top_k=top_k),
+                invocation={"a4_prefill": True, "a4_prefill_terms": bad},
+            )
+    with pytest.raises(ValueError, match="a4_prefill_terms"):
+        moe.plan_execution(
+            experts=experts,
+            capacity=moe.ExecutionCapacity(max_tokens=tokens, top_k=top_k),
+            invocation={"a4_prefill": False, "a4_prefill_terms": 2},
+        )
