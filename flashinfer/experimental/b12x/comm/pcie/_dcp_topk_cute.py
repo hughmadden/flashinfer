@@ -8,6 +8,7 @@ from collections.abc import Callable, Sequence
 from b12x._lib.compile_plan import attach_programs
 import cuda.bindings.driver as cuda
 import cutlass
+from b12x._lib.sm80_pipeline import target_is_pre_hopper
 import cutlass.cute as cute
 from cutlass import Int32, Int64, Uint32
 
@@ -165,7 +166,7 @@ class _TopKOwnerStageLaunch:
         ).launch(
             grid=(grid_x, 1, 1),
             block=(self._threads, 1, 1),
-            cluster=(1, 1, 1),
+            cluster=None if target_is_pre_hopper() else (1, 1, 1),
             stream=stream,
         )
 

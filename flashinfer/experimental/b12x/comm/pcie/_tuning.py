@@ -38,7 +38,7 @@ SURFACES = {
     "TwoShotReduceScatter.reduce_scatter_fp8": (2, 4, 8),
     "TwoShotReduceScatter.all_gather_fp8": (2, 4, 8),
     "DcpAllToAll.lse_reduce_scatter": (2, 4, 8, 9, 10, 12, 16),
-    "DcpAllToAll.all_gather_varlen": (2, 4),
+    "DcpAllToAll.all_gather_varlen": (2, 4, 8),
     "DcpAllToAll.all_gather_heads": (2, 4, 8, 9, 10, 12, 16),
     "DcpAllToAll.all_gather_pair": (2, 4, 8, 16),
     "DcpAllToAll.all_gather_pair_kimi_topk": (2, 4, 8, 16),

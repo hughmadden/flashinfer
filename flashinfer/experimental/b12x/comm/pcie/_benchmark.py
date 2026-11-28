@@ -334,7 +334,26 @@ class _ReductionInputs:
 
     def validate(self):
         if not self.fused:
-            _assert_output(self.out, self.reference.expected[self.step])
+            expected = self.reference.expected[self.step]
+            nbytes = self.out.numel() * self.out.element_size()
+            if self.out.dtype == torch.bfloat16 and self.state.query.world_size == 8:
+                from ._allreduce_policy import tp8_hier4x2_quant_min_bytes
+                from .pcie_oneshot import sm89_w12d_hier4x2_quant_min_bytes
+
+                q_min = sm89_w12d_hier4x2_quant_min_bytes() or tp8_hier4x2_quant_min_bytes()
+                if q_min > 0 and nbytes >= q_min:
+                    _assert_output(self.out, expected, rtol=0.0, atol=0.125)
+                    if float(expected.float().abs().max().item()) > 0.0:
+                        cos = float(
+                            torch.nn.functional.cosine_similarity(
+                                self.out.float().flatten(),
+                                expected.float().flatten(),
+                                dim=0,
+                            ).item()
+                        )
+                        assert cos >= 0.999, f"INT7 oneshot cosine {cos:.6f} < 0.999"
+                    return
+            _assert_output(self.out, expected)
             return
         _assert_output(self.residual, self.reference.residual[self.step])
         if self.out is not None:

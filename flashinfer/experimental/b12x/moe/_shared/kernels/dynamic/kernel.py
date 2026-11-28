@@ -738,7 +738,9 @@ class MoEDynamicKernelBackend:
         self.w4a8_named_pipeline = (
             self.w4a8_repacked and self.is_w4a8 and mma_tiler_mn[0] <= 32
         )
-        self.smem_capacity = utils.get_smem_capacity_in_bytes("sm_120")
+        from b12x._lib.sm80_pipeline import target_smem_arch
+
+        self.smem_capacity = utils.get_smem_capacity_in_bytes(target_smem_arch())
         self.buffer_align_bytes = 1024
 
         self.epilog_sync_barrier = pipeline.NamedBarrier(
@@ -2262,13 +2264,12 @@ class MoEDynamicKernelBackend:
         # and not byte-addressable).
         b_w13_u32 = cute.recast_tensor(b_w13, cutlass.Uint32)
         b_down_u32 = cute.recast_tensor(b_down, cutlass.Uint32)
+        # Reserve 8 SMs for concurrent streams (e.g., prefill DMA wait_flag)
+        # so a full-device resident-grid cooperative MoE kernel cannot deadlock
+        # them, while preserving a positive grid for small explicit caps (<= 8).
         frontend_clusters = max_active_clusters
-        if cutlass.const_expr(self.external_materialized_fc1):
-            # Reserve 8 SMs for concurrent streams (e.g., prefill DMA wait_flag)
-            # so a full-device resident-grid frontend cannot deadlock them, while
-            # preserving a positive grid for small explicit cluster caps (<= 8).
-            if max_active_clusters > Int32(8):
-                frontend_clusters = max_active_clusters - Int32(8)
+        if max_active_clusters > Int32(8):
+            frontend_clusters = max_active_clusters - Int32(8)
         grid = (*self.cluster_shape_mn, frontend_clusters)
         self.kernel(
             a_input,
@@ -2397,7 +2398,7 @@ class MoEDynamicKernelBackend:
                     Int32(a_input.shape[1]) // Int32(128),
                     gate_tile_cnt,
                     Int32(b_w13.shape[0]) // Int32(128),
-                    max_active_clusters,
+                    frontend_clusters,
                     stream,
                 )
             else:
@@ -2419,7 +2420,7 @@ class MoEDynamicKernelBackend:
                     Int32(a_input.shape[1]) // Int32(128),
                     gate_tile_cnt,
                     Int32(b_w13.shape[0]) // Int32(256),
-                    max_active_clusters,
+                    frontend_clusters,
                     stream,
                 )
         if cutlass.const_expr(self.external_materialized_fc2):
@@ -2437,7 +2438,7 @@ class MoEDynamicKernelBackend:
                     down_alpha,
                     gate_tile_cnt,
                     Int32(b_down.shape[0]) // Int32(128),
-                    max_active_clusters,
+                    frontend_clusters,
                     stream,
                 )
             else:
@@ -2456,7 +2457,7 @@ class MoEDynamicKernelBackend:
                     trellis_lut,
                     gate_tile_cnt,
                     Int32(b_down.shape[0]) // Int32(256),
-                    max_active_clusters,
+                    frontend_clusters,
                     Int32(0),
                     stream,
                 )

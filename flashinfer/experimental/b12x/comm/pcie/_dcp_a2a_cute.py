@@ -7,6 +7,7 @@ from collections.abc import Callable, Sequence
 from b12x._lib.compile_plan import attach_programs
 import cuda.bindings.driver as cuda
 import cutlass
+from b12x._lib.sm80_pipeline import target_is_pre_hopper
 import cutlass.cute as cute
 from cutlass import Float32, Int32, Int64, Uint8, Uint32
 from cutlass.cutlass_dsl import T, dsl_user_op
@@ -616,7 +617,7 @@ class _LseReduceScatterLaunch(_DCPA2ABase):
                 1,
             ),
             min_blocks_per_mp=1,
-            cluster=(8 if self._pairwise else 1, 1, 1),
+            cluster=None if target_is_pre_hopper() else (8 if self._pairwise else 1, 1, 1),
             stream=stream,
         )
 
@@ -1682,7 +1683,7 @@ class _AllGatherHeadsLaunch(_DCPA2ABase):
         ).launch(
             grid=(grid_x, 1, 1),
             block=(self._threads, 1, 1),
-            cluster=(1, 1, 1),
+            cluster=None if target_is_pre_hopper() else (1, 1, 1),
             stream=stream,
         )
 
@@ -1896,6 +1897,132 @@ class _AllGatherHeadsLaunch(_DCPA2ABase):
                         output + output_pack * Int64(4),
                     )
                 tile += warp_stride
+        elif cutlass.const_expr(self._world_size == 8 and target_is_pre_hopper()):
+            # 2-socket (4+4) hierarchical Pair-2 x Intra-4 gather for SM89 TP8:
+            # Step 1 pushes only N bytes per rank across xGMI to its cross-socket
+            # twin (4x less cross-socket traffic than flat 7-peer push) using optimal
+            # twin pairing 0<->4, 1<->6, 2<->5, 3<->7 (avoiding GPU5->GPU1 half-rate
+            # xGMI on EPYC 7A23). Step 2 serializes intra-socket pushes strictly 1
+            # peer at a time to eliminate the multi-target BAR1 cliff. All 3 steps
+            # share the exact same per-CTA tile partition so blocks=1..64 are
+            # race-free with zero extra VRAM.
+            own_stage = self._staging_words(staging[self._rank])
+            peers = Int64(7)
+            local_tiles = batch * tiles_per_rank
+            partner_map = (4, 6, 5, 7, 0, 2, 1, 3)
+            partner = partner_map[self._rank]
+            sock_base = 0 if self._rank < 4 else 4
+            local_r = self._rank & 3
+            socket_peers = (
+                sock_base,
+                sock_base + 1,
+                sock_base + 2,
+                sock_base + 3,
+            )
+
+            # Step 1: 1-to-1 cross-socket push to twin, then single-peer barrier.
+            partner_slot = self._rank if self._rank < partner else self._rank - 1
+            partner_stage = self._staging_words(staging[partner])
+            tile = warp_first
+            while tile < local_tiles:
+                batch_index = tile // tiles_per_rank
+                pack = (tile - batch_index * tiles_per_rank) * Int32(32) + lane
+                if pack < local_packs:
+                    source_pack = Int64(batch_index) * Int64(local_packs) + Int64(pack)
+                    staged_pack = (
+                        Int64(batch_index) * peers + Int64(partner_slot)
+                    ) * Int64(local_packs) + Int64(pack)
+                    _copy_16b(
+                        local_input + source_pack * Int64(4),
+                        partner_stage + staged_pack * Int64(4),
+                    )
+                tile += warp_stride
+            pair_val = _pair_signal_arrive(
+                signals, signals[self._rank], self._rank, partner, _MAX_BLOCKS
+            )
+            _pair_signal_wait(signals[self._rank], partner, pair_val, _MAX_BLOCKS)
+
+            # Step 2: Serial-1-peer intra-socket push of both own and twin shards.
+            own_partner_slot = partner if partner < self._rank else partner - 1
+            for d in cutlass.range_constexpr(1, 4):
+                dst_peer = sock_base + ((local_r + d) & 3)
+                dst_stage = self._staging_words(staging[dst_peer])
+                dst_self_slot = self._rank if self._rank < dst_peer else self._rank - 1
+                dst_partner_slot = partner if partner < dst_peer else partner - 1
+                tile = warp_first
+                while tile < local_tiles:
+                    batch_index = tile // tiles_per_rank
+                    pack = (tile - batch_index * tiles_per_rank) * Int32(32) + lane
+                    if pack < local_packs:
+                        source_pack = Int64(batch_index) * Int64(local_packs) + Int64(
+                            pack
+                        )
+                        src_partner = (
+                            Int64(batch_index) * peers + Int64(own_partner_slot)
+                        ) * Int64(local_packs) + Int64(pack)
+                        staged_self = (
+                            Int64(batch_index) * peers + Int64(dst_self_slot)
+                        ) * Int64(local_packs) + Int64(pack)
+                        staged_partner = (
+                            Int64(batch_index) * peers + Int64(dst_partner_slot)
+                        ) * Int64(local_packs) + Int64(pack)
+                        self_vals = ld_global_v4_u32(
+                            (local_input + source_pack * Int64(4)).toint()
+                        )
+                        partner_vals = ld_global_cg_v4_u32(
+                            (own_stage + src_partner * Int64(4)).toint()
+                        )
+                        st_global_v4_u32(
+                            (dst_stage + staged_self * Int64(4)).toint(),
+                            *self_vals,
+                        )
+                        st_global_v4_u32(
+                            (dst_stage + staged_partner * Int64(4)).toint(),
+                            *partner_vals,
+                        )
+                    tile += warp_stride
+                if cutlass.const_expr(d < 3):
+                    cute.arch.sync_threads()
+
+            _subset_pair_barrier(
+                signals,
+                signals[self._rank],
+                self._rank,
+                socket_peers,
+                _MAX_BLOCKS,
+            )
+
+            # Step 3: Coalesced local scatter to output using the same per-CTA tiles.
+            # Read local_input before writing peer slots so rank-slice aliasing stays safe.
+            tile = warp_first
+            while tile < local_tiles:
+                batch_index = tile // tiles_per_rank
+                pack = (tile - batch_index * tiles_per_rank) * Int32(32) + lane
+                if pack < local_packs:
+                    source_pack = Int64(batch_index) * Int64(local_packs) + Int64(pack)
+                    self_vals = ld_global_v4_u32(
+                        (local_input + source_pack * Int64(4)).toint()
+                    )
+                    for source in cutlass.range_constexpr(8):
+                        output_pack = (
+                            Int64(batch_index) * Int64(8) + Int64(source)
+                        ) * Int64(local_packs) + Int64(pack)
+                        if cutlass.const_expr(source == self._rank):
+                            st_global_v4_u32(
+                                (output + output_pack * Int64(4)).toint(), *self_vals
+                            )
+                        else:
+                            staged_pack = (
+                                Int64(batch_index) * peers
+                                + Int64(source if source < self._rank else source - 1)
+                            ) * Int64(local_packs) + Int64(pack)
+                            vals = ld_global_cg_v4_u32(
+                                (own_stage + staged_pack * Int64(4)).toint()
+                            )
+                            st_global_v4_u32(
+                                (output + output_pack * Int64(4)).toint(), *vals
+                            )
+                tile += warp_stride
         else:
             tiles_per_batch = tiles_per_rank * Int32(self._world_size)
             tiles = batch * tiles_per_batch
@@ -1907,30 +2034,34 @@ class _AllGatherHeadsLaunch(_DCPA2ABase):
             peers = Int64(self._world_size - 1)
 
             # Assign complete 512-byte segments to warps, independently of head
-            # boundaries. Each rank stages and reads the same CTA's segments.
-            tile = warp_first
-            while tile < tiles:
-                batch_index = tile // tiles_per_batch
-                batch_tile = tile - batch_index * tiles_per_batch
-                source_rank = batch_tile // tiles_per_rank
-                rank_tile = batch_tile - source_rank * tiles_per_rank
-                pack = rank_tile * Int32(32) + lane
-                if source_rank == Int32(self._rank) and pack < local_packs:
-                    source_pack = Int64(batch_index) * Int64(local_packs) + Int64(pack)
-                    for peer in cutlass.range_constexpr(self._world_size):
-                        if cutlass.const_expr(peer != self._rank):
-                            staged_pack = (
-                                Int64(batch_index) * peers
-                                + Int64(
-                                    self._rank if self._rank < peer else self._rank - 1
-                                )
-                            ) * Int64(local_packs) + Int64(pack)
-                            _copy_16b(
-                                local_input + source_pack * Int64(4),
-                                self._staging_words(staging[peer])
-                                + staged_pack * Int64(4),
-                            )
-                tile += warp_stride
+            # boundaries. Serialize outbound writes 1 peer at a time using a
+            # rotated 1-to-1 permutation to avoid multi-target BAR1 contention
+            # on dual-socket PCIe hosts and eliminate RX incast.
+            for peer_offset in cutlass.range_constexpr(1, self._world_size):
+                peer = (self._rank + peer_offset) % self._world_size
+                dst_slot = self._rank if self._rank < peer else self._rank - 1
+                tile = warp_first
+                while tile < tiles:
+                    batch_index = tile // tiles_per_batch
+                    batch_tile = tile - batch_index * tiles_per_batch
+                    source_rank = batch_tile // tiles_per_rank
+                    rank_tile = batch_tile - source_rank * tiles_per_rank
+                    pack = rank_tile * Int32(32) + lane
+                    if source_rank == Int32(self._rank) and pack < local_packs:
+                        source_pack = Int64(batch_index) * Int64(local_packs) + Int64(
+                            pack
+                        )
+                        staged_pack = (
+                            Int64(batch_index) * peers + Int64(dst_slot)
+                        ) * Int64(local_packs) + Int64(pack)
+                        _copy_16b(
+                            local_input + source_pack * Int64(4),
+                            self._staging_words(staging[peer])
+                            + staged_pack * Int64(4),
+                        )
+                    tile += warp_stride
+                if cutlass.const_expr(peer_offset < self._world_size - 1):
+                    cute.arch.sync_threads()
 
             block_pair_barrier(
                 signals,
@@ -2108,7 +2239,7 @@ class _AllGatherPairLaunch(_DCPA2ABase):
             block=(self._threads, 1, 1),
             max_number_threads=(512, 1, 1),
             min_blocks_per_mp=1,
-            cluster=(1, 1, 1),
+            cluster=None if target_is_pre_hopper() else (1, 1, 1),
             stream=stream,
         )
 
@@ -2652,7 +2783,7 @@ class _KimiTopK16Launch:
             block=(self._threads, 1, 1),
             max_number_threads=(512, 1, 1),
             min_blocks_per_mp=1,
-            cluster=(1, 1, 1),
+            cluster=None if target_is_pre_hopper() else (1, 1, 1),
             stream=stream,
         )
 
@@ -3059,7 +3190,7 @@ def _get_compiled_all_gather_heads(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "comm.pcie.dcp_a2a.all_gather_heads",
-            15,
+            16,
             key,
             labels=(
                 "world_size",

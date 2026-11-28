@@ -426,11 +426,29 @@ class _Pair:
         ) and isinstance(self.second, CompactBlockStoragePlane)
         self.shared_words = 0
         if self.compact_pair:
-            self.shared_words = max(
-                self.first.groups_per_task * 128 if self.first.shared_exceptions else 0,
-                self.second.groups_per_task * 128
+            first_words = (
+                (
+                    self.first.warps
+                    if self.first.uses_prefetched_group
+                    else self.first.groups_per_task
+                )
+                * 128
+                if self.first.shared_exceptions
+                else 0
+            )
+            second_words = (
+                (
+                    self.second.warps
+                    if self.second.uses_prefetched_group
+                    else self.second.groups_per_task
+                )
+                * 128
                 if self.second.shared_exceptions
-                else 0,
+                else 0
+            )
+            self.shared_words = max(
+                first_words,
+                second_words,
                 2 * self.packed_routes.rounded if self.packed_routes is not None else 0,
             )
         self.threads = max(
@@ -594,27 +612,44 @@ class _Pair:
                     expert = Int32(-1)
                     if raw >= Int64(0) and raw < Int64(experts):
                         expert = raw.to(Int32)
-                    if expert >= Int32(0) and (mode == Int32(0) or self.mapped):
-                        duplicate = Boolean(False)
-                        if cutlass.const_expr(self.packed_routes is not None):
-                            # Fused route capacity fits in <= 2 passes of the CTA threads.
-                            prior = Int32(tid)
+                    if (
+                        expert >= Int32(0)
+                        and (mode == Int32(0) or self.mapped)
+                        and slot > Int32(0)
+                    ):
+                        # `slot` is CTA-uniform. When slot <= 64 (covers decode
+                        # routes <= 64, e.g. M <= 10 at top_k=6), each warp
+                        # scans at most 2 L1-hot elements and votes with
+                        # `vote_any_sync`, avoiding a full-CTA `bar.red.or`.
+                        if slot <= Int32(64) and cutlass.const_expr(not self.mapped):
+                            duplicate = Boolean(False)
+                            prior = Int32(tid) % Int32(32)
                             while prior < slot:
                                 duplicate = duplicate | (ids[prior].to(Int64) == raw)
-                                prior += Int32(self.threads)
+                                prior += Int32(32)
+                            if cute.arch.vote_any_sync(duplicate):
+                                expert = Int32(-1)
                         else:
-                            prior = Int32(tid)
-                            while prior < slot:
-                                previous = ids[prior].to(Int64)
-                                if cutlass.const_expr(self.mapped):
-                                    previous = mapped_expert_id(
-                                        previous, mapping, route_experts, experts
-                                    )
-                                duplicate = duplicate | (previous == raw)
-                                prior += Int32(self.threads)
-                        # Every thread participates when this slot maps to a local expert.
-                        if _cta_any(duplicate, self.threads):
-                            expert = Int32(-1)
+                            duplicate = Boolean(False)
+                            if cutlass.const_expr(self.packed_routes is not None):
+                                # Fused route capacity fits in <= 2 passes of the CTA threads.
+                                prior = Int32(tid)
+                                while prior < slot:
+                                    duplicate = duplicate | (ids[prior].to(Int64) == raw)
+                                    prior += Int32(self.threads)
+                            else:
+                                prior = Int32(tid)
+                                while prior < slot:
+                                    previous = ids[prior].to(Int64)
+                                    if cutlass.const_expr(self.mapped):
+                                        previous = mapped_expert_id(
+                                            previous, mapping, route_experts, experts
+                                        )
+                                    duplicate = duplicate | (previous == raw)
+                                    prior += Int32(self.threads)
+                            # Every thread participates when this slot maps to a local expert.
+                            if _cta_any(duplicate, self.threads):
+                                expert = Int32(-1)
             if expert >= Int32(0) and expert < experts:
                 if cutlass.const_expr(self.fuse_tasks):
                     if task == Int32(0) and Int32(tid) < Int32(32):
@@ -711,7 +746,7 @@ def compile_nvfp4_csf_pair(
         make_ptr(cutlass.Int32, 4, cute.AddressSpace.gmem, assumed_align=4),
         make_ptr(cutlass.Int32, 4, cute.AddressSpace.gmem, assumed_align=4),
         current_cuda_stream(),
-        compile_spec=KernelCompileSpec.from_key("quant.nvfp4_csf_pair", 12, key),
+        compile_spec=KernelCompileSpec.from_key("quant.nvfp4_csf_pair", 13, key),
     )
 
 

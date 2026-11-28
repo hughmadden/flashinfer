@@ -234,13 +234,168 @@ def _payload_ready_supported(*, device, exchange_group, world_size):
     )[0]
 
 
-def _transport_policy_contract() -> tuple[bool, bool, bool, bool, bool]:
+def _is_sm89_cuda_device(device: object) -> bool:
+    if not isinstance(device, torch.device) or device.type != "cuda":
+        return False
+    if not torch.cuda.is_available():
+        return False
+    return tuple(torch.cuda.get_device_capability(device)) == (8, 9)
+
+
+def sm89_pcie_oneshot_w11b_enabled() -> bool:
+    """Enable Wave 11B SM89 Hier-4+4 oneshot optimizations (set B12X_PCIE_ONESHOT_W11B=0 for baseline)."""
+    raw = os.getenv("B12X_PCIE_ONESHOT_W11B", "1").strip().lower()
+    return raw not in ("", "0", "false", "no", "off")
+
+
+def sm89_w13c_oneshot_enabled() -> bool:
+    """Enable Wave 13C SM89 Hier-4+4 INT7 overdrive & tuned candidate space (default ON)."""
+    raw = os.getenv("B12X_SM89_W13C_ONESHOT", "1").strip().lower()
+    return raw not in ("", "0", "false", "no", "off")
+
+
+def sm89_w12d_hier4x2_quant_min_bytes() -> int:
+    """Wave 12D/13C INT7 wire-quantization threshold in bytes (0 = OFF).
+
+    Controlled by ``B12X_PCIE_HIER4X2_W12D_QUANT_MIN_BYTES`` when explicitly set.
+    Under Wave 13C (``B12X_SM89_W13C_ONESHOT=1``, default), defaults to 40 KiB
+    (``M >= 4`` @ H=5120 BF16) on SM89 TP8; set ``B12X_SM89_W13C_ONESHOT=0`` or
+    ``B12X_PCIE_HIER4X2_W12D_QUANT_MIN_BYTES=0`` to restore lossless BF16 default.
+    """
+    raw = os.getenv("B12X_PCIE_HIER4X2_W12D_QUANT_MIN_BYTES", "").strip()
+    if raw:
+        return max(0, int(raw))
+    if sm89_w13c_oneshot_enabled():
+        return 40 * 1024
+    return 0
+
+
+def _hier4x2_sync_min_packs() -> int:
+    """Minimum BF16 payload packs at which multi-CTA Hier-4+4 inserts GPU-scope peer-lock barriers."""
+    raw = os.getenv("B12X_PCIE_HIER4X2_SYNC_MIN_BYTES", "").strip()
+    if raw:
+        low = raw.lower()
+        if low in ("off", "inf", "none", "-1"):
+            return 0x7FFFFFFF
+        nbytes = int(raw)
+        if nbytes <= 0:
+            return 0
+        return max(1, nbytes // 16)
+    return 10240  # 160 KiB default
+
+
+def _hier4x2_i7_sync_min_packs() -> int:
+    """Minimum uncompressed BF16 packs at which INT7 Hier-4+4 inserts GPU-scope peer-lock barriers.
+
+    Measured 8x RTX 4090 D CUDA-Graph sweep: barrier-free
+    INT7 wins all the way through M=64 (640 KiB BF16 / 320 KiB INT7 wire:
+    M=16 23.86 us, M=32 20.63 us [2.6x vs barrier], M=64 40.86 us), while
+    M=128 (1280 KiB BF16) benefits from pacing barriers (87.71 us at 8x256).
+    Wave 13C defaults to 1 MiB BF16 (65536 packs) when B12X_SM89_W13C_ONESHOT=1.
+    Controlled by ``B12X_SM89_W13C_I7_SYNC_MIN_BYTES`` (bytes, ``0`` = always
+    sync, ``off``/``inf`` = disable grid barriers in INT7).
+    """
+    raw = os.getenv("B12X_SM89_W13C_I7_SYNC_MIN_BYTES", "").strip()
+    if raw:
+        low = raw.lower()
+        if low in ("off", "inf", "none", "-1"):
+            return 0x7FFFFFFF
+        nbytes = int(raw)
+        if nbytes <= 0:
+            return 0
+        return max(1, nbytes // 16)
+    base_packs = _hier4x2_sync_min_packs()
+    if sm89_w13c_oneshot_enabled():
+        if base_packs <= 0 or base_packs >= 0x3FFFFFFF:
+            return base_packs
+        return max(base_packs * 2, (1024 * 1024) // 16)  # 1 MiB BF16 == 512 KiB INT7 wire
+    return base_packs
+
+
+def _hier4x2_default_blocks(nbytes: int) -> int:
+    """Default CTA count for SM89 2-socket (4+4) Hier-4+4 SM push."""
+    raw = os.getenv("B12X_PCIE_HIER4X2_BLOCKS", "").strip()
+    if raw:
+        blocks = int(raw)
+        if blocks <= 0 or blocks > _MAX_BLOCKS:
+            raise ValueError(
+                f"B12X_PCIE_HIER4X2_BLOCKS must be in [1, {_MAX_BLOCKS}]"
+            )
+        return blocks
+    if sm89_pcie_oneshot_w11b_enabled():
+        q_min = sm89_w12d_hier4x2_quant_min_bytes()
+        if q_min > 0 and nbytes >= q_min:
+            # Measured 8x RTX 4090 D CUDA-Graph sweep (barrier >= 1 MiB):
+            # M=4 (40 KiB): 16x256 (9.68 us); M=8 (80 KiB): 32x128 (14.13 us);
+            # M=16/32/64 (160/320/640 KiB): 32x256 (23.86 / 20.63 / 40.86 us);
+            # M=128 (1280 KiB): 8x256 (87.71 us).
+            if nbytes <= 40 * 1024:
+                return 16
+            if nbytes <= 640 * 1024:
+                return 32
+            return 8
+        # Measured 8x RTX 4090 D CUDA-Graph sweep:
+        # M=1 (10 KiB): 8x128 (6.35 us, 1.05x);
+        # M=4/8/16 (40/80/160 KiB): 32x128 (8.19/11.95/23.76 us, 1.15-1.82x);
+        # M=32 (320 KiB): 16x256 (44.70 us, 1.08x);
+        # M=64/128 (640/1280 KiB): 8x256 (88.46/185.55 us, 1.02-1.05x).
+        if nbytes <= 20 * 1024:
+            return 8
+        if nbytes <= 32 * 1024:
+            return 16
+        if nbytes <= 160 * 1024:
+            return 32
+        if nbytes <= 320 * 1024:
+            return 16
+        return 8
+    del nbytes
+    return 1
+
+
+def _hier4x2_default_threads(nbytes: int) -> int:
+    """Default thread count for SM89 2-socket (4+4) Hier-4+4 SM push."""
+    raw = os.getenv("B12X_PCIE_HIER4X2_THREADS", "").strip()
+    if raw:
+        threads = int(raw)
+        if threads not in (64, 128, 256, 512):
+            raise ValueError(
+                "B12X_PCIE_HIER4X2_THREADS must be one of (64, 128, 256, 512)"
+            )
+        return threads
+    if sm89_pcie_oneshot_w11b_enabled():
+        q_min = sm89_w12d_hier4x2_quant_min_bytes()
+        if q_min > 0 and nbytes >= q_min:
+            if nbytes <= 40 * 1024:
+                return 256
+            if nbytes <= 80 * 1024:
+                return 128
+            return 256
+        return 128 if nbytes <= 160 * 1024 else 256
+    del nbytes
+    return 256
+
+
+def _transport_policy_contract(
+    *,
+    world_size: Optional[int] = None,
+    device: object = None,
+) -> tuple[bool, bool, bool, bool, bool]:
     """Values that must agree across ranks before IPC storage is allocated."""
 
+    tp2_plain = _tp2_plain_remote_push_enabled()
+    if (
+        world_size == 8
+        and _is_sm89_cuda_device(device)
+        and os.getenv("B12X_PCIE_TP2_PLAIN_REMOTE_PUSH") is None
+        and os.getenv("B12X_PCIE_TP2_REMOTE_PUSH") is None
+    ):
+        # Skip the unused 14-shard tagged LL region on SM89 TP8 so the IPC slab
+        # stays lean while keeping stage_tp8_owner and all payload-ready modes.
+        tp2_plain = False
     return (
         _push_mode_enabled(),
         _tp2_remote_push_enabled(),
-        _tp2_plain_remote_push_enabled(),
+        tp2_plain,
         _tp4_remote_push_enabled(),
         _tp8_owner_reduce_enabled(),
     )
@@ -1718,6 +1873,30 @@ class _CuTeOneshotBackend:
                 nbytes, payload_ready=True, twoshot_available=False
             )
             return transport, 256, 16
+        if (
+            graph_channel
+            and state.world_size == 8
+            and state.plain_payload_ready_region_packs > 0
+            and state.eager_tables is not None
+            and state.eager_buffer_bytes is not None
+            and inp.dtype == torch.bfloat16
+            and 0 < nbytes <= state.eager_buffer_bytes
+            and (
+                _is_sm89_cuda_device(inp.device)
+                or os.getenv("B12X_PCIE_TP8_HIER4X2", "0") not in ("", "0")
+            )
+        ):
+            from ._allreduce_policy import tp8_bf16_transport
+
+            transport = tp8_bf16_transport(
+                nbytes, payload_ready=True, twoshot_available=False
+            )
+            if transport == "hier4x2_sentinel_rsag":
+                return (
+                    transport,
+                    _hier4x2_default_threads(nbytes),
+                    _hier4x2_default_blocks(nbytes),
+                )
         return "pull", threads, blocks
 
     @classmethod
@@ -1800,8 +1979,8 @@ class _CuTeOneshotBackend:
             state.world_size == 8
             and tp8_owner
             and inp.dtype in (torch.float16, torch.bfloat16)
-            and hidden in (4096, 6144)
-            and 2 <= rows <= 8
+            and hidden in (4096, 5120, 6144)
+            and 1 <= rows <= 8
         ):
             return "stage_tp8_owner"
         if (
@@ -1820,6 +1999,52 @@ class _CuTeOneshotBackend:
         ):
             return "stage_remote_push"
         return None
+
+    @staticmethod
+    def _fused_ctas_per_row(
+        state: _CuTeOneshotState,
+        device: torch.device,
+        mode: Optional[str],
+        hidden_packs: int,
+        rows: int,
+        threads: int,
+    ) -> int:
+        override = int(os.getenv("B12X_PCIE_FUSED_CTAS_PER_ROW", "0"))
+        if override > 0:
+            ctas_per_row = override
+        else:
+            min_ctas = (hidden_packs + threads * _REG_PACKS - 1) // (
+                threads * _REG_PACKS
+            )
+            # Default matches measured RO=1 + ACS-OFF latency (blocks=3/4/8 beats 1 CTA by 23-28%).
+            ctas_per_row = max(max(1, 3 // rows), min_ctas)
+        return max(1, min(ctas_per_row, _MAX_BLOCKS // rows))
+
+    @staticmethod
+    def _fused_blocks(
+        state: _CuTeOneshotState,
+        device: torch.device,
+        mode: Optional[str],
+        rows: int,
+        ctas_per_row: int,
+    ) -> int:
+        if (
+            mode == "stage_tp8_owner"
+            and ctas_per_row == 1
+            and state.world_size == 8
+            and _is_sm89_cuda_device(device)
+            and int(os.getenv("B12X_PCIE_FUSED_CTAS_PER_ROW", "0")) <= 0
+        ):
+            raw = os.getenv("B12X_PCIE_TP8_FUSED_BLOCKS", "").strip()
+            if raw:
+                blocks = int(raw)
+                if blocks <= 0 or blocks > _MAX_BLOCKS:
+                    raise ValueError(
+                        f"B12X_PCIE_TP8_FUSED_BLOCKS must be in [1, {_MAX_BLOCKS}]"
+                    )
+                return min(blocks, rows)
+            return min(rows * ctas_per_row, _MAX_BLOCKS)
+        return min(rows * ctas_per_row, _MAX_BLOCKS)
 
     @classmethod
     def _fused_launch_config(
@@ -1840,15 +2065,9 @@ class _CuTeOneshotBackend:
             and topology_mode == "stage_remote_push"
             else 256
         )
-        override = int(os.getenv("B12X_PCIE_FUSED_CTAS_PER_ROW", "0"))
-        if override > 0:
-            ctas_per_row = override
-        else:
-            min_ctas = (hidden_packs + threads * _REG_PACKS - 1) // (
-                threads * _REG_PACKS
-            )
-            ctas_per_row = max(max(1, 3 // rows), min_ctas)
-        ctas_per_row = max(1, min(ctas_per_row, _MAX_BLOCKS // rows))
+        ctas_per_row = cls._fused_ctas_per_row(
+            state, inp.device, topology_mode, hidden_packs, rows, threads
+        )
         register_normalize = (hidden_packs + ctas_per_row * threads - 1) // (
             ctas_per_row * threads
         ) <= _REG_PACKS
@@ -1893,21 +2112,44 @@ class _CuTeOneshotBackend:
             raise RuntimeError("input buffer is not registered")
         plan = self._plain_graph_plan(state, inp)
         eager_transport, eager_threads, _ = self._plain_launch_config(state, inp)
+        from ._allreduce_policy import tp8_hier4x2_2stage_max_bytes
         from ._oneshot_cute import get_oneshot_launcher
 
+        dtype_name = _dtype_name(inp.dtype)
+        two_stage_max_bytes = tp8_hier4x2_2stage_max_bytes()
+        use_w11b = (
+            _HAS_SM89_W11B_CUTE
+            and sm89_pcie_oneshot_w11b_enabled()
+            and dtype_name == "bfloat16"
+            and state.world_size == 8
+            and stage_input
+            and two_stage_max_bytes == 0
+            and _is_sm89_cuda_device(inp.device)
+        )
         variants = ((False, 0), (True, 0), (True, 1)) if stage_input else ((False, 0),)
         for device_slot_selection, slot_bias in variants:
-            get_oneshot_launcher(
-                _dtype_name(inp.dtype),
-                state.world_size,
-                state.rank,
-                stage_input,
-                device_slot_selection,
-                slot_bias,
-                plan.transport if device_slot_selection else eager_transport,
-                plan.threads if device_slot_selection else eager_threads,
-                plan.device_index,
-            )
+            v_transport = plan.transport if device_slot_selection else eager_transport
+            v_threads = plan.threads if device_slot_selection else eager_threads
+            if use_w11b and v_transport == "hier4x2_sentinel_rsag":
+                get_sm89_w11b_hier4x2_launcher(
+                    state.rank,
+                    device_slot_selection,
+                    slot_bias,
+                    v_threads,
+                    plan.device_index,
+                )
+            else:
+                get_oneshot_launcher(
+                    dtype_name,
+                    state.world_size,
+                    state.rank,
+                    stage_input,
+                    device_slot_selection,
+                    slot_bias,
+                    v_transport,
+                    v_threads,
+                    plan.device_index,
+                )
         state.plain_graph_plans[self._plain_graph_plan_key(inp)] = plan
 
     def _prepare_fused_all_reduce(self, handle: int, inp: torch.Tensor) -> None:
@@ -2006,7 +2248,8 @@ class _CuTeOneshotBackend:
             device_index = plan.device_index
             plain_region_packs = (
                 plan.payload_ready_region_packs
-                if transport in ("remote_push_full", "remote_push_rsag")
+                if transport
+                in ("remote_push_full", "remote_push_rsag", "hier4x2_sentinel_rsag")
                 else plan.remote_push_region_packs
             )
             plain_capacity_packs = int(plan.eager_buffer_bytes or 0) // 16
@@ -2017,20 +2260,43 @@ class _CuTeOneshotBackend:
         prospective_slot_bias = (
             state.slot_bias if state.device_slot_selection else state.eager_slot & 1
         )
-        if capturing:
-            from ._oneshot_cute import is_oneshot_launcher_prepared
+        from ._allreduce_policy import tp8_hier4x2_2stage_max_bytes
 
-            if not is_oneshot_launcher_prepared(
-                _dtype_name(inp.dtype),
-                state.world_size,
-                state.rank,
-                state.eager_tables is not None,
-                prospective_device_selection,
-                prospective_slot_bias,
-                transport,
-                threads,
-                device_index,
-            ):
+        dtype_name = _dtype_name(inp.dtype)
+        use_w11b = (
+            _HAS_SM89_W11B_CUTE
+            and sm89_pcie_oneshot_w11b_enabled()
+            and dtype_name == "bfloat16"
+            and state.world_size == 8
+            and state.eager_tables is not None
+            and transport == "hier4x2_sentinel_rsag"
+            and tp8_hier4x2_2stage_max_bytes() == 0
+            and _is_sm89_cuda_device(inp.device)
+        )
+        if capturing:
+            if use_w11b:
+                prepared = is_sm89_w11b_hier4x2_launcher_prepared(
+                    state.rank,
+                    prospective_device_selection,
+                    prospective_slot_bias,
+                    threads,
+                    device_index,
+                )
+            else:
+                from ._oneshot_cute import is_oneshot_launcher_prepared
+
+                prepared = is_oneshot_launcher_prepared(
+                    dtype_name,
+                    state.world_size,
+                    state.rank,
+                    state.eager_tables is not None,
+                    prospective_device_selection,
+                    prospective_slot_bias,
+                    transport,
+                    threads,
+                    device_index,
+                )
+            if not prepared:
                 raise RuntimeError(
                     "cold PCIe oneshot CUDA graph capture is not allowed; "
                     "call prepare_graph_all_reduce() before capture"
@@ -2050,17 +2316,26 @@ class _CuTeOneshotBackend:
         from ._oneshot_cute import get_oneshot_launcher
 
         with torch.cuda.device(inp.device):
-            launcher = get_oneshot_launcher(
-                _dtype_name(inp.dtype),
-                state.world_size,
-                state.rank,
-                stage_input,
-                state.device_slot_selection,
-                state.slot_bias,
-                transport,
-                threads,
-                device_index,
-            )
+            if use_w11b and stage_input:
+                launcher = get_sm89_w11b_hier4x2_launcher(
+                    state.rank,
+                    state.device_slot_selection,
+                    state.slot_bias,
+                    threads,
+                    device_index,
+                )
+            else:
+                launcher = get_oneshot_launcher(
+                    dtype_name,
+                    state.world_size,
+                    state.rank,
+                    stage_input,
+                    state.device_slot_selection,
+                    state.slot_bias,
+                    transport,
+                    threads,
+                    device_index,
+                )
             launcher(
                 table_address,
                 state.signal_table_address,
@@ -2125,17 +2400,11 @@ class _CuTeOneshotBackend:
         _, single_cta_check, _, _ = self._fused_launch_config(state, inp)
         # Recover the CTA count from the already-derived single-CTA/config
         # formula without changing the launch contract.
-        override = int(os.getenv("B12X_PCIE_FUSED_CTAS_PER_ROW", "0"))
-        if override > 0:
-            ctas_per_row = override
-        else:
-            min_ctas = (hidden_packs + threads * _REG_PACKS - 1) // (
-                threads * _REG_PACKS
-            )
-            ctas_per_row = max(max(1, 3 // rows), min_ctas)
-        ctas_per_row = max(1, min(ctas_per_row, _MAX_BLOCKS // rows))
+        ctas_per_row = self._fused_ctas_per_row(
+            state, inp.device, mode, hidden_packs, rows, threads
+        )
         assert single_cta_check == (ctas_per_row == 1)
-        blocks = min(rows * ctas_per_row, _MAX_BLOCKS)
+        blocks = self._fused_blocks(state, inp.device, mode, rows, ctas_per_row)
 
         from ._oneshot_cute import get_fused_oneshot_launcher
 
@@ -2292,7 +2561,10 @@ class PCIeOneshotAllReduce:
             normalized_eager_bytes = (
                 None if eager_buffer_bytes is None else int(eager_buffer_bytes)
             )
-            normalized_transport_policy = _transport_policy_contract()
+            normalized_transport_policy = _transport_policy_contract(
+                world_size=normalized_world_size,
+                device=device_obj,
+            )
             if normalized_world_size not in SUPPORTED_WORLD_SIZES:
                 raise ValueError(f"unsupported world size {normalized_world_size}")
             if not 0 <= normalized_rank < normalized_world_size:
@@ -2659,7 +2931,10 @@ class PCIeOneshotAllReduce:
             normalized_eager_bytes = int(eager_buffer_bytes)
             normalized_max_size = int(max_size)
             normalized_rank_data_bytes = int(rank_data_bytes)
-            normalized_transport_policy = _transport_policy_contract()
+            normalized_transport_policy = _transport_policy_contract(
+                world_size=world_size,
+                device=device_obj,
+            )
             if world_size not in SUPPORTED_WORLD_SIZES:
                 raise ValueError(f"unsupported world size {world_size}")
             if device_obj.type != "cuda":
@@ -3320,7 +3595,8 @@ class PCIeOneshotAllReduce:
                 call["size_packs"],
                 (
                     call["payload_ready_region_packs"]
-                    if call["transport"] in ("remote_push_full", "remote_push_rsag")
+                    if call["transport"]
+                    in ("remote_push_full", "remote_push_rsag", "hier4x2_sentinel_rsag")
                     else call["remote_push_region_packs"]
                 ),
                 int(state.eager_buffer_bytes or 0) // 16,
@@ -3798,7 +4074,10 @@ class PCIeOneshotAllReducePool:
             normalized_rank_data_bytes = int(rank_data_bytes)
             normalized_single_channel = bool(single_channel)
             normalized_max_concurrent_channels = int(max_concurrent_channels)
-            normalized_transport_policy = _transport_policy_contract()
+            normalized_transport_policy = _transport_policy_contract(
+                world_size=normalized_world_size,
+                device=device_obj,
+            )
             if normalized_world_size not in SUPPORTED_WORLD_SIZES:
                 raise ValueError(f"unsupported world size {normalized_world_size}")
             if not 0 <= normalized_rank < normalized_world_size:
@@ -4572,9 +4851,2207 @@ class PCIeOneshotAllReducePool:
             _quarantine[id(self)] = self
 
 
+_SM89_HIER4X2_REGCACHE_MAX_ITERS = 8
+_PREPARED_SM89_W11B_LAUNCHERS: set[tuple[object, ...]] = set()
+
+try:
+    import cuda.bindings.driver as cuda
+    import cutlass
+    import cutlass.cute as cute
+    from cutlass import Float32, Int32, Int64, Uint32
+    from cutlass._mlir.dialects import llvm
+    from cutlass.cutlass_dsl import T, dsl_user_op
+
+    from b12x._lib.compile_plan import attach_programs
+    from b12x._lib.compiler import KernelCompileSpec
+    from b12x._lib.compiler import compile as b12x_compile
+    from b12x._lib.intrinsics.math import div_rn_f32, fabs_f32, fmax_f32
+    from b12x._lib.intrinsics.memory import (
+        ld_global_v4_u32,
+        st_global_v4_u32,
+        u32_as_f32,
+    )
+    from b12x._lib.program_cache import program_cache
+    from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
+    from b12x._lib.utils.device import current_cuda_stream
+    from b12x._lib.utils.pointers import make_ptr
+    from ._allreduce_policy import tp8_hier4x2_quant_min_bytes
+    from ._cute_intrinsics import (
+        add_bf16x2,
+        ld_global_nc_u64,
+        ld_relaxed_gpu_u32,
+        pack_f32x2_to_bf16x2,
+        plain_graph_epoch_arrive,
+        spin_until_changed_acquire_gpu,
+        st_relaxed_sys_global_v4_u32,
+        unpack_bf16x2,
+    )
+    from ._oneshot_cute import (
+        _HIER4X2_BAR_ARRIVED_OFFSET,
+        _HIER4X2_BAR_GEN_OFFSET,
+        _HIER4X2_LANE,
+        _HIER4X2_PARTNER,
+        _HIER4X2_SOCKET_RANKS,
+        _PLAIN_GRAPH_ARRIVED_OFFSET,
+        _PLAIN_GRAPH_EPOCH_OFFSET,
+        _i7_encode_scale_u32,
+        _pack_i7x4_with_sc3,
+        _unpack_i7x4,
+    )
+
+    _HAS_SM89_W11B_CUTE = True
+except Exception:
+    _HAS_SM89_W11B_CUTE = False
+
+
+if _HAS_SM89_W11B_CUTE:
+
+    @dsl_user_op
+    def _w11b_encode_bf16_word_u32(val: Uint32, *, loc=None, ip=None) -> Uint32:
+        """Encode +0.0 BF16 lanes (0x0000) as -0.0 (0x8000) without SWAR borrow hazards."""
+        return Uint32(
+            llvm.inline_asm(
+                T.i32(),
+                [Uint32(val).ir_value(loc=loc, ip=ip)],
+                """
+                {
+                    .reg .u32 lo, hi, out;
+                    .reg .pred zlo, zhi;
+                    and.b32 lo, $1, 0x0000FFFF;
+                    and.b32 hi, $1, 0xFFFF0000;
+                    setp.eq.u32 zlo, lo, 0;
+                    setp.eq.u32 zhi, hi, 0;
+                    mov.u32 out, $1;
+                    @zlo or.b32 out, out, 0x00008000;
+                    @zhi or.b32 out, out, 0x80000000;
+                    mov.u32 $0, out;
+                }
+                """,
+                "=r,r",
+                has_side_effects=False,
+                is_align_stack=False,
+                asm_dialect=llvm.AsmDialect.AD_ATT,
+                loc=loc,
+                ip=ip,
+            )
+        )
+
+    @dsl_user_op
+    def _w11b_spin_recv_bf16_pack_swar(addr: Int64, *, loc=None, ip=None):
+        """Spin until all 8 BF16 halfwords at ``addr`` are non-zero via exact SWAR check."""
+        result = llvm.inline_asm(
+            llvm.StructType.get_literal([T.i32(), T.i32(), T.i32(), T.i32()]),
+            [Int64(addr).ir_value(loc=loc, ip=ip)],
+            """
+            {
+                .reg .u32 w0, w1, w2, w3;
+                .reg .u32 t0, t1, t2, t3;
+                .reg .u32 n0, n1, n2, n3, m;
+                .reg .pred p;
+            w11b_swar_bf16_wait:
+                ld.relaxed.sys.global.v4.u32 {w0, w1, w2, w3}, [$4];
+                sub.u32 t0, w0, 0x00010001; not.b32 n0, w0; and.b32 t0, t0, n0;
+                sub.u32 t1, w1, 0x00010001; not.b32 n1, w1; and.b32 t1, t1, n1;
+                sub.u32 t2, w2, 0x00010001; not.b32 n2, w2; and.b32 t2, t2, n2;
+                sub.u32 t3, w3, 0x00010001; not.b32 n3, w3; and.b32 t3, t3, n3;
+                or.b32 m, t0, t1;
+                or.b32 t2, t2, t3;
+                or.b32 m, m, t2;
+                and.b32 m, m, 0x80008000;
+                setp.ne.u32 p, m, 0;
+                @p bra w11b_swar_bf16_wait;
+                mov.u32 $0, w0;
+                mov.u32 $1, w1;
+                mov.u32 $2, w2;
+                mov.u32 $3, w3;
+            }
+            """,
+            "=r,=r,=r,=r,l",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+        return tuple(
+            Uint32(llvm.extractvalue(T.i32(), result, [i], loc=loc, ip=ip))
+            for i in range(4)
+        )
+
+    @dsl_user_op
+    def _w11b_spin_recv_i7_pack(addr: Int64, *, loc=None, ip=None):
+        """Spin until all 4 bit-31 sentinels of an INT7 packet at ``addr`` are set."""
+        result = llvm.inline_asm(
+            llvm.StructType.get_literal([T.i32(), T.i32(), T.i32(), T.i32()]),
+            [Int64(addr).ir_value(loc=loc, ip=ip)],
+            """
+            {
+                .reg .u32 w0, w1, w2, w3, m;
+                .reg .pred p;
+            w11b_i7_wait:
+                ld.relaxed.sys.global.v4.u32 {w0, w1, w2, w3}, [$4];
+                and.b32 m, w0, w1;
+                and.b32 m, m, w2;
+                and.b32 m, m, w3;
+                and.b32 m, m, 0x80000000;
+                setp.eq.u32 p, m, 0;
+                @p bra w11b_i7_wait;
+                mov.u32 $0, w0;
+                mov.u32 $1, w1;
+                mov.u32 $2, w2;
+                mov.u32 $3, w3;
+            }
+            """,
+            "=r,=r,=r,=r,l",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+        return tuple(
+            Uint32(llvm.extractvalue(T.i32(), result, [i], loc=loc, ip=ip))
+            for i in range(4)
+        )
+
+    @dsl_user_op
+    def _w11b_atom_relaxed_gpu_add_u32(
+        addr: Int64, val: Uint32, *, loc=None, ip=None
+    ) -> Uint32:
+        return Uint32(
+            llvm.inline_asm(
+                T.i32(),
+                [
+                    Int64(addr).ir_value(loc=loc, ip=ip),
+                    Uint32(val).ir_value(loc=loc, ip=ip),
+                ],
+                "atom.relaxed.gpu.global.add.u32 $0, [$1], $2;",
+                "=r,l,r",
+                has_side_effects=True,
+                is_align_stack=False,
+                asm_dialect=llvm.AsmDialect.AD_ATT,
+                loc=loc,
+                ip=ip,
+            )
+        )
+
+    @dsl_user_op
+    def _w11b_st_relaxed_gpu_u32(
+        addr: Int64, val: Uint32, *, loc=None, ip=None
+    ) -> None:
+        llvm.inline_asm(
+            None,
+            [
+                Int64(addr).ir_value(loc=loc, ip=ip),
+                Uint32(val).ir_value(loc=loc, ip=ip),
+            ],
+            "st.relaxed.gpu.global.u32 [$0], $1;",
+            "l,r",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+
+    @dsl_user_op
+    def _w11b_st_release_gpu_u32(
+        addr: Int64, val: Uint32, *, loc=None, ip=None
+    ) -> None:
+        llvm.inline_asm(
+            None,
+            [
+                Int64(addr).ir_value(loc=loc, ip=ip),
+                Uint32(val).ir_value(loc=loc, ip=ip),
+            ],
+            "st.release.gpu.global.u32 [$0], $1;",
+            "l,r",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+
+    @dsl_user_op
+    def _w13c_rcp_approx_f32(val: Float32, *, loc=None, ip=None) -> Float32:
+        """Fast 1-instruction FP32 reciprocal (~1 ULP, deterministic across all ranks)."""
+        return Float32(
+            llvm.inline_asm(
+                T.f32(),
+                [Float32(val).ir_value(loc=loc, ip=ip)],
+                "rcp.approx.f32 $0, $1;",
+                "=f,f",
+                has_side_effects=False,
+                is_align_stack=False,
+                asm_dialect=llvm.AsmDialect.AD_ATT,
+                loc=loc,
+                ip=ip,
+            )
+        )
+
+    @dsl_user_op
+    def _w13c_unpack_i7x4_fma(
+        word: Uint32,
+        scale: Float32,
+        acc0: Float32,
+        acc1: Float32,
+        acc2: Float32,
+        acc3: Float32,
+        *,
+        loc=None,
+        ip=None,
+    ):
+        """Sign-extend 4 packed INT7 values and fused multiply-accumulate into acc0..acc3."""
+        result = llvm.inline_asm(
+            llvm.StructType.get_literal([T.f32(), T.f32(), T.f32(), T.f32()]),
+            [
+                Uint32(word).ir_value(loc=loc, ip=ip),
+                Float32(scale).ir_value(loc=loc, ip=ip),
+                Float32(acc0).ir_value(loc=loc, ip=ip),
+                Float32(acc1).ir_value(loc=loc, ip=ip),
+                Float32(acc2).ir_value(loc=loc, ip=ip),
+                Float32(acc3).ir_value(loc=loc, ip=ip),
+            ],
+            """
+            {
+                .reg .s32 q0, q1, q2, q3;
+                .reg .f32 f0, f1, f2, f3;
+                .reg .f32 r0, r1, r2, r3;
+                bfe.s32 q0, $4, 0, 7;
+                bfe.s32 q1, $4, 7, 7;
+                bfe.s32 q2, $4, 14, 7;
+                bfe.s32 q3, $4, 21, 7;
+                cvt.rn.f32.s32 f0, q0;
+                cvt.rn.f32.s32 f1, q1;
+                cvt.rn.f32.s32 f2, q2;
+                cvt.rn.f32.s32 f3, q3;
+                fma.rn.f32 r0, f0, $5, $6;
+                fma.rn.f32 r1, f1, $5, $7;
+                fma.rn.f32 r2, f2, $5, $8;
+                fma.rn.f32 r3, f3, $5, $9;
+                mov.f32 $0, r0;
+                mov.f32 $1, r1;
+                mov.f32 $2, r2;
+                mov.f32 $3, r3;
+            }
+            """,
+            "=f,=f,=f,=f,r,f,f,f,f,f",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+        return tuple(
+            Float32(llvm.extractvalue(T.f32(), result, [idx], loc=loc, ip=ip))
+            for idx in range(4)
+        )
+
+    class _Sm89Hier4x2OneshotLaunch:
+        """Wave 11B/13C SM89 TP8 3-stage Hier-4+4 Lamport-sentinel AllReduce.
+
+        Key hardware-first improvements over Wave 10's ``_OneshotLaunch``:
+          1. Arrival-order single-slot polling (Phase 2: slots 2 -> 1 -> 0; Phase 4:
+             peers d = 3 -> 2 -> 1) instead of reverse-order Phase 4 and 3x combined
+             Phase 2 polling, preserving exact canonical 0..3 FP32 reduction order.
+          2. Exact SWAR 8xBF16 zero-sentinel PTX spin (11 ops vs 24).
+          3. Immediate xGMI push & Phase 3b broadcast: defers all 3 local shard clears
+             plus ``plain_graph_epoch_arrive`` (moved out of prologue!) into the ~2.2 us
+             xGMI RTT shadow, and defers own-quarter ``my_shard3`` clear + ``output_base``
+             write into the Phase 3b -> 4 wire shadow.
+          4. Zero-fence 1-atomic ``_phase_sync`` (drops 2x ``threadfence_gpu`` + 1 atomic)
+             and wire-size-aware ``_i7_sync_min_packs`` in Wave 13C (eliminates the 6-barrier
+             cliff on M=16 INT7 where wire volume is only 80 KiB).
+          5. Loop-free 1-pack-per-thread fast path (``max_q_chunk <= threads``) with
+             upfront 4-quarter ``input_base`` preload at T=0, plus 8-iteration register
+             cache (eliminating the 4-iter global-memory spill cliff at M=64 / 640 KiB).
+          6. Wave 13C INT7 micro-kernel: 4-wide tree amax + 1-inst ``rcp.approx.f32``
+             encode, fused ``fma.rn.f32`` INT7 accumulate, and overlapped raw BF16 preload.
+          7. Read-only ``ld.global.nc.u64`` peer pointer preload once per CTA.
+        """
+
+        def __init__(
+            self,
+            rank: int,
+            device_slot_selection: bool,
+            slot_bias: int,
+            threads: int,
+            *,
+            has_addend: bool = False,
+            hier4x2_quant_min_packs: int = 0,
+            sync_min_packs: int = 10240,
+            i7_sync_min_packs: Optional[int] = None,
+            w13c: bool = False,
+        ) -> None:
+            self._rank = int(rank)
+            self._world_size = 8
+            self._device_slot_selection = bool(device_slot_selection)
+            self._slot_bias = int(slot_bias) & 1
+            self._threads = int(threads)
+            self._has_addend = bool(has_addend)
+            self._hier4x2_quant_min_packs = max(0, int(hier4x2_quant_min_packs))
+            self._sync_min_packs = max(0, int(sync_min_packs))
+            self._i7_sync_min_packs = (
+                self._sync_min_packs
+                if i7_sync_min_packs is None
+                else max(0, int(i7_sync_min_packs))
+            )
+            self._w13c = bool(w13c)
+
+        @cute.jit
+        def _load_pack(self, input_base: Int64, addend_base: Int64, offset: Int64):
+            words = ld_global_v4_u32(input_base + offset)
+            if cutlass.const_expr(self._has_addend):
+                extra = ld_global_v4_u32(addend_base + offset)
+                return (
+                    add_bf16x2(words[0], extra[0]),
+                    add_bf16x2(words[1], extra[1]),
+                    add_bf16x2(words[2], extra[2]),
+                    add_bf16x2(words[3], extra[3]),
+                )
+            return words
+
+        @cute.jit
+        def _publish_bf16_words(
+            self, address: Int64, w0: Uint32, w1: Uint32, w2: Uint32, w3: Uint32
+        ) -> None:
+            st_relaxed_sys_global_v4_u32(
+                address,
+                _w11b_encode_bf16_word_u32(w0),
+                _w11b_encode_bf16_word_u32(w1),
+                _w11b_encode_bf16_word_u32(w2),
+                _w11b_encode_bf16_word_u32(w3),
+            )
+
+        @cute.jit
+        def _accumulate_words(
+            self,
+            accumulator: cute.Tensor,
+            w0: Uint32,
+            w1: Uint32,
+            w2: Uint32,
+            w3: Uint32,
+            initialize: cutlass.Constexpr[bool],
+        ) -> None:
+            words = (w0, w1, w2, w3)
+            for wi in cutlass.range_constexpr(4):
+                lo, hi = unpack_bf16x2(words[wi])
+                if cutlass.const_expr(initialize):
+                    accumulator[wi * 2] = lo
+                    accumulator[wi * 2 + 1] = hi
+                else:
+                    accumulator[wi * 2] = accumulator[wi * 2] + lo
+                    accumulator[wi * 2 + 1] = accumulator[wi * 2 + 1] + hi
+
+        @cute.jit
+        def _phase_sync_threshold(
+            self,
+            self_signal: Int64,
+            size_packs: Int32,
+            min_packs: cutlass.Constexpr[int],
+        ) -> None:
+            tidx, _, _ = cute.arch.thread_idx()
+            gdim, _, _ = cute.arch.grid_dim()
+            cute.arch.sync_threads()
+            if cutlass.const_expr(min_packs < 0x7FFFFFFF):
+                if gdim > Int32(1) and size_packs >= Int32(min_packs):
+                    arrive_addr = self_signal + Int64(_HIER4X2_BAR_ARRIVED_OFFSET)
+                    gen_addr = self_signal + Int64(_HIER4X2_BAR_GEN_OFFSET)
+                    if Int32(tidx) == Int32(0):
+                        gen = ld_relaxed_gpu_u32(gen_addr)
+                        prior = _w11b_atom_relaxed_gpu_add_u32(arrive_addr, Uint32(1))
+                        if prior == Uint32(gdim - Int32(1)):
+                            _w11b_st_relaxed_gpu_u32(arrive_addr, Uint32(0))
+                            _w11b_st_release_gpu_u32(gen_addr, gen + Uint32(1))
+                        else:
+                            spin_until_changed_acquire_gpu(gen_addr, gen)
+                    cute.arch.sync_threads()
+
+        @cute.jit
+        def _phase_sync(self, self_signal: Int64, size_packs: Int32) -> None:
+            self._phase_sync_threshold(self_signal, size_packs, self._sync_min_packs)
+
+        @cute.jit
+        def _phase_sync_i7(self, self_signal: Int64, size_packs: Int32) -> None:
+            self._phase_sync_threshold(self_signal, size_packs, self._i7_sync_min_packs)
+
+        @cute.jit
+        def _load_16_bf16_raw(
+            self, input_base: Int64, offset32: Int64, raw8: cute.Tensor
+        ) -> None:
+            w_lo = ld_global_v4_u32(input_base + offset32)
+            w_hi = ld_global_v4_u32(input_base + offset32 + Int64(16))
+            for wi in cutlass.range_constexpr(4):
+                raw8[wi] = w_lo[wi]
+                raw8[4 + wi] = w_hi[wi]
+
+        @cute.jit
+        def _unpack_16_bf16_raw(self, raw8: cute.Tensor, dst16: cute.Tensor) -> None:
+            for wi in cutlass.range_constexpr(4):
+                a0, a1 = unpack_bf16x2(raw8[wi])
+                dst16[wi * 2] = a0
+                dst16[wi * 2 + 1] = a1
+            for wi in cutlass.range_constexpr(4):
+                b0, b1 = unpack_bf16x2(raw8[4 + wi])
+                dst16[8 + wi * 2] = b0
+                dst16[8 + wi * 2 + 1] = b1
+
+        @cute.jit
+        def _load_16_bf16_f32(
+            self,
+            input_base: Int64,
+            addend_base: Int64,
+            offset32: Int64,
+            dst16: cute.Tensor,
+        ) -> None:
+            w_lo = ld_global_v4_u32(input_base + offset32)
+            w_hi = ld_global_v4_u32(input_base + offset32 + Int64(16))
+            if cutlass.const_expr(self._has_addend):
+                e_lo = ld_global_v4_u32(addend_base + offset32)
+                e_hi = ld_global_v4_u32(addend_base + offset32 + Int64(16))
+                for wi in cutlass.range_constexpr(4):
+                    a0, a1 = unpack_bf16x2(w_lo[wi])
+                    c0, c1 = unpack_bf16x2(e_lo[wi])
+                    dst16[wi * 2] = a0 + c0
+                    dst16[wi * 2 + 1] = a1 + c1
+                for wi in cutlass.range_constexpr(4):
+                    b0, b1 = unpack_bf16x2(w_hi[wi])
+                    d0, d1 = unpack_bf16x2(e_hi[wi])
+                    dst16[8 + wi * 2] = b0 + d0
+                    dst16[8 + wi * 2 + 1] = b1 + d1
+            else:
+                for wi in cutlass.range_constexpr(4):
+                    a0, a1 = unpack_bf16x2(w_lo[wi])
+                    dst16[wi * 2] = a0
+                    dst16[wi * 2 + 1] = a1
+                for wi in cutlass.range_constexpr(4):
+                    b0, b1 = unpack_bf16x2(w_hi[wi])
+                    dst16[8 + wi * 2] = b0
+                    dst16[8 + wi * 2 + 1] = b1
+
+        @cute.jit
+        def _store_16_f32_bf16(
+            self,
+            output_base: Int64,
+            offset32: Int64,
+            vals16: cute.Tensor,
+        ) -> None:
+            p0 = cute.make_rmem_tensor((4,), Uint32)
+            p1 = cute.make_rmem_tensor((4,), Uint32)
+            for wi in cutlass.range_constexpr(4):
+                p0[wi] = pack_f32x2_to_bf16x2(vals16[wi * 2], vals16[wi * 2 + 1])
+                p1[wi] = pack_f32x2_to_bf16x2(vals16[8 + wi * 2], vals16[8 + wi * 2 + 1])
+            st_global_v4_u32(output_base + offset32, p0[0], p0[1], p0[2], p0[3])
+            st_global_v4_u32(
+                output_base + offset32 + Int64(16), p1[0], p1[1], p1[2], p1[3]
+            )
+
+        @cute.jit
+        def _i7_encode_16(self, vals: cute.Tensor):
+            if cutlass.const_expr(self._w13c):
+                # 4-wide reduction tree cuts amax latency 4x (16 -> 4 serial fmax ops).
+                m0 = fmax_f32(
+                    fmax_f32(fabs_f32(vals[0]), fabs_f32(vals[1])),
+                    fmax_f32(fabs_f32(vals[2]), fabs_f32(vals[3])),
+                )
+                m1 = fmax_f32(
+                    fmax_f32(fabs_f32(vals[4]), fabs_f32(vals[5])),
+                    fmax_f32(fabs_f32(vals[6]), fabs_f32(vals[7])),
+                )
+                m2 = fmax_f32(
+                    fmax_f32(fabs_f32(vals[8]), fabs_f32(vals[9])),
+                    fmax_f32(fabs_f32(vals[10]), fabs_f32(vals[11])),
+                )
+                m3 = fmax_f32(
+                    fmax_f32(fabs_f32(vals[12]), fabs_f32(vals[13])),
+                    fmax_f32(fabs_f32(vals[14]), fabs_f32(vals[15])),
+                )
+                amax = fmax_f32(fmax_f32(m0, m1), fmax_f32(m2, m3))
+                sc = _i7_encode_scale_u32(amax)
+                scale = u32_as_f32(sc << Uint32(19))
+                inv_scale = _w13c_rcp_approx_f32(scale)
+            else:
+                amax = Float32(0.0)
+                for i in cutlass.range_constexpr(16):
+                    amax = fmax_f32(amax, fabs_f32(vals[i]))
+                sc = _i7_encode_scale_u32(amax)
+                scale = u32_as_f32(sc << Uint32(19))
+                inv_scale = div_rn_f32(Float32(1.0), scale)
+            sc0 = Uint32(0x80000000) | ((sc & Uint32(7)) << Uint32(28))
+            sc1 = Uint32(0x80000000) | (((sc >> Uint32(3)) & Uint32(7)) << Uint32(28))
+            sc2 = Uint32(0x80000000) | (((sc >> Uint32(6)) & Uint32(7)) << Uint32(28))
+            sc3 = Uint32(0x80000000) | (((sc >> Uint32(9)) & Uint32(7)) << Uint32(28))
+            w0 = _pack_i7x4_with_sc3(
+                vals[0] * inv_scale,
+                vals[1] * inv_scale,
+                vals[2] * inv_scale,
+                vals[3] * inv_scale,
+                sc0,
+            )
+            w1 = _pack_i7x4_with_sc3(
+                vals[4] * inv_scale,
+                vals[5] * inv_scale,
+                vals[6] * inv_scale,
+                vals[7] * inv_scale,
+                sc1,
+            )
+            w2 = _pack_i7x4_with_sc3(
+                vals[8] * inv_scale,
+                vals[9] * inv_scale,
+                vals[10] * inv_scale,
+                vals[11] * inv_scale,
+                sc2,
+            )
+            w3 = _pack_i7x4_with_sc3(
+                vals[12] * inv_scale,
+                vals[13] * inv_scale,
+                vals[14] * inv_scale,
+                vals[15] * inv_scale,
+                sc3,
+            )
+            return (w0, w1, w2, w3)
+
+        @cute.jit
+        def _i7_decode_16(
+            self,
+            w0: Uint32,
+            w1: Uint32,
+            w2: Uint32,
+            w3: Uint32,
+            dst: cute.Tensor,
+            initialize: cutlass.Constexpr[bool],
+        ) -> None:
+            sc = (
+                ((w0 >> Uint32(28)) & Uint32(7))
+                | (((w1 >> Uint32(28)) & Uint32(7)) << Uint32(3))
+                | (((w2 >> Uint32(28)) & Uint32(7)) << Uint32(6))
+                | (((w3 >> Uint32(28)) & Uint32(7)) << Uint32(9))
+            )
+            scale = u32_as_f32(sc << Uint32(19))
+            words = (w0, w1, w2, w3)
+            for wi in cutlass.range_constexpr(4):
+                base = wi * 4
+                if cutlass.const_expr(initialize):
+                    f0, f1, f2, f3 = _unpack_i7x4(words[wi], scale)
+                    dst[base] = f0
+                    dst[base + 1] = f1
+                    dst[base + 2] = f2
+                    dst[base + 3] = f3
+                elif cutlass.const_expr(self._w13c):
+                    f0, f1, f2, f3 = _w13c_unpack_i7x4_fma(
+                        words[wi],
+                        scale,
+                        dst[base],
+                        dst[base + 1],
+                        dst[base + 2],
+                        dst[base + 3],
+                    )
+                    dst[base] = f0
+                    dst[base + 1] = f1
+                    dst[base + 2] = f2
+                    dst[base + 3] = f3
+                else:
+                    f0, f1, f2, f3 = _unpack_i7x4(words[wi], scale)
+                    dst[base] = dst[base] + f0
+                    dst[base + 1] = dst[base + 1] + f1
+                    dst[base + 2] = dst[base + 2] + f2
+                    dst[base + 3] = dst[base + 3] + f3
+
+        @cute.jit
+        def _reduce_intra4_bf16_noclear(
+            self,
+            local_base: Int64,
+            cap_bytes: Int64,
+            p_bytes: Int64,
+            self_w0: Uint32,
+            self_w1: Uint32,
+            self_w2: Uint32,
+            self_w3: Uint32,
+            accumulator: cute.Tensor,
+        ) -> None:
+            """Poll intra-socket shards in arrival order (2 -> 1 -> 0) and reduce canonically (0..3)."""
+            local_lane = _HIER4X2_LANE[self._rank]
+            # Arrival order: d=1 peer wrote slot 2 first, d=2 wrote slot 1, d=3 wrote slot 0 last.
+            inc2 = _w11b_spin_recv_bf16_pack_swar(
+                local_base + Int64(2) * cap_bytes + p_bytes
+            )
+            inc1 = _w11b_spin_recv_bf16_pack_swar(
+                local_base + Int64(1) * cap_bytes + p_bytes
+            )
+            inc0 = _w11b_spin_recv_bf16_pack_swar(local_base + p_bytes)
+            enc0 = _w11b_encode_bf16_word_u32(self_w0)
+            enc1 = _w11b_encode_bf16_word_u32(self_w1)
+            enc2 = _w11b_encode_bf16_word_u32(self_w2)
+            enc3 = _w11b_encode_bf16_word_u32(self_w3)
+            for lr in cutlass.range_constexpr(4):
+                if cutlass.const_expr(lr == local_lane):
+                    self._accumulate_words(
+                        accumulator, enc0, enc1, enc2, enc3, lr == 0
+                    )
+                else:
+                    slot_idx = (lr - local_lane - 1) & 3
+                    if cutlass.const_expr(slot_idx == 0):
+                        self._accumulate_words(
+                            accumulator, inc0[0], inc0[1], inc0[2], inc0[3], lr == 0
+                        )
+                    elif cutlass.const_expr(slot_idx == 1):
+                        self._accumulate_words(
+                            accumulator, inc1[0], inc1[1], inc1[2], inc1[3], lr == 0
+                        )
+                    else:
+                        self._accumulate_words(
+                            accumulator, inc2[0], inc2[1], inc2[2], inc2[3], lr == 0
+                        )
+
+        @cute.jit
+        def _reduce_intra4_i7_noclear(
+            self,
+            local_base: Int64,
+            cap_bytes: Int64,
+            p_bytes: Int64,
+            self_vals: cute.Tensor,
+            accumulator: cute.Tensor,
+        ) -> None:
+            local_lane = _HIER4X2_LANE[self._rank]
+            inc2 = _w11b_spin_recv_i7_pack(local_base + Int64(2) * cap_bytes + p_bytes)
+            inc1 = _w11b_spin_recv_i7_pack(local_base + Int64(1) * cap_bytes + p_bytes)
+            inc0 = _w11b_spin_recv_i7_pack(local_base + p_bytes)
+            for lr in cutlass.range_constexpr(4):
+                if cutlass.const_expr(lr == local_lane):
+                    for i in cutlass.range_constexpr(16):
+                        if cutlass.const_expr(lr == 0):
+                            accumulator[i] = self_vals[i]
+                        else:
+                            accumulator[i] = accumulator[i] + self_vals[i]
+                else:
+                    slot_idx = (lr - local_lane - 1) & 3
+                    if cutlass.const_expr(slot_idx == 0):
+                        self._i7_decode_16(
+                            inc0[0], inc0[1], inc0[2], inc0[3], accumulator, lr == 0
+                        )
+                    elif cutlass.const_expr(slot_idx == 1):
+                        self._i7_decode_16(
+                            inc1[0], inc1[1], inc1[2], inc1[3], accumulator, lr == 0
+                        )
+                    else:
+                        self._i7_decode_16(
+                            inc2[0], inc2[1], inc2[2], inc2[3], accumulator, lr == 0
+                        )
+
+        @cute.jit
+        def _clear_3_shards(
+            self, local_base: Int64, cap_bytes: Int64, p_bytes: Int64
+        ) -> None:
+            st_relaxed_sys_global_v4_u32(
+                local_base + p_bytes, Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+            )
+            st_relaxed_sys_global_v4_u32(
+                local_base + cap_bytes + p_bytes,
+                Uint32(0),
+                Uint32(0),
+                Uint32(0),
+                Uint32(0),
+            )
+            st_relaxed_sys_global_v4_u32(
+                local_base + Int64(2) * cap_bytes + p_bytes,
+                Uint32(0),
+                Uint32(0),
+                Uint32(0),
+                Uint32(0),
+            )
+
+        @cute.jit
+        def _epoch_arrive_in_shadow(self, self_signal: Int64) -> None:
+            if cutlass.const_expr(self._device_slot_selection):
+                tidx, _, _ = cute.arch.thread_idx()
+                gdim, _, _ = cute.arch.grid_dim()
+                if Int32(tidx) == Int32(0):
+                    plain_graph_epoch_arrive(
+                        self_signal + Int64(_PLAIN_GRAPH_EPOCH_OFFSET),
+                        self_signal + Int64(_PLAIN_GRAPH_ARRIVED_OFFSET),
+                        Uint32(gdim),
+                    )
+
+        @cute.jit
+        def _rsag_3stage_bf16(
+            self,
+            self_signal: Int64,
+            local_base: Int64,
+            my_shard3_base: Int64,
+            partner_shard3_base: Int64,
+            peer_d1_base: Int64,
+            peer_d2_base: Int64,
+            peer_d3_base: Int64,
+            cap_bytes: Int64,
+            input_base: Int64,
+            addend_base: Int64,
+            output_base: Int64,
+            size_packs: Int32,
+        ) -> None:
+            tidx, _, _ = cute.arch.thread_idx()
+            bidx, _, _ = cute.arch.block_idx()
+            gdim, _, _ = cute.arch.grid_dim()
+            local_lane = _HIER4X2_LANE[self._rank]
+            q_part = size_packs // Int32(4)
+            max_q_len = size_packs - Int32(3) * q_part
+            max_q_chunk = (max_q_len + Int32(gdim) - Int32(1)) // Int32(gdim)
+
+            own_start = Int32(local_lane) * q_part
+            own_end = (
+                size_packs
+                if cutlass.const_expr(local_lane == 3)
+                else Int32(local_lane + 1) * q_part
+            )
+            own_len = own_end - own_start
+            own_chunk = (own_len + Int32(gdim) - Int32(1)) // Int32(gdim)
+            own_b_start = own_start + Int32(bidx) * own_chunk
+            own_b_end = cutlass.min(own_end, own_b_start + own_chunk)
+
+            if max_q_chunk <= Int32(self._threads):
+                # Path A: 1-pack-per-thread loop-free fast path with T=0 4-quarter preload.
+                q1_lane = (local_lane + 1) & 3
+                q1_start = Int32(q1_lane) * q_part
+                q1_end = (
+                    size_packs
+                    if cutlass.const_expr(q1_lane == 3)
+                    else Int32(q1_lane + 1) * q_part
+                )
+                q1_chunk = (q1_end - q1_start + Int32(gdim) - Int32(1)) // Int32(gdim)
+                b1_start = q1_start + Int32(bidx) * q1_chunk
+                b1_end = cutlass.min(q1_end, b1_start + q1_chunk)
+                p_d1 = b1_start + Int32(tidx)
+                act_d1 = p_d1 < b1_end
+
+                q2_lane = (local_lane + 2) & 3
+                q2_start = Int32(q2_lane) * q_part
+                q2_end = (
+                    size_packs
+                    if cutlass.const_expr(q2_lane == 3)
+                    else Int32(q2_lane + 1) * q_part
+                )
+                q2_chunk = (q2_end - q2_start + Int32(gdim) - Int32(1)) // Int32(gdim)
+                b2_start = q2_start + Int32(bidx) * q2_chunk
+                b2_end = cutlass.min(q2_end, b2_start + q2_chunk)
+                p_d2 = b2_start + Int32(tidx)
+                act_d2 = p_d2 < b2_end
+
+                q3_lane = (local_lane + 3) & 3
+                q3_start = Int32(q3_lane) * q_part
+                q3_end = (
+                    size_packs
+                    if cutlass.const_expr(q3_lane == 3)
+                    else Int32(q3_lane + 1) * q_part
+                )
+                q3_chunk = (q3_end - q3_start + Int32(gdim) - Int32(1)) // Int32(gdim)
+                b3_start = q3_start + Int32(bidx) * q3_chunk
+                b3_end = cutlass.min(q3_end, b3_start + q3_chunk)
+                p_d3 = b3_start + Int32(tidx)
+                act_d3 = p_d3 < b3_end
+
+                p_own = own_b_start + Int32(tidx)
+                act_own = p_own < own_b_end
+
+                # Preload all 4 quarters upfront: d=1 issues first, d=2/3/self hide in L2/DRAM.
+                in1_0, in1_1, in1_2, in1_3 = (
+                    Uint32(0),
+                    Uint32(0),
+                    Uint32(0),
+                    Uint32(0),
+                )
+                in2_0, in2_1, in2_2, in2_3 = (
+                    Uint32(0),
+                    Uint32(0),
+                    Uint32(0),
+                    Uint32(0),
+                )
+                in3_0, in3_1, in3_2, in3_3 = (
+                    Uint32(0),
+                    Uint32(0),
+                    Uint32(0),
+                    Uint32(0),
+                )
+                ino_0, ino_1, ino_2, ino_3 = (
+                    Uint32(0),
+                    Uint32(0),
+                    Uint32(0),
+                    Uint32(0),
+                )
+                if act_d1:
+                    in1_0, in1_1, in1_2, in1_3 = self._load_pack(
+                        input_base, addend_base, Int64(p_d1) * Int64(16)
+                    )
+                if act_d2:
+                    in2_0, in2_1, in2_2, in2_3 = self._load_pack(
+                        input_base, addend_base, Int64(p_d2) * Int64(16)
+                    )
+                if act_d3:
+                    in3_0, in3_1, in3_2, in3_3 = self._load_pack(
+                        input_base, addend_base, Int64(p_d3) * Int64(16)
+                    )
+                if act_own:
+                    ino_0, ino_1, ino_2, ino_3 = self._load_pack(
+                        input_base, addend_base, Int64(p_own) * Int64(16)
+                    )
+
+                # Phase 1: Intra-socket quarter scatter (d=1->slot2, d=2->slot1, d=3->slot0).
+                if act_d1:
+                    self._publish_bf16_words(
+                        peer_d1_base + Int64(2) * cap_bytes + Int64(p_d1) * Int64(16),
+                        in1_0,
+                        in1_1,
+                        in1_2,
+                        in1_3,
+                    )
+                self._phase_sync(self_signal, size_packs)
+                if act_d2:
+                    self._publish_bf16_words(
+                        peer_d2_base + cap_bytes + Int64(p_d2) * Int64(16),
+                        in2_0,
+                        in2_1,
+                        in2_2,
+                        in2_3,
+                    )
+                self._phase_sync(self_signal, size_packs)
+                if act_d3:
+                    self._publish_bf16_words(
+                        peer_d3_base + Int64(p_d3) * Int64(16),
+                        in3_0,
+                        in3_1,
+                        in3_2,
+                        in3_3,
+                    )
+                self._phase_sync(self_signal, size_packs)
+
+                # Phase 2: Arrival-order intra-socket reduce + IMMEDIATE xGMI push;
+                # hide 3 shard clears + plain_graph_epoch_arrive in the ~2.2 us xGMI RTT.
+                reg0, reg1, reg2, reg3 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+                if act_own:
+                    p_own_bytes = Int64(p_own) * Int64(16)
+                    acc = cute.make_rmem_tensor((8,), Float32)
+                    self._reduce_intra4_bf16_noclear(
+                        local_base,
+                        cap_bytes,
+                        p_own_bytes,
+                        ino_0,
+                        ino_1,
+                        ino_2,
+                        ino_3,
+                        acc,
+                    )
+                    reg0 = _w11b_encode_bf16_word_u32(
+                        pack_f32x2_to_bf16x2(acc[0], acc[1])
+                    )
+                    reg1 = _w11b_encode_bf16_word_u32(
+                        pack_f32x2_to_bf16x2(acc[2], acc[3])
+                    )
+                    reg2 = _w11b_encode_bf16_word_u32(
+                        pack_f32x2_to_bf16x2(acc[4], acc[5])
+                    )
+                    reg3 = _w11b_encode_bf16_word_u32(
+                        pack_f32x2_to_bf16x2(acc[6], acc[7])
+                    )
+                    st_relaxed_sys_global_v4_u32(
+                        partner_shard3_base + p_own_bytes, reg0, reg1, reg2, reg3
+                    )
+                    self._clear_3_shards(local_base, cap_bytes, p_own_bytes)
+                self._epoch_arrive_in_shadow(self_signal)
+
+                # Phase 3a: Poll twin without clearing yet -> hold raw out + encoded reg.
+                out0, out1, out2, out3 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+                if act_own:
+                    p_own_bytes = Int64(p_own) * Int64(16)
+                    rem = _w11b_spin_recv_bf16_pack_swar(my_shard3_base + p_own_bytes)
+                    acc2 = cute.make_rmem_tensor((8,), Float32)
+                    self._accumulate_words(acc2, reg0, reg1, reg2, reg3, True)
+                    self._accumulate_words(
+                        acc2, rem[0], rem[1], rem[2], rem[3], False
+                    )
+                    out0 = pack_f32x2_to_bf16x2(acc2[0], acc2[1])
+                    out1 = pack_f32x2_to_bf16x2(acc2[2], acc2[3])
+                    out2 = pack_f32x2_to_bf16x2(acc2[4], acc2[5])
+                    out3 = pack_f32x2_to_bf16x2(acc2[6], acc2[7])
+                    reg0 = _w11b_encode_bf16_word_u32(out0)
+                    reg1 = _w11b_encode_bf16_word_u32(out1)
+                    reg2 = _w11b_encode_bf16_word_u32(out2)
+                    reg3 = _w11b_encode_bf16_word_u32(out3)
+
+                # Phase 3b: IMMEDIATE broadcast to intra-socket peers d=1,2,3 from regs.
+                self._phase_sync(self_signal, size_packs)
+                if act_own:
+                    st_relaxed_sys_global_v4_u32(
+                        peer_d1_base + Int64(3) * cap_bytes + Int64(p_own) * Int64(16),
+                        reg0,
+                        reg1,
+                        reg2,
+                        reg3,
+                    )
+                self._phase_sync(self_signal, size_packs)
+                if act_own:
+                    st_relaxed_sys_global_v4_u32(
+                        peer_d2_base + Int64(3) * cap_bytes + Int64(p_own) * Int64(16),
+                        reg0,
+                        reg1,
+                        reg2,
+                        reg3,
+                    )
+                self._phase_sync(self_signal, size_packs)
+                if act_own:
+                    p_own_bytes = Int64(p_own) * Int64(16)
+                    st_relaxed_sys_global_v4_u32(
+                        peer_d3_base + Int64(3) * cap_bytes + p_own_bytes,
+                        reg0,
+                        reg1,
+                        reg2,
+                        reg3,
+                    )
+                    # Hide own-quarter output write + twin shard clear in Phase 3b->4 wire shadow.
+                    st_global_v4_u32(output_base + p_own_bytes, out0, out1, out2, out3)
+                    st_relaxed_sys_global_v4_u32(
+                        my_shard3_base + p_own_bytes,
+                        Uint32(0),
+                        Uint32(0),
+                        Uint32(0),
+                        Uint32(0),
+                    )
+
+                # Phase 4: Gather 3 non-local quarters in TRUE ARRIVAL ORDER (d=3 -> d=2 -> d=1).
+                if act_d3:
+                    p3_bytes = Int64(p_d3) * Int64(16)
+                    g3 = _w11b_spin_recv_bf16_pack_swar(my_shard3_base + p3_bytes)
+                    st_global_v4_u32(output_base + p3_bytes, g3[0], g3[1], g3[2], g3[3])
+                    st_relaxed_sys_global_v4_u32(
+                        my_shard3_base + p3_bytes,
+                        Uint32(0),
+                        Uint32(0),
+                        Uint32(0),
+                        Uint32(0),
+                    )
+                if act_d2:
+                    p2_bytes = Int64(p_d2) * Int64(16)
+                    g2 = _w11b_spin_recv_bf16_pack_swar(my_shard3_base + p2_bytes)
+                    st_global_v4_u32(output_base + p2_bytes, g2[0], g2[1], g2[2], g2[3])
+                    st_relaxed_sys_global_v4_u32(
+                        my_shard3_base + p2_bytes,
+                        Uint32(0),
+                        Uint32(0),
+                        Uint32(0),
+                        Uint32(0),
+                    )
+                if act_d1:
+                    p1_bytes = Int64(p_d1) * Int64(16)
+                    g1 = _w11b_spin_recv_bf16_pack_swar(my_shard3_base + p1_bytes)
+                    st_global_v4_u32(output_base + p1_bytes, g1[0], g1[1], g1[2], g1[3])
+                    st_relaxed_sys_global_v4_u32(
+                        my_shard3_base + p1_bytes,
+                        Uint32(0),
+                        Uint32(0),
+                        Uint32(0),
+                        Uint32(0),
+                    )
+            else:
+                # Phase 1 for multi-pack paths (Path B & Path C): d=1->slot2, d=2->slot1, d=3->slot0.
+                peer_bases = (peer_d1_base, peer_d2_base, peer_d3_base)
+                for d in cutlass.range_constexpr(1, 4):
+                    dst_lane = (local_lane + d) & 3
+                    dst_slot = 3 - d
+                    dst_base = peer_bases[d - 1] + Int64(dst_slot) * cap_bytes
+                    q_start = Int32(dst_lane) * q_part
+                    q_end = (
+                        size_packs
+                        if cutlass.const_expr(dst_lane == 3)
+                        else Int32(dst_lane + 1) * q_part
+                    )
+                    q_len = q_end - q_start
+                    blk_chunk = (q_len + Int32(gdim) - Int32(1)) // Int32(gdim)
+                    b_start = q_start + Int32(bidx) * blk_chunk
+                    b_end = cutlass.min(q_end, b_start + blk_chunk)
+                    p = b_start + Int32(tidx)
+                    while p < b_end:
+                        p_bytes = Int64(p) * Int64(16)
+                        words = self._load_pack(input_base, addend_base, p_bytes)
+                        self._publish_bf16_words(
+                            dst_base + p_bytes, words[0], words[1], words[2], words[3]
+                        )
+                        p += Int32(self._threads)
+                    self._phase_sync(self_signal, size_packs)
+
+                if own_chunk <= Int32(self._threads * _SM89_HIER4X2_REGCACHE_MAX_ITERS):
+                    # Path B: 8-iteration register-cached path (up to 1-2 MiB spill-free on SM89).
+                    reg_words = cute.make_rmem_tensor(
+                        (_SM89_HIER4X2_REGCACHE_MAX_ITERS, 4), Uint32
+                    )
+                    out_words = cute.make_rmem_tensor(
+                        (_SM89_HIER4X2_REGCACHE_MAX_ITERS, 4), Uint32
+                    )
+                    # Phase 2: Fire all xGMI pushes immediately, then hide shard clears + epoch arrive.
+                    for it in cutlass.range_constexpr(
+                        _SM89_HIER4X2_REGCACHE_MAX_ITERS
+                    ):
+                        p = own_b_start + Int32(tidx) + Int32(it * self._threads)
+                        if p < own_b_end:
+                            p_bytes = Int64(p) * Int64(16)
+                            sw = self._load_pack(input_base, addend_base, p_bytes)
+                            acc = cute.make_rmem_tensor((8,), Float32)
+                            self._reduce_intra4_bf16_noclear(
+                                local_base,
+                                cap_bytes,
+                                p_bytes,
+                                sw[0],
+                                sw[1],
+                                sw[2],
+                                sw[3],
+                                acc,
+                            )
+                            for word in cutlass.range_constexpr(4):
+                                raw_w = pack_f32x2_to_bf16x2(
+                                    acc[word * 2], acc[word * 2 + 1]
+                                )
+                                reg_words[it, word] = _w11b_encode_bf16_word_u32(raw_w)
+                            st_relaxed_sys_global_v4_u32(
+                                partner_shard3_base + p_bytes,
+                                reg_words[it, 0],
+                                reg_words[it, 1],
+                                reg_words[it, 2],
+                                reg_words[it, 3],
+                            )
+                    for it in cutlass.range_constexpr(
+                        _SM89_HIER4X2_REGCACHE_MAX_ITERS
+                    ):
+                        p = own_b_start + Int32(tidx) + Int32(it * self._threads)
+                        if p < own_b_end:
+                            self._clear_3_shards(
+                                local_base, cap_bytes, Int64(p) * Int64(16)
+                            )
+                    self._epoch_arrive_in_shadow(self_signal)
+
+                    # Phase 3a: Poll twin without clearing yet -> hold raw out + encoded reg.
+                    for it in cutlass.range_constexpr(
+                        _SM89_HIER4X2_REGCACHE_MAX_ITERS
+                    ):
+                        p = own_b_start + Int32(tidx) + Int32(it * self._threads)
+                        if p < own_b_end:
+                            p_bytes = Int64(p) * Int64(16)
+                            rem = _w11b_spin_recv_bf16_pack_swar(
+                                my_shard3_base + p_bytes
+                            )
+                            acc2 = cute.make_rmem_tensor((8,), Float32)
+                            self._accumulate_words(
+                                acc2,
+                                reg_words[it, 0],
+                                reg_words[it, 1],
+                                reg_words[it, 2],
+                                reg_words[it, 3],
+                                True,
+                            )
+                            self._accumulate_words(
+                                acc2, rem[0], rem[1], rem[2], rem[3], False
+                            )
+                            for word in cutlass.range_constexpr(4):
+                                raw_w = pack_f32x2_to_bf16x2(
+                                    acc2[word * 2], acc2[word * 2 + 1]
+                                )
+                                out_words[it, word] = raw_w
+                                reg_words[it, word] = _w11b_encode_bf16_word_u32(raw_w)
+
+                    # Phase 3b: Broadcast d=1,2,3 from regs, then hide own output write + twin clear.
+                    self._phase_sync(self_signal, size_packs)
+                    for d in cutlass.range_constexpr(1, 4):
+                        dst_ag_base = peer_bases[d - 1] + Int64(3) * cap_bytes
+                        for it in cutlass.range_constexpr(
+                            _SM89_HIER4X2_REGCACHE_MAX_ITERS
+                        ):
+                            p = own_b_start + Int32(tidx) + Int32(it * self._threads)
+                            if p < own_b_end:
+                                st_relaxed_sys_global_v4_u32(
+                                    dst_ag_base + Int64(p) * Int64(16),
+                                    reg_words[it, 0],
+                                    reg_words[it, 1],
+                                    reg_words[it, 2],
+                                    reg_words[it, 3],
+                                )
+                        if cutlass.const_expr(d < 3):
+                            self._phase_sync(self_signal, size_packs)
+                    for it in cutlass.range_constexpr(
+                        _SM89_HIER4X2_REGCACHE_MAX_ITERS
+                    ):
+                        p = own_b_start + Int32(tidx) + Int32(it * self._threads)
+                        if p < own_b_end:
+                            p_bytes = Int64(p) * Int64(16)
+                            st_global_v4_u32(
+                                output_base + p_bytes,
+                                out_words[it, 0],
+                                out_words[it, 1],
+                                out_words[it, 2],
+                                out_words[it, 3],
+                            )
+                            st_relaxed_sys_global_v4_u32(
+                                my_shard3_base + p_bytes,
+                                Uint32(0),
+                                Uint32(0),
+                                Uint32(0),
+                                Uint32(0),
+                            )
+                else:
+                    # Path C: Streaming fallback for very large payloads (> 8 packs/thread).
+                    p = own_b_start + Int32(tidx)
+                    while p < own_b_end:
+                        p_bytes = Int64(p) * Int64(16)
+                        sw = self._load_pack(input_base, addend_base, p_bytes)
+                        acc = cute.make_rmem_tensor((8,), Float32)
+                        self._reduce_intra4_bf16_noclear(
+                            local_base,
+                            cap_bytes,
+                            p_bytes,
+                            sw[0],
+                            sw[1],
+                            sw[2],
+                            sw[3],
+                            acc,
+                        )
+                        partial = cute.make_rmem_tensor((4,), Uint32)
+                        for word in cutlass.range_constexpr(4):
+                            raw_w = pack_f32x2_to_bf16x2(
+                                acc[word * 2], acc[word * 2 + 1]
+                            )
+                            partial[word] = _w11b_encode_bf16_word_u32(raw_w)
+                        st_relaxed_sys_global_v4_u32(
+                            partner_shard3_base + p_bytes,
+                            partial[0],
+                            partial[1],
+                            partial[2],
+                            partial[3],
+                        )
+                        st_global_v4_u32(
+                            output_base + p_bytes,
+                            partial[0],
+                            partial[1],
+                            partial[2],
+                            partial[3],
+                        )
+                        self._clear_3_shards(local_base, cap_bytes, p_bytes)
+                        p += Int32(self._threads)
+                    self._epoch_arrive_in_shadow(self_signal)
+
+                    p = own_b_start + Int32(tidx)
+                    while p < own_b_end:
+                        p_bytes = Int64(p) * Int64(16)
+                        rem = _w11b_spin_recv_bf16_pack_swar(my_shard3_base + p_bytes)
+                        local_p = ld_global_v4_u32(output_base + p_bytes)
+                        acc2 = cute.make_rmem_tensor((8,), Float32)
+                        self._accumulate_words(
+                            acc2, local_p[0], local_p[1], local_p[2], local_p[3], True
+                        )
+                        self._accumulate_words(
+                            acc2, rem[0], rem[1], rem[2], rem[3], False
+                        )
+                        res = cute.make_rmem_tensor((4,), Uint32)
+                        for word in cutlass.range_constexpr(4):
+                            res[word] = pack_f32x2_to_bf16x2(
+                                acc2[word * 2], acc2[word * 2 + 1]
+                            )
+                        st_global_v4_u32(
+                            output_base + p_bytes, res[0], res[1], res[2], res[3]
+                        )
+                        st_relaxed_sys_global_v4_u32(
+                            my_shard3_base + p_bytes,
+                            Uint32(0),
+                            Uint32(0),
+                            Uint32(0),
+                            Uint32(0),
+                        )
+                        p += Int32(self._threads)
+
+                    self._phase_sync(self_signal, size_packs)
+                    for d in cutlass.range_constexpr(1, 4):
+                        dst_ag_base = peer_bases[d - 1] + Int64(3) * cap_bytes
+                        p = own_b_start + Int32(tidx)
+                        while p < own_b_end:
+                            p_bytes = Int64(p) * Int64(16)
+                            fw = ld_global_v4_u32(output_base + p_bytes)
+                            self._publish_bf16_words(
+                                dst_ag_base + p_bytes, fw[0], fw[1], fw[2], fw[3]
+                            )
+                            p += Int32(self._threads)
+                        if cutlass.const_expr(d < 3):
+                            self._phase_sync(self_signal, size_packs)
+
+                # Phase 4 (Path B & Path C): True arrival order d=3 -> d=2 -> d=1.
+                for d_rev in cutlass.range_constexpr(3):
+                    d = 3 - d_rev
+                    src_lane = (local_lane + d) & 3
+                    q_start = Int32(src_lane) * q_part
+                    q_end = (
+                        size_packs
+                        if cutlass.const_expr(src_lane == 3)
+                        else Int32(src_lane + 1) * q_part
+                    )
+                    q_len = q_end - q_start
+                    blk_chunk = (q_len + Int32(gdim) - Int32(1)) // Int32(gdim)
+                    b_start = q_start + Int32(bidx) * blk_chunk
+                    b_end = cutlass.min(q_end, b_start + blk_chunk)
+                    p = b_start + Int32(tidx)
+                    while p < b_end:
+                        p_bytes = Int64(p) * Int64(16)
+                        g = _w11b_spin_recv_bf16_pack_swar(my_shard3_base + p_bytes)
+                        st_global_v4_u32(output_base + p_bytes, g[0], g[1], g[2], g[3])
+                        st_relaxed_sys_global_v4_u32(
+                            my_shard3_base + p_bytes,
+                            Uint32(0),
+                            Uint32(0),
+                            Uint32(0),
+                            Uint32(0),
+                        )
+                        p += Int32(self._threads)
+
+        @cute.jit
+        def _rsag_3stage_i7(
+            self,
+            self_signal: Int64,
+            local_base: Int64,
+            my_shard3_base: Int64,
+            partner_shard3_base: Int64,
+            peer_d1_base: Int64,
+            peer_d2_base: Int64,
+            peer_d3_base: Int64,
+            cap_bytes: Int64,
+            input_base: Int64,
+            addend_base: Int64,
+            output_base: Int64,
+            size_packs: Int32,
+        ) -> None:
+            tidx, _, _ = cute.arch.thread_idx()
+            bidx, _, _ = cute.arch.block_idx()
+            gdim, _, _ = cute.arch.grid_dim()
+            local_lane = _HIER4X2_LANE[self._rank]
+            q_i7 = size_packs // Int32(8)
+            peer_bases = (peer_d1_base, peer_d2_base, peer_d3_base)
+
+            own_start = Int32(local_lane) * q_i7
+            own_end = Int32(local_lane + 1) * q_i7
+            own_chunk = (q_i7 + Int32(gdim) - Int32(1)) // Int32(gdim)
+            own_b_start = own_start + Int32(bidx) * own_chunk
+            own_b_end = cutlass.min(own_end, own_b_start + own_chunk)
+
+            if own_chunk <= Int32(self._threads):
+                # Wave 12D Path A: 1-INT7-packet-per-thread loop-free fast path
+                # with T=0 upfront 4-quarter load, arrival-order polling, xGMI-shadow
+                # clear+epoch, and Phase 3b-shadow own output decode+store (8-rank exact).
+                q1_lane = (local_lane + 1) & 3
+                b1_start = Int32(q1_lane) * q_i7 + Int32(bidx) * own_chunk
+                b1_end = cutlass.min(Int32(q1_lane + 1) * q_i7, b1_start + own_chunk)
+                p_d1 = b1_start + Int32(tidx)
+                act_d1 = p_d1 < b1_end
+
+                q2_lane = (local_lane + 2) & 3
+                b2_start = Int32(q2_lane) * q_i7 + Int32(bidx) * own_chunk
+                b2_end = cutlass.min(Int32(q2_lane + 1) * q_i7, b2_start + own_chunk)
+                p_d2 = b2_start + Int32(tidx)
+                act_d2 = p_d2 < b2_end
+
+                q3_lane = (local_lane + 3) & 3
+                b3_start = Int32(q3_lane) * q_i7 + Int32(bidx) * own_chunk
+                b3_end = cutlass.min(Int32(q3_lane + 1) * q_i7, b3_start + own_chunk)
+                p_d3 = b3_start + Int32(tidx)
+                act_d3 = p_d3 < b3_end
+
+                p_own = own_b_start + Int32(tidx)
+                act_own = p_own < own_b_end
+
+                # Phase 1: Scatter d=1 -> d=2 -> d=3 (slot 2, 1, 0), loop-free.
+                # Under Wave 13C (plain path), double-buffer next quarter's raw BF16 load
+                # behind current quarter's INT7 encode + PCIe push (8 u32 regs, 0 spills).
+                raw_own = cute.make_rmem_tensor((8,), Uint32)
+                if cutlass.const_expr(self._w13c and not self._has_addend):
+                    raw_cur = cute.make_rmem_tensor((8,), Uint32)
+                    raw_nxt = cute.make_rmem_tensor((8,), Uint32)
+                    if act_d1:
+                        self._load_16_bf16_raw(input_base, Int64(p_d1) * Int64(32), raw_cur)
+                    if act_d2:
+                        self._load_16_bf16_raw(input_base, Int64(p_d2) * Int64(32), raw_nxt)
+                    if act_d1:
+                        v1 = cute.make_rmem_tensor((16,), Float32)
+                        self._unpack_16_bf16_raw(raw_cur, v1)
+                        pkt1 = self._i7_encode_16(v1)
+                        st_relaxed_sys_global_v4_u32(
+                            peer_d1_base + Int64(2) * cap_bytes + Int64(p_d1) * Int64(16),
+                            pkt1[0],
+                            pkt1[1],
+                            pkt1[2],
+                            pkt1[3],
+                        )
+                    self._phase_sync_i7(self_signal, size_packs)
+                    if act_d3:
+                        self._load_16_bf16_raw(input_base, Int64(p_d3) * Int64(32), raw_cur)
+                    if act_d2:
+                        v2 = cute.make_rmem_tensor((16,), Float32)
+                        self._unpack_16_bf16_raw(raw_nxt, v2)
+                        pkt2 = self._i7_encode_16(v2)
+                        st_relaxed_sys_global_v4_u32(
+                            peer_d2_base + cap_bytes + Int64(p_d2) * Int64(16),
+                            pkt2[0],
+                            pkt2[1],
+                            pkt2[2],
+                            pkt2[3],
+                        )
+                    self._phase_sync_i7(self_signal, size_packs)
+                    if act_own:
+                        self._load_16_bf16_raw(input_base, Int64(p_own) * Int64(32), raw_own)
+                    if act_d3:
+                        v3 = cute.make_rmem_tensor((16,), Float32)
+                        self._unpack_16_bf16_raw(raw_cur, v3)
+                        pkt3 = self._i7_encode_16(v3)
+                        st_relaxed_sys_global_v4_u32(
+                            peer_d3_base + Int64(p_d3) * Int64(16),
+                            pkt3[0],
+                            pkt3[1],
+                            pkt3[2],
+                            pkt3[3],
+                        )
+                    self._phase_sync_i7(self_signal, size_packs)
+                else:
+                    if act_d1:
+                        v1 = cute.make_rmem_tensor((16,), Float32)
+                        self._load_16_bf16_f32(
+                            input_base, addend_base, Int64(p_d1) * Int64(32), v1
+                        )
+                        pkt1 = self._i7_encode_16(v1)
+                        st_relaxed_sys_global_v4_u32(
+                            peer_d1_base + Int64(2) * cap_bytes + Int64(p_d1) * Int64(16),
+                            pkt1[0],
+                            pkt1[1],
+                            pkt1[2],
+                            pkt1[3],
+                        )
+                    self._phase_sync_i7(self_signal, size_packs)
+                    if act_d2:
+                        v2 = cute.make_rmem_tensor((16,), Float32)
+                        self._load_16_bf16_f32(
+                            input_base, addend_base, Int64(p_d2) * Int64(32), v2
+                        )
+                        pkt2 = self._i7_encode_16(v2)
+                        st_relaxed_sys_global_v4_u32(
+                            peer_d2_base + cap_bytes + Int64(p_d2) * Int64(16),
+                            pkt2[0],
+                            pkt2[1],
+                            pkt2[2],
+                            pkt2[3],
+                        )
+                    self._phase_sync_i7(self_signal, size_packs)
+                    if act_d3:
+                        v3 = cute.make_rmem_tensor((16,), Float32)
+                        self._load_16_bf16_f32(
+                            input_base, addend_base, Int64(p_d3) * Int64(32), v3
+                        )
+                        pkt3 = self._i7_encode_16(v3)
+                        st_relaxed_sys_global_v4_u32(
+                            peer_d3_base + Int64(p_d3) * Int64(16),
+                            pkt3[0],
+                            pkt3[1],
+                            pkt3[2],
+                            pkt3[3],
+                        )
+                    self._phase_sync_i7(self_signal, size_packs)
+
+                # Phase 2: Arrival-order intra-socket INT7 reduce + immediate xGMI push;
+                # hide 3 shard clears + epoch arrive inside the ~2.2 us xGMI RTT.
+                s0, s1, s2, s3 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+                if act_own:
+                    p_own_bytes = Int64(p_own) * Int64(16)
+                    sv = cute.make_rmem_tensor((16,), Float32)
+                    if cutlass.const_expr(self._w13c and not self._has_addend):
+                        self._unpack_16_bf16_raw(raw_own, sv)
+                    else:
+                        self._load_16_bf16_f32(
+                            input_base, addend_base, Int64(p_own) * Int64(32), sv
+                        )
+                    accum = cute.make_rmem_tensor((16,), Float32)
+                    self._reduce_intra4_i7_noclear(
+                        local_base, cap_bytes, p_own_bytes, sv, accum
+                    )
+                    s0, s1, s2, s3 = self._i7_encode_16(accum)
+                    st_relaxed_sys_global_v4_u32(
+                        partner_shard3_base + p_own_bytes, s0, s1, s2, s3
+                    )
+                    self._clear_3_shards(local_base, cap_bytes, p_own_bytes)
+                self._epoch_arrive_in_shadow(self_signal)
+
+                # Phase 3a: Receive twin INT7 packet, symmetric 2-way FP32 reduce -> f_pkt.
+                f0, f1, f2, f3 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+                if act_own:
+                    p_own_bytes = Int64(p_own) * Int64(16)
+                    r_pkt = _w11b_spin_recv_i7_pack(my_shard3_base + p_own_bytes)
+                    accum2 = cute.make_rmem_tensor((16,), Float32)
+                    self._i7_decode_16(s0, s1, s2, s3, accum2, True)
+                    self._i7_decode_16(
+                        r_pkt[0], r_pkt[1], r_pkt[2], r_pkt[3], accum2, False
+                    )
+                    f0, f1, f2, f3 = self._i7_encode_16(accum2)
+
+                # Phase 3b: Broadcast f_pkt to d=1,2,3 first so peers unblock ASAP.
+                self._phase_sync_i7(self_signal, size_packs)
+                if act_own:
+                    p_own_bytes = Int64(p_own) * Int64(16)
+                    st_relaxed_sys_global_v4_u32(
+                        peer_d1_base + Int64(3) * cap_bytes + p_own_bytes,
+                        f0,
+                        f1,
+                        f2,
+                        f3,
+                    )
+                self._phase_sync_i7(self_signal, size_packs)
+                if act_own:
+                    p_own_bytes = Int64(p_own) * Int64(16)
+                    st_relaxed_sys_global_v4_u32(
+                        peer_d2_base + Int64(3) * cap_bytes + p_own_bytes,
+                        f0,
+                        f1,
+                        f2,
+                        f3,
+                    )
+                self._phase_sync_i7(self_signal, size_packs)
+                if act_own:
+                    p_own_bytes = Int64(p_own) * Int64(16)
+                    st_relaxed_sys_global_v4_u32(
+                        peer_d3_base + Int64(3) * cap_bytes + p_own_bytes,
+                        f0,
+                        f1,
+                        f2,
+                        f3,
+                    )
+                    # Hide own decode + output store + shard3 clear in Phase 3b->4 shadow;
+                    # decoding f_pkt guarantees 100% 8-rank bit-exactness.
+                    accum3 = cute.make_rmem_tensor((16,), Float32)
+                    self._i7_decode_16(f0, f1, f2, f3, accum3, True)
+                    self._store_16_f32_bf16(
+                        output_base, Int64(p_own) * Int64(32), accum3
+                    )
+                    st_relaxed_sys_global_v4_u32(
+                        my_shard3_base + p_own_bytes,
+                        Uint32(0),
+                        Uint32(0),
+                        Uint32(0),
+                        Uint32(0),
+                    )
+
+                # Phase 4: True arrival order d=3 -> d=2 -> d=1, loop-free.
+                if act_d3:
+                    p3_bytes = Int64(p_d3) * Int64(16)
+                    g3 = _w11b_spin_recv_i7_pack(my_shard3_base + p3_bytes)
+                    a3 = cute.make_rmem_tensor((16,), Float32)
+                    self._i7_decode_16(g3[0], g3[1], g3[2], g3[3], a3, True)
+                    self._store_16_f32_bf16(output_base, Int64(p_d3) * Int64(32), a3)
+                    st_relaxed_sys_global_v4_u32(
+                        my_shard3_base + p3_bytes,
+                        Uint32(0),
+                        Uint32(0),
+                        Uint32(0),
+                        Uint32(0),
+                    )
+                if act_d2:
+                    p2_bytes = Int64(p_d2) * Int64(16)
+                    g2 = _w11b_spin_recv_i7_pack(my_shard3_base + p2_bytes)
+                    a2 = cute.make_rmem_tensor((16,), Float32)
+                    self._i7_decode_16(g2[0], g2[1], g2[2], g2[3], a2, True)
+                    self._store_16_f32_bf16(output_base, Int64(p_d2) * Int64(32), a2)
+                    st_relaxed_sys_global_v4_u32(
+                        my_shard3_base + p2_bytes,
+                        Uint32(0),
+                        Uint32(0),
+                        Uint32(0),
+                        Uint32(0),
+                    )
+                if act_d1:
+                    p1_bytes = Int64(p_d1) * Int64(16)
+                    g1 = _w11b_spin_recv_i7_pack(my_shard3_base + p1_bytes)
+                    a1 = cute.make_rmem_tensor((16,), Float32)
+                    self._i7_decode_16(g1[0], g1[1], g1[2], g1[3], a1, True)
+                    self._store_16_f32_bf16(output_base, Int64(p_d1) * Int64(32), a1)
+                    st_relaxed_sys_global_v4_u32(
+                        my_shard3_base + p1_bytes,
+                        Uint32(0),
+                        Uint32(0),
+                        Uint32(0),
+                        Uint32(0),
+                    )
+            else:
+                for d in cutlass.range_constexpr(1, 4):
+                    dst_lane = (local_lane + d) & 3
+                    dst_slot = 3 - d
+                    dst_base = peer_bases[d - 1] + Int64(dst_slot) * cap_bytes
+                    q_start = Int32(dst_lane) * q_i7
+                    q_end = Int32(dst_lane + 1) * q_i7
+                    blk_chunk = (q_i7 + Int32(gdim) - Int32(1)) // Int32(gdim)
+                    b_start = q_start + Int32(bidx) * blk_chunk
+                    b_end = cutlass.min(q_end, b_start + blk_chunk)
+                    p = b_start + Int32(tidx)
+                    while p < b_end:
+                        vals = cute.make_rmem_tensor((16,), Float32)
+                        self._load_16_bf16_f32(
+                            input_base, addend_base, Int64(p) * Int64(32), vals
+                        )
+                        pkt = self._i7_encode_16(vals)
+                        st_relaxed_sys_global_v4_u32(
+                            dst_base + Int64(p) * Int64(16),
+                            pkt[0],
+                            pkt[1],
+                            pkt[2],
+                            pkt[3],
+                        )
+                        p += Int32(self._threads)
+                    self._phase_sync_i7(self_signal, size_packs)
+
+                if own_chunk <= Int32(self._threads * _SM89_HIER4X2_REGCACHE_MAX_ITERS):
+                    reg_pkt = cute.make_rmem_tensor(
+                        (_SM89_HIER4X2_REGCACHE_MAX_ITERS, 4), Uint32
+                    )
+                    for it in cutlass.range_constexpr(
+                        _SM89_HIER4X2_REGCACHE_MAX_ITERS
+                    ):
+                        p = own_b_start + Int32(tidx) + Int32(it * self._threads)
+                        if p < own_b_end:
+                            p_bytes = Int64(p) * Int64(16)
+                            sv = cute.make_rmem_tensor((16,), Float32)
+                            self._load_16_bf16_f32(
+                                input_base, addend_base, Int64(p) * Int64(32), sv
+                            )
+                            accum = cute.make_rmem_tensor((16,), Float32)
+                            self._reduce_intra4_i7_noclear(
+                                local_base, cap_bytes, p_bytes, sv, accum
+                            )
+                            s_pkt = self._i7_encode_16(accum)
+                            for wi in cutlass.range_constexpr(4):
+                                reg_pkt[it, wi] = s_pkt[wi]
+                            st_relaxed_sys_global_v4_u32(
+                                partner_shard3_base + p_bytes,
+                                s_pkt[0],
+                                s_pkt[1],
+                                s_pkt[2],
+                                s_pkt[3],
+                            )
+                    for it in cutlass.range_constexpr(
+                        _SM89_HIER4X2_REGCACHE_MAX_ITERS
+                    ):
+                        p = own_b_start + Int32(tidx) + Int32(it * self._threads)
+                        if p < own_b_end:
+                            self._clear_3_shards(
+                                local_base, cap_bytes, Int64(p) * Int64(16)
+                            )
+                    self._epoch_arrive_in_shadow(self_signal)
+
+                    for it in cutlass.range_constexpr(
+                        _SM89_HIER4X2_REGCACHE_MAX_ITERS
+                    ):
+                        p = own_b_start + Int32(tidx) + Int32(it * self._threads)
+                        if p < own_b_end:
+                            p_bytes = Int64(p) * Int64(16)
+                            r_pkt = _w11b_spin_recv_i7_pack(my_shard3_base + p_bytes)
+                            accum = cute.make_rmem_tensor((16,), Float32)
+                            self._i7_decode_16(
+                                reg_pkt[it, 0],
+                                reg_pkt[it, 1],
+                                reg_pkt[it, 2],
+                                reg_pkt[it, 3],
+                                accum,
+                                True,
+                            )
+                            self._i7_decode_16(
+                                r_pkt[0], r_pkt[1], r_pkt[2], r_pkt[3], accum, False
+                            )
+                            f_pkt = self._i7_encode_16(accum)
+                            for wi in cutlass.range_constexpr(4):
+                                reg_pkt[it, wi] = f_pkt[wi]
+
+                    self._phase_sync_i7(self_signal, size_packs)
+                    for d in cutlass.range_constexpr(1, 4):
+                        dst_ag_base = peer_bases[d - 1] + Int64(3) * cap_bytes
+                        for it in cutlass.range_constexpr(
+                            _SM89_HIER4X2_REGCACHE_MAX_ITERS
+                        ):
+                            p = own_b_start + Int32(tidx) + Int32(it * self._threads)
+                            if p < own_b_end:
+                                st_relaxed_sys_global_v4_u32(
+                                    dst_ag_base + Int64(p) * Int64(16),
+                                    reg_pkt[it, 0],
+                                    reg_pkt[it, 1],
+                                    reg_pkt[it, 2],
+                                    reg_pkt[it, 3],
+                                )
+                        if cutlass.const_expr(d < 3):
+                            self._phase_sync_i7(self_signal, size_packs)
+
+                    for it in cutlass.range_constexpr(
+                        _SM89_HIER4X2_REGCACHE_MAX_ITERS
+                    ):
+                        p = own_b_start + Int32(tidx) + Int32(it * self._threads)
+                        if p < own_b_end:
+                            p_bytes = Int64(p) * Int64(16)
+                            accum = cute.make_rmem_tensor((16,), Float32)
+                            self._i7_decode_16(
+                                reg_pkt[it, 0],
+                                reg_pkt[it, 1],
+                                reg_pkt[it, 2],
+                                reg_pkt[it, 3],
+                                accum,
+                                True,
+                            )
+                            self._store_16_f32_bf16(
+                                output_base, Int64(p) * Int64(32), accum
+                            )
+                            st_relaxed_sys_global_v4_u32(
+                                my_shard3_base + p_bytes,
+                                Uint32(0),
+                                Uint32(0),
+                                Uint32(0),
+                                Uint32(0),
+                            )
+                else:
+                    p = own_b_start + Int32(tidx)
+                    while p < own_b_end:
+                        p_bytes = Int64(p) * Int64(16)
+                        sv = cute.make_rmem_tensor((16,), Float32)
+                        self._load_16_bf16_f32(
+                            input_base, addend_base, Int64(p) * Int64(32), sv
+                        )
+                        accum = cute.make_rmem_tensor((16,), Float32)
+                        self._reduce_intra4_i7_noclear(
+                            local_base, cap_bytes, p_bytes, sv, accum
+                        )
+                        s_pkt = self._i7_encode_16(accum)
+                        st_relaxed_sys_global_v4_u32(
+                            partner_shard3_base + p_bytes,
+                            s_pkt[0],
+                            s_pkt[1],
+                            s_pkt[2],
+                            s_pkt[3],
+                        )
+                        st_global_v4_u32(
+                            output_base + Int64(p) * Int64(32),
+                            s_pkt[0],
+                            s_pkt[1],
+                            s_pkt[2],
+                            s_pkt[3],
+                        )
+                        self._clear_3_shards(local_base, cap_bytes, p_bytes)
+                        p += Int32(self._threads)
+                    self._epoch_arrive_in_shadow(self_signal)
+
+                    p = own_b_start + Int32(tidx)
+                    while p < own_b_end:
+                        p_bytes = Int64(p) * Int64(16)
+                        r_pkt = _w11b_spin_recv_i7_pack(my_shard3_base + p_bytes)
+                        s_pkt = ld_global_v4_u32(output_base + Int64(p) * Int64(32))
+                        accum = cute.make_rmem_tensor((16,), Float32)
+                        self._i7_decode_16(
+                            s_pkt[0], s_pkt[1], s_pkt[2], s_pkt[3], accum, True
+                        )
+                        self._i7_decode_16(
+                            r_pkt[0], r_pkt[1], r_pkt[2], r_pkt[3], accum, False
+                        )
+                        f_pkt = self._i7_encode_16(accum)
+                        st_global_v4_u32(
+                            my_shard3_base + p_bytes,
+                            f_pkt[0],
+                            f_pkt[1],
+                            f_pkt[2],
+                            f_pkt[3],
+                        )
+                        self._i7_decode_16(
+                            f_pkt[0], f_pkt[1], f_pkt[2], f_pkt[3], accum, True
+                        )
+                        self._store_16_f32_bf16(
+                            output_base, Int64(p) * Int64(32), accum
+                        )
+                        p += Int32(self._threads)
+
+                    self._phase_sync_i7(self_signal, size_packs)
+                    for d in cutlass.range_constexpr(1, 4):
+                        dst_ag_base = peer_bases[d - 1] + Int64(3) * cap_bytes
+                        p = own_b_start + Int32(tidx)
+                        while p < own_b_end:
+                            p_bytes = Int64(p) * Int64(16)
+                            f_pkt = ld_global_v4_u32(my_shard3_base + p_bytes)
+                            st_relaxed_sys_global_v4_u32(
+                                dst_ag_base + p_bytes,
+                                f_pkt[0],
+                                f_pkt[1],
+                                f_pkt[2],
+                                f_pkt[3],
+                            )
+                            if cutlass.const_expr(d == 3):
+                                st_relaxed_sys_global_v4_u32(
+                                    my_shard3_base + p_bytes,
+                                    Uint32(0),
+                                    Uint32(0),
+                                    Uint32(0),
+                                    Uint32(0),
+                                )
+                            p += Int32(self._threads)
+                        if cutlass.const_expr(d < 3):
+                            self._phase_sync_i7(self_signal, size_packs)
+                        else:
+                            cute.arch.sync_threads()
+
+                # Phase 4: True arrival order d=3 -> d=2 -> d=1.
+                for d_rev in cutlass.range_constexpr(3):
+                    d = 3 - d_rev
+                    src_lane = (local_lane + d) & 3
+                    q_start = Int32(src_lane) * q_i7
+                    q_end = Int32(src_lane + 1) * q_i7
+                    blk_chunk = (q_i7 + Int32(gdim) - Int32(1)) // Int32(gdim)
+                    b_start = q_start + Int32(bidx) * blk_chunk
+                    b_end = cutlass.min(q_end, b_start + blk_chunk)
+                    p = b_start + Int32(tidx)
+                    while p < b_end:
+                        p_bytes = Int64(p) * Int64(16)
+                        f_pkt = _w11b_spin_recv_i7_pack(my_shard3_base + p_bytes)
+                        accum = cute.make_rmem_tensor((16,), Float32)
+                        self._i7_decode_16(
+                            f_pkt[0], f_pkt[1], f_pkt[2], f_pkt[3], accum, True
+                        )
+                        self._store_16_f32_bf16(
+                            output_base, Int64(p) * Int64(32), accum
+                        )
+                        st_relaxed_sys_global_v4_u32(
+                            my_shard3_base + p_bytes,
+                            Uint32(0),
+                            Uint32(0),
+                            Uint32(0),
+                            Uint32(0),
+                        )
+                        p += Int32(self._threads)
+
+        @cute.jit
+        def __call__(
+            self,
+            peer_ptrs: cute.Pointer,
+            signal_ptrs: cute.Pointer,
+            input_ptr: cute.Pointer,
+            addend_ptr: cute.Pointer,
+            output_ptr: cute.Pointer,
+            size_packs: Int32,
+            plain_region_packs: Int64,
+            plain_capacity_packs: Int64,
+            plain_local_slot0: Int64,
+            plain_peer_slot0: Int64,
+            plain_local_slot1: Int64,
+            plain_peer_slot1: Int64,
+            grid_x: Int32,
+            stream: cuda.CUstream,
+        ) -> None:
+            self.kernel(
+                peer_ptrs,
+                signal_ptrs,
+                input_ptr,
+                addend_ptr,
+                output_ptr,
+                size_packs,
+                plain_region_packs,
+                plain_capacity_packs,
+                plain_local_slot0,
+                plain_peer_slot0,
+                plain_local_slot1,
+                plain_peer_slot1,
+            ).launch(
+                grid=(grid_x, 1, 1),
+                block=[self._threads, 1, 1],
+                cluster=None,
+                stream=stream,
+            )
+
+        @cute.kernel
+        def kernel(
+            self,
+            peer_ptrs: cute.Pointer,
+            signal_ptrs: cute.Pointer,
+            input_ptr: cute.Pointer,
+            addend_ptr: cute.Pointer,
+            output_ptr: cute.Pointer,
+            size_packs: Int32,
+            plain_region_packs: Int64,
+            plain_capacity_packs: Int64,
+            plain_local_slot0: Int64,
+            plain_peer_slot0: Int64,
+            plain_local_slot1: Int64,
+            plain_peer_slot1: Int64,
+        ) -> None:
+            del plain_local_slot0, plain_peer_slot0, plain_local_slot1, plain_peer_slot1
+            sig_table_base = Int64(signal_ptrs.toint())
+            self_signal = Int64(
+                ld_global_nc_u64(sig_table_base + Int64(self._rank * 8))
+            )
+            peer_table_base = Int64(peer_ptrs.toint())
+            if cutlass.const_expr(self._device_slot_selection):
+                generation = ld_relaxed_gpu_u32(
+                    self_signal + Int64(_PLAIN_GRAPH_EPOCH_OFFSET)
+                )
+                slot = (generation + Uint32(self._slot_bias)) & Uint32(1)
+                slot_table_base = peer_table_base + Int64(slot) * Int64(
+                    _MAX_RANKS * 8
+                )
+            else:
+                slot_table_base = peer_table_base
+
+            sock_id = 0 if self._rank < 4 else 1
+            sock_ranks = _HIER4X2_SOCKET_RANKS[sock_id]
+            local_lane = _HIER4X2_LANE[self._rank]
+            partner_rank = _HIER4X2_PARTNER[self._rank]
+            rank_d1 = sock_ranks[(local_lane + 1) & 3]
+            rank_d2 = sock_ranks[(local_lane + 2) & 3]
+            rank_d3 = sock_ranks[(local_lane + 3) & 3]
+
+            region_bytes = plain_region_packs * Int64(16)
+            cap_bytes = plain_capacity_packs * Int64(16)
+
+            local_base = (
+                Int64(ld_global_nc_u64(slot_table_base + Int64(self._rank * 8)))
+                + region_bytes
+            )
+            my_shard3_base = local_base + Int64(3) * cap_bytes
+            partner_shard3_base = (
+                Int64(ld_global_nc_u64(slot_table_base + Int64(partner_rank * 8)))
+                + region_bytes
+                + Int64(3) * cap_bytes
+            )
+            peer_d1_base = (
+                Int64(ld_global_nc_u64(slot_table_base + Int64(rank_d1 * 8)))
+                + region_bytes
+            )
+            peer_d2_base = (
+                Int64(ld_global_nc_u64(slot_table_base + Int64(rank_d2 * 8)))
+                + region_bytes
+            )
+            peer_d3_base = (
+                Int64(ld_global_nc_u64(slot_table_base + Int64(rank_d3 * 8)))
+                + region_bytes
+            )
+
+            input_base = Int64(input_ptr.toint())
+            addend_base = Int64(addend_ptr.toint())
+            output_base = Int64(output_ptr.toint())
+
+            if cutlass.const_expr(self._hier4x2_quant_min_packs > 0):
+                if (
+                    size_packs >= Int32(self._hier4x2_quant_min_packs)
+                    and (size_packs & Int32(7)) == Int32(0)
+                ):
+                    self._rsag_3stage_i7(
+                        self_signal,
+                        local_base,
+                        my_shard3_base,
+                        partner_shard3_base,
+                        peer_d1_base,
+                        peer_d2_base,
+                        peer_d3_base,
+                        cap_bytes,
+                        input_base,
+                        addend_base,
+                        output_base,
+                        size_packs,
+                    )
+                else:
+                    self._rsag_3stage_bf16(
+                        self_signal,
+                        local_base,
+                        my_shard3_base,
+                        partner_shard3_base,
+                        peer_d1_base,
+                        peer_d2_base,
+                        peer_d3_base,
+                        cap_bytes,
+                        input_base,
+                        addend_base,
+                        output_base,
+                        size_packs,
+                    )
+            else:
+                self._rsag_3stage_bf16(
+                    self_signal,
+                    local_base,
+                    my_shard3_base,
+                    partner_shard3_base,
+                    peer_d1_base,
+                    peer_d2_base,
+                    peer_d3_base,
+                    cap_bytes,
+                    input_base,
+                    addend_base,
+                    output_base,
+                    size_packs,
+                )
+
+    def _resolve_sm89_w11b_quant_min_packs(
+        hier4x2_quant_min_packs: Optional[int],
+    ) -> int:
+        if hier4x2_quant_min_packs is not None:
+            return max(0, int(hier4x2_quant_min_packs))
+        w12d_bytes = sm89_w12d_hier4x2_quant_min_bytes()
+        if w12d_bytes > 0:
+            return max(1, w12d_bytes // 16)
+        nbytes = tp8_hier4x2_quant_min_bytes()
+        return max(1, nbytes // 16) if nbytes > 0 else 0
+
+    def _resolve_sm89_w11b_sync_min_packs(sync_min_packs: Optional[int]) -> int:
+        if sync_min_packs is not None:
+            return max(0, int(sync_min_packs))
+        return _hier4x2_sync_min_packs()
+
+    def _resolve_sm89_w11b_i7_sync_min_packs(
+        i7_sync_min_packs: Optional[int],
+    ) -> int:
+        if i7_sync_min_packs is not None:
+            return max(0, int(i7_sync_min_packs))
+        return _hier4x2_i7_sync_min_packs()
+
+    def _resolve_sm89_w11b_w13c(w13c: Optional[bool]) -> bool:
+        if w13c is not None:
+            return bool(w13c)
+        return sm89_w13c_oneshot_enabled()
+
+    def _sm89_w11b_process_key(
+        rank: int,
+        device_slot_selection: bool,
+        slot_bias: int,
+        threads: int,
+        device_index: int,
+        *,
+        has_addend: bool,
+        quant_min_packs: int,
+        sync_min_packs: int,
+        i7_sync_min_packs: int,
+        w13c: bool,
+    ) -> tuple[object, ...]:
+        return (
+            int(rank),
+            bool(device_slot_selection),
+            int(slot_bias) & 1 if device_slot_selection else 0,
+            int(threads),
+            int(device_index),
+            bool(has_addend),
+            int(quant_min_packs),
+            int(sync_min_packs),
+            int(i7_sync_min_packs),
+            bool(w13c),
+        )
+
+    def is_sm89_w11b_hier4x2_launcher_prepared(
+        rank: int,
+        device_slot_selection: bool,
+        slot_bias: int,
+        threads: int,
+        device_index: int,
+        *,
+        has_addend: bool = False,
+        hier4x2_quant_min_packs: Optional[int] = None,
+        sync_min_packs: Optional[int] = None,
+        i7_sync_min_packs: Optional[int] = None,
+        w13c: Optional[bool] = None,
+    ) -> bool:
+        return (
+            _sm89_w11b_process_key(
+                rank,
+                device_slot_selection,
+                slot_bias,
+                threads,
+                device_index,
+                has_addend=has_addend,
+                quant_min_packs=_resolve_sm89_w11b_quant_min_packs(
+                    hier4x2_quant_min_packs
+                ),
+                sync_min_packs=_resolve_sm89_w11b_sync_min_packs(sync_min_packs),
+                i7_sync_min_packs=_resolve_sm89_w11b_i7_sync_min_packs(
+                    i7_sync_min_packs
+                ),
+                w13c=_resolve_sm89_w11b_w13c(w13c),
+            )
+            in _PREPARED_SM89_W11B_LAUNCHERS
+        )
+
+    @program_cache
+    def _get_sm89_w11b_hier4x2_launcher_cached(
+        rank: int,
+        device_slot_selection: bool,
+        slot_bias: int,
+        threads: int,
+        device_index: int,
+        has_addend: bool,
+        quant_min_packs: int,
+        sync_min_packs: int,
+        i7_sync_min_packs: int,
+        w13c: bool,
+    ) -> Callable[..., None]:
+        slot_bias = int(slot_bias) & 1 if device_slot_selection else 0
+        process_key = _sm89_w11b_process_key(
+            rank,
+            device_slot_selection,
+            slot_bias,
+            threads,
+            device_index,
+            has_addend=has_addend,
+            quant_min_packs=quant_min_packs,
+            sync_min_packs=sync_min_packs,
+            i7_sync_min_packs=i7_sync_min_packs,
+            w13c=w13c,
+        )
+        del device_index
+        launch = _Sm89Hier4x2OneshotLaunch(
+            rank,
+            device_slot_selection,
+            slot_bias,
+            threads,
+            has_addend=has_addend,
+            hier4x2_quant_min_packs=quant_min_packs,
+            sync_min_packs=sync_min_packs,
+            i7_sync_min_packs=i7_sync_min_packs,
+            w13c=w13c,
+        )
+        cache_key = (
+            int(rank),
+            bool(device_slot_selection),
+            slot_bias,
+            int(threads),
+            ("has_addend", bool(has_addend)),
+            ("quant_min_packs", int(quant_min_packs)),
+            ("sync_min_packs", int(sync_min_packs)),
+            ("i7_sync_min_packs", int(i7_sync_min_packs)),
+            ("w13c", bool(w13c)),
+        )
+        raise_if_kernel_resolution_frozen(
+            "cute.compile", target=launch, cache_key=cache_key
+        )
+        raw = b12x_compile(
+            launch,
+            make_ptr(cutlass.Uint64, 16, cute.AddressSpace.gmem, assumed_align=8),
+            make_ptr(cutlass.Uint64, 16, cute.AddressSpace.gmem, assumed_align=8),
+            make_ptr(cutlass.Uint32, 16, cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(cutlass.Uint32, 16, cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(cutlass.Uint32, 16, cute.AddressSpace.gmem, assumed_align=16),
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            current_cuda_stream(),
+            compile_spec=KernelCompileSpec.from_key(
+                "comm.pcie.oneshot_sm89_w11b", 3, cache_key
+            ),
+        )
+
+        def run(
+            peer_table_address: int,
+            signal_table_address: int,
+            input_address: int,
+            output_address: int,
+            size_packs: int,
+            plain_region_packs: int,
+            plain_capacity_packs: int,
+            plain_local_slot0: int,
+            plain_peer_slot0: int,
+            plain_local_slot1: int,
+            plain_peer_slot1: int,
+            grid_x: int,
+            *,
+            addend_address: int = 0,
+        ) -> None:
+            if has_addend and addend_address == 0:
+                raise ValueError("fused addend launcher requires an addend address")
+            if not has_addend and addend_address != 0:
+                raise ValueError(
+                    "plain oneshot launcher does not accept an addend address"
+                )
+            raw(
+                make_ptr(
+                    cutlass.Uint64,
+                    peer_table_address,
+                    cute.AddressSpace.gmem,
+                    assumed_align=8,
+                ),
+                make_ptr(
+                    cutlass.Uint64,
+                    signal_table_address,
+                    cute.AddressSpace.gmem,
+                    assumed_align=8,
+                ),
+                make_ptr(
+                    cutlass.Uint32,
+                    input_address,
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                ),
+                make_ptr(
+                    cutlass.Uint32,
+                    addend_address if has_addend else input_address,
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                ),
+                make_ptr(
+                    cutlass.Uint32,
+                    output_address,
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                ),
+                int(size_packs),
+                int(plain_region_packs),
+                int(plain_capacity_packs),
+                int(plain_local_slot0),
+                int(plain_peer_slot0),
+                int(plain_local_slot1),
+                int(plain_peer_slot1),
+                int(grid_x),
+                current_cuda_stream(),
+            )
+
+        _PREPARED_SM89_W11B_LAUNCHERS.add(process_key)
+        return attach_programs(run, raw)
+
+    def get_sm89_w11b_hier4x2_launcher(
+        rank: int,
+        device_slot_selection: bool,
+        slot_bias: int,
+        threads: int,
+        device_index: int,
+        *,
+        has_addend: bool = False,
+        hier4x2_quant_min_packs: Optional[int] = None,
+        sync_min_packs: Optional[int] = None,
+        i7_sync_min_packs: Optional[int] = None,
+        w13c: Optional[bool] = None,
+    ) -> Callable[..., None]:
+        return _get_sm89_w11b_hier4x2_launcher_cached(
+            int(rank),
+            bool(device_slot_selection),
+            int(slot_bias) & 1 if device_slot_selection else 0,
+            int(threads),
+            int(device_index),
+            bool(has_addend),
+            _resolve_sm89_w11b_quant_min_packs(hier4x2_quant_min_packs),
+            _resolve_sm89_w11b_sync_min_packs(sync_min_packs),
+            _resolve_sm89_w11b_i7_sync_min_packs(i7_sync_min_packs),
+            _resolve_sm89_w11b_w13c(w13c),
+        )
+
+else:
+
+    def is_sm89_w11b_hier4x2_launcher_prepared(*_args, **_kwargs) -> bool:
+        return False
+
+    def get_sm89_w11b_hier4x2_launcher(*_args, **_kwargs) -> Callable[..., None]:
+        raise RuntimeError(
+            "SM89 Wave 11B Hier-4+4 launcher requires CuTe DSL / cutlass runtime"
+        )
+
+
 __all__ = [
     "PCIeOneshotAllReduce",
     "PCIeOneshotAllReducePool",
     "SUPPORTED_WORLD_SIZES",
+    "get_sm89_w11b_hier4x2_launcher",
+    "is_sm89_w11b_hier4x2_launcher_prepared",
     "parse_pcie_oneshot_max_size",
+    "sm89_pcie_oneshot_w11b_enabled",
+    "sm89_w12d_hier4x2_quant_min_bytes",
+    "sm89_w13c_oneshot_enabled",
 ]

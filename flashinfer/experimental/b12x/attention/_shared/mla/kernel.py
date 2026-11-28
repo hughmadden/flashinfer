@@ -34,14 +34,23 @@ from b12x._lib.compiler import (
     run_compiled,
 )
 from b12x._lib.compile_plan import compile_only_launches_enabled
-from b12x._lib.intrinsics.memory import shared_ptr_to_u32
+from b12x._lib.intrinsics.memory import (
+    get_ptr_as_int64,
+    shared_ptr_to_u32,
+    st_global_v4_u32,
+)
 from b12x._lib.intrinsics.atomics import st_shared_u32
 
 from .decode_math import (
+    EPILOGUE_FINAL_BF16,
+    EPILOGUE_PARTIAL_WRITEBACK,
     s0_load_q_bf16_to_smem,
+    s0_load_q_bf16_vec,
     s0_normalize_dsv41_kv_to_fp8,
+    s0_normalize_dsv41_kv_to_fp8_sm89,
     s0_quantize_q_to_smem,
     s0_quantize_q_vec,
+    s1_qk_dsv41_source_decode,
     s1_qk_nope_block_scaled,
     s1_qk_nope_block_scaled_dsv4_h8_swap_ab,
     s1_qk_nope_block_scaled_glm_h8_swap_ab,
@@ -52,6 +61,7 @@ from .decode_math import (
     s4_online_softmax,
     s4_online_softmax_glm_h8_swap_ab,
     s5_fill_sm_p_full,
+    s6_xv_dsv41_source_decode,
     s6_xv_nope,
     s6_xv_nope_dsv4_h8_swap_ab,
     s6_xv_nope_glm_h8_swap_ab,
@@ -61,8 +71,21 @@ from .decode_math import (
 )
 from .io import io_issue_gather, io_issue_gather_packed, io_issue_packed_payload
 from .smem import get_unified_shared_storage_cls, make_smem_layout
+from ._sm89 import (
+    cp_async_copy_row_bytes_sm89,
+    cp_async_mbar_arrive_noinc_ptr,
+    fence_acq_rel_cta,
+    io_group_sync,
+    mbar_arrive_ptr,
+    mbar_init_ptr,
+    mbar_wait_ptr,
+    sm89_mla_w13d_enabled,
+    stage_dsv41_fp8_scales_sm89,
+    target_is_pre_hopper,
+)
 from .traits import (
     ComputeMode,
+    DSV41_INDEXED_SMEM_STRIDE,
     ModelType,
     ScaleFormat,
     UnifiedMLATraits,
@@ -133,6 +156,163 @@ _MLA_SM120_GLM_H8_NATIVE_ENV = "B12X_MLA_SM120_GLM_H8_NATIVE"
 # 8 math warps (2/scheduler) so the two groups' serial chunk chains interleave.
 # Opt-in while being validated: unset/0 -> off; 1/true/on/yes -> on.
 _MLA_SM120_DSV4_H16_NATIVE_ENV = "B12X_MLA_SM120_DSV4_H16_NATIVE"
+_SM89_MLA_DECODE_W11D_ENV = "B12X_SM89_MLA_DECODE_W11D"
+
+
+def _sm89_mla_decode_w11d_enabled() -> bool:
+    if not target_is_pre_hopper():
+        return False
+    raw = os.environ.get(_SM89_MLA_DECODE_W11D_ENV)
+    if raw is None or raw == "":
+        return True
+    return raw.strip().lower() not in ("0", "false", "off", "no")
+
+
+@cute.jit
+def _io_issue_gather_dsv41_sm89(
+    kv_cache_u8: cute.Tensor,
+    topk_indices: cute.Tensor,
+    kv_fp8_dst_addr: Int32,
+    kv_sc_dst_addr: Int32,
+    token_idx_view: cute.Tensor,
+    full_mbar_ptr,
+    g_start: Int32,
+    g_end: Int32,
+    stride_kv_block: Int64,
+    io_lane: Int32,
+    *,
+    bi: cutlass.Constexpr,
+    kv_smem_stride: cutlass.Constexpr,
+    io_threads: cutlass.Constexpr,
+    dsv41_swa: cutlass.Constexpr,
+    dsv41_fp8: cutlass.Constexpr,
+    pbs_const: cutlass.Constexpr,
+    mapping_page_table=None,
+    mapping_table_width: Int32 = -1,
+    mapping_table_offset: Int64 = 0,
+    mapping_num_pages: Int64 = 0,
+    mapping_page_size: cutlass.Constexpr = 1,
+):
+    """SM89 W11D DSV4.1 decode IO producer.
+
+    Uses compile-time power-of-2 shift/mask for page-block addressing and
+    indexed page-table mapping (eliminating runtime div.s32/div.s64), skips
+    ``cp.async`` completely for invalid (-1 / out-of-range) rows, copies only
+    the 512B/256B payload in ``dsv41_fp8`` mode, and overlaps ``cp.async``
+    transfers with branchless 0-ULP ``stage_dsv41_fp8_scales_sm89``.
+    """
+    _RECORD_BYTES = 528 if dsv41_swa else 288
+    _COPY_BYTES = (512 if dsv41_swa else 256) if dsv41_fp8 else _RECORD_BYTES
+    _TAG_OFF = 528 if (dsv41_swa or kv_smem_stride >= 544) else 288
+    _PBS_POW2 = (pbs_const > 0) and ((pbs_const & (pbs_const - 1)) == 0)
+    _PBS_SHIFT = pbs_const.bit_length() - 1
+    _PBS_MASK = pbs_const - 1
+    _MAP_POW2 = (mapping_page_size > 0) and (
+        (mapping_page_size & (mapping_page_size - 1)) == 0
+    )
+    _MAP_SHIFT = mapping_page_size.bit_length() - 1
+    _MAP_MASK = mapping_page_size - 1
+
+    iters_1 = (bi + io_threads - 1) // io_threads
+    staged_idxs = []
+    for p1 in cutlass.range_constexpr(iters_1):
+        entry = Int32(p1 * io_threads) + io_lane
+        idx_raw = Int32(-1)
+        if entry < Int32(bi):
+            cand_pos = g_start + entry
+            if cand_pos < g_end:
+                idx_raw = Int32(topk_indices[cand_pos])
+            if cutlass.const_expr(mapping_page_table is not None):
+                logical = Int64(idx_raw)
+                idx_raw = Int32(-1)
+                if logical >= Int64(0):
+                    if mapping_table_width < Int32(0):
+                        idx_raw = Int32(logical)
+                    else:
+                        if cutlass.const_expr(_MAP_POW2):
+                            page = logical >> Int64(_MAP_SHIFT)
+                            page_off = logical & Int64(_MAP_MASK)
+                        else:
+                            page = logical // Int64(mapping_page_size)
+                            page_off = logical - page * Int64(mapping_page_size)
+                        if page < Int64(mapping_table_width):
+                            pid = Int64(
+                                mapping_page_table[mapping_table_offset + page]
+                            )
+                            if (pid >= Int64(0)) & (pid < mapping_num_pages):
+                                if cutlass.const_expr(_MAP_POW2):
+                                    slot = (pid << Int64(_MAP_SHIFT)) | page_off
+                                else:
+                                    slot = pid * Int64(mapping_page_size) + page_off
+                                if slot <= Int64(2147483647):
+                                    idx_raw = Int32(slot)
+            token_idx_view[entry] = idx_raw
+        staged_idxs.append(idx_raw)
+
+    io_group_sync(io_threads=io_threads)
+
+    # Issue coalesced 8-threads-per-row 16B cp.async payload copies FIRST so
+    # they overlap with the scalar metadata/scale staging below.
+    _tpr = 8
+    _rpp = io_threads // _tpr
+    _sub = io_lane & Int32(_tpr - 1)
+    _rip = io_lane >> Int32(3)
+    for p2 in cutlass.range_constexpr((bi + _rpp - 1) // _rpp):
+        entry2 = Int32(p2 * _rpp) + _rip
+        if entry2 < Int32(bi):
+            idx_copy = Int32(token_idx_view[entry2])
+            if idx_copy >= Int32(0):
+                if cutlass.const_expr(_PBS_POW2):
+                    blk2 = idx_copy >> Int32(_PBS_SHIFT)
+                    loc2 = idx_copy & Int32(_PBS_MASK)
+                else:
+                    blk2 = idx_copy // Int32(pbs_const)
+                    loc2 = idx_copy - blk2 * Int32(pbs_const)
+                data_off = Int64(blk2) * stride_kv_block + Int64(loc2) * Int64(
+                    _RECORD_BYTES
+                )
+                cp_async_copy_row_bytes_sm89(
+                    kv_fp8_dst_addr + entry2 * Int32(kv_smem_stride),
+                    get_ptr_as_int64(kv_cache_u8, data_off),
+                    _sub,
+                    copy_bytes=_COPY_BYTES,
+                    threads_per_row=_tpr,
+                )
+
+    for p3 in cutlass.range_constexpr(iters_1):
+        entry3 = Int32(p3 * io_threads) + io_lane
+        if entry3 < Int32(bi):
+            idx3 = staged_idxs[p3]
+            src_tag = Uint32(1 if dsv41_swa else 0)
+            if idx3 < Int32(0):
+                src_tag = Uint32(2)
+            st_shared_u32(
+                kv_fp8_dst_addr + entry3 * Int32(kv_smem_stride) + Int32(_TAG_OFF),
+                src_tag,
+            )
+            if cutlass.const_expr(dsv41_fp8):
+                m_off = Int64(0)
+                if idx3 >= Int32(0):
+                    if cutlass.const_expr(_PBS_POW2):
+                        m_blk = idx3 >> Int32(_PBS_SHIFT)
+                        m_loc = idx3 & Int32(_PBS_MASK)
+                    else:
+                        m_blk = idx3 // Int32(pbs_const)
+                        m_loc = idx3 - m_blk * Int32(pbs_const)
+                    m_off = Int64(m_blk) * stride_kv_block + Int64(m_loc) * Int64(
+                        _RECORD_BYTES
+                    )
+                stage_dsv41_fp8_scales_sm89(
+                    kv_cache_u8,
+                    m_off,
+                    kv_fp8_dst_addr + entry3 * Int32(kv_smem_stride) + Int32(544),
+                    kv_sc_dst_addr + entry3 * Int32(8),
+                    idx3 >= Int32(0),
+                    swa=dsv41_swa,
+                )
+
+    fence_acq_rel_cta()
+    cp_async_mbar_arrive_noinc_ptr(full_mbar_ptr)
 
 # FlashInfer's decode-dsv4 chunks_per_block wave-balance cap
 # (csrc/sparse_mla_sm120_decode_dsv4.cu:85). cpb candidates whose last-wave tail
@@ -405,6 +585,10 @@ class UnifiedDecodeKernel:
         native_dsv4_h16=False,
         native_dsv41_fp8=False,
         vector_q=False,
+        direct_output=False,
+        has_attn_sink=False,
+        sm89_w11d=False,
+        sm89_w13d=False,
     ):
         self.traits = traits
         self.layout = layout
@@ -485,15 +669,32 @@ class UnifiedDecodeKernel:
             self.packed_record_bytes = _GLM_KV_GMEM_STRIDE
         else:
             self.packed_record_bytes = _DSV4_IO_STRIDE
-        # Sixteen-byte Q staging (s0_quantize_q_vec) for the eight-head arms
-        # and the generic 16-head arm. Requires the launcher-verified
-        # 16-byte-aligned unit-stride q rows; the two-group DSV4 H16 arm keeps
-        # its own staging.
+        # Sixteen-byte Q staging: s0_quantize_q_vec for FP8 Q paths and
+        # s0_load_q_bf16_vec for NVFP4/DSV4.1 BF16 Q paths (matching #142's
+        # 128-bit Q load instead of scalar BF16->FP32->BF16 element staging).
+        # Requires 16-byte-aligned unit-stride q rows; native H16 and DSV4.1
+        # FP8 (which emits packed_q_scale_words) keep their own Q staging.
+        self.sm89_w11d = bool(sm89_w11d and target_is_pre_hopper())
+        self.sm89_w13d = bool(sm89_w13d and target_is_pre_hopper())
+        self.vector_q_bf16 = bool(
+            vector_q
+            and not self.native_h16
+            and not self.native_dsv41_fp8
+            and int(traits.scale_format) == int(ScaleFormat.NVFP4_E4M3)
+        )
+        self.vector_q_dsv41_fp8 = bool(
+            self.sm89_w11d and vector_q and self.native_dsv41_fp8
+        )
         self.vector_q = bool(
             vector_q
             and not self.native_h16
-            and int(traits.scale_format) != int(ScaleFormat.NVFP4_E4M3)
+            and (
+                int(traits.scale_format) != int(ScaleFormat.NVFP4_E4M3)
+                or self.vector_q_bf16
+            )
         )
+        self.direct_output = bool(direct_output)
+        self.has_attn_sink = bool(direct_output and has_attn_sink)
         self.vector_q_hpb = 8 if self.native_h8 else int(traits.hpb)
         if self.native_dsv4_h8 or self.native_dsv4_h16:
             packed_span = int(layout.kv_bufs) * int(
@@ -530,12 +731,13 @@ class UnifiedDecodeKernel:
         q_all: cute.Tensor,  # (rows, heads, D_QK) bf16
         kv_cache_u8: cute.Tensor,  # flat (pages*page_nbytes,) u8 (MAIN cache)
         swa_indices: cute.Tensor,  # (rows, topk) int32 (MAIN indices)
-        mid_out: cute.Tensor,  # (rows, heads, splits, D_V) bf16 partials
+        mid_out: cute.Tensor,  # (rows, heads, splits, D_V) bf16 partials or direct out
         mid_lse: cute.Tensor,  # (rows, heads, splits) f32 base-2 LSE
         sm_scale_log2: Float32,
         latent_scale: Float32,
         section_len: Int32,  # MAIN per-row valid topk length
         stride_kv_block: Int64,  # MAIN per-block byte stride
+        attn_sink: cute.Tensor,  # (heads,) f32 natural-log sink (direct_output only)
         num_tokens: Int32,
         stream: cuda.CUstream,
     ):
@@ -552,6 +754,7 @@ class UnifiedDecodeKernel:
             latent_scale,
             section_len,
             stride_kv_block,
+            attn_sink,
         ).launch(
             grid=(num_tokens, self.h_blocks, self.num_splits),
             block=[self.block_threads, 1, 1],
@@ -569,7 +772,7 @@ class UnifiedDecodeKernel:
         q_all: cute.Tensor,  # (rows, heads, D_QK) bf16
         kv_cache_u8: cute.Tensor,  # flat (pages*page_nbytes,) u8 (MAIN cache)
         swa_indices: cute.Tensor,  # (rows, topk) int32 (MAIN indices)
-        mid_out: cute.Tensor,  # (rows, heads, splits, D_V) bf16 partials
+        mid_out: cute.Tensor,  # (rows, heads, splits, D_V) bf16 partials or direct out
         mid_lse: cute.Tensor,  # (rows, heads, splits) f32 base-2 LSE
         sm_scale_log2: Float32,
         latent_scale: Float32,
@@ -580,13 +783,14 @@ class UnifiedDecodeKernel:
         extra_section_len: Int32,  # EXTRA per-row valid length
         num_main_chunks: Int32,  # ceil(main_len/BI); chunks >= this read the EXTRA cache
         stride_extra_kv_block: Int64,  # EXTRA per-block byte stride
+        attn_sink: cute.Tensor,  # (heads,) f32 natural-log sink (direct_output only)
         num_tokens: Int32,
         stream: cuda.CUstream,
     ):
         # DUAL-CACHE entry (DSV4 P7c): the dispatcher selects this (func=
         # kernel.call_extra) only when has_extra=True, so its DISTINCT mangled name
         # never collides with the single-cache __call__. It launches
-        # the 14-param @cute.kernel (self.kernel_extra), which shares the body via
+        # the 15-param @cute.kernel (self.kernel_extra), which shares the body via
         # _kernel_body(has_extra=True).
         self.kernel_extra(
             q_all,
@@ -603,6 +807,7 @@ class UnifiedDecodeKernel:
             extra_section_len,
             num_main_chunks,
             stride_extra_kv_block,
+            attn_sink,
         ).launch(
             grid=(num_tokens, self.h_blocks, self.num_splits),
             block=[self.block_threads, 1, 1],
@@ -616,12 +821,13 @@ class UnifiedDecodeKernel:
         q_all: cute.Tensor,  # (rows, heads, D_QK) bf16
         kv_cache_u8: cute.Tensor,  # flat (pages*page_nbytes,) u8 (MAIN cache)
         swa_indices: cute.Tensor,  # (rows, topk) int32 (MAIN indices)
-        mid_out: cute.Tensor,  # (rows, heads, splits, D_V) bf16 partials
+        mid_out: cute.Tensor,  # (rows, heads, splits, D_V) bf16 partials or direct out
         mid_lse: cute.Tensor,  # (rows, heads, splits) f32 base-2 LSE
         sm_scale_log2: Float32,
         latent_scale: Float32,
         topk_length: cute.Tensor,  # (rows,) int32 per-token MAIN valid length
         stride_kv_block: Int64,  # MAIN per-block byte stride
+        attn_sink: cute.Tensor,  # (heads,) f32 natural-log sink (direct_output only)
         num_tokens: Int32,
         stream: cuda.CUstream,
     ):
@@ -642,6 +848,7 @@ class UnifiedDecodeKernel:
             latent_scale,
             topk_length,
             stride_kv_block,
+            attn_sink,
         ).launch(
             grid=(num_tokens, self.h_blocks, self.num_splits),
             block=[self.block_threads, 1, 1],
@@ -666,6 +873,7 @@ class UnifiedDecodeKernel:
         extra_topk_length: cute.Tensor,  # (rows,) int32 per-token EXTRA valid length
         num_main_chunks: Int32,  # ceil(MAX main_len/BI); chunks >= this read EXTRA
         stride_extra_kv_block: Int64,
+        attn_sink: cute.Tensor,  # (heads,) f32 natural-log sink (direct_output only)
         num_tokens: Int32,
         stream: cuda.CUstream,
     ):
@@ -688,6 +896,7 @@ class UnifiedDecodeKernel:
             extra_topk_length,
             num_main_chunks,
             stride_extra_kv_block,
+            attn_sink,
         ).launch(
             grid=(num_tokens, self.h_blocks, self.num_splits),
             block=[self.block_threads, 1, 1],
@@ -716,6 +925,7 @@ class UnifiedDecodeKernel:
         table_width: Int32,
         table_stride: Int64,
         indexed_num_pages: Int64,
+        attn_sink: cute.Tensor,  # (heads,) f32 natural-log sink (direct_output only)
         num_tokens: Int32,
         stream: cuda.CUstream,
     ):
@@ -738,6 +948,7 @@ class UnifiedDecodeKernel:
             table_width,
             table_stride,
             indexed_num_pages,
+            attn_sink,
         ).launch(
             grid=(num_tokens, self.h_blocks, self.num_splits),
             block=[self.block_threads, 1, 1],
@@ -757,11 +968,11 @@ class UnifiedDecodeKernel:
         latent_scale: Float32,
         section_len: Int32,
         stride_kv_block: Int64,
+        attn_sink: cute.Tensor,
     ):
-        # SINGLE-CACHE uniform-length @cute.kernel: nine device params. Shares
-        # the body with the other entries (has_extra=False, per_token_len=False);
-        # the extra-section and length-tensor slots alias main tensors and are
-        # never read.
+        # SINGLE-CACHE uniform-length @cute.kernel. Shares the body with the
+        # other entries (has_extra=False, per_token_len=False); the extra-section
+        # and length-tensor slots alias main tensors and are never read.
         self._kernel_body(
             q_all,
             kv_cache_u8,
@@ -779,6 +990,7 @@ class UnifiedDecodeKernel:
             stride_kv_block,
             swa_indices,
             swa_indices,
+            attn_sink,
             has_extra=False,
             per_token_len=False,
         )
@@ -800,9 +1012,10 @@ class UnifiedDecodeKernel:
         extra_section_len: Int32,
         num_main_chunks: Int32,
         stride_extra_kv_block: Int64,
+        attn_sink: cute.Tensor,
     ):
-        # DUAL-CACHE @cute.kernel: 14 device params; threads the real extra-section
-        # args into the shared body (has_extra=True).
+        # DUAL-CACHE @cute.kernel: threads the real extra-section args into the
+        # shared body (has_extra=True).
         self._kernel_body(
             q_all,
             kv_cache_u8,
@@ -820,6 +1033,7 @@ class UnifiedDecodeKernel:
             stride_extra_kv_block,
             swa_indices,
             extra_indices,  # length tensors unused (per_token_len=False)
+            attn_sink,
             has_extra=True,
             per_token_len=False,
         )
@@ -836,6 +1050,7 @@ class UnifiedDecodeKernel:
         latent_scale: Float32,
         topk_length: cute.Tensor,
         stride_kv_block: Int64,
+        attn_sink: cute.Tensor,
     ):
         # SINGLE-CACHE PER-TOKEN @cute.kernel (P10b): the per-token MAIN length
         # tensor replaces the scalar section_len; the body reads
@@ -860,6 +1075,7 @@ class UnifiedDecodeKernel:
             stride_kv_block,
             topk_length,
             swa_indices,
+            attn_sink,
             has_extra=False,
             per_token_len=True,
         )
@@ -881,6 +1097,7 @@ class UnifiedDecodeKernel:
         extra_topk_length: cute.Tensor,
         num_main_chunks: Int32,
         stride_extra_kv_block: Int64,
+        attn_sink: cute.Tensor,
     ):
         # DUAL-CACHE PER-TOKEN @cute.kernel (P10b): both MAIN and EXTRA section
         # lengths are read per-token (topk_length / extra_topk_length at
@@ -903,6 +1120,7 @@ class UnifiedDecodeKernel:
             stride_extra_kv_block,
             topk_length,
             extra_topk_length,
+            attn_sink,
             has_extra=True,
             per_token_len=True,
         )
@@ -928,6 +1146,7 @@ class UnifiedDecodeKernel:
         table_width: Int32,
         table_stride: Int64,
         indexed_num_pages: Int64,
+        attn_sink: cute.Tensor,
     ):
         self._kernel_body(
             q_all,
@@ -946,6 +1165,7 @@ class UnifiedDecodeKernel:
             stride_extra_kv_block,
             topk_length,
             extra_topk_length,
+            attn_sink,
             has_extra=True,
             per_token_len=True,
             mapping_page_table=indexed_page_table,
@@ -973,6 +1193,7 @@ class UnifiedDecodeKernel:
         stride_extra_kv_block: Int64,
         topk_length: cute.Tensor,
         extra_topk_length: cute.Tensor,
+        attn_sink: cute.Tensor,
         *,
         has_extra: cutlass.Constexpr,
         per_token_len: cutlass.Constexpr,
@@ -1126,11 +1347,114 @@ class UnifiedDecodeKernel:
             tid_sel = tid - group * Int32(128)
             warp_first_cand = warp_sel * Int32(16)
 
-        full_arrivals = 2 if self.native_h16 else 1
+        split_first_chunk = Int32(0)
+        main_chunk_count = Int32(0)
+        extra_first_chunk = Int32(0)
+        extra_chunk_count = Int32(0)
+        active_chunks = Int32(0)
+
+        if cutlass.const_expr(self.sm89_w11d):
+            # SM89 W11D: determine active_chunks BEFORE mbarrier init, full-CTA
+            # barrier, and vector_q staging so empty splits exit immediately.
+            cps = Int32(self.chunks_per_split)
+            split_first_chunk = split_idx * cps
+            split_last_chunk = split_first_chunk + cps
+
+            main_valid_chunks = (section_len + Int32(_CAND_WINDOW - 1)) // Int32(
+                _CAND_WINDOW
+            )
+            if main_valid_chunks < Int32(0):
+                main_valid_chunks = Int32(0)
+            max_main_chunks = Int32((self.topk + _CAND_WINDOW - 1) // _CAND_WINDOW)
+            if main_valid_chunks > max_main_chunks:
+                main_valid_chunks = max_main_chunks
+            main_chunk_end = split_last_chunk
+            if main_chunk_end > main_valid_chunks:
+                main_chunk_end = main_valid_chunks
+            main_chunk_count = main_chunk_end - split_first_chunk
+            if main_chunk_count < Int32(0):
+                main_chunk_count = Int32(0)
+
+            extra_first_chunk = split_first_chunk
+            extra_chunk_count = Int32(0)
+            if cutlass.const_expr(has_extra):
+                extra_valid_chunks = (
+                    extra_section_len + Int32(_CAND_WINDOW - 1)
+                ) // Int32(_CAND_WINDOW)
+                if extra_valid_chunks < Int32(0):
+                    extra_valid_chunks = Int32(0)
+                max_extra_chunks = Int32(
+                    (self.extra_topk + _CAND_WINDOW - 1) // _CAND_WINDOW
+                )
+                if extra_valid_chunks > max_extra_chunks:
+                    extra_valid_chunks = max_extra_chunks
+                if extra_first_chunk < num_main_chunks:
+                    extra_first_chunk = num_main_chunks
+                extra_chunk_end = split_last_chunk
+                extra_valid_end = num_main_chunks + extra_valid_chunks
+                if extra_chunk_end > extra_valid_end:
+                    extra_chunk_end = extra_valid_end
+                extra_chunk_count = extra_chunk_end - extra_first_chunk
+                if extra_chunk_count < Int32(0):
+                    extra_chunk_count = Int32(0)
+
+            active_chunks = main_chunk_count + extra_chunk_count
+            if active_chunks == Int32(0):
+                if cutlass.const_expr(self.direct_output):
+                    if not is_io:
+                        if cutlass.const_expr(self.mid_out_stride_dim == 1):
+                            vecs_per_head = t.d_v // 8
+                            z_idx = tid
+                            while z_idx < Int32(self.valid_hpb * vecs_per_head):
+                                zh = z_idx // Int32(vecs_per_head)
+                                zd = (z_idx - zh * Int32(vecs_per_head)) * Int32(8)
+                                st_global_v4_u32(
+                                    get_ptr_as_int64(
+                                        mid_out,
+                                        token_idx.to(Int64)
+                                        * Int64(self.mid_out_stride_row)
+                                        + (head_base + zh).to(Int64)
+                                        * Int64(self.mid_out_stride_head)
+                                        + zd.to(Int64),
+                                    ),
+                                    Uint32(0),
+                                    Uint32(0),
+                                    Uint32(0),
+                                    Uint32(0),
+                                )
+                                z_idx += Int32(self.math_threads)
+                        else:
+                            z_idx = tid
+                            while z_idx < Int32(self.valid_hpb * t.d_v):
+                                zh = z_idx // Int32(t.d_v)
+                                zd = z_idx - zh * Int32(t.d_v)
+                                mid_out[token_idx, head_base + zh, Int32(0), zd] = (
+                                    Float32(0.0).to(mid_out.element_type)
+                                )
+                                z_idx += Int32(self.math_threads)
+                    if tid < Int32(self.valid_hpb):
+                        empty_lse = Float32(-Float32.inf)
+                        if cutlass.const_expr(self.has_attn_sink):
+                            empty_lse = Float32(attn_sink[head_base + tid]) * Float32(
+                                LOG2_E
+                            )
+                        mid_lse[token_idx, head_base + tid, Int32(0)] = empty_lse
+                else:
+                    if tid < Int32(self.valid_hpb):
+                        mid_lse[token_idx, head_base + tid, split_idx] = Float32(
+                            -Float32.inf
+                        )
+                _exit_thread()
+
+        full_arrivals = (
+            self.io_threads
+            if cutlass.const_expr(target_is_pre_hopper())
+            else (2 if self.native_h16 else 1)
+        )
         if tid == Int32(0):
             for s in cutlass.range_constexpr(n_buf):
-                cute.arch.mbarrier_init(mbar_base + s, Int32(full_arrivals))
-                cute.arch.mbarrier_init(mbar_base + n_buf + s, Int32(1))  # empty[s]
+                mbar_init_ptr(mbar_base + s, Int32(full_arrivals))
+                mbar_init_ptr(mbar_base + n_buf + s, Int32(1))  # empty[s]
         cute.arch.barrier()  # Full-CTA structural fence.
 
         # ── Length-independent prologue work. The Q staging and the first
@@ -1140,24 +1464,41 @@ class UnifiedDecodeKernel:
         #    length load instead of following it. ──
         if cutlass.const_expr(self.vector_q):
             if not is_io:
-                s0_quantize_q_vec(
-                    q_token,
-                    q_fp8_addr,
-                    q_sc_view,
-                    q_rope_addr,
-                    head_base,
-                    Int32(self.valid_hpb),
-                    tid,
-                    d_nope=t.d_nope,
-                    d_rope=t.d_rope,
-                    quant_tile=t.quant_tile,
-                    num_scales=t.num_scales,
-                    q_nope_stride=t.q_nope_stride,
-                    q_rope_stride=L.q_rope_stride,
-                    num_threads=self.math_threads,
-                    barrier_id=2,
-                    hpb_local=self.vector_q_hpb,
-                )
+                if cutlass.const_expr(self.vector_q_bf16):
+                    s0_load_q_bf16_vec(
+                        q_token,
+                        q_fp8_addr,
+                        q_rope_addr,
+                        head_base,
+                        Int32(self.valid_hpb),
+                        tid,
+                        d_nope=t.d_nope,
+                        d_rope=t.d_rope,
+                        hpb=t.hpb,
+                        q_nope_bf16_stride=t.q_nope_stride,
+                        q_rope_stride=L.q_rope_stride,
+                        num_threads=self.math_threads,
+                        barrier_id=2,
+                    )
+                else:
+                    s0_quantize_q_vec(
+                        q_token,
+                        q_fp8_addr,
+                        q_sc_view,
+                        q_rope_addr,
+                        head_base,
+                        Int32(self.valid_hpb),
+                        tid,
+                        d_nope=t.d_nope,
+                        d_rope=t.d_rope,
+                        quant_tile=t.quant_tile,
+                        num_scales=t.num_scales,
+                        q_nope_stride=t.q_nope_stride,
+                        q_rope_stride=L.q_rope_stride,
+                        num_threads=self.math_threads,
+                        barrier_id=2,
+                        hpb_local=self.vector_q_hpb,
+                    )
         pre_idx0 = Int32(-1)
         pre_idx1 = Int32(-1)
         pre_ci = Int32(-1)
@@ -1187,7 +1528,9 @@ class UnifiedDecodeKernel:
                         pre_idx0 = Int32(topk_row[pc])
                     if pc + Int32(32) < main_cap:
                         pre_idx1 = Int32(topk_row[pc + Int32(32)])
-                if cutlass.const_expr(self.speculative_first_chunk):
+                if cutlass.const_expr(
+                    self.speculative_first_chunk and not target_is_pre_hopper()
+                ):
                     # The first active chunk of a single-section split is
                     # always split_first_chunk, so its record copies start as
                     # soon as the indices arrive; the loop's first iteration
@@ -1227,62 +1570,107 @@ class UnifiedDecodeKernel:
         # and extra chunk prefixes. This also handles a short-main gap before the
         # fixed extra-section boundary. Producer and consumer use the same compact
         # order, so their mbarrier phases remain matched.
-        cps = Int32(self.chunks_per_split)
-        split_first_chunk = split_idx * cps
-        split_last_chunk = split_first_chunk + cps
+        if cutlass.const_expr(not self.sm89_w11d):
+            cps = Int32(self.chunks_per_split)
+            split_first_chunk = split_idx * cps
+            split_last_chunk = split_first_chunk + cps
 
-        main_valid_chunks = (section_len + Int32(_CAND_WINDOW - 1)) // Int32(
-            _CAND_WINDOW
-        )
-        if main_valid_chunks < Int32(0):
-            main_valid_chunks = Int32(0)
-        max_main_chunks = Int32((self.topk + _CAND_WINDOW - 1) // _CAND_WINDOW)
-        if main_valid_chunks > max_main_chunks:
-            main_valid_chunks = max_main_chunks
-        main_chunk_end = split_last_chunk
-        if main_chunk_end > main_valid_chunks:
-            main_chunk_end = main_valid_chunks
-        main_chunk_count = main_chunk_end - split_first_chunk
-        if main_chunk_count < Int32(0):
-            main_chunk_count = Int32(0)
-
-        extra_first_chunk = split_first_chunk
-        extra_chunk_count = Int32(0)
-        if cutlass.const_expr(has_extra):
-            extra_valid_chunks = (extra_section_len + Int32(_CAND_WINDOW - 1)) // Int32(
+            main_valid_chunks = (section_len + Int32(_CAND_WINDOW - 1)) // Int32(
                 _CAND_WINDOW
             )
-            if extra_valid_chunks < Int32(0):
-                extra_valid_chunks = Int32(0)
-            max_extra_chunks = Int32(
-                (self.extra_topk + _CAND_WINDOW - 1) // _CAND_WINDOW
-            )
-            if extra_valid_chunks > max_extra_chunks:
-                extra_valid_chunks = max_extra_chunks
-            if extra_first_chunk < num_main_chunks:
-                extra_first_chunk = num_main_chunks
-            extra_chunk_end = split_last_chunk
-            extra_valid_end = num_main_chunks + extra_valid_chunks
-            if extra_chunk_end > extra_valid_end:
-                extra_chunk_end = extra_valid_end
-            extra_chunk_count = extra_chunk_end - extra_first_chunk
-            if extra_chunk_count < Int32(0):
-                extra_chunk_count = Int32(0)
+            if main_valid_chunks < Int32(0):
+                main_valid_chunks = Int32(0)
+            max_main_chunks = Int32((self.topk + _CAND_WINDOW - 1) // _CAND_WINDOW)
+            if main_valid_chunks > max_main_chunks:
+                main_valid_chunks = max_main_chunks
+            main_chunk_end = split_last_chunk
+            if main_chunk_end > main_valid_chunks:
+                main_chunk_end = main_valid_chunks
+            main_chunk_count = main_chunk_end - split_first_chunk
+            if main_chunk_count < Int32(0):
+                main_chunk_count = Int32(0)
 
-        active_chunks = main_chunk_count + extra_chunk_count
-        if active_chunks == Int32(0):
-            if tid < Int32(self.valid_hpb):
-                mid_lse[token_idx, head_base + tid, split_idx] = Float32(-Float32.inf)
-            if cutlass.const_expr(self.speculative_first_chunk):
-                # A CTA must not retire with speculative copies in flight:
-                # supply the producer arrival the skipped loop would have made,
-                # then wait for the first stage's phase to complete (immediate
-                # when the split issued no copies).
-                if is_io:
-                    if tid == Int32(self.math_threads):
-                        cute.arch.mbarrier_arrive(mbar_base)
-                    cute.arch.mbarrier_wait(mbar_base, phase=0)
-            _exit_thread()
+            extra_first_chunk = split_first_chunk
+            extra_chunk_count = Int32(0)
+            if cutlass.const_expr(has_extra):
+                extra_valid_chunks = (
+                    extra_section_len + Int32(_CAND_WINDOW - 1)
+                ) // Int32(_CAND_WINDOW)
+                if extra_valid_chunks < Int32(0):
+                    extra_valid_chunks = Int32(0)
+                max_extra_chunks = Int32(
+                    (self.extra_topk + _CAND_WINDOW - 1) // _CAND_WINDOW
+                )
+                if extra_valid_chunks > max_extra_chunks:
+                    extra_valid_chunks = max_extra_chunks
+                if extra_first_chunk < num_main_chunks:
+                    extra_first_chunk = num_main_chunks
+                extra_chunk_end = split_last_chunk
+                extra_valid_end = num_main_chunks + extra_valid_chunks
+                if extra_chunk_end > extra_valid_end:
+                    extra_chunk_end = extra_valid_end
+                extra_chunk_count = extra_chunk_end - extra_first_chunk
+                if extra_chunk_count < Int32(0):
+                    extra_chunk_count = Int32(0)
+
+            active_chunks = main_chunk_count + extra_chunk_count
+            if active_chunks == Int32(0):
+                if cutlass.const_expr(self.direct_output):
+                    if not is_io:
+                        if cutlass.const_expr(self.mid_out_stride_dim == 1):
+                            vecs_per_head = t.d_v // 8
+                            z_idx = tid
+                            while z_idx < Int32(self.valid_hpb * vecs_per_head):
+                                zh = z_idx // Int32(vecs_per_head)
+                                zd = (z_idx - zh * Int32(vecs_per_head)) * Int32(8)
+                                st_global_v4_u32(
+                                    get_ptr_as_int64(
+                                        mid_out,
+                                        token_idx.to(Int64)
+                                        * Int64(self.mid_out_stride_row)
+                                        + (head_base + zh).to(Int64)
+                                        * Int64(self.mid_out_stride_head)
+                                        + zd.to(Int64),
+                                    ),
+                                    Uint32(0),
+                                    Uint32(0),
+                                    Uint32(0),
+                                    Uint32(0),
+                                )
+                                z_idx += Int32(self.math_threads)
+                        else:
+                            z_idx = tid
+                            while z_idx < Int32(self.valid_hpb * t.d_v):
+                                zh = z_idx // Int32(t.d_v)
+                                zd = z_idx - zh * Int32(t.d_v)
+                                mid_out[token_idx, head_base + zh, Int32(0), zd] = (
+                                    Float32(0.0).to(mid_out.element_type)
+                                )
+                                z_idx += Int32(self.math_threads)
+                    if tid < Int32(self.valid_hpb):
+                        empty_lse = Float32(-Float32.inf)
+                        if cutlass.const_expr(self.has_attn_sink):
+                            empty_lse = Float32(attn_sink[head_base + tid]) * Float32(
+                                LOG2_E
+                            )
+                        mid_lse[token_idx, head_base + tid, Int32(0)] = empty_lse
+                else:
+                    if tid < Int32(self.valid_hpb):
+                        mid_lse[token_idx, head_base + tid, split_idx] = Float32(
+                            -Float32.inf
+                        )
+                if cutlass.const_expr(
+                    self.speculative_first_chunk and not target_is_pre_hopper()
+                ):
+                    # A CTA must not retire with speculative copies in flight:
+                    # supply the producer arrival the skipped loop would have made,
+                    # then wait for the first stage's phase to complete (immediate
+                    # when the split issued no copies).
+                    if is_io:
+                        if tid == Int32(self.math_threads):
+                            cute.arch.mbarrier_arrive(mbar_base)
+                        cute.arch.mbarrier_wait(mbar_base, phase=0)
+                _exit_thread()
 
         # ════════════════════════════════════════════════════════════════════
         # IO WARP (PRODUCER) vs MATH WARPS (CONSUMER).
@@ -1299,7 +1687,7 @@ class UnifiedDecodeKernel:
                         ci = extra_first_chunk + active_idx - main_chunk_count
                 buf = Int32(lc) & Int32(1)
 
-                cute.arch.mbarrier_wait(mbar_base + n_buf + prod_idx, phase=prod_phase)
+                mbar_wait_ptr(mbar_base + n_buf + prod_idx, prod_phase)
 
                 tok_buf_view = cute.make_tensor(
                     token_idx_view.iterator + buf * tok_buf_elems,
@@ -1334,7 +1722,9 @@ class UnifiedDecodeKernel:
                 if active_idx == Int32(0):
                     if ci == pre_ci:
                         pre_ok = Int32(1)
-                        if cutlass.const_expr(self.speculative_first_chunk):
+                        if cutlass.const_expr(
+                            self.speculative_first_chunk and not target_is_pre_hopper()
+                        ):
                             pre_ok = Int32(2)
                 # Per-chunk section dispatch (DSV4 dual-cache; FlashInfer
                 # decode_dsv4 :243-322). chunks [0, num_main_chunks) gather from the
@@ -1370,28 +1760,64 @@ class UnifiedDecodeKernel:
                                 **packed_kw,
                             )
                         else:
-                            io_issue_gather(
-                                extra_kv_cache_u8,
-                                extra_row,
-                                kv_fp8_addr + buf * kv_fp8_buf,
-                                kv_rope_addr + buf * kv_rope_buf,
-                                kv_sc_addr + buf * kv_sc_buf,
-                                tok_buf_view,
-                                mbar_base + buf,
-                                g_start,
-                                g_end,
-                                Int32(self.pbs_extra),
-                                stride_extra_kv_block,
-                                io_lane,
-                                dsv41_swa=False,
-                                mapping_page_table=mapping_page_table,
-                                mapping_table_width=mapping_table_width,
-                                mapping_table_offset=Int64(token_idx)
-                                * mapping_table_stride,
-                                mapping_num_pages=mapping_num_pages,
-                                mapping_page_size=self.pbs_extra,
-                                **io_kw,
-                            )
+                            io_kw_extra = dict(io_kw)
+                            if cutlass.const_expr(
+                                t.model_type == ModelType.DSV41
+                                and not self.native_dsv41_fp8
+                            ):
+                                io_kw_extra["kv_smem_stride"] = (
+                                    DSV41_INDEXED_SMEM_STRIDE
+                                )
+                            if cutlass.const_expr(
+                                self.sm89_w11d and t.model_type == ModelType.DSV41
+                            ):
+                                _io_issue_gather_dsv41_sm89(
+                                    extra_kv_cache_u8,
+                                    extra_row,
+                                    kv_fp8_addr + buf * kv_fp8_buf,
+                                    kv_sc_addr + buf * kv_sc_buf,
+                                    tok_buf_view,
+                                    mbar_base + buf,
+                                    g_start,
+                                    g_end,
+                                    stride_extra_kv_block,
+                                    io_lane,
+                                    bi=t.bi,
+                                    kv_smem_stride=io_kw_extra["kv_smem_stride"],
+                                    io_threads=self.io_threads,
+                                    dsv41_swa=False,
+                                    dsv41_fp8=self.native_dsv41_fp8,
+                                    pbs_const=self.pbs_extra,
+                                    mapping_page_table=mapping_page_table,
+                                    mapping_table_width=mapping_table_width,
+                                    mapping_table_offset=Int64(token_idx)
+                                    * mapping_table_stride,
+                                    mapping_num_pages=mapping_num_pages,
+                                    mapping_page_size=self.pbs_extra,
+                                )
+                            else:
+                                io_issue_gather(
+                                    extra_kv_cache_u8,
+                                    extra_row,
+                                    kv_fp8_addr + buf * kv_fp8_buf,
+                                    kv_rope_addr + buf * kv_rope_buf,
+                                    kv_sc_addr + buf * kv_sc_buf,
+                                    tok_buf_view,
+                                    mbar_base + buf,
+                                    g_start,
+                                    g_end,
+                                    Int32(self.pbs_extra),
+                                    stride_extra_kv_block,
+                                    io_lane,
+                                    dsv41_swa=False,
+                                    mapping_page_table=mapping_page_table,
+                                    mapping_table_width=mapping_table_width,
+                                    mapping_table_offset=Int64(token_idx)
+                                    * mapping_table_stride,
+                                    mapping_num_pages=mapping_num_pages,
+                                    mapping_page_size=self.pbs_extra,
+                                    **io_kw_extra,
+                                )
                     else:
                         g_start = ci * Int32(_CAND_WINDOW)
                         g_end = g_start + Int32(_CAND_WINDOW)
@@ -1415,6 +1841,27 @@ class UnifiedDecodeKernel:
                                 pre_idx1,
                                 index_capacity=(self.topk if self.topk > 0 else 1),
                                 **packed_kw,
+                            )
+                        elif cutlass.const_expr(
+                            self.sm89_w11d and t.model_type == ModelType.DSV41
+                        ):
+                            _io_issue_gather_dsv41_sm89(
+                                kv_cache_u8,
+                                topk_row,
+                                kv_fp8_addr + buf * kv_fp8_buf,
+                                kv_sc_addr + buf * kv_sc_buf,
+                                tok_buf_view,
+                                mbar_base + buf,
+                                g_start,
+                                g_end,
+                                stride_kv_block,
+                                io_lane,
+                                bi=t.bi,
+                                kv_smem_stride=staged_kv_stride,
+                                io_threads=self.io_threads,
+                                dsv41_swa=True,
+                                dsv41_fp8=self.native_dsv41_fp8,
+                                pbs_const=self.page_block_size,
                             )
                         else:
                             io_issue_gather(
@@ -1455,6 +1902,27 @@ class UnifiedDecodeKernel:
                             pre_idx1,
                             index_capacity=(self.topk if self.topk > 0 else 1),
                             **packed_kw,
+                        )
+                    elif cutlass.const_expr(
+                        self.sm89_w11d and t.model_type == ModelType.DSV41
+                    ):
+                        _io_issue_gather_dsv41_sm89(
+                            kv_cache_u8,
+                            topk_row,
+                            kv_fp8_addr + buf * kv_fp8_buf,
+                            kv_sc_addr + buf * kv_sc_buf,
+                            tok_buf_view,
+                            mbar_base + buf,
+                            g_start,
+                            g_end,
+                            stride_kv_block,
+                            io_lane,
+                            bi=t.bi,
+                            kv_smem_stride=staged_kv_stride,
+                            io_threads=self.io_threads,
+                            dsv41_swa=True,
+                            dsv41_fp8=self.native_dsv41_fp8,
+                            pbs_const=self.page_block_size,
                         )
                     else:
                         io_issue_gather(
@@ -1526,6 +1994,28 @@ class UnifiedDecodeKernel:
 
             if cutlass.const_expr(self.vector_q):
                 pass
+            elif cutlass.const_expr(self.vector_q_dsv41_fp8):
+                s0_quantize_q_vec(
+                    q_token,
+                    q_fp8_stage,
+                    q_sc_stage_view,
+                    q_rope_stage,
+                    head_base_stage,
+                    Int32(8 if self.native_h16 else self.valid_hpb),
+                    tid_sel,
+                    d_nope=t.d_nope,
+                    d_rope=t.d_rope,
+                    quant_tile=t.quant_tile,
+                    num_scales=t.num_scales,
+                    q_nope_stride=t.q_nope_stride,
+                    q_rope_stride=L.q_rope_stride,
+                    num_threads=nt_stage,
+                    barrier_id=2,
+                    hpb_local=8,
+                    barrier_threads=bt_stage,
+                    packed_q_scale_words=True,
+                    sm89_w11d=True,
+                )
             elif cutlass.const_expr(
                 t.scale_format == ScaleFormat.NVFP4_E4M3 and not self.native_dsv41_fp8
             ):
@@ -1591,171 +2081,95 @@ class UnifiedDecodeKernel:
             cons_phase = Int32(0)
             cons_idx = Int32(0)
 
-            for lc in cutlass.range(active_chunks, unroll=1):
-                active_idx = Int32(lc)
-                ci = split_first_chunk + active_idx
-                if cutlass.const_expr(has_extra):
-                    if active_idx >= main_chunk_count:
-                        ci = extra_first_chunk + active_idx - main_chunk_count
-                split_cand_start = ci * Int32(_CAND_WINDOW)
-                buf = Int32(lc) & Int32(1)
-
-                kv_fp8_b = kv_fp8_addr + buf * kv_fp8_buf
-                kv_rope_b = kv_rope_addr + buf * kv_rope_buf
-                kv_sc_b = kv_sc_addr + buf * kv_sc_buf
-                tok_buf_view = cute.make_tensor(
-                    token_idx_view.iterator + buf * tok_buf_elems,
-                    cute.make_layout(int(L.token_idx_buf_bytes // 4)),
-                )
-
-                acc_nope = [
-                    [
-                        accn_frag[at * 4 + 0],
-                        accn_frag[at * 4 + 1],
-                        accn_frag[at * 4 + 2],
-                        accn_frag[at * 4 + 3],
+            dsv41_bf16 = t.model_type == ModelType.DSV41 and not self.native_dsv41_fp8
+            if cutlass.const_expr(dsv41_bf16):
+                # Single unified consumer loop for DSV4.1 BF16: keeps S3/S4/S5
+                # emitted once to avoid I-cache bloat at small P (chunks_per_split=1)
+                # while dispatching S1/S6 on the uniform per-chunk source flag
+                # (544B SWA vs 304B bank-conflict-free Indexed NVFP4).
+                for lc in cutlass.range(active_chunks, unroll=1):
+                    active_idx = Int32(lc)
+                    is_extra = cutlass.Boolean(False)
+                    ci = split_first_chunk + active_idx
+                    if cutlass.const_expr(has_extra):
+                        if active_idx >= main_chunk_count:
+                            is_extra = cutlass.Boolean(True)
+                            ci = extra_first_chunk + active_idx - main_chunk_count
+                    buf = active_idx & Int32(1)
+                    phase_cur = (active_idx >> Int32(1)) & Int32(1)
+                    kv_fp8_b = kv_fp8_addr + buf * kv_fp8_buf
+                    tok_buf_view = cute.make_tensor(
+                        token_idx_view.iterator + buf * tok_buf_elems,
+                        cute.make_layout(int(L.token_idx_buf_bytes // 4)),
+                    )
+                    acc_nope = [
+                        [
+                            accn_frag[at * 4 + 0],
+                            accn_frag[at * 4 + 1],
+                            accn_frag[at * 4 + 2],
+                            accn_frag[at * 4 + 3],
+                        ]
+                        for at in range(n_acc_tiles)
                     ]
-                    for at in range(n_acc_tiles)
-                ]
-                acc_rope = [accr_frag[k] for k in range(rope_acc_elems)]
-                global_max = [gmax_frag[0], gmax_frag[1]]
-                global_sum = [gsum_frag[0], gsum_frag[1]]
+                    acc_rope = [accr_frag[k] for k in range(rope_acc_elems)]
+                    global_max = [gmax_frag[0], gmax_frag[1]]
+                    global_sum = [gsum_frag[0], gsum_frag[1]]
 
-                cute.arch.mbarrier_wait(mbar_base + cons_idx, phase=cons_phase)
-                if cutlass.const_expr(self.native_dsv41_fp8):
-                    s0_normalize_dsv41_kv_to_fp8(
-                        kv_fp8_b,
-                        kv_fp8_b + Int32(544),
-                        warp_id,
-                        lane,
-                        bi=t.bi,
-                        kv_smem_stride=staged_kv_stride,
-                        ratio_smem_stride=staged_kv_stride,
-                        math_warps=self.math_threads // 32,
-                    )
-                    cute.arch.barrier(barrier_id=3, number_of_threads=self.math_threads)
-                if cutlass.const_expr(t.scale_format == 0):
-                    # Mask V itself: MMA still propagates NaNs when P is zero.
-                    for part in cutlass.range_constexpr(
-                        (t.bi * 4 + self.math_threads - 1) // self.math_threads
-                    ):
-                        entry = tid // Int32(4) + Int32(part * self.math_threads // 4)
-                        if entry < Int32(t.bi) and tok_buf_view[entry] < Int32(0):
-                            for chunk in cutlass.range_constexpr(448 // 16):
-                                offset = (tid % Int32(4)) * Int32(4) + Int32(chunk * 16)
-                                st_shared_u32(
-                                    kv_fp8_b + entry * Int32(staged_kv_stride) + offset,
-                                    Uint32(0),
-                                )
-                            rope_stride = Int32(t.d_rope * 2)
-                            if cutlass.const_expr(
-                                self.native_dsv4_h8 or self.native_dsv4_h16
-                            ):
-                                rope_stride = Int32(staged_kv_stride)
-                            for chunk in cutlass.range_constexpr(128 // 16):
-                                offset = (tid % Int32(4)) * Int32(4) + Int32(chunk * 16)
-                                st_shared_u32(
-                                    kv_rope_b + entry * rope_stride + offset, Uint32(0)
-                                )
-                elif cutlass.const_expr(
-                    t.model_type in (ModelType.GLM_NSA, ModelType.GLM_NEXT)
-                ):
-                    # Zero payload and scales: zero probabilities do not mask NaNs.
-                    for part in cutlass.range_constexpr(
-                        (t.bi * 4 + self.math_threads - 1) // self.math_threads
-                    ):
-                        entry = tid // Int32(4) + Int32(part * self.math_threads // 4)
-                        if entry < Int32(t.bi) and tok_buf_view[entry] < Int32(0):
-                            for chunk in cutlass.range_constexpr(
-                                staged_kv_stride // 16
-                            ):
-                                offset = (tid % Int32(4)) * Int32(4) + Int32(chunk * 16)
-                                st_shared_u32(
-                                    kv_fp8_b + entry * Int32(staged_kv_stride) + offset,
-                                    Uint32(0),
-                                )
-                            if cutlass.const_expr(
-                                t.scale_format == ScaleFormat.NVFP4_E4M3
-                                and t.d_rope > 0
-                            ):
-                                for chunk in cutlass.range_constexpr(
-                                    t.d_rope * 2 // 16
-                                ):
-                                    offset = (tid % Int32(4)) * Int32(4) + Int32(
-                                        chunk * 16
-                                    )
-                                    st_shared_u32(
-                                        kv_rope_b
-                                        + entry * Int32(t.d_rope * 2)
-                                        + offset,
-                                        Uint32(0),
-                                    )
-                cute.arch.barrier(barrier_id=3, number_of_threads=self.math_threads)
-
-                # P10f: GLM keeps RAW e4m3 K/V (no S0b dequant+requant -- that
-                # discarded the per-group e4m3 mantissa headroom and cost ~0.003
-                # cos). The arbitrary fp32 group scale is applied POST-MMA in S1
-                # (QK) / inline in S6 (V). DSV4 (UE8M0_BYTE) is unaffected (it never
-                # ran S0b: scale_format==0), so its trace/PTX stay byte-identical.
-
-                qk = [Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)]
-                if cutlass.const_expr(self.native_h8 or self.native_h16):
-                    if cutlass.const_expr(self.native_glm_h8):
-                        qk = s1_qk_nope_block_scaled_glm_h8_swap_ab(
-                            qk,
-                            q_fp8_stage,
-                            kv_fp8_b,
-                            q_sc_stage_view,
-                            warp_first_cand,
-                            lane,
-                            num_scales=t.num_scales,
-                            quant_tile=t.quant_tile,
-                            q_nope_stride=t.q_nope_stride,
-                            kv_smem_stride=staged_kv_stride,
-                        )
-                        h8_rope_addr = kv_fp8_b + Int32(t.kv_smem_stride)
-                        h8_rope_stride = staged_kv_stride
+                    mbar_wait_ptr(mbar_base + buf, phase_cur)
+                    qk = [Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)]
+                    if cutlass.const_expr(has_extra):
+                        if is_extra:
+                            qk = s1_qk_dsv41_source_decode(
+                                qk,
+                                q_fp8_addr,
+                                kv_fp8_b,
+                                warp_first_cand,
+                                lane,
+                                num_scales=t.num_scales,
+                                quant_tile=t.quant_tile,
+                                q_nope_bf16_stride=t.q_nope_stride,
+                                swa=False,
+                                sm89_w11d=self.sm89_w11d,
+                                sm89_w13d=self.sm89_w13d,
+                            )
+                        else:
+                            qk = s1_qk_dsv41_source_decode(
+                                qk,
+                                q_fp8_addr,
+                                kv_fp8_b,
+                                warp_first_cand,
+                                lane,
+                                num_scales=t.num_scales,
+                                quant_tile=t.quant_tile,
+                                q_nope_bf16_stride=t.q_nope_stride,
+                                swa=True,
+                                sm89_w11d=self.sm89_w11d,
+                                sm89_w13d=self.sm89_w13d,
+                            )
                     else:
-                        qk = s1_qk_nope_block_scaled_dsv4_h8_swap_ab(
+                        qk = s1_qk_dsv41_source_decode(
                             qk,
-                            q_fp8_stage,
+                            q_fp8_addr,
                             kv_fp8_b,
-                            q_sc_stage_view,
-                            kv_sc_b,
                             warp_first_cand,
                             lane,
                             num_scales=t.num_scales,
                             quant_tile=t.quant_tile,
-                            q_nope_stride=t.q_nope_stride,
-                            kv_smem_stride=staged_kv_stride,
-                            scale_bytes_per_token=8,
-                            packed_footer_words=self.native_h16
-                            or self.native_dsv41_fp8,
-                            packed_q_scale_words=self.native_h16
-                            or self.native_dsv41_fp8,
+                            q_nope_bf16_stride=t.q_nope_stride,
+                            swa=True,
+                            sm89_w11d=self.sm89_w11d,
+                            sm89_w13d=self.sm89_w13d,
                         )
-                        h8_rope_addr = kv_rope_b
-                        h8_rope_stride = staged_kv_stride
-                    qk = s2_qk_rope_bf16_glm_h8_swap_ab(
-                        qk,
-                        q_rope_stage,
-                        h8_rope_addr,
-                        warp_first_cand,
-                        lane,
-                        d_rope=t.d_rope,
-                        q_rope_stride=L.q_rope_stride,
-                        kv_rope_stride_bytes=h8_rope_stride,
-                    )
-                    sc_start = split_cand_start
+                    sc_start = ci * Int32(_CAND_WINDOW)
                     sec_len = section_len
                     if cutlass.const_expr(has_extra):
-                        if ci >= num_main_chunks:
+                        if is_extra:
                             sc_start = (ci - num_main_chunks) * Int32(_CAND_WINDOW)
                             sec_len = extra_section_len
                     sc_end = sc_start + Int32(_CAND_WINDOW)
                     if sc_end > sec_len:
                         sc_end = sec_len
-                    qk = s3_mask_and_scale_glm_h8_swap_ab(
+                    qk = s3_mask_and_scale(
                         qk,
                         tok_buf_view,
                         warp_first_cand,
@@ -1765,158 +2179,6 @@ class UnifiedDecodeKernel:
                         sm_scale_log2,
                         lane,
                     )
-                    p = [Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)]
-                    p, wr0, wr1 = s4_online_softmax_glm_h8_swap_ab(
-                        qk,
-                        p,
-                        acc_nope,
-                        acc_rope,
-                        global_max,
-                        global_sum,
-                        reduce_max_stage,
-                        reduce_sum_stage,
-                        warp_sel,
-                        lane,
-                        tid_sel,
-                        n_acc_tiles=n_acc_tiles,
-                        hpb=t.hpb,
-                        n_warps=4,
-                        num_threads=nt_stage,
-                        barrier_id=3,
-                        rope_tiles_per_warp=(
-                            2 if (self.native_dsv4_h8 or self.native_dsv4_h16) else 0
-                        ),
-                        barrier_threads=bt_stage,
-                    )
-                    w_pre = [
-                        p[0] * wr0,
-                        p[1] * wr1,
-                        p[2] * wr0,
-                        p[3] * wr1,
-                    ]
-                    if cutlass.const_expr(self.native_glm_h8):
-                        acc_nope = s6_xv_nope_glm_h8_swap_ab(
-                            w_pre,
-                            acc_nope,
-                            kv_fp8_b,
-                            w_head_sc_view,
-                            w_fp8_addr,
-                            warp_id,
-                            lane,
-                            tid,
-                            n_v_chunks=t.n_v_chunks,
-                            v_chunk=t.quant_tile,
-                            hpb=t.hpb,
-                            bi=t.bi,
-                            kv_smem_stride=staged_kv_stride,
-                            w_fp8_stride=t.bi + 16,
-                            n_warps=4,
-                            nt_per_warp_xv=t.nt_per_warp_xv,
-                            num_threads=self.math_threads,
-                            barrier_id=3,
-                        )
-                    else:
-                        acc_nope = s6_xv_nope_dsv4_h8_swap_ab(
-                            w_pre,
-                            acc_nope,
-                            kv_fp8_b,
-                            kv_sc_b,
-                            w_head_sc_stage_view,
-                            w_fp8_stage,
-                            sm_p_stage,
-                            warp_sel,
-                            lane,
-                            tid_sel,
-                            n_v_chunks=t.n_v_chunks,
-                            v_chunk=t.quant_tile,
-                            hpb=t.hpb,
-                            bi=t.bi,
-                            sm_p_stride=L.sm_p_full_stride,
-                            kv_smem_stride=staged_kv_stride,
-                            w_fp8_stride=t.bi + 16,
-                            n_warps=4,
-                            nt_per_warp_xv=t.nt_per_warp_xv,
-                            scale_bytes_per_token=8,
-                            num_threads=nt_stage,
-                            barrier_id=3,
-                            barrier_threads=bt_stage,
-                            packed_footer_words=self.native_h16
-                            or self.native_dsv41_fp8,
-                        )
-                else:
-                    qk = s1_qk_nope_block_scaled(
-                        qk,
-                        q_fp8_addr,
-                        kv_fp8_b,
-                        q_sc_view,
-                        kv_sc_b,
-                        warp_first_cand,
-                        lane,
-                        latent_scale,
-                        num_scales=t.num_scales,
-                        quant_tile=t.quant_tile,
-                        q_nope_stride=t.q_nope_stride,
-                        kv_smem_stride=staged_kv_stride,
-                        scale_bytes_per_token=8,
-                        scale_format=(
-                            ScaleFormat.UE8M0_BYTE
-                            if self.native_dsv41_fp8
-                            else t.scale_format
-                        ),
-                        latent_scale_per_token=t.latent_scale_per_token,
-                    )
-                    qk = s2_qk_rope_bf16(
-                        qk,
-                        q_rope_addr,
-                        kv_rope_b,
-                        warp_first_cand,
-                        lane,
-                        d_rope=t.d_rope,
-                        q_rope_stride=L.q_rope_stride,
-                        fp8_rope=t.fp8_rope,
-                        kv_rope_stride_bytes=(
-                            staged_kv_stride
-                            if self.packed_glm_generic
-                            else t.d_rope * 2
-                        ),
-                    )
-
-                    # Per-chunk section dispatch for the S3 mask: compare the
-                    # candidate's offset within its main/extra section.
-                    if cutlass.const_expr(has_extra):
-                        sc_start = split_cand_start
-                        sec_len = section_len
-                        if ci >= num_main_chunks:
-                            sc_start = (ci - num_main_chunks) * Int32(_CAND_WINDOW)
-                            sec_len = extra_section_len
-                        sc_end = sc_start + Int32(_CAND_WINDOW)
-                        if sc_end > sec_len:
-                            sc_end = sec_len
-                        qk = s3_mask_and_scale(
-                            qk,
-                            tok_buf_view,
-                            warp_first_cand,
-                            sc_start,
-                            sc_end,
-                            sec_len,
-                            sm_scale_log2,
-                            lane,
-                        )
-                    else:
-                        split_cand_end = split_cand_start + Int32(_CAND_WINDOW)
-                        if split_cand_end > section_len:
-                            split_cand_end = section_len
-                        qk = s3_mask_and_scale(
-                            qk,
-                            tok_buf_view,
-                            warp_first_cand,
-                            split_cand_start,
-                            split_cand_end,
-                            section_len,
-                            sm_scale_log2,
-                            lane,
-                        )
-
                     p = [Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)]
                     p, wr0, wr1 = s4_online_softmax(
                         qk,
@@ -1960,93 +2222,569 @@ class UnifiedDecodeKernel:
                         barrier_id=3,
                     )
                     cute.arch.barrier(barrier_id=3, number_of_threads=self.math_threads)
-                    acc_nope = s6_xv_nope(
-                        w_pre,
-                        acc_nope,
-                        kv_fp8_b,
-                        kv_sc_b,
-                        w_head_sc_view,
-                        w_fp8_addr,
-                        warp_id,
-                        lane,
-                        tid,
-                        latent_scale,
-                        n_v_chunks=t.n_v_chunks,
-                        v_chunk=t.quant_tile,
-                        hpb=t.hpb,
-                        bi=t.bi,
-                        kv_smem_stride=staged_kv_stride,
-                        w_fp8_stride=t.bi + 16,
-                        n_warps=8,
-                        scale_bytes_per_token=8,
-                        nt_per_warp_xv=t.nt_per_warp_xv,
-                        scale_format=(
-                            ScaleFormat.UE8M0_BYTE
-                            if self.native_dsv41_fp8
-                            else t.scale_format
-                        ),
-                        num_threads=self.math_threads,
-                        barrier_id=3,
-                        sm_p_full_addr=sm_p_full_addr,
-                        sm_p_stride=L.sm_p_full_stride,
-                        latent_scale_per_token=t.latent_scale_per_token,
-                        known_swa=(
-                            (ci < num_main_chunks if has_extra else Int32(1))
-                            if t.model_type == ModelType.DSV41
-                            and not self.native_dsv41_fp8
-                            else None
-                        ),
-                        w_fp8_bufs=L.w_fp8_bufs,
-                    )
-
-                # S6b (XV-RoPE) is DSV4-only (V_HAS_ROPE). const_expr-elided for GLM.
-                if cutlass.const_expr(t.v_has_rope):
-                    if cutlass.const_expr(self.native_dsv4_h8 or self.native_dsv4_h16):
-                        acc_rope = s6b_xv_rope_h8_swap_ab(
-                            acc_rope,
-                            sm_p_stage,
-                            kv_rope_b,
-                            warp_sel,
-                            lane,
-                            bi=t.bi,
-                            sm_p_stride=L.sm_p_full_stride,
-                            d_rope=t.d_rope,
-                            n_warps=4,
-                            tiles_per_warp=2,
-                            kv_rope_stride_bytes=staged_kv_stride,
-                        )
+                    if cutlass.const_expr(has_extra):
+                        if is_extra:
+                            acc_nope = s6_xv_dsv41_source_decode(
+                                acc_nope,
+                                sm_p_full_addr,
+                                kv_fp8_b,
+                                warp_id,
+                                lane,
+                                n_v_chunks=t.n_v_chunks,
+                                v_chunk=t.quant_tile,
+                                bi=t.bi,
+                                n_warps=8,
+                                nt_per_warp_xv=t.nt_per_warp_xv,
+                                sm_p_stride=L.sm_p_full_stride,
+                                swa=False,
+                                sm89_w11d=self.sm89_w11d,
+                                sm89_w13d=self.sm89_w13d,
+                            )
+                        else:
+                            acc_nope = s6_xv_dsv41_source_decode(
+                                acc_nope,
+                                sm_p_full_addr,
+                                kv_fp8_b,
+                                warp_id,
+                                lane,
+                                n_v_chunks=t.n_v_chunks,
+                                v_chunk=t.quant_tile,
+                                bi=t.bi,
+                                n_warps=8,
+                                nt_per_warp_xv=t.nt_per_warp_xv,
+                                sm_p_stride=L.sm_p_full_stride,
+                                swa=True,
+                                sm89_w11d=self.sm89_w11d,
+                                sm89_w13d=self.sm89_w13d,
+                            )
                     else:
-                        acc_rope = s6b_xv_rope(
-                            acc_rope,
+                        acc_nope = s6_xv_dsv41_source_decode(
+                            acc_nope,
                             sm_p_full_addr,
-                            kv_rope_b,
+                            kv_fp8_b,
                             warp_id,
                             lane,
+                            n_v_chunks=t.n_v_chunks,
+                            v_chunk=t.quant_tile,
                             bi=t.bi,
-                            sm_p_stride=L.sm_p_full_stride,
-                            d_rope=t.d_rope,
                             n_warps=8,
+                            nt_per_warp_xv=t.nt_per_warp_xv,
+                            sm_p_stride=L.sm_p_full_stride,
+                            swa=True,
+                            sm89_w11d=self.sm89_w11d,
+                            sm89_w13d=self.sm89_w13d,
+                        )
+                    for at in cutlass.range_constexpr(n_acc_tiles):
+                        accn_frag[at * 4 + 0] = acc_nope[at][0]
+                        accn_frag[at * 4 + 1] = acc_nope[at][1]
+                        accn_frag[at * 4 + 2] = acc_nope[at][2]
+                        accn_frag[at * 4 + 3] = acc_nope[at][3]
+                    gmax_frag[0] = global_max[0]
+                    gmax_frag[1] = global_max[1]
+                    gsum_frag[0] = global_sum[0]
+                    gsum_frag[1] = global_sum[1]
+
+                    cute.arch.barrier(barrier_id=3, number_of_threads=self.math_threads)
+                    if tid == Int32(0):
+                        mbar_arrive_ptr(mbar_base + n_buf + buf)
+            else:
+                for lc in cutlass.range(active_chunks, unroll=1):
+                    active_idx = Int32(lc)
+                    ci = split_first_chunk + active_idx
+                    if cutlass.const_expr(has_extra):
+                        if active_idx >= main_chunk_count:
+                            ci = extra_first_chunk + active_idx - main_chunk_count
+                    split_cand_start = ci * Int32(_CAND_WINDOW)
+                    buf = Int32(lc) & Int32(1)
+
+                    kv_fp8_b = kv_fp8_addr + buf * kv_fp8_buf
+                    kv_rope_b = kv_rope_addr + buf * kv_rope_buf
+                    kv_sc_b = kv_sc_addr + buf * kv_sc_buf
+                    tok_buf_view = cute.make_tensor(
+                        token_idx_view.iterator + buf * tok_buf_elems,
+                        cute.make_layout(int(L.token_idx_buf_bytes // 4)),
+                    )
+
+                    acc_nope = [
+                        [
+                            accn_frag[at * 4 + 0],
+                            accn_frag[at * 4 + 1],
+                            accn_frag[at * 4 + 2],
+                            accn_frag[at * 4 + 3],
+                        ]
+                        for at in range(n_acc_tiles)
+                    ]
+                    acc_rope = [accr_frag[k] for k in range(rope_acc_elems)]
+                    global_max = [gmax_frag[0], gmax_frag[1]]
+                    global_sum = [gsum_frag[0], gsum_frag[1]]
+
+                    mbar_wait_ptr(mbar_base + cons_idx, cons_phase)
+                    if cutlass.const_expr(self.native_dsv41_fp8):
+                        if cutlass.const_expr(self.sm89_w11d):
+                            s0_normalize_dsv41_kv_to_fp8_sm89(
+                                kv_fp8_b,
+                                kv_fp8_b + Int32(544),
+                                w_head_sc_stage_view,
+                                warp_id,
+                                lane,
+                                tid_sel,
+                                bi=t.bi,
+                                kv_smem_stride=staged_kv_stride,
+                                ratio_smem_stride=staged_kv_stride,
+                                math_warps=self.math_threads // 32,
+                                tag_offset=528,
+                                num_threads=nt_stage,
+                                w_head_sc_count=t.n_v_chunks * t.hpb,
+                                zero_w_head_sc=self.native_h8 or self.native_h16,
+                                sm89_w13d=self.sm89_w13d,
+                            )
+                        else:
+                            s0_normalize_dsv41_kv_to_fp8(
+                                kv_fp8_b,
+                                kv_fp8_b + Int32(544),
+                                warp_id,
+                                lane,
+                                bi=t.bi,
+                                kv_smem_stride=staged_kv_stride,
+                                ratio_smem_stride=staged_kv_stride,
+                                math_warps=self.math_threads // 32,
+                            )
+                            cute.arch.barrier(
+                                barrier_id=3, number_of_threads=self.math_threads
+                            )
+                    if cutlass.const_expr(t.scale_format == 0):
+                        # Mask V itself: MMA still propagates NaNs when P is zero.
+                        for part in cutlass.range_constexpr(
+                            (t.bi * 4 + self.math_threads - 1) // self.math_threads
+                        ):
+                            entry = tid // Int32(4) + Int32(
+                                part * self.math_threads // 4
+                            )
+                            if entry < Int32(t.bi) and tok_buf_view[entry] < Int32(0):
+                                for chunk in cutlass.range_constexpr(448 // 16):
+                                    offset = (tid % Int32(4)) * Int32(4) + Int32(
+                                        chunk * 16
+                                    )
+                                    st_shared_u32(
+                                        kv_fp8_b
+                                        + entry * Int32(staged_kv_stride)
+                                        + offset,
+                                        Uint32(0),
+                                    )
+                                rope_stride = Int32(t.d_rope * 2)
+                                if cutlass.const_expr(
+                                    self.native_dsv4_h8 or self.native_dsv4_h16
+                                ):
+                                    rope_stride = Int32(staged_kv_stride)
+                                for chunk in cutlass.range_constexpr(128 // 16):
+                                    offset = (tid % Int32(4)) * Int32(4) + Int32(
+                                        chunk * 16
+                                    )
+                                    st_shared_u32(
+                                        kv_rope_b + entry * rope_stride + offset,
+                                        Uint32(0),
+                                    )
+                    elif cutlass.const_expr(
+                        t.model_type in (ModelType.GLM_NSA, ModelType.GLM_NEXT)
+                    ):
+                        # Zero payload and scales: zero probabilities do not mask NaNs.
+                        for part in cutlass.range_constexpr(
+                            (t.bi * 4 + self.math_threads - 1) // self.math_threads
+                        ):
+                            entry = tid // Int32(4) + Int32(
+                                part * self.math_threads // 4
+                            )
+                            if entry < Int32(t.bi) and tok_buf_view[entry] < Int32(0):
+                                for chunk in cutlass.range_constexpr(
+                                    staged_kv_stride // 16
+                                ):
+                                    offset = (tid % Int32(4)) * Int32(4) + Int32(
+                                        chunk * 16
+                                    )
+                                    st_shared_u32(
+                                        kv_fp8_b
+                                        + entry * Int32(staged_kv_stride)
+                                        + offset,
+                                        Uint32(0),
+                                    )
+                                if cutlass.const_expr(
+                                    t.scale_format == ScaleFormat.NVFP4_E4M3
+                                    and t.d_rope > 0
+                                ):
+                                    for chunk in cutlass.range_constexpr(
+                                        t.d_rope * 2 // 16
+                                    ):
+                                        offset = (tid % Int32(4)) * Int32(4) + Int32(
+                                            chunk * 16
+                                        )
+                                        st_shared_u32(
+                                            kv_rope_b
+                                            + entry * Int32(t.d_rope * 2)
+                                            + offset,
+                                            Uint32(0),
+                                        )
+                    cute.arch.barrier(barrier_id=3, number_of_threads=self.math_threads)
+
+                    # P10f: GLM keeps RAW e4m3 K/V (no S0b dequant+requant -- that
+                    # discarded the per-group e4m3 mantissa headroom and cost ~0.003
+                    # cos). The arbitrary fp32 group scale is applied POST-MMA in S1
+                    # (QK) / inline in S6 (V). DSV4 (UE8M0_BYTE) is unaffected (it never
+                    # ran S0b: scale_format==0), so its trace/PTX stay byte-identical.
+
+                    qk = [Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)]
+                    if cutlass.const_expr(self.native_h8 or self.native_h16):
+                        if cutlass.const_expr(self.native_glm_h8):
+                            qk = s1_qk_nope_block_scaled_glm_h8_swap_ab(
+                                qk,
+                                q_fp8_stage,
+                                kv_fp8_b,
+                                q_sc_stage_view,
+                                warp_first_cand,
+                                lane,
+                                num_scales=t.num_scales,
+                                quant_tile=t.quant_tile,
+                                q_nope_stride=t.q_nope_stride,
+                                kv_smem_stride=staged_kv_stride,
+                            )
+                            h8_rope_addr = kv_fp8_b + Int32(t.kv_smem_stride)
+                            h8_rope_stride = staged_kv_stride
+                        else:
+                            qk = s1_qk_nope_block_scaled_dsv4_h8_swap_ab(
+                                qk,
+                                q_fp8_stage,
+                                kv_fp8_b,
+                                q_sc_stage_view,
+                                kv_sc_b,
+                                warp_first_cand,
+                                lane,
+                                num_scales=t.num_scales,
+                                quant_tile=t.quant_tile,
+                                q_nope_stride=t.q_nope_stride,
+                                kv_smem_stride=staged_kv_stride,
+                                scale_bytes_per_token=8,
+                                packed_footer_words=self.native_h16
+                                or self.native_dsv41_fp8,
+                                packed_q_scale_words=self.native_h16
+                                or self.native_dsv41_fp8,
+                                sm89_w11d=self.sm89_w11d,
+                            )
+                            h8_rope_addr = kv_rope_b
+                            h8_rope_stride = staged_kv_stride
+                        qk = s2_qk_rope_bf16_glm_h8_swap_ab(
+                            qk,
+                            q_rope_stage,
+                            h8_rope_addr,
+                            warp_first_cand,
+                            lane,
+                            d_rope=t.d_rope,
+                            q_rope_stride=L.q_rope_stride,
+                            kv_rope_stride_bytes=h8_rope_stride,
+                        )
+                        sc_start = split_cand_start
+                        sec_len = section_len
+                        if cutlass.const_expr(has_extra):
+                            if ci >= num_main_chunks:
+                                sc_start = (ci - num_main_chunks) * Int32(_CAND_WINDOW)
+                                sec_len = extra_section_len
+                        sc_end = sc_start + Int32(_CAND_WINDOW)
+                        if sc_end > sec_len:
+                            sc_end = sec_len
+                        qk = s3_mask_and_scale_glm_h8_swap_ab(
+                            qk,
+                            tok_buf_view,
+                            warp_first_cand,
+                            sc_start,
+                            sc_end,
+                            sec_len,
+                            sm_scale_log2,
+                            lane,
+                        )
+                        p = [Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)]
+                        p, wr0, wr1 = s4_online_softmax_glm_h8_swap_ab(
+                            qk,
+                            p,
+                            acc_nope,
+                            acc_rope,
+                            global_max,
+                            global_sum,
+                            reduce_max_stage,
+                            reduce_sum_stage,
+                            warp_sel,
+                            lane,
+                            tid_sel,
+                            n_acc_tiles=n_acc_tiles,
+                            hpb=t.hpb,
+                            n_warps=4,
+                            num_threads=nt_stage,
+                            barrier_id=3,
+                            rope_tiles_per_warp=(
+                                2
+                                if (self.native_dsv4_h8 or self.native_dsv4_h16)
+                                else 0
+                            ),
+                            barrier_threads=bt_stage,
+                        )
+                        w_pre = [
+                            p[0] * wr0,
+                            p[1] * wr1,
+                            p[2] * wr0,
+                            p[3] * wr1,
+                        ]
+                        if cutlass.const_expr(self.native_glm_h8):
+                            acc_nope = s6_xv_nope_glm_h8_swap_ab(
+                                w_pre,
+                                acc_nope,
+                                kv_fp8_b,
+                                w_head_sc_view,
+                                w_fp8_addr,
+                                warp_id,
+                                lane,
+                                tid,
+                                n_v_chunks=t.n_v_chunks,
+                                v_chunk=t.quant_tile,
+                                hpb=t.hpb,
+                                bi=t.bi,
+                                kv_smem_stride=staged_kv_stride,
+                                w_fp8_stride=t.bi + 16,
+                                n_warps=4,
+                                nt_per_warp_xv=t.nt_per_warp_xv,
+                                num_threads=self.math_threads,
+                                barrier_id=3,
+                            )
+                        else:
+                            acc_nope = s6_xv_nope_dsv4_h8_swap_ab(
+                                w_pre,
+                                acc_nope,
+                                kv_fp8_b,
+                                kv_sc_b,
+                                w_head_sc_stage_view,
+                                w_fp8_stage,
+                                sm_p_stage,
+                                warp_sel,
+                                lane,
+                                tid_sel,
+                                n_v_chunks=t.n_v_chunks,
+                                v_chunk=t.quant_tile,
+                                hpb=t.hpb,
+                                bi=t.bi,
+                                sm_p_stride=L.sm_p_full_stride,
+                                kv_smem_stride=staged_kv_stride,
+                                w_fp8_stride=t.bi + 16,
+                                n_warps=4,
+                                nt_per_warp_xv=t.nt_per_warp_xv,
+                                scale_bytes_per_token=8,
+                                num_threads=nt_stage,
+                                barrier_id=3,
+                                barrier_threads=bt_stage,
+                                packed_footer_words=self.native_h16
+                                or self.native_dsv41_fp8,
+                                sm89_w11d=self.sm89_w11d,
+                                v_has_rope=t.v_has_rope,
+                                w_head_sc_prezeroed=self.sm89_w11d
+                                and self.native_dsv41_fp8,
+                            )
+                    else:
+                        qk = s1_qk_nope_block_scaled(
+                            qk,
+                            q_fp8_addr,
+                            kv_fp8_b,
+                            q_sc_view,
+                            kv_sc_b,
+                            warp_first_cand,
+                            lane,
+                            latent_scale,
+                            num_scales=t.num_scales,
+                            quant_tile=t.quant_tile,
+                            q_nope_stride=t.q_nope_stride,
+                            kv_smem_stride=staged_kv_stride,
+                            scale_bytes_per_token=8,
+                            scale_format=(
+                                ScaleFormat.UE8M0_BYTE
+                                if self.native_dsv41_fp8
+                                else t.scale_format
+                            ),
+                            latent_scale_per_token=t.latent_scale_per_token,
+                        )
+                        qk = s2_qk_rope_bf16(
+                            qk,
+                            q_rope_addr,
+                            kv_rope_b,
+                            warp_first_cand,
+                            lane,
+                            d_rope=t.d_rope,
+                            q_rope_stride=L.q_rope_stride,
+                            fp8_rope=t.fp8_rope,
+                            kv_rope_stride_bytes=(
+                                staged_kv_stride
+                                if self.packed_glm_generic
+                                else t.d_rope * 2
+                            ),
                         )
 
-                for at in cutlass.range_constexpr(n_acc_tiles):
-                    accn_frag[at * 4 + 0] = acc_nope[at][0]
-                    accn_frag[at * 4 + 1] = acc_nope[at][1]
-                    accn_frag[at * 4 + 2] = acc_nope[at][2]
-                    accn_frag[at * 4 + 3] = acc_nope[at][3]
-                for k in cutlass.range_constexpr(rope_acc_elems):
-                    accr_frag[k] = acc_rope[k]
-                gmax_frag[0] = global_max[0]
-                gmax_frag[1] = global_max[1]
-                gsum_frag[0] = global_sum[0]
-                gsum_frag[1] = global_sum[1]
+                        # Per-chunk section dispatch for the S3 mask: compare the
+                        # candidate's offset within its main/extra section.
+                        if cutlass.const_expr(has_extra):
+                            sc_start = split_cand_start
+                            sec_len = section_len
+                            if ci >= num_main_chunks:
+                                sc_start = (ci - num_main_chunks) * Int32(_CAND_WINDOW)
+                                sec_len = extra_section_len
+                            sc_end = sc_start + Int32(_CAND_WINDOW)
+                            if sc_end > sec_len:
+                                sc_end = sec_len
+                            qk = s3_mask_and_scale(
+                                qk,
+                                tok_buf_view,
+                                warp_first_cand,
+                                sc_start,
+                                sc_end,
+                                sec_len,
+                                sm_scale_log2,
+                                lane,
+                            )
+                        else:
+                            split_cand_end = split_cand_start + Int32(_CAND_WINDOW)
+                            if split_cand_end > section_len:
+                                split_cand_end = section_len
+                            qk = s3_mask_and_scale(
+                                qk,
+                                tok_buf_view,
+                                warp_first_cand,
+                                split_cand_start,
+                                split_cand_end,
+                                section_len,
+                                sm_scale_log2,
+                                lane,
+                            )
 
-                cute.arch.barrier(barrier_id=3, number_of_threads=self.math_threads)
-                if tid == Int32(0):
-                    cute.arch.mbarrier_arrive(mbar_base + n_buf + cons_idx)
-                cons_idx += Int32(1)
-                if cons_idx == Int32(n_buf):
-                    cons_idx = Int32(0)
-                    cons_phase ^= Int32(1)
+                        p = [Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)]
+                        p, wr0, wr1 = s4_online_softmax(
+                            qk,
+                            p,
+                            acc_nope,
+                            acc_rope,
+                            global_max,
+                            global_sum,
+                            reduce_max_addr,
+                            reduce_sum_addr,
+                            False,
+                            warp_id,
+                            lane,
+                            tid,
+                            n_v_chunks=t.n_v_chunks,
+                            hpb=t.hpb,
+                            n_warps=8,
+                            valid_hpb=self.valid_hpb,
+                            num_threads=self.math_threads,
+                            barrier_id=3,
+                            n_acc_tiles=n_acc_tiles,
+                        )
+                        w_pre = [
+                            p[0] * wr0,
+                            p[1] * wr0,
+                            p[2] * wr1,
+                            p[3] * wr1,
+                        ]
+                        s5_fill_sm_p_full(
+                            w_pre,
+                            sm_p_full_addr,
+                            w_head_sc_view,
+                            warp_id,
+                            lane,
+                            tid,
+                            bi=t.bi,
+                            sm_p_stride=L.sm_p_full_stride,
+                            n_v_chunks=t.n_v_chunks,
+                            hpb=t.hpb,
+                            num_threads=self.math_threads,
+                            barrier_id=3,
+                        )
+                        cute.arch.barrier(
+                            barrier_id=3, number_of_threads=self.math_threads
+                        )
+                        acc_nope = s6_xv_nope(
+                            w_pre,
+                            acc_nope,
+                            kv_fp8_b,
+                            kv_sc_b,
+                            w_head_sc_view,
+                            w_fp8_addr,
+                            warp_id,
+                            lane,
+                            tid,
+                            latent_scale,
+                            n_v_chunks=t.n_v_chunks,
+                            v_chunk=t.quant_tile,
+                            hpb=t.hpb,
+                            bi=t.bi,
+                            kv_smem_stride=staged_kv_stride,
+                            w_fp8_stride=t.bi + 16,
+                            n_warps=8,
+                            scale_bytes_per_token=8,
+                            nt_per_warp_xv=t.nt_per_warp_xv,
+                            scale_format=(
+                                ScaleFormat.UE8M0_BYTE
+                                if self.native_dsv41_fp8
+                                else t.scale_format
+                            ),
+                            num_threads=self.math_threads,
+                            barrier_id=3,
+                            sm_p_full_addr=sm_p_full_addr,
+                            sm_p_stride=L.sm_p_full_stride,
+                            latent_scale_per_token=t.latent_scale_per_token,
+                            w_fp8_bufs=L.w_fp8_bufs,
+                        )
+
+                    # S6b (XV-RoPE) is DSV4-only (V_HAS_ROPE). const_expr-elided for GLM.
+                    if cutlass.const_expr(t.v_has_rope):
+                        if cutlass.const_expr(
+                            self.native_dsv4_h8 or self.native_dsv4_h16
+                        ):
+                            acc_rope = s6b_xv_rope_h8_swap_ab(
+                                acc_rope,
+                                sm_p_stage,
+                                kv_rope_b,
+                                warp_sel,
+                                lane,
+                                bi=t.bi,
+                                sm_p_stride=L.sm_p_full_stride,
+                                d_rope=t.d_rope,
+                                n_warps=4,
+                                tiles_per_warp=2,
+                                kv_rope_stride_bytes=staged_kv_stride,
+                            )
+                        else:
+                            acc_rope = s6b_xv_rope(
+                                acc_rope,
+                                sm_p_full_addr,
+                                kv_rope_b,
+                                warp_id,
+                                lane,
+                                bi=t.bi,
+                                sm_p_stride=L.sm_p_full_stride,
+                                d_rope=t.d_rope,
+                                n_warps=8,
+                            )
+
+                    for at in cutlass.range_constexpr(n_acc_tiles):
+                        accn_frag[at * 4 + 0] = acc_nope[at][0]
+                        accn_frag[at * 4 + 1] = acc_nope[at][1]
+                        accn_frag[at * 4 + 2] = acc_nope[at][2]
+                        accn_frag[at * 4 + 3] = acc_nope[at][3]
+                    for k in cutlass.range_constexpr(rope_acc_elems):
+                        accr_frag[k] = acc_rope[k]
+                    gmax_frag[0] = global_max[0]
+                    gmax_frag[1] = global_max[1]
+                    gsum_frag[0] = global_sum[0]
+                    gsum_frag[1] = global_sum[1]
+
+                    cute.arch.barrier(barrier_id=3, number_of_threads=self.math_threads)
+                    if tid == Int32(0):
+                        mbar_arrive_ptr(mbar_base + n_buf + cons_idx)
+                    cons_idx += Int32(1)
+                    if cons_idx == Int32(n_buf):
+                        cons_idx = Int32(0)
+                        cons_phase ^= Int32(1)
 
             # ── S7: write this split's NORMALIZED partial + base-2 LSE into
             #    mid_out[token, :, split, :] / mid_lse[token, :, split]. ──
@@ -2121,6 +2859,14 @@ class UnifiedDecodeKernel:
                 rope_tiles_per_warp=(
                     2 if (self.native_dsv4_h8 or self.native_dsv4_h16) else 1
                 ),
+                epilogue_mode=(
+                    EPILOGUE_FINAL_BF16
+                    if self.direct_output
+                    else EPILOGUE_PARTIAL_WRITEBACK
+                ),
+                has_attn_sink=(self.direct_output and self.has_attn_sink),
+                attn_sink=attn_sink,
+                head_base=head_base_stage,
             )
 
 
@@ -2249,6 +2995,8 @@ def _sparse_mla_decode_grid_flat_launch(
     vector_q_override: bool | None = None,
     indexed_page_table: torch.Tensor | None = None,
     indexed_num_pages: int = 0,
+    attn_sink: torch.Tensor | None = None,
+    direct_output: bool = False,
     _prepared=None,
 ) -> None:
     q_head_dim = int(q_all.shape[-1])
@@ -2363,7 +3111,6 @@ def _sparse_mla_decode_grid_flat_launch(
         int(model_type) == int(ModelType.DSV41)
         and bool(has_extra)
         and bool(per_token_len)
-        and not bool(v41_fp8_internal)
     )
     if fused_mapping:
         if indexed_page_table is None:
@@ -2391,6 +3138,15 @@ def _sparse_mla_decode_grid_flat_launch(
             )
             + args[-2:]
         )
+
+    direct_output = bool(direct_output)
+    has_attn_sink = bool(direct_output and attn_sink is not None)
+    sink_t = attn_sink if has_attn_sink else mid_lse.as_strided((1,), (1,))
+    args = (
+        args[:-2]
+        + (_to_cute(sink_t, cutlass.Float32, align=4, dynamic_layout=True),)
+        + args[-2:]
+    )
 
     # A published launch already owns the exact executable.  Its runtime ABI is
     # the pointer/scalar tuple above; do not rebuild traits, layouts, kernels, or
@@ -2429,6 +3185,9 @@ def _sparse_mla_decode_grid_flat_launch(
     hpb = int(traits.hpb)
     d_v = int(traits.d_v)
 
+    is_sm89 = target_is_pre_hopper()
+    sm89_w11d = _sm89_mla_decode_w11d_enabled()
+    sm89_w13d = bool(sm89_mla_w13d_enabled()) if is_sm89 else False
     kernel = UnifiedDecodeKernel(
         traits,
         layout,
@@ -2455,6 +3214,10 @@ def _sparse_mla_decode_grid_flat_launch(
         native_dsv4_h16=native_dsv4_h16,
         native_dsv41_fp8=native_dsv41_fp8,
         vector_q=vector_q,
+        direct_output=direct_output,
+        has_attn_sink=has_attn_sink,
+        sm89_w11d=sm89_w11d,
+        sm89_w13d=sm89_w13d,
     )
     spec_fields = [
         key_field("model_type", traits.model_type),
@@ -2483,6 +3246,8 @@ def _sparse_mla_decode_grid_flat_launch(
         key_field("vector_q", int(vector_q)),
         key_field("v41_fp8_internal", int(v41_fp8_internal)),
         key_field("v41_heads_per_block", int(v41_heads_per_block)),
+        key_field("direct_output", int(direct_output)),
+        key_field("has_attn_sink", int(has_attn_sink)),
         tensor_key(
             "q_all",
             q_all,
@@ -2537,6 +3302,9 @@ def _sparse_mla_decode_grid_flat_launch(
                     dims=(DimKey.dynamic(),),
                 )
             )
+    if is_sm89:
+        spec_fields.append(key_field("sm89_w11d", int(sm89_w11d)))
+        spec_fields.append(key_field("sm89_w13d", int(sm89_w13d)))
     compile_spec = KernelCompileSpec.from_fields(
         "attention.mla.sm120.decode",
         # v18: latent_scale == 1.0 is folded out at trace time, producing a
@@ -2563,7 +3331,18 @@ def _sparse_mla_decode_grid_flat_launch(
         # v34: one packed load/conversion per V4.1 SWA pair.
         # v35: native shared byte loads for packed dequantization.
         # v53: V4.1 execution precision and head grouping are plan-specialized.
-        53,
+        # v54 (SM89 only): fast packed f16x2->bf16x2 bit-exact dequant in _sm89.py.
+        # v55 (SM89 only): Ada plain m16n8k32 FP8 QK MMA with post-block FP32 scaling.
+        # v56 (SM89) / v54 (SM120): enable fused indexed page-table mapping for V4.1 FP8 decode.
+        # v57 (SM89) / v56 (SM120): Wave 7A pr-147 C1+C2 (s0_load_q_bf16_vec, 304B indexed stride,
+        # collapsed single-loop DSV4.1 BF16 S1/S6, num_splits==1 direct output merge bypass).
+        # v58 (SM89 only): Wave 11D decode optimizations (early empty-split exit,
+        # DSV4.1 SM89 IO producer with pow2 shift/mask + cp.async overlap + invalid-row
+        # skip, vectorized Q staging, 16-wide SM89 KV normalizer + pre-zeroed w_head_sc,
+        # single-barrier warp-reduced 4B-packed H8 PV, Wave 10B BF16 QK/PV dequant).
+        # v59 (SM89 only): Wave 13D direct E2M1->FP16x2 LUT dequant, 1-step V preload,
+        # and overlapped Q ldmatrix in DSV4.1 decode QK/PV/normalizer.
+        59 if is_sm89 else 56,
         key_field(
             "latent_scale_identity",
             int(float(latent_scale) == 1.0 or bool(latent_scale_per_token)),
@@ -2623,6 +3402,8 @@ def _sparse_mla_decode_grid_op(
     latent_scale_per_token: bool = False,
     v41_fp8_internal: bool = False,
     v41_heads_per_block: int = 16,
+    attn_sink: torch.Tensor | None = None,
+    direct_output: bool = False,
 ) -> None:
     _sparse_mla_decode_grid_flat_launch(
         q_all,
@@ -2657,6 +3438,8 @@ def _sparse_mla_decode_grid_op(
         latent_scale_per_token,
         v41_fp8_internal,
         v41_heads_per_block,
+        attn_sink=attn_sink,
+        direct_output=direct_output,
     )
 
 
@@ -2694,6 +3477,8 @@ def _sparse_mla_decode_grid_fake(
     latent_scale_per_token: bool = False,
     v41_fp8_internal: bool = False,
     v41_heads_per_block: int = 16,
+    attn_sink: torch.Tensor | None = None,
+    direct_output: bool = False,
 ) -> None:
     return None
 
@@ -2730,6 +3515,7 @@ class UnifiedDecodeLaunch:
     grid_programs: tuple[object, ...] = ()
     merge_program: object | None = None
     lse_program: object | None = None
+    direct_output: bool = False
 
 
 def prepare_unified_decode_launch(
@@ -2796,8 +3582,6 @@ def prepare_unified_decode_launch(
     topk = int(swa_indices.shape[1])
     extra_topk = int(indexed_indices.shape[1]) if has_extra else 0
     max_chunks = int(workspace.max_chunks_per_row)
-    if traits.model_type == ModelType.DSV41 and forced_num_splits is None:
-        forced_num_splits = int(workspace.num_chunks_value)
     dsv4_h16_allowed = bool(
         int(traits.model_type) == int(ModelType.DSV4)
         and heads % 16 == 0
@@ -2903,6 +3687,7 @@ def prepare_unified_decode_launch(
             and (int(q_all.data_ptr()) if q_alignment is None else q_alignment) % 16
             == 0
         ),
+        direct_output=(num_splits == 1),
     )
 
 
@@ -2923,7 +3708,10 @@ def compile_unified_decode_launch(
     with compile_only_launches():
         run_unified_decode(prepared=prepared, resolved_programs=resolved, **run_kwargs)
     grid_count = int(prepared.h_blocks_full > 0) + int(prepared.rem_heads > 0)
-    expected = grid_count + 1 + int(prepared.return_lse)
+    if prepared.direct_output:
+        expected = grid_count
+    else:
+        expected = grid_count + 1 + int(prepared.return_lse)
     if len(resolved) != expected:
         raise RuntimeError(
             "unified decode preparation did not resolve every declared launcher: "
@@ -2934,8 +3722,10 @@ def compile_unified_decode_launch(
     launch = replace(
         prepared,
         grid_programs=tuple(resolved[:grid_count]),
-        merge_program=resolved[grid_count],
-        lse_program=resolved[-1] if prepared.return_lse else None,
+        merge_program=None if prepared.direct_output else resolved[grid_count],
+        lse_program=(
+            None if prepared.direct_output or not prepared.return_lse else resolved[-1]
+        ),
     )
     return attach_programs(launch, *resolved)
 
@@ -3007,7 +3797,6 @@ def run_unified_decode(
         not has_extra
         or prepared is None
         or prepared.traits.model_type != ModelType.DSV41
-        or prepared.native_dsv41_fp8
     ):
         raise ValueError(
             "SM120 sparse MLA decode: indexed_page_table (mapped extra pages) is "
@@ -3121,14 +3910,15 @@ def run_unified_decode(
                 raise RuntimeError(
                     "prepared unified decode is missing resident grid launchers"
                 )
-            if prepared.merge_program is None:
-                raise RuntimeError(
-                    "prepared unified decode is missing its merge launcher"
-                )
-            if prepared.return_lse and prepared.lse_program is None:
-                raise RuntimeError(
-                    "prepared unified decode is missing its final-LSE launcher"
-                )
+            if not prepared.direct_output:
+                if prepared.merge_program is None:
+                    raise RuntimeError(
+                        "prepared unified decode is missing its merge launcher"
+                    )
+                if prepared.return_lse and prepared.lse_program is None:
+                    raise RuntimeError(
+                        "prepared unified decode is missing its final-LSE launcher"
+                    )
         traits = prepared.traits
         model_type = int(traits.model_type)
         hpb = prepared.hpb
@@ -3178,8 +3968,6 @@ def run_unified_decode(
         num_main_chunks = (topk + _CAND_WINDOW - 1) // _CAND_WINDOW
         num_extra_chunks = (extra_topk + _CAND_WINDOW - 1) // _CAND_WINDOW
         max_chunks = int(workspace.max_chunks_per_row)
-        if model_type == ModelType.DSV41 and forced_num_splits is None:
-            forced_num_splits = int(workspace.num_chunks_value)
         sm_count = (
             int(torch.cuda.get_device_properties(q_all.device).multi_processor_count)
             if q_all.is_cuda
@@ -3327,6 +4115,9 @@ def run_unified_decode(
             and _env_glm_h8_native_enabled()
         )
     native_h8 = native_glm_h8 or native_dsv4_h8
+    direct_output = (
+        bool(prepared.direct_output) if prepared is not None else (num_splits == 1)
+    )
     LAST_DECODE_PLAN.clear()
     LAST_DECODE_PLAN.update(
         model_type=str(model_type),
@@ -3366,6 +4157,7 @@ def run_unified_decode(
         h_blocks=int(h_blocks),
         sm_count=(int(sm_count) if sm_count else None),
         per_token_len=bool(per_token_len),
+        direct_output=bool(direct_output),
     )
     # Workspace mid_out/mid_lse must hold num_splits partials per (token, head).
     if num_splits > max_chunks:
@@ -3374,20 +4166,58 @@ def run_unified_decode(
             f"max_chunks_per_row {max_chunks}"
         )
 
-    if workspace.tmp_output is None or workspace.tmp_lse is None:
-        raise RuntimeError(
-            "SM120 sparse MLA decode workspace is missing mid_out/mid_lse"
+    if out is not None:
+        if tuple(out.shape) != (rows, heads, d_v):
+            raise ValueError(
+                f"SM120 sparse MLA decode out must have shape "
+                f"{(rows, heads, d_v)}, got {tuple(out.shape)}"
+            )
+        if out.dtype != torch.bfloat16:
+            raise TypeError(
+                f"SM120 sparse MLA decode out must be bfloat16, got {out.dtype}"
+            )
+        if out.device != q_all.device:
+            raise ValueError(
+                "SM120 sparse MLA decode out must be on the same device as q_all"
+            )
+        if not out.is_contiguous():
+            raise ValueError("SM120 sparse MLA decode out must be contiguous")
+        output = out
+    else:
+        output = workspace.output_buffer.as_strided(
+            (rows, heads, d_v), workspace.output_buffer.stride()
         )
 
-    # mid_out / mid_lse views over the workspace split buffers (the merge's
-    # exact tmp_output[rows,heads,chunks,dim] / tmp_lse[rows,heads,chunks]). The
-    # partial O dim is d_v (512) for both models.
-    mid_out = workspace.tmp_output.as_strided(
-        (rows, heads, num_splits, d_v), workspace.tmp_output.stride()
-    )
-    mid_lse = workspace.tmp_lse.as_strided(
-        (rows, heads, num_splits), workspace.tmp_lse.stride()
-    )
+    if direct_output:
+        # Single-split direct output: UnifiedDecodeKernel writes final BF16
+        # output (with optional attn_sink fold) directly into `output` and
+        # final base-2 LSE directly into `lse_dest`, bypassing merge entirely.
+        grid_out = output.unsqueeze(2)
+        if getattr(workspace, "final_lse", None) is not None:
+            lse_dest = workspace.final_lse[:rows, :heads]
+        elif workspace.tmp_lse is not None:
+            lse_dest = workspace.tmp_lse.as_strided(
+                (rows, heads), workspace.tmp_lse.stride()[:2]
+            )
+        else:
+            raise RuntimeError(
+                "SM120 sparse MLA decode workspace is missing final_lse/tmp_lse"
+            )
+        grid_lse = lse_dest.unsqueeze(2)
+    else:
+        if workspace.tmp_output is None or workspace.tmp_lse is None:
+            raise RuntimeError(
+                "SM120 sparse MLA decode workspace is missing mid_out/mid_lse"
+            )
+        # mid_out / mid_lse views over the workspace split buffers (the merge's
+        # exact tmp_output[rows,heads,chunks,dim] / tmp_lse[rows,heads,chunks]).
+        grid_out = workspace.tmp_output.as_strided(
+            (rows, heads, num_splits, d_v), workspace.tmp_output.stride()
+        )
+        grid_lse = workspace.tmp_lse.as_strided(
+            (rows, heads, num_splits), workspace.tmp_lse.stride()
+        )
+        lse_dest = None
 
     stride_kv_block = _cache_block_stride_bytes(
         swa_k_cache,
@@ -3417,28 +4247,6 @@ def run_unified_decode(
         )  # alias (never read when has_extra=False)
         extra_indices_t = swa_indices  # alias (never read)
 
-    if out is not None:
-        if tuple(out.shape) != (rows, heads, d_v):
-            raise ValueError(
-                f"SM120 sparse MLA decode out must have shape "
-                f"{(rows, heads, d_v)}, got {tuple(out.shape)}"
-            )
-        if out.dtype != torch.bfloat16:
-            raise TypeError(
-                f"SM120 sparse MLA decode out must be bfloat16, got {out.dtype}"
-            )
-        if out.device != q_all.device:
-            raise ValueError(
-                "SM120 sparse MLA decode out must be on the same device as q_all"
-            )
-        if not out.is_contiguous():
-            raise ValueError("SM120 sparse MLA decode out must be contiguous")
-        output = out
-    else:
-        output = workspace.output_buffer.as_strided(
-            (rows, heads, d_v), workspace.output_buffer.stride()
-        )
-
     kv_flat = _cache_base_tensor(swa_k_cache)
     swa_len_for_op = swa_len_t if swa_len_t is not None else swa_indices
     extra_len_for_op = extra_len_t if extra_len_t is not None else swa_indices
@@ -3448,8 +4256,8 @@ def run_unified_decode(
             q_all,
             kv_flat,
             swa_indices,
-            mid_out,
-            mid_lse,
+            grid_out,
+            grid_lse,
             swa_len_for_op,
             extra_kv_flat,
             extra_indices_t,
@@ -3504,6 +4312,8 @@ def run_unified_decode(
                 vector_q_override=None if prepared is None else prepared.vector_q,
                 indexed_page_table=indexed_page_table,
                 indexed_num_pages=int(indexed_k_cache.shape[0]) if has_extra else 0,
+                attn_sink=attn_sink if direct_output else None,
+                direct_output=direct_output,
                 _prepared=prepared_program,
             )
             if resolved_programs is not None:
@@ -3513,7 +4323,11 @@ def run_unified_decode(
                     )
                 resolved_programs.append(launched)
             return launched
-        return torch.ops.b12x.sparse_mla_sm120_decode_grid(*args)
+        return torch.ops.b12x.sparse_mla_sm120_decode_grid(
+            *args,
+            attn_sink if direct_output else None,
+            direct_output,
+        )
 
     if h_blocks_full > 0:
         # FULL HPB head-blocks (the base path when heads is a multiple of HPB).
@@ -3522,14 +4336,20 @@ def run_unified_decode(
         # REMAINDER tail head-block: preserve the physical tail block offset.
         _launch_grid(1, rem_heads, h_blocks_full)
 
+    if direct_output:
+        if not return_lse:
+            return output
+        lse = lse_dest if lse_scale == "base2" else lse_dest.mul_(_LN2)
+        return output, lse
+
     from .merge import (
         build_sparse_mla_split_decode_merge_binding,
         run_sparse_mla_split_decode_merge,
     )
 
     merge_binding = build_sparse_mla_split_decode_merge_binding(
-        tmp_output=mid_out,
-        tmp_lse=mid_lse,
+        tmp_output=grid_out,
+        tmp_lse=grid_lse,
         num_chunks_ptr=workspace.num_chunks_ptr,
         output=output,
         num_chunks=num_splits,

@@ -15,6 +15,7 @@ from typing import Tuple
 from b12x._lib.compile_plan import attach_programs
 import cuda.bindings.driver as cuda
 import cutlass
+from b12x._lib.sm80_pipeline import target_is_pre_hopper
 import cutlass.cute as cute
 import cutlass.utils
 from cutlass import Float32, Int32, Int64, Uint32
@@ -718,7 +719,7 @@ class _IslandRSLaunch:
         ).launch(
             grid=(blocks, 1, 1),
             block=[self._threads, 1, 1],
-            cluster=(1, 1, 1),
+            cluster=None if target_is_pre_hopper() else (1, 1, 1),
             stream=stream,
         )
 

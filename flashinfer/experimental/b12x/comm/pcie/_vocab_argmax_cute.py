@@ -7,6 +7,7 @@ from collections.abc import Callable, Sequence
 
 import cuda.bindings.driver as cuda
 import cutlass
+from b12x._lib.sm80_pipeline import target_is_pre_hopper
 import cutlass.cute as cute
 from cutlass import Float32, Int32, Int64, Uint32, Uint64
 from cutlass._mlir.dialects import llvm
@@ -318,7 +319,7 @@ class _VocabArgmaxLaunch:
         ).launch(
             grid=(batch, 1, 1),
             block=(THREADS, 1, 1),
-            cluster=(1, 1, 1),
+            cluster=None if target_is_pre_hopper() else (1, 1, 1),
             stream=stream,
         )
 

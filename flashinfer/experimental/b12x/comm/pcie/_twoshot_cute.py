@@ -13,6 +13,7 @@ from collections.abc import Callable, Sequence
 
 import cuda.bindings.driver as cuda
 import cutlass
+from b12x._lib.sm80_pipeline import target_is_pre_hopper
 import cutlass.cute as cute
 from cutlass import Float32, Int32, Int64, Uint32
 from cutlass.cutlass_dsl import T, dsl_user_op
@@ -305,7 +306,7 @@ class _TwoShotLaunch:
             block=[self._threads, 1, 1],
             max_number_threads=(512, 1, 1),
             min_blocks_per_mp=1,
-            cluster=(1, 1, 1),
+            cluster=None if target_is_pre_hopper() else (1, 1, 1),
             stream=stream,
         )
 

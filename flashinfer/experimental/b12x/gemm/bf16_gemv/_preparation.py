@@ -48,8 +48,22 @@ def query_from_call(x, weight, *, bias=None, out=None, output_dtype=None):
     return query
 
 
+def _device_sm_count(device, ordinal: int) -> int:
+    ident = getattr(device, "identity", None)
+    sms = (
+        getattr(ident, "sm_count", None)
+        if ident is not None
+        else getattr(device, "sm_count", None)
+    )
+    if sms is not None:
+        return int(sms)
+    if torch.cuda.is_available():
+        return int(torch.cuda.get_device_properties(ordinal).multi_processor_count)
+    return 114
+
+
 @program_cache(scope="preparation")
-def compile_gemv(query_payload, config_payload, ordinal):
+def _compile_gemv_cached(query_payload, config_payload, ordinal, w11a, w12d):
     """Compile only the selected kernel and retain its runtime launcher."""
     query = GemvQuery(**dict(query_payload))
     config = GemvConfig(**dict(config_payload))
@@ -67,7 +81,43 @@ def compile_gemv(query_payload, config_payload, ordinal):
             query.in_features,
             query.output_dtype,
         )
-    elif config.backend == "tc":
+    elif config.backend in ("tc_streamk", "tc_streamk_n16"):
+        from ._tensor_core import compile_streamk_tc_projection
+
+        num_ctas = config.split_k * _device_sm_count(None, ordinal)
+        launcher = compile_streamk_tc_projection(
+            ordinal,
+            query.max_rows,
+            num_ctas,
+            query.out_features,
+            query.in_features,
+            query.output_dtype,
+            tile_n=16 if config.backend == "tc_streamk_n16" else 8,
+            w12d=w12d,
+        )
+    elif config.backend in ("simt_streamk", "simt_streamk_n2", "simt_streamk_n4"):
+        from ._kernel import compile_simt_streamk_projection
+
+        cols_per_tile = (
+            2
+            if config.backend == "simt_streamk_n2"
+            else 4
+            if config.backend == "simt_streamk_n4"
+            else 1
+        )
+        num_ctas = config.split_k * _device_sm_count(None, ordinal)
+        launcher = compile_simt_streamk_projection(
+            ordinal,
+            config.rows_per_tile,
+            cols_per_tile,
+            config.block_threads,
+            num_ctas,
+            query.out_features,
+            query.in_features,
+            query.output_dtype,
+            query.bias_dtype,
+        )
+    elif config.backend in ("tc", "tc_n8"):
         from ._tensor_core import compile_tc_projection
 
         launcher = compile_tc_projection(
@@ -77,13 +127,21 @@ def compile_gemv(query_payload, config_payload, ordinal):
             query.out_features,
             query.in_features,
             query.output_dtype,
+            tile_n=8 if config.backend == "tc_n8" else 16,
+            w11a=w11a,
         )
     else:
         from ._kernel import compile_projection
 
+        cols_per_cta = (
+            2 if config.backend == "simt_n2" else 4 if config.backend == "simt_n4" else 1
+        )
+        proj_backend = (
+            "simt" if config.backend in ("simt_n2", "simt_n4") else config.backend
+        )
         launcher = compile_projection(
             ordinal,
-            config.backend,
+            proj_backend,
             config.rows_per_tile,
             query.out_features,
             query.in_features,
@@ -92,8 +150,25 @@ def compile_gemv(query_payload, config_payload, ordinal):
             query.output_dtype,
             query.bias_dtype,
             config.block_threads,
+            cols_per_cta=cols_per_cta,
+            w11a=w11a,
         )
     return {"gemv": launcher}
+
+
+def compile_gemv(query_payload, config_payload, ordinal):
+    """Compile only the selected kernel, respecting SM89 W11A/W12D toggles."""
+    from b12x._lib.sm80_pipeline import target_is_pre_hopper
+    from ._tensor_core import sm89_w11a_gemv_enabled, sm89_w12d_gemv_enabled
+
+    is_sm89 = target_is_pre_hopper()
+    w11a = sm89_w11a_gemv_enabled() if is_sm89 else False
+    w12d = sm89_w12d_gemv_enabled() if is_sm89 else False
+    return _compile_gemv_cached(query_payload, config_payload, ordinal, w11a, w12d)
+
+
+compile_gemv.cache_clear = _compile_gemv_cached.cache_clear
+compile_gemv.cache_info = _compile_gemv_cached.cache_info
 
 
 def _torch_projection(x, weight, out, bias):
@@ -182,28 +257,121 @@ def plan(query: GemvQuery, *, invocation=FrozenMapping(), override=None) -> Plan
 
     def memory(config, device):
         TUNING.validate_config(query, config, device)
-        if config.backend == "tc" and config.split_k > 1:
+        if config.backend in ("tc", "tc_n8") and config.split_k > 1:
             from ._tensor_core import (
                 _TC_SPLITK_BUFFERS,
                 tc_splitk_flags_bytes,
                 tc_splitk_scratch_bytes,
             )
 
-            m_tiles = (query.max_rows + 7) // 8
+            tile_n = 8 if config.backend == "tc_n8" else 16
+            m_tile_rows = 16 if tile_n == 8 else 8
+            m_tiles = (query.max_rows + m_tile_rows - 1) // m_tile_rows
             total = tc_splitk_scratch_bytes(
-                query.max_rows, query.out_features, config.split_k
-            ) + tc_splitk_flags_bytes(query.out_features, config.split_k)
+                query.max_rows, query.out_features, config.split_k, tile_n=tile_n
+            ) + tc_splitk_flags_bytes(
+                query.out_features, config.split_k, tile_n=tile_n
+            )
             key = (
                 device.ordinal,
                 query.out_features,
                 query.in_features,
                 m_tiles,
                 config.split_k,
+                tile_n,
             )
             resident = total if key in _TC_SPLITK_BUFFERS else 0
             return MemoryRequirements(
                 (),
                 (PersistentMemory(("bf16_gemv.tc_splitk", *key), total, resident),),
+            )
+        if config.backend in ("tc_streamk", "tc_streamk_n16"):
+            from ._tensor_core import (
+                _TC_STREAMK_BUFFERS,
+                _streamk_geometry,
+                tc_streamk_flags_bytes,
+                tc_streamk_scratch_bytes,
+            )
+
+            tile_n = 16 if config.backend == "tc_streamk_n16" else 8
+            num_ctas = config.split_k * _device_sm_count(device, device.ordinal)
+            _, _, eff_ctas, _, _, max_contrib = _streamk_geometry(
+                query.out_features, query.in_features, num_ctas, tile_n=tile_n
+            )
+            if max_contrib <= 1:
+                return MemoryRequirements()
+            m_tile_rows = 16 if tile_n == 8 else 8
+            m_tiles = (query.max_rows + m_tile_rows - 1) // m_tile_rows
+            total = tc_streamk_scratch_bytes(
+                query.max_rows,
+                query.out_features,
+                query.in_features,
+                num_ctas,
+                tile_n=tile_n,
+            ) + tc_streamk_flags_bytes(
+                query.out_features, query.in_features, num_ctas, tile_n=tile_n
+            )
+            key = (
+                device.ordinal,
+                query.out_features,
+                query.in_features,
+                m_tiles,
+                eff_ctas,
+                tile_n,
+            )
+            resident = total if key in _TC_STREAMK_BUFFERS else 0
+            return MemoryRequirements(
+                (),
+                (PersistentMemory(("bf16_gemv.tc_streamk", *key), total, resident),),
+            )
+        if config.backend in ("simt_streamk", "simt_streamk_n2", "simt_streamk_n4"):
+            from ._kernel import (
+                _BF16_SIMT_STREAMK_BUFFERS,
+                _bf16_simt_streamk_geometry,
+                bf16_simt_streamk_flags_bytes,
+                bf16_simt_streamk_scratch_bytes,
+            )
+
+            cols_per_tile = (
+                2
+                if config.backend == "simt_streamk_n2"
+                else 4
+                if config.backend == "simt_streamk_n4"
+                else 1
+            )
+            num_ctas = config.split_k * _device_sm_count(device, device.ordinal)
+            _, _, eff_ctas, _, _, max_contrib = _bf16_simt_streamk_geometry(
+                query.out_features,
+                query.in_features,
+                num_ctas,
+                cols_per_tile=cols_per_tile,
+            )
+            if max_contrib <= 1:
+                return MemoryRequirements()
+            total = bf16_simt_streamk_scratch_bytes(
+                config.rows_per_tile,
+                query.out_features,
+                query.in_features,
+                num_ctas,
+                cols_per_tile=cols_per_tile,
+            ) + bf16_simt_streamk_flags_bytes(
+                query.out_features,
+                query.in_features,
+                num_ctas,
+                cols_per_tile=cols_per_tile,
+            )
+            key = (
+                device.ordinal,
+                query.out_features,
+                query.in_features,
+                config.rows_per_tile,
+                eff_ctas,
+                cols_per_tile,
+            )
+            resident = total if key in _BF16_SIMT_STREAMK_BUFFERS else 0
+            return MemoryRequirements(
+                (),
+                (PersistentMemory(("bf16_gemv.simt_streamk", *key), total, resident),),
             )
         return MemoryRequirements()
 
@@ -220,16 +388,69 @@ def plan(query: GemvQuery, *, invocation=FrozenMapping(), override=None) -> Plan
         load_programs(programs)
         resolved = torch.device("cuda", device.ordinal)
         tc_scratch = tc_flags = None
-        if selection.config.backend == "tc" and selection.config.split_k > 1:
+        if selection.config.backend in ("tc", "tc_n8") and selection.config.split_k > 1:
             from ._tensor_core import tc_splitk_buffers
 
+            tile_n = 8 if selection.config.backend == "tc_n8" else 16
             tc_scratch, tc_flags = tc_splitk_buffers(
                 resolved,
                 query.max_rows,
                 query.out_features,
                 query.in_features,
                 selection.config.split_k,
+                tile_n=tile_n,
             )
+        elif selection.config.backend in ("tc_streamk", "tc_streamk_n16"):
+            from ._tensor_core import _streamk_geometry, tc_streamk_buffers
+
+            tile_n = 16 if selection.config.backend == "tc_streamk_n16" else 8
+            num_ctas = selection.config.split_k * _device_sm_count(
+                device, device.ordinal
+            )
+            _, _, _, _, _, max_contrib = _streamk_geometry(
+                query.out_features, query.in_features, num_ctas, tile_n=tile_n
+            )
+            if max_contrib > 1:
+                tc_scratch, tc_flags = tc_streamk_buffers(
+                    resolved,
+                    query.max_rows,
+                    query.out_features,
+                    query.in_features,
+                    num_ctas,
+                    tile_n=tile_n,
+                )
+        elif selection.config.backend in (
+            "simt_streamk",
+            "simt_streamk_n2",
+            "simt_streamk_n4",
+        ):
+            from ._kernel import _bf16_simt_streamk_geometry, bf16_simt_streamk_buffers
+
+            cols_per_tile = (
+                2
+                if selection.config.backend == "simt_streamk_n2"
+                else 4
+                if selection.config.backend == "simt_streamk_n4"
+                else 1
+            )
+            num_ctas = selection.config.split_k * _device_sm_count(
+                device, device.ordinal
+            )
+            _, _, _, _, _, max_contrib = _bf16_simt_streamk_geometry(
+                query.out_features,
+                query.in_features,
+                num_ctas,
+                cols_per_tile=cols_per_tile,
+            )
+            if max_contrib > 1:
+                tc_scratch, tc_flags = bf16_simt_streamk_buffers(
+                    resolved,
+                    selection.config.rows_per_tile,
+                    query.out_features,
+                    query.in_features,
+                    num_ctas,
+                    cols_per_tile=cols_per_tile,
+                )
         return attach_programs(
             _GemvExecutionState(
                 query, resolved, programs["gemv"], tc_scratch, tc_flags

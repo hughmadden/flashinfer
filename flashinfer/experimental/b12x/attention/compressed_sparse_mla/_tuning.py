@@ -124,7 +124,10 @@ def _single_pass(query: SparseMlaQuery, device: DeviceIdentity | None) -> bool:
 
     if query.mode in ("extend", "verify", "draft_extend"):
         return True
-    return query.cache_format == "deepseek_v4" and _should_use_sm121_single_pass_decode(
+    return query.cache_format in (
+        "deepseek_v4",
+        "deepseek_v41",
+    ) and _should_use_sm121_single_pass_decode(
         rows=query.query_rows,
         heads=query.num_q_heads,
         swa_width=query.swa_width,
@@ -150,12 +153,25 @@ def _split_config(query: SparseMlaQuery, max_chunks: int):
     )
 
 
+def _is_pre_hopper_device(device: DeviceIdentity | None) -> bool:
+    return device is not None and device.compute_capability[0] < 9
+
+
 def _default_config(
     query: SparseMlaQuery, device: DeviceIdentity | None
 ) -> SparseMlaConfig:
     single_pass = _single_pass(query, device)
     split = None if single_pass else _split_config(query, 256)
-    compute_mode = "fp8" if query.compute_mode == "auto" else query.compute_mode
+    if query.compute_mode == "auto":
+        if query.cache_format == "deepseek_v41" and _is_pre_hopper_device(device):
+            # Keep BF16 as the SM89 default for 'auto' until FP8 accuracy and
+            # latency are verified on target Ada hardware; explicit
+            # compute_mode='fp8' and 'auto' autotuning races still allow FP8.
+            compute_mode = "bf16"
+        else:
+            compute_mode = "fp8"
+    else:
+        compute_mode = query.compute_mode
     return SparseMlaConfig(
         max_chunks_per_row=1 if split is None else split.num_chunks,
         split_chunk_size=1 if split is None else split.chunk_size,
@@ -179,10 +195,12 @@ def _validate_query(query: SparseMlaQuery, _device: DeviceIdentity | None) -> No
         raise ValueError("compressed MLA requires the compressed_dsv4 layout")
     if query.cache_format not in ("deepseek_v4", "deepseek_v41"):
         raise ValueError("unsupported compressed MLA cache_format")
-    if query.compute_mode not in ("auto", "bf16"):
-        raise ValueError("compute_mode must be 'auto' or 'bf16'")
+    if query.compute_mode not in ("auto", "bf16", "fp8"):
+        raise ValueError("compute_mode must be 'auto', 'bf16', or 'fp8'")
     if query.compute_mode != "auto" and query.cache_format != "deepseek_v41":
-        raise ValueError("compute_mode='bf16' requires cache_format='deepseek_v41'")
+        raise ValueError(
+            f"compute_mode={query.compute_mode!r} requires cache_format='deepseek_v41'"
+        )
     if query.mode not in ("decode", "extend", "verify", "draft_extend"):
         raise ValueError("unsupported compressed MLA mode")
     expected_kv_dtype = "uint8" if query.cache_format == "deepseek_v41" else None
@@ -268,9 +286,10 @@ def _parameters(query: SparseMlaQuery, device: DeviceIdentity | None) -> Paramet
         modes = (default.v41_compute_mode,)
         head_blocks = (default.v41_heads_per_block,)
     else:
-        modes = (
-            ("fp8", "bf16") if query.compute_mode == "auto" else (query.compute_mode,)
-        )
+        if query.compute_mode == "auto":
+            modes = ("bf16", "fp8") if _is_pre_hopper_device(device) else ("fp8", "bf16")
+        else:
+            modes = (query.compute_mode,)
         head_blocks = (8, 16)
 
     def geometries(limits):
@@ -330,7 +349,7 @@ TUNING = TuningContract(
         Knob(name="v41_compute_mode", values=None, binding=ParameterBinding.COMPILE),
         Knob(name="v41_heads_per_block", values=None, binding=ParameterBinding.COMPILE),
     ),
-    candidate_contract_version=6,
+    candidate_contract_version=7,
     parameters=_parameters,
     materialize=_materialize,
     equivalence_key=lambda query, _device, config: (

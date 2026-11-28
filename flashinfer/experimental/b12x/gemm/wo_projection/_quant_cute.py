@@ -25,6 +25,7 @@ from b12x._lib.intrinsics.memory import get_ptr_as_int64, ld_global_nc_u32
 from b12x._lib.runtime_control import (
     raise_if_kernel_resolution_frozen,
 )
+from b12x._lib.sm80_pipeline import target_is_pre_hopper
 from b12x._lib.utils.device import current_cuda_stream
 from b12x._lib.utils.pointers import make_ptr
 
@@ -89,6 +90,7 @@ class _WOQuantCuTeLaunch:
         self._cos_sin_type = cos_sin_type
         self._threads = int(threads)
         self._warps_per_cta = self._threads // 32
+        self._pre_hopper = target_is_pre_hopper()
 
     @cute.jit
     def __call__(
@@ -127,7 +129,7 @@ class _WOQuantCuTeLaunch:
         ).launch(
             grid=(grid_x, 1, 1),
             block=[self._threads, 1, 1],
-            cluster=(1, 1, 1),
+            cluster=None if self._pre_hopper else (1, 1, 1),
             stream=stream,
         )
 

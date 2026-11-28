@@ -153,18 +153,33 @@ def configuration_values(query, device):
     width = query.max_candidates or query.max_page_table_width * query.page_size
     sms = device.sm_count
     tiles = (width + 511) // 512
-    return tuple(
-        sorted(
-            {
-                1,
-                max(1, min(tiles, sms // query.max_q_rows)),
-                max(1, min(tiles, 2 * sms // query.max_q_rows)),
-                (tiles + 3) // 4,
-                (tiles + 7) // 8,
-                default_ctas(query.max_q_rows, width, sms),
-            }
-        )
-    )
+    rows = query.max_q_rows
+    values = {
+        1,
+        default_ctas(rows, width, sms),
+    }
+    if rows < sms:
+        values.add(max(1, min(tiles, sms // rows)))
+        values.add(max(1, min(tiles, 2 * sms // rows)))
+        if tiles <= sms:
+            values.add((tiles + 3) // 4)
+            values.add((tiles + 7) // 8)
+        else:
+            # Wide context (e.g. 256K -> 512 tiles) with small batch (decode):
+            # avoid pathological (tiles // 4) / (tiles // 8) serial-merge grids
+            # that thrash shorter active widths; keep wave-friendly splits.
+            for small in (2, 4, 8):
+                if small <= tiles and rows * small <= 2 * sms:
+                    values.add(small)
+    elif (
+        rows < 2 * sms
+        and tiles >= 2
+        and not getattr(query, "candidate_topk_blocks", 0)
+    ):
+        # Between 1x and 2x SM waves, allow 2 CTAs/row to be tested without
+        # emitting pathological (tiles // 4) or (tiles // 8) serial-merge grids.
+        values.add(2)
+    return tuple(sorted(values))
 
 
 def default_fused_config(query, device, *, ctas_per_row=None):
@@ -192,11 +207,43 @@ def default_fused_config(query, device, *, ctas_per_row=None):
         else "slice_major"
         if ctas <= 65535
         else "flat",
-        state_reset_pdl=ctas > 1,
+        state_reset_pdl=ctas > 1 and device.compute_capability[0] >= 9,
         mxfp4_aligned_q=aligned_q,
         mxfp4_serial_state_words=2 if serial else 8968,
         mxfp4_histogram_count_bits=16,
     )
+
+
+def multiquery_q_tile(
+    rows: int, heads: int, *, width: int = 0, hierarchical: bool = False
+) -> int:
+    """Choose grouped-query tile width balancing K reuse and SM utilization."""
+    if hierarchical and rows < 16 and width < 131072:
+        return 2
+    return 4
+
+
+def multiquery_ctas(
+    rows: int,
+    width: int,
+    sms: int,
+    q_tile: int,
+    *,
+    hierarchical: bool = False,
+) -> int:
+    """Choose K-split CTA count per query group for 1024-thread multi-query scoring."""
+    groups = (rows + q_tile - 1) // q_tile
+    tiles512 = max(1, (width + 511) // 512)
+    wave = max(1, sms // max(1, groups))
+    if hierarchical:
+        if groups <= 4:
+            cap = 48 if width >= 131072 else 32
+            return max(1, min(tiles512, min(wave, cap)))
+        return max(1, min(tiles512, wave))
+    if groups * 2 >= sms and width <= 2048:
+        return 1
+    cap = 32 if groups <= 4 else wave
+    return max(1, min(tiles512, min(wave, cap)))
 
 
 def small_output_config(

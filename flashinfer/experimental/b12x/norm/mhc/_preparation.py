@@ -19,6 +19,9 @@ from ._tuning import MhcConfig, MhcQuery, TUNING
 
 _CONTROL_NAMES = (
     "B12X_AUTOTUNE_EFFORT",
+    "B12X_MHC_SM89_W10C",
+    "B12X_MHC_SM89_W12B",
+    "B12X_MHC_SM89_FUSED_PREFILL",
     "B12X_MHC_PREFILL_TF32_MMA",
     "B12X_MHC_PREFILL_BF16_MMA",
     "B12X_MHC_PREFILL_BF16_MIN_TOKENS",
@@ -321,6 +324,10 @@ def _compile_mhc(query_payload, config_payload, native_payload, ordinal):
         if native.route == "tf32_fused":
             from . import _fused_tf32
 
+            sm89_w12b = (
+                query.controls.get("B12X_MHC_SM89_W10C", "1") != "0"
+                and query.controls.get("B12X_MHC_SM89_W12B", "1") != "0"
+            )
             mix, y = operands["mix"], operands["y"]
             programs["partial"] = _fused_tf32.partial(
                 x=x,
@@ -335,6 +342,7 @@ def _compile_mhc(query_payload, config_payload, native_payload, ordinal):
                 pre_only=query.operation == "pre",
                 tile_m=config.projection_tile_m,
                 fuse_norm=query.has_norm_weight,
+                sm89_w12b=sm89_w12b,
             )
             programs["finalize"] = _fused_tf32.finalize(
                 residual=out,
@@ -347,6 +355,8 @@ def _compile_mhc(query_payload, config_payload, native_payload, ordinal):
                 norm_weight=norm,
                 pre_mix=mix,
                 pre_out=mix,
+                tile_m=config.projection_tile_m,
+                sm89_w12b=sm89_w12b,
                 **_fused_numerics(query),
             )
             return programs
@@ -361,7 +371,19 @@ def _compile_mhc(query_payload, config_payload, native_payload, ordinal):
                 out=out,
             )
             if native.route in ("tf32", "bf16_tma", "bf16_mma"):
-                programs["gram"] = kernels._run_mhc_post_pre_prefill_gram_launch(**args)
+                fuse_gram_y = (
+                    query.lagged_mix
+                    and native.route == "tf32"
+                    and kernels._mhc_sm89_w10c_enabled()
+                    and pre_mix is not None
+                    and y is not None
+                )
+                programs["gram"] = kernels._run_mhc_post_pre_prefill_gram_launch(
+                    **args,
+                    compute_gram=not query.lagged_mix,
+                    pre_mix=pre_mix if fuse_gram_y else None,
+                    y=y if fuse_gram_y else None,
+                )
                 if native.route == "tf32":
                     programs["project"] = kernels._run_mhc_prefill_tf32_project_launch(
                         out=out,
@@ -437,9 +459,12 @@ def _compile_mhc(query_payload, config_payload, native_payload, ordinal):
                     partials_per_cta=native.partials_per_cta,
                 )
             else:
+                fuse_gram_y = (
+                    native.route == "tf32" and kernels._mhc_sm89_w10c_enabled()
+                )
                 post_pre_programs(
-                    mix if config.lagged_prepare else None,
-                    y if config.lagged_prepare else None,
+                    mix if (config.lagged_prepare or fuse_gram_y) else None,
+                    y if (config.lagged_prepare or fuse_gram_y) else None,
                 )
             programs["finalize"] = kernels._run_mhc_finalize_gram_launch(
                 residual=out,
@@ -521,6 +546,8 @@ def _finalize_options(query, config, native):
 
 
 def _lagged_finalize_options(query, config, native):
+    from . import _kernels as kernels
+
     return dict(
         rms_eps=query.rms_eps,
         hc_eps=query.hc_eps,
@@ -534,6 +561,11 @@ def _lagged_finalize_options(query, config, native):
         else 1,
         active_source_splits=native.source_splits if native.route == "decode" else 0,
         lagged_prepared=config.lagged_prepare,
+        lagged_y_prepared=(
+            query.operation == "post_pre"
+            and native.route == "tf32"
+            and kernels._mhc_sm89_w10c_enabled()
+        ),
     )
 
 
@@ -541,8 +573,15 @@ def _post_pre_primary(query, config, native, programs):
     from . import _kernels as kernels
 
     if native.route in ("tf32", "bf16_tma", "bf16_mma"):
+        fuse_gram_y = (
+            query.lagged_mix
+            and native.route == "tf32"
+            and kernels._mhc_sm89_w10c_enabled()
+        )
         gram = partial(
-            kernels._run_mhc_post_pre_prefill_gram_launch, _prepared=programs["gram"]
+            kernels._run_mhc_post_pre_prefill_gram_launch,
+            compute_gram=not query.lagged_mix,
+            _prepared=programs["gram"],
         )
         if native.route == "tf32":
             project = partial(
@@ -551,10 +590,16 @@ def _post_pre_primary(query, config, native, programs):
                 split_fp32_fn=query.lagged_mix,
                 **_projection_options(config),
             )
+            if fuse_gram_y:
 
-            def primary(*, fn, fn_bf16=None, **args):
-                gram(**args)
-                project(out=args["out"], fn=fn, partials=args["partials"])
+                def primary(*, fn, fn_bf16=None, pre_mix, y, **args):
+                    gram(**args, pre_mix=pre_mix, y=y)
+                    project(out=args["out"], fn=fn, partials=args["partials"])
+            else:
+
+                def primary(*, fn, fn_bf16=None, **args):
+                    gram(**args)
+                    project(out=args["out"], fn=fn, partials=args["partials"])
         else:
             project = partial(
                 kernels._run_mhc_prefill_bf16_project_launch,
@@ -611,6 +656,7 @@ def _launchers(query, config, native, programs):
             "finalize": attach_programs(
                 partial(
                     _fused_tf32.finalize,
+                    tile_m=config.projection_tile_m,
                     _prepared=programs["finalize"],
                     **_fused_numerics(query),
                 ),
@@ -650,7 +696,9 @@ def _launchers(query, config, native, programs):
                 project(out=out, fn=fn, partials=partials)
         elif query.operation == "post_pre":
             entry = _post_pre_primary(query, config, native, programs)
-            if config.lagged_prepare:
+            if config.lagged_prepare or (
+                native.route == "tf32" and kernels._mhc_sm89_w10c_enabled()
+            ):
                 primary = entry
             else:
 

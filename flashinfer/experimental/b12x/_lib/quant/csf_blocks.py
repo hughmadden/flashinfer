@@ -724,6 +724,18 @@ class CompactBlockStoragePlane:
         )
         self.tasks = (self.groups + groups - 1) // groups
 
+    @property
+    def uses_prefetched_group(self) -> bool:
+        return bool(
+            self.shared_exceptions
+            and self.group_record_bytes != 0
+            and (
+                self.destination != 0
+                or self.storage.rows % 128
+                or self.storage.columns % 4
+            )
+        )
+
     @cute.jit
     def tensors(
         self, fixed, exceptions, offsets, output, lut, experts, exception_bytes
@@ -1011,46 +1023,70 @@ class CompactBlockStoragePlane:
                         cute.recast_ptr(storage + codes, dtype=cutlass.Uint16),
                         lane.to(Int64),
                     ).to(Uint64)
+                # BlockStorageLayout enforces rows % 32 == 0 and 16B-aligned
+                # base offsets, so vectorizing base loads per lane is safe for
+                # every nc in {1, 2, 4}.
+                base_u32 = cute.recast_ptr(storage + bases, dtype=cutlass.Uint32)
+                b0, b1, b2, b3 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+                if cutlass.const_expr(self.destination != 1):
+                    if cutlass.const_expr(self.storage.columns % 4 == 0):
+                        bw = _load(base_u32, lane.to(Int64)).to(Uint32)
+                        b0 = byte_perm(bw, bw, Int32(0x0000))
+                        b1 = byte_perm(bw, bw, Int32(0x1111))
+                        b2 = byte_perm(bw, bw, Int32(0x2222))
+                        b3 = byte_perm(bw, bw, Int32(0x3333))
+                    else:
+                        if nc == Int32(4):
+                            bw = _load(base_u32, lane.to(Int64)).to(Uint32)
+                            b0 = byte_perm(bw, bw, Int32(0x0000))
+                            b1 = byte_perm(bw, bw, Int32(0x1111))
+                            b2 = byte_perm(bw, bw, Int32(0x2222))
+                            b3 = byte_perm(bw, bw, Int32(0x3333))
+                        elif nc == Int32(2):
+                            bw0 = _load(
+                                base_u32, (lane * Int32(2)).to(Int64)
+                            ).to(Uint32)
+                            bw1 = _load(
+                                base_u32, (lane * Int32(2) + Int32(1)).to(Int64)
+                            ).to(Uint32)
+                            b0 = byte_perm(bw0, bw0, Int32(0x1100))
+                            b1 = byte_perm(bw0, bw0, Int32(0x3322))
+                            b2 = byte_perm(bw1, bw1, Int32(0x1100))
+                            b3 = byte_perm(bw1, bw1, Int32(0x3322))
+                        else:
+                            b0 = _load(
+                                base_u32, (lane * Int32(4)).to(Int64)
+                            ).to(Uint32)
+                            b1 = _load(
+                                base_u32, (lane * Int32(4) + Int32(1)).to(Int64)
+                            ).to(Uint32)
+                            b2 = _load(
+                                base_u32, (lane * Int32(4) + Int32(2)).to(Int64)
+                            ).to(Uint32)
+                            b3 = _load(
+                                base_u32, (lane * Int32(4) + Int32(3)).to(Int64)
+                            ).to(Uint32)
+                bases_vec = (b0, b1, b2, b3)
                 for quarter in cutlass.range_constexpr(4):
                     offset = (packed >> Uint64(quarter * 4 * self.storage.bits)).to(
                         Uint32
                     )
                     if cutlass.const_expr(self.storage.bits == 4):
-                        offset &= Uint32(0xFFFF)
-                        offset = (offset | (offset << Uint32(8))) & Uint32(0x00FF00FF)
-                        offset = (offset | (offset << Uint32(4))) & Uint32(0x0F0F0F0F)
+                        offset = byte_perm(offset, offset >> Uint32(4), Int32(0x5140))
+                        offset &= Uint32(0x0F0F0F0F)
                     else:
                         offset = ((offset & Uint32(15)) * Uint32(0x00204081)) & Uint32(
                             0x01010101
                         )
-                    index = lane * Int32(16) + Int32(quarter * 4)
-                    base = Uint32(0)
                     if cutlass.const_expr(self.destination == 1):
+                        index = lane * Int32(16) + Int32(quarter * 4)
                         row = index % nr
                         base = _load(
-                            cute.recast_ptr(storage + bases, dtype=cutlass.Uint32),
+                            base_u32,
                             (row // Int32(4)).to(Int64),
                         ).to(Uint32)
                     else:
-                        row = index // nc
-                        if nc == Int32(4):
-                            base = _load(storage, bases + row.to(Int64)).to(
-                                Uint32
-                            ) * Uint32(0x01010101)
-                        elif nc == Int32(2):
-                            pair = _load(
-                                cute.recast_ptr(storage + bases, dtype=cutlass.Uint16),
-                                (row // Int32(2)).to(Int64),
-                            ).to(Uint32)
-                            base = (
-                                (pair & Uint32(255))
-                                | ((pair & Uint32(0xFF00)) << Uint32(8))
-                            ) * Uint32(0x101)
-                        else:
-                            base = _load(
-                                cute.recast_ptr(storage + bases, dtype=cutlass.Uint32),
-                                (row // Int32(4)).to(Int64),
-                            ).to(Uint32)
+                        base = bases_vec[quarter]
                     values[quarter] = base + offset
         else:
             for quarter in cutlass.range_constexpr(4):
@@ -1270,70 +1306,69 @@ class CompactBlockStoragePlane:
                 cutlass.Uint32, cute.make_layout(self.warps * 128), byte_alignment=16
             )
         warp, lane = tid // Int32(32), tid % Int32(32)
-        group = task * Int32(self.groups_per_task) + warp
-        if warp < Int32(self.warps) and group < Int32(self.groups):
-            first, end = Uint32(0), Uint32(0)
-            source_group = Int32(0)
-            value_offset = Int64(0)
-            position, value = Int32(0), cutlass.Uint8(0)
-            values = cute.make_rmem_tensor(cute.make_layout(4), cutlass.Uint32)
-            values.fill(Uint32(0))
-            if group < Int32(self.storage.groups * self.sections):
-                source_expert = expert * Int32(self.sections) + group // Int32(
-                    self.storage.groups
-                )
-                source_group = group % Int32(self.storage.groups)
-                value_offset = self.group_value_offset(storage)
-                first, end = self.group_record_bounds(
-                    storage, source_expert, source_group
-                )
-                entry = first + lane.to(Uint32)
-                if entry < end:
-                    position, value = self.load_group_record(
-                        storage, entry, value_offset
-                    )
-                values = self.group_words(storage, source_expert, source_group, lane)
+        if warp < Int32(self.warps):
+            value_offset = self.group_value_offset(storage)
+            expert_output = output + Int64(expert) * Int64(self.rows * self.columns)
             target = cute.recast_ptr(
                 shared.iterator, dtype=cutlass.Uint8
             ) + warp * Int32(512)
             address = target.toint().to(Int32) + lane * Int32(16)
-            st_shared_v4_u32(address, values[0], values[1], values[2], values[3])
-            cute.arch.sync_warp()
-            if first + lane.to(Uint32) < end:
-                self.write_group_record(source_group, target, position, value)
-            self.patch_group_records(
-                storage,
-                source_group,
-                lane,
-                target,
-                first + Uint32(32),
-                end,
-                value_offset,
-            )
-            cute.arch.sync_warp()
-            v0, v1, v2, v3 = ld_shared_v4_u32(address)
-            self.store_group(
-                output + Int64(expert) * Int64(self.rows * self.columns),
-                group,
-                lane,
-                v0,
-                v1,
-                v2,
-                v3,
-            )
+            for chunk in cutlass.range_constexpr(self.groups_per_task // self.warps):
+                group = (
+                    task * Int32(self.groups_per_task)
+                    + Int32(chunk * self.warps)
+                    + warp
+                )
+                if group < Int32(self.groups):
+                    first, end = Uint32(0), Uint32(0)
+                    source_group = Int32(0)
+                    position, value = Int32(0), cutlass.Uint8(0)
+                    values = cute.make_rmem_tensor(cute.make_layout(4), cutlass.Uint32)
+                    values.fill(Uint32(0))
+                    if group < Int32(self.storage.groups * self.sections):
+                        source_expert = expert * Int32(self.sections) + group // Int32(
+                            self.storage.groups
+                        )
+                        source_group = group % Int32(self.storage.groups)
+                        first, end = self.group_record_bounds(
+                            storage, source_expert, source_group
+                        )
+                        entry = first + lane.to(Uint32)
+                        if entry < end:
+                            position, value = self.load_group_record(
+                                storage, entry, value_offset
+                            )
+                        values = self.group_words(
+                            storage, source_expert, source_group, lane
+                        )
+                    st_shared_v4_u32(address, values[0], values[1], values[2], values[3])
+                    cute.arch.sync_warp()
+                    if first + lane.to(Uint32) < end:
+                        self.write_group_record(source_group, target, position, value)
+                    self.patch_group_records(
+                        storage,
+                        source_group,
+                        lane,
+                        target,
+                        first + Uint32(32),
+                        end,
+                        value_offset,
+                    )
+                    cute.arch.sync_warp()
+                    v0, v1, v2, v3 = ld_shared_v4_u32(address)
+                    self.store_group(
+                        expert_output,
+                        group,
+                        lane,
+                        v0,
+                        v1,
+                        v2,
+                        v3,
+                    )
 
     @cute.jit
     def decode(self, tensors, expert, task, tid, shared=None):
-        if cutlass.const_expr(
-            self.shared_exceptions
-            and self.group_record_bytes != 0
-            and self.groups_per_task <= 8
-            and (
-                self.destination != 0
-                or self.storage.rows % 128
-                or self.storage.columns % 4
-            )
-        ):
+        if cutlass.const_expr(self.uses_prefetched_group):
             self.decode_prefetched_group(*tensors, expert, task, tid, shared)
         else:
             self.decode_staged(tensors, expert, task, tid, shared)

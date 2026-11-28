@@ -87,6 +87,52 @@ def test_wave_backup_preserves_four_and_eight_tile_partitions():
     assert default_ctas(128, 16384, 188) == 4
 
 
+def test_configuration_values_blocks_pathological_serial_merge_grids():
+    from types import SimpleNamespace
+    from b12x.attention.dsa_indexer._mxfp4_tuning import configuration_values
+
+    sm89 = SimpleNamespace(sm_count=114)
+    # Full-wave prefill rows on SM89 (256/512 rows on 114 SMs) must never
+    # emit 64/128 CTAs per row (which launch 32k-65k CTAs and thrash serial merge).
+    for rows in (256, 512):
+        q_full = SimpleNamespace(
+            max_candidates=0,
+            max_page_table_width=4096,
+            page_size=64,
+            max_q_rows=rows,
+            candidate_topk_blocks=0,
+        )
+        assert configuration_values(q_full, sm89) == (1,)
+        q_hier = SimpleNamespace(
+            max_candidates=0,
+            max_page_table_width=4096,
+            page_size=64,
+            max_q_rows=rows,
+            candidate_topk_blocks=2048,
+        )
+        assert configuration_values(q_hier, sm89) == (1,)
+        q_cand = SimpleNamespace(
+            max_candidates=16384,
+            max_page_table_width=4096,
+            page_size=64,
+            max_q_rows=rows,
+            candidate_topk_blocks=0,
+        )
+        assert configuration_values(q_cand, sm89) == (1,)
+
+    # Decode (rows=8 on 114 SMs, 256K capacity) keeps wave-friendly splits only.
+    q_dec = SimpleNamespace(
+        max_candidates=0,
+        max_page_table_width=4096,
+        page_size=64,
+        max_q_rows=8,
+        candidate_topk_blocks=0,
+    )
+    dec_vals = configuration_values(q_dec, sm89)
+    assert 1 in dec_vals and 14 in dec_vals
+    assert all(v <= 28 for v in dec_vals)
+
+
 def test_pinned_cta_backup_resolves_state_for_the_same_geometry():
     from types import SimpleNamespace
     from b12x.attention.dsa_indexer._mxfp4_tuning import default_fused_config

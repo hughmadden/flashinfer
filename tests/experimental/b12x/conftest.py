@@ -15,8 +15,8 @@ def require_b12x():
     if not torch.cuda.is_available():
         pytest.skip("CUDA required for experimental b12x tests")
     major, minor = torch.cuda.get_device_capability(torch.device("cuda"))
-    if major != 12 or minor not in (0, 1):
-        pytest.skip(f"SM12x (SM120/SM121) GPU required, found sm_{major}{minor}")
+    if (major, minor) not in ((8, 9), (12, 0), (12, 1)):
+        pytest.skip(f"SM89/SM12x GPU required, found sm_{major}{minor}")
     return torch.device("cuda")
 
 

@@ -139,6 +139,8 @@ def bind(
     candidate_output: torch.Tensor | None = None,
     candidate_output_lengths: torch.Tensor | None = None,
     score_width: int | None = None,
+    request_ids: torch.Tensor | None = None,
+    query_start_loc: torch.Tensor | None = None,
 ) -> Binding:
     """Bind real tensors to a prepared FP8 or MXFP4 plan.
 
@@ -173,6 +175,8 @@ def bind(
             candidate_output=candidate_output,
             candidate_output_lengths=candidate_output_lengths,
             score_width=score_width,
+            request_ids=request_ids,
+            query_start_loc=query_start_loc,
         )
         return Binding(
             plan=plan,

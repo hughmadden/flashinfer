@@ -141,7 +141,7 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
     fused = {}
 
     def fused_b(config, device):
-        if not use_fused_b:
+        if not use_fused_b or device.identity.compute_capability[0] < 9:
             return None
         key = (device.identity, config)
         if key not in fused:
@@ -205,21 +205,31 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
 
     ordinary = {}
 
+    def _parse_mxfp8_tile(spec: str) -> tuple[int, int] | None:
+        if not spec:
+            return None
+        tm_s, tn_s = spec.split("x", 1)
+        return (int(tm_s), int(tn_s))
+
     def ordinary_states(config, device):
-        key = device.identity
+        key = (device.identity, config.wo_a_mxfp8_tile, config.wo_b_mxfp8_tile)
         if key not in ordinary:
             from b12x.gemm._preparation import _default_lowering, _lower_query
             from b12x.gemm._tuning import DenseGemmQuery
             from .._shared.wo_mxfp8 import _wo_a_mma_tiler
 
             a_tile = (
-                None
-                if query.dynamic_tokens
-                else _wo_a_mma_tiler(
-                    caps.max_tokens,
-                    rank=caps.rank,
-                    group_width=caps.group_width,
-                    groups=caps.groups,
+                _parse_mxfp8_tile(config.wo_a_mxfp8_tile)
+                if config.wo_a_mxfp8_tile
+                else (
+                    None
+                    if query.dynamic_tokens
+                    else _wo_a_mma_tiler(
+                        caps.max_tokens,
+                        rank=caps.rank,
+                        group_width=caps.group_width,
+                        groups=caps.groups,
+                    )
                 )
             )
             a_query = DenseGemmQuery(
@@ -257,20 +267,96 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
                     dtype=torch.float8_e4m3fn,
                     device="meta",
                 )
-            ordinary[key] = (
-                _lower_query(a_query, device.identity, a_options),
-                _default_lowering(b_query, device.identity),
+            a_lowering = _lower_query(a_query, device.identity, a_options)
+            if (
+                not use_fused_b
+                and caps.dtype == torch.bfloat16
+                and caps.rank % 32 == 0
+                and (caps.rank * caps.groups) % 128 == 0
+                and a_lowering.policy.split_k_slices == 1
+                and not a_lowering.swap_ab
+                and not a_lowering.plain_fp8
+                and not a_lowering.is_mxfp6
+                and a_lowering.mma_tiler_mn[1] % 32 == 0
+            ):
+                quant_width = caps.rank * caps.groups
+                a_quant_options = dict(a_options)
+                a_quant_options["_quantized_c"] = (
+                    torch.empty(
+                        (caps.max_tokens, quant_width),
+                        dtype=torch.float8_e4m3fn,
+                        device="meta",
+                    ),
+                    torch.empty(
+                        (caps.max_tokens, quant_width // 32),
+                        dtype=torch.float8_e8m0fnu,
+                        device="meta",
+                    ),
+                    torch.empty(
+                        (
+                            32,
+                            4,
+                            (caps.max_tokens + 127) // 128,
+                            4,
+                            quant_width // 128,
+                            1,
+                        ),
+                        dtype=torch.float8_e8m0fnu,
+                        device="meta",
+                    ),
+                )
+                a_lowering = _lower_query(a_query, device.identity, a_quant_options)
+            b_tile = _parse_mxfp8_tile(config.wo_b_mxfp8_tile)
+            b_lowering = (
+                _lower_query(b_query, device.identity, {"mma_tiler_mn": b_tile})
+                if b_tile is not None
+                else _default_lowering(b_query, device.identity)
             )
+            ordinary[key] = (a_lowering, b_lowering)
         return ordinary[key]
 
     def memory(config, device):
         if config.backend == "a16_tc_gemv":
             from b12x._lib.scratch import scratch_buffer_spec
-            from ._tc_gemv import wo_a16_tc_gemv_scratch_bytes
-
-            nbytes = wo_a16_tc_gemv_scratch_bytes(
-                caps.max_tokens, caps.groups, caps.rank, config.wo_a_split_k
+            from b12x.gemm.blockscaled._mxfp8_tc_gemv import (
+                _FLAGS_CACHE,
+                mxfp8_tc_gemv_flags_bytes,
+                mxfp8_tc_gemv_workspace_bytes,
             )
+            from ._tc_gemv import (
+                _WOA_FLAGS_CACHE,
+                wo_a16_tc_gemv_flags_bytes,
+                wo_a16_tc_gemv_splitk_bytes,
+                wo_a16_tc_gemv_tmp_bytes,
+            )
+
+            sms = device.identity.sm_count
+            woa_tn = 8 if config.wo_a_split_k < 0 else config.wo_a_tile_n
+            woa_sk_bytes = wo_a16_tc_gemv_splitk_bytes(
+                caps.max_tokens,
+                caps.groups,
+                caps.rank,
+                config.wo_a_split_k,
+                woa_tn,
+                group_width=caps.group_width,
+                sm_count=sms,
+            )
+            k_b = caps.groups * caps.rank
+            wob_sk_bytes = (
+                ((mxfp8_tc_gemv_workspace_bytes(
+                    caps.max_tokens,
+                    caps.hidden,
+                    config.wo_b_split_k,
+                    8,
+                    active_k=k_b,
+                    sm_count=sms,
+                ) + 255) // 256) * 256
+                if config.wo_b_split_k < 0
+                else 0
+            )
+            nbytes = wo_a16_tc_gemv_tmp_bytes(
+                caps.max_tokens, caps.groups, caps.rank
+            ) + max(woa_sk_bytes, wob_sk_bytes)
             scratch = (
                 scratch_buffer_spec(
                     "wo_projection.a16_scratch",
@@ -278,7 +364,57 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
                     device=torch.device("cuda", device.ordinal),
                 ),
             )
-            return MemoryRequirements(scratch=scratch, persistent=())
+            persistent = []
+            if config.wo_a_split_k != 1:
+                fbytes = wo_a16_tc_gemv_flags_bytes(
+                    caps.groups,
+                    caps.rank,
+                    config.wo_a_split_k,
+                    woa_tn,
+                    group_width=caps.group_width,
+                    sm_count=sms,
+                )
+                if fbytes > 0:
+                    fkey = (
+                        device.ordinal,
+                        caps.groups,
+                        caps.rank,
+                        caps.group_width,
+                        config.wo_a_split_k,
+                    )
+                    if woa_tn != 16:
+                        fkey = (*fkey, woa_tn)
+                    persistent.append(
+                        PersistentMemory(
+                            ("wo_projection.a16_woa_flags", *fkey),
+                            fbytes,
+                            fbytes if fkey in _WOA_FLAGS_CACHE else 0,
+                        )
+                    )
+            if config.wo_b_split_k < 0:
+                fb_bytes = mxfp8_tc_gemv_flags_bytes(
+                    caps.hidden,
+                    config.wo_b_split_k,
+                    8,
+                    active_k=k_b,
+                    sm_count=sms,
+                )
+                if fb_bytes > 0:
+                    fb_key = (
+                        device.ordinal,
+                        caps.hidden,
+                        k_b,
+                        config.wo_b_split_k,
+                        8,
+                    )
+                    persistent.append(
+                        PersistentMemory(
+                            ("wo_projection.a16_wob_flags", *fb_key),
+                            fb_bytes,
+                            fb_bytes if fb_key in _FLAGS_CACHE else 0,
+                        )
+                    )
+            return MemoryRequirements(scratch=scratch, persistent=tuple(persistent))
         scratch = _materialize_wo_projection_scratch(
             caps, config=config
         ).scratch_specs()
@@ -307,6 +443,7 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
             query.nope_dim if inv_rope else 448,
             query.rope_dim if inv_rope else 64,
             query.positions_dtype,
+            8 if config.wo_a_split_k < 0 else config.wo_a_tile_n,
         )
 
     def _a16_wob_args(config):
@@ -316,7 +453,7 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
             k_b,
             k_b,
             caps.max_tokens,
-            1,
+            config.wo_b_split_k,
             config.wo_b_warps,
             config.decode_tile_n,
         )
@@ -335,6 +472,7 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
                     *_a16_wob_args(config),
                 ),
             )
+        fb = fused_b(config, device)
         return (
             CompileJob.create(
                 "b12x._lib.dense_gemm.preparation:_compile_dense_lowering",
@@ -350,11 +488,11 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
                 (
                     CompileJob.create(
                         "b12x._lib.dense_gemm.preparation:_compile_dense_fused_quant_lowering",
-                        fused_b(config, device).to_dict(),
+                        fb.to_dict(),
                         CompileJob.DEVICE_ORDINAL,
                     ),
                 )
-                if use_fused_b
+                if fb is not None
                 else ()
             ),
             CompileJob.create(
@@ -367,13 +505,65 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
     def materialize(selection, device):
         config = selection.config
         if config.backend == "a16_tc_gemv":
-            from b12x.gemm.blockscaled._mxfp8_tc_gemv import compile_mxfp8_tc_gemv
-            from ._tc_gemv import compile_grouped_woa_tc_gemv
+            from b12x.gemm.blockscaled._mxfp8_tc_gemv import (
+                cached_mxfp8_tc_gemv_flags,
+                compile_mxfp8_tc_gemv,
+                mxfp8_tc_gemv_flags_bytes,
+            )
+            from ._tc_gemv import (
+                cached_wo_a16_tc_gemv_flags,
+                compile_grouped_woa_tc_gemv,
+                wo_a16_tc_gemv_flags_bytes,
+            )
 
+            resolved = torch.device("cuda", device.ordinal)
+            sms = device.identity.sm_count
+            woa_tn = 8 if config.wo_a_split_k < 0 else config.wo_a_tile_n
             a_fn = compile_grouped_woa_tc_gemv(device.ordinal, *_a16_woa_args(config))
             b_fn = compile_mxfp8_tc_gemv(device.ordinal, *_a16_wob_args(config))
+            woa_flags = (
+                cached_wo_a16_tc_gemv_flags(
+                    resolved,
+                    caps.groups,
+                    caps.rank,
+                    caps.group_width,
+                    config.wo_a_split_k,
+                    woa_tn,
+                )
+                if config.wo_a_split_k != 1
+                and wo_a16_tc_gemv_flags_bytes(
+                    caps.groups,
+                    caps.rank,
+                    config.wo_a_split_k,
+                    woa_tn,
+                    group_width=caps.group_width,
+                    sm_count=sms,
+                )
+                > 0
+                else None
+            )
+            k_b = caps.groups * caps.rank
+            wob_flags = (
+                cached_mxfp8_tc_gemv_flags(
+                    resolved,
+                    caps.hidden,
+                    k_b,
+                    config.wo_b_split_k,
+                    8,
+                )
+                if config.wo_b_split_k < 0
+                and mxfp8_tc_gemv_flags_bytes(
+                    caps.hidden,
+                    config.wo_b_split_k,
+                    8,
+                    active_k=k_b,
+                    sm_count=sms,
+                )
+                > 0
+                else None
+            )
             return _PreparedWO(
-                _A16WOScratchState(caps, config),
+                _A16WOScratchState(caps, config, sm_count=sms),
                 query,
                 None,
                 None,
@@ -381,8 +571,10 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
                 None,
                 a16_wo_a=a_fn,
                 a16_wo_b=b_fn,
-                a16_woa_flags=None,
+                a16_woa_flags=woa_flags,
                 a16_split_k=config.wo_a_split_k,
+                a16_wob_flags=wob_flags,
+                a16_wob_split_k=config.wo_b_split_k,
             )
         from b12x._lib.dense_gemm.preparation import (
             _materialize_dense,
@@ -391,6 +583,7 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
         from .._shared.wo_mxfp8 import compile_wo_quantizers
 
         a_lowering, b_lowering = ordinary_states(config, device)
+        fb = fused_b(config, device)
         return _PreparedWO(
             _materialize_wo_projection_scratch(caps, config=config),
             query,
@@ -398,10 +591,10 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
             _materialize_dense(b_lowering, torch.device("cuda", device.ordinal)),
             (
                 _materialize_dense_fused_quant(
-                    fused_b(config, device),
+                    fb,
                     torch.device("cuda", device.ordinal),
                 )
-                if use_fused_b
+                if fb is not None
                 else None
             ),
             compile_wo_quantizers(_compile_query_payload(query), device.ordinal),
@@ -423,15 +616,40 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
 class _A16WOScratchState:
     """Minimal scratch state for the A16 TC-GEMV WO backend."""
 
-    def __init__(self, caps: WOProjectionScratchCaps, config):
+    def __init__(self, caps: WOProjectionScratchCaps, config, *, sm_count: int = 114):
         from b12x._lib.scratch import scratch_buffer_spec
-        from ._tc_gemv import wo_a16_tc_gemv_scratch_bytes
+        from b12x.gemm.blockscaled._mxfp8_tc_gemv import mxfp8_tc_gemv_workspace_bytes
+        from ._tc_gemv import wo_a16_tc_gemv_splitk_bytes, wo_a16_tc_gemv_tmp_bytes
 
         self.caps = caps
         self.config = config
-        nbytes = wo_a16_tc_gemv_scratch_bytes(
-            caps.max_tokens, caps.groups, caps.rank, config.wo_a_split_k
+        self.sm_count = int(sm_count)
+        woa_tn = 8 if config.wo_a_split_k < 0 else config.wo_a_tile_n
+        self._woa_sk_bytes = wo_a16_tc_gemv_splitk_bytes(
+            caps.max_tokens,
+            caps.groups,
+            caps.rank,
+            config.wo_a_split_k,
+            woa_tn,
+            group_width=caps.group_width,
+            sm_count=self.sm_count,
         )
+        k_b = caps.groups * caps.rank
+        self._wob_sk_bytes = (
+            ((mxfp8_tc_gemv_workspace_bytes(
+                caps.max_tokens,
+                caps.hidden,
+                config.wo_b_split_k,
+                8,
+                active_k=k_b,
+                sm_count=self.sm_count,
+            ) + 255) // 256) * 256
+            if config.wo_b_split_k < 0
+            else 0
+        )
+        nbytes = wo_a16_tc_gemv_tmp_bytes(
+            caps.max_tokens, caps.groups, caps.rank
+        ) + max(self._woa_sk_bytes, self._wob_sk_bytes)
         self._specs = (
             scratch_buffer_spec(
                 "wo_projection.a16_scratch", nbytes=nbytes, device=caps.device
@@ -456,7 +674,7 @@ class _A16WOScratchState:
 
     def _slice_scratch(self, scratch, tokens, out):
         from b12x._lib.scratch import scratch_tensor
-        from ._tc_gemv import wo_a16_tc_gemv_splitk_bytes, wo_a16_tc_gemv_tmp_bytes
+        from ._tc_gemv import wo_a16_tc_gemv_tmp_bytes
 
         storage = scratch_tensor(scratch, self._specs, owner="WO A16 projection")
         tmp_bytes = wo_a16_tc_gemv_tmp_bytes(
@@ -467,24 +685,16 @@ class _A16WOScratchState:
             .view(torch.bfloat16)
             .view(tokens, self.caps.groups * self.caps.rank)
         )
-        if self.config.wo_a_split_k > 1:
-            splitk_bytes = wo_a16_tc_gemv_splitk_bytes(
-                self.caps.max_tokens,
-                self.caps.groups,
-                self.caps.rank,
-                self.config.wo_a_split_k,
-            )
-            splitk_scratch = storage[tmp_bytes : tmp_bytes + splitk_bytes].view(
-                torch.float32
-            )
-            n_blocks = self.caps.groups * ((self.caps.rank + 15) // 16)
-            flags_start = tmp_bytes + splitk_bytes
-            splitk_flags = storage[flags_start : flags_start + n_blocks * 4].view(
-                torch.uint32
-            )
-        else:
-            splitk_scratch = None
-            splitk_flags = None
+        splitk_scratch = (
+            storage[tmp_bytes : tmp_bytes + self._woa_sk_bytes].view(torch.float32)
+            if self._woa_sk_bytes > 0
+            else None
+        )
+        wob_scratch = (
+            storage[tmp_bytes : tmp_bytes + self._wob_sk_bytes].view(torch.float32)
+            if self._wob_sk_bytes > 0
+            else None
+        )
         if out is None:
             out = torch.empty(
                 (tokens, self.caps.hidden),
@@ -503,7 +713,7 @@ class _A16WOScratchState:
             (tokens, self.caps.hidden, 1),
             (self.caps.hidden, 1, tokens * self.caps.hidden),
         )
-        return tmp, splitk_scratch, splitk_flags, output
+        return tmp, splitk_scratch, wob_scratch, output
 
     def bind(
         self,
@@ -620,6 +830,8 @@ class _PreparedWO:
     a16_wo_b: object = None
     a16_woa_flags: object = None
     a16_split_k: int = 1
+    a16_wob_flags: object = None
+    a16_wob_split_k: int = 1
 
     def bind(self, **kwargs):
         if self.query.operation != "plain":
@@ -757,15 +969,7 @@ class _PreparedWO:
             from b12x._lib.utils.device import cuda_stream_to_int
 
             stream_int = cuda_stream_to_int(stream)
-            flags = binding.tmp_q if self.a16_split_k > 1 else None
-            if flags is not None:
-                if stream_int is not None:
-                    with torch.cuda.stream(
-                        torch.cuda.ExternalStream(stream_int, device=flags.device)
-                    ):
-                        flags.zero_()
-                else:
-                    flags.zero_()
+            woa_needs = self.a16_split_k != 1 and self.a16_woa_flags is not None
             self.a16_wo_a(
                 binding.source_tgd,
                 None,
@@ -773,17 +977,18 @@ class _PreparedWO:
                 binding.weights.wo_a.values,
                 binding.weights.wo_a.scale_mma,
                 binding.tmp,
-                binding.x_q if self.a16_split_k > 1 else None,
-                flags,
+                binding.x_q if woa_needs else None,
+                self.a16_woa_flags if woa_needs else None,
                 stream_int,
             )
+            wob_needs = self.a16_wob_split_k < 0 and self.a16_wob_flags is not None
             self.a16_wo_b(
                 binding.tmp,
                 binding.weights.wo_b.values,
                 binding.weights.wo_b.scale_mma,
                 binding.output[:, :, 0],
-                None,
-                None,
+                binding.tmp_q if wob_needs else None,
+                self.a16_wob_flags if wob_needs else None,
                 stream_int,
             )
             return binding.output if binding.return_3d else binding.output[:, :, 0]
@@ -792,6 +997,15 @@ class _PreparedWO:
         a_values = binding.weights.wo_a.values
         if a_values.ndim == 2:
             a_values = a_values.unsqueeze(-1)
+        quantized_c = (
+            (
+                binding.tmp_q.values,
+                binding.tmp_q.scale_rows.reshape(tokens, -1),
+                binding.tmp_q.scale_mma,
+            )
+            if self.ordinary_a.lowering.quantize_c
+            else None
+        )
         self.ordinary_a.run(
             (
                 binding.x_q.values.view(
@@ -808,6 +1022,7 @@ class _PreparedWO:
                 if self.ordinary_a.lowering.b_tile_major
                 else None
             ),
+            quantized_c=quantized_c,
         )
         if self.fused_b is not None:
             source = binding.tmp
@@ -827,7 +1042,8 @@ class _PreparedWO:
                 ),
             )
         else:
-            self.quantizers.quantize_b(binding.tmp, binding.tmp_q)
+            if quantized_c is None:
+                self.quantizers.quantize_b(binding.tmp, binding.tmp_q)
             self.ordinary_b.run(
                 (binding.tmp_q.values.unsqueeze(-1), binding.tmp_q.scale_mma),
                 (
@@ -845,15 +1061,7 @@ class _PreparedWO:
             from b12x._lib.utils.device import cuda_stream_to_int
 
             stream_int = cuda_stream_to_int(stream)
-            flags = binding.tmp_q if self.a16_split_k > 1 else None
-            if flags is not None:
-                if stream_int is not None:
-                    with torch.cuda.stream(
-                        torch.cuda.ExternalStream(stream_int, device=flags.device)
-                    ):
-                        flags.zero_()
-                else:
-                    flags.zero_()
+            woa_needs = self.a16_split_k != 1 and self.a16_woa_flags is not None
             self.a16_wo_a(
                 binding.o,
                 binding.positions,
@@ -861,17 +1069,18 @@ class _PreparedWO:
                 binding.weights.wo_a.values,
                 binding.weights.wo_a.scale_mma,
                 binding.tmp,
-                binding.x_q if self.a16_split_k > 1 else None,
-                flags,
+                binding.x_q if woa_needs else None,
+                self.a16_woa_flags if woa_needs else None,
                 stream_int,
             )
+            wob_needs = self.a16_wob_split_k < 0 and self.a16_wob_flags is not None
             self.a16_wo_b(
                 binding.tmp,
                 binding.weights.wo_b.values,
                 binding.weights.wo_b.scale_mma,
                 binding.output[:, :, 0],
-                None,
-                None,
+                binding.tmp_q if wob_needs else None,
+                self.a16_wob_flags if wob_needs else None,
                 stream_int,
             )
             return binding.output if binding.return_3d else binding.output[:, :, 0]
@@ -889,6 +1098,15 @@ class _PreparedWO:
         a_values = binding.weights.wo_a.values
         if a_values.ndim == 2:
             a_values = a_values.unsqueeze(-1)
+        quantized_c = (
+            (
+                binding.tmp_q.values,
+                binding.tmp_q.scale_rows.reshape(tokens, -1),
+                binding.tmp_q.scale_mma,
+            )
+            if self.ordinary_a.lowering.quantize_c
+            else None
+        )
         self.ordinary_a.run(
             (
                 binding.x_q.values.view(
@@ -905,6 +1123,7 @@ class _PreparedWO:
                 if self.ordinary_a.lowering.b_tile_major
                 else None
             ),
+            quantized_c=quantized_c,
         )
         if self.fused_b is not None:
             source = (
@@ -925,7 +1144,8 @@ class _PreparedWO:
                 ),
             )
         else:
-            self.quantizers.quantize_b(binding.tmp, binding.tmp_q)
+            if quantized_c is None:
+                self.quantizers.quantize_b(binding.tmp, binding.tmp_q)
             self.ordinary_b.run(
                 (binding.tmp_q.values.unsqueeze(-1), binding.tmp_q.scale_mma),
                 (

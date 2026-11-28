@@ -34,6 +34,7 @@ from . import launch
 from typing import Literal
 from typing import Optional
 from typing import Tuple
+from b12x._lib.sm80_pipeline import target_is_pre_hopper, target_smem_arch
 from b12x._lib.utils.device import cuda_stream_to_int
 import cutlass
 from b12x._lib.utils.dtypes import cutlass_to_torch_dtype
@@ -300,6 +301,12 @@ def dense_gemm(
     _target_occupancy_override: Optional[int] = None,
     _split_k_workspace: Optional[torch.Tensor] = None,
     allow_bf16_atomic_reduction: bool = True,
+    residual: Optional[torch.Tensor] = None,
+    rope_cos_sin: Optional[torch.Tensor] = None,
+    rope_head_dim: int = 0,
+    rope_dim: int = 0,
+    rope_split: bool = False,
+    rope_inverse: bool = False,
 ) -> torch.Tensor:
     """Execute dense block-scaled GEMM for one expert-major batch stack.
 
@@ -587,9 +594,12 @@ def dense_gemm(
             a_torch = _expand_packed_mxfp6_ab(a_torch, k)
         if not (b_preexpanded or b_packed):
             b_torch = _expand_packed_mxfp6_ab(b_torch, k)
+    pre_hopper = target_is_pre_hopper()
     c_cutlass_dtype = get_cutlass_dtype(c_dtype)
     c_row_stride_bytes = n * c_cutlass_dtype.width // 8
-    output_requires_swapped_store = (m > 1 or l > 1) and c_row_stride_bytes % 16 != 0
+    output_requires_swapped_store = (
+        not pre_hopper and (m > 1 or l > 1) and c_row_stride_bytes % 16 != 0
+    )
     use_default_mma_tiler = mma_tiler_mn is None
     use_default_output_storage = mma_tiler_mn is None and swap_ab is None
     if mma_tiler_mn is None or load_path is None or swap_ab is None:
@@ -604,7 +614,8 @@ def dense_gemm(
             allow_fp4_swap=ab_dtype != "float4_e2m1fn" or sf_vec_size == 16,
             expected_m=expected_m,
             select_swapped_output_storage=(
-                use_default_output_storage
+                not pre_hopper
+                and use_default_output_storage
                 and l == 1
                 and (n < 64 or output_requires_swapped_store)
             ),
@@ -614,10 +625,16 @@ def dense_gemm(
         if load_path is None:
             load_path = default_plan.load_path
         if swap_ab is None:
-            if use_default_mma_tiler:
+            if pre_hopper and is_mxfp8:
+                swap_ab = False
+            elif use_default_mma_tiler:
                 swap_ab = default_plan.swap_ab
             else:
                 swap_ab = default_plan.swap_ab if mma_tiler_mn[1] < 64 else False
+    if pre_hopper and is_mxfp8:
+        swap_ab = False
+        if _tile_k_override is None:
+            tile_k = 64 if (k % 128 != 0 and k % 64 == 0) else 128
     assert load_path is not None
     assert swap_ab is not None
     if ab_dtype == "float4_e2m1fn" and _tile_k_override is None:
@@ -645,7 +662,12 @@ def dense_gemm(
             f"C row stride, but N={n} and c_dtype={c_dtype!r} produce "
             f"{c_row_stride_bytes} bytes; {remedy}"
         )
-    if is_mxfp8 and _tile_k_override is None and mma_tiler_mn[0] != 128:
+    if (
+        is_mxfp8
+        and _tile_k_override is None
+        and mma_tiler_mn[0] != 128
+        and k % 128 == 0
+    ):
         # A caller's explicit M tile can differ from the default tile that
         # justified automatic BK64 selection. Keep its native BK128 path;
         # an explicitly forced incompatible BK64 still fails validation below.
@@ -699,7 +721,9 @@ def dense_gemm(
             )
         b_launch_torch = rhs_values_tiled
     if is_mxfp8:
-        _validate_mxfp8_bk64_plan(tile_k, mma_tiler_mn, swap_ab)
+        _validate_mxfp8_bk64_plan(
+            tile_k, mma_tiler_mn, swap_ab, allow_short_m=(k % 128 != 0)
+        )
     # k-reuse relies on SFB being the 128x128-block weight operand; with
     # swap_ab the smem B slot holds activations, so force it off there.
     sfb_k_reuse = bool(sfb_k_replicated) and not swap_ab and is_mxfp8
@@ -878,7 +902,7 @@ def dense_gemm(
             cluster_shape_mn=cluster_shape_mn,
             policy=policy,
             sm_count=sm_count,
-            sm_version="sm_120",
+            sm_version=target_smem_arch(),
             mxfp6_fmt_a=mxfp6_fmt_a,
             mxfp6_fmt_b=mxfp6_fmt_b,
             b_packed=b_packed,
@@ -916,7 +940,7 @@ def dense_gemm(
         expected_scale_mma_shape = (
             32,
             4,
-            1,
+            (m + 127) // 128,
             4,
             quant_c_width // 128,
             1,
@@ -926,10 +950,9 @@ def dense_gemm(
             or swap_ab
             or c_dtype != "bfloat16"
             or m < 1
-            or m > 16
             or n % 32 != 0
             or quant_c_width % 128 != 0
-            or mma_tiler_mn[1] != 64
+            or mma_tiler_mn[1] % 32 != 0
             or quant_c_values.shape != (m, quant_c_width)
             or not quant_c_values.is_contiguous()
             or quant_c_values.dtype != torch.float8_e4m3fn
@@ -939,7 +962,7 @@ def dense_gemm(
             or quant_c_scale_mma.shape != expected_scale_mma_shape
             or quant_c_scale_mma.dtype != torch.float8_e8m0fnu
         ):
-            raise ValueError("quantized C is restricted to the BF16 WO-A decode layout")
+            raise ValueError("quantized C requires aligned BF16 MXFP8 output layout")
         if out is None:
             out = _empty_dense_gemm_output(
                 m,
@@ -967,7 +990,7 @@ def dense_gemm(
             cluster_shape_mn=cluster_shape_mn,
             policy=policy,
             sm_count=sm_count,
-            sm_version="sm_120",
+            sm_version=target_smem_arch(),
             load_path=load_path,
             swap_ab=swap_ab,
             sfb_k_reuse=sfb_k_reuse,
@@ -1001,6 +1024,105 @@ def dense_gemm(
             quant_c_values_gpu=quant_c_values,
             quant_c_scale_rows_gpu=quant_c_scale_rows,
             quant_c_scale_mma_gpu=quant_c_scale_mma,
+        )
+    if residual is not None or rope_cos_sin is not None or rope_dim > 0:
+        has_residual = residual is not None
+        if has_residual:
+            if (
+                split_k_output
+                or swap_ab
+                or c_dtype != "bfloat16"
+                or n % 8 != 0
+                or residual.dtype != torch.bfloat16
+                or residual.device != a_torch.device
+                or residual.shape != (m, n, l)
+                or residual.data_ptr() % 16 != 0
+                or any(
+                    size > 1 and actual != expected
+                    for size, actual, expected in zip(
+                        (m, n, l), residual.stride(), (n, 1, m * n)
+                    )
+                )
+            ):
+                raise ValueError(
+                    "residual addend requires single-slice unswapped BF16 [M,N,L] "
+                    "matching the dense GEMM output layout"
+                )
+        if rope_cos_sin is not None or rope_dim > 0:
+            if (
+                rope_cos_sin is None
+                or split_k_output
+                or swap_ab
+                or c_dtype != "bfloat16"
+                or rope_dim != 64
+                or rope_head_dim < rope_dim
+                or rope_head_dim % rope_dim != 0
+                or n % rope_head_dim != 0
+                or rope_cos_sin.dtype != torch.float32
+                or rope_cos_sin.device != a_torch.device
+                or not rope_cos_sin.is_contiguous()
+                or rope_cos_sin.data_ptr() % 16 != 0
+                or (
+                    rope_cos_sin.shape != (m, rope_dim)
+                    and rope_cos_sin.shape != (m, rope_dim // 2, 2)
+                )
+            ):
+                raise ValueError(
+                    "Q-RoPE epilogue requires single-slice unswapped BF16 output, "
+                    "rope_dim=64, aligned rope_head_dim dividing N, and contiguous "
+                    "FP32 [M, 64] or [M, 32, 2] cos/sin table"
+                )
+        if out is None:
+            out = _empty_dense_gemm_output(
+                m,
+                n,
+                l,
+                dtype=torch.bfloat16,
+                device=a_torch.device,
+            )
+        compiled_ext = _get_compiled_dense_gemm(
+            n=n,
+            k=k,
+            l=l,
+            c_l=kernel_c_l,
+            a_major="k",
+            b_major="k",
+            c_major="n",
+            ab_dtype=ab_cutlass_dtype,
+            sf_dtype=get_cutlass_dtype(sf_dtype),
+            c_dtype=c_cutlass_dtype,
+            alpha_dtype=get_cutlass_dtype(alpha_dtype),
+            sf_vec_size=sf_vec_size,
+            mma_k=mma_k,
+            tile_k=tile_k,
+            mma_tiler_mn=mma_tiler_mn,
+            cluster_shape_mn=cluster_shape_mn,
+            policy=policy,
+            sm_count=sm_count,
+            sm_version=target_smem_arch(),
+            load_path=load_path,
+            swap_ab=swap_ab,
+            sfb_k_reuse=sfb_k_reuse,
+            b_tile_major=rhs_values_tiled is not None,
+            alpha_is_one=alpha_is_one,
+            plain_fp8=plain_fp8,
+            block_fp8=block_fp8,
+            has_residual=has_residual,
+            rope_head_dim=int(rope_head_dim),
+            rope_dim=int(rope_dim),
+            rope_split=bool(rope_split),
+            rope_inverse=bool(rope_inverse),
+        )
+        return compiled_ext(
+            a_tensor_gpu=a_torch,
+            b_tensor_gpu=b_launch_torch,
+            sfa_tensor_gpu=sfa_torch,
+            sfb_tensor_gpu=sfb_torch,
+            c_tensor_gpu=out,
+            alpha_tensor_gpu=alpha,
+            stream_int=stream_int,
+            residual_gpu=residual,
+            rope_cos_sin_gpu=rope_cos_sin,
         )
     if out is None and not plain_fp8:
         # No caller-owned output buffer: functional launch (allocate + return
@@ -1099,7 +1221,7 @@ def dense_gemm(
             cluster_shape_mn=cluster_shape_mn,
             policy=policy,
             sm_count=sm_count,
-            sm_version="sm_120",
+            sm_version=target_smem_arch(),
             load_path=load_path,
             swap_ab=swap_ab,
             sfb_k_reuse=False,

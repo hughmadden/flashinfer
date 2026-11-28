@@ -163,7 +163,7 @@ def _use_sm120_sparse_mla(*, backend: str | None, device: torch.device) -> bool:
         return False
     from b12x._lib.intrinsics.arch import get_sm_version
 
-    return get_sm_version(device) >= 120
+    return get_sm_version(device) >= 89
 
 
 def _resolve_mla_prefill_strategy() -> Literal["auto", "single", "split"]:

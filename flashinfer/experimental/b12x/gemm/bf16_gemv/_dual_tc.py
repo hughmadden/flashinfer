@@ -22,6 +22,7 @@ from b12x._lib.compiler import KernelCompileSpec, compile as b12x_compile, run_c
 from b12x._lib.intrinsics.memory import get_ptr_as_int64, ld_global_nc_v4_u32
 from b12x._lib.intrinsics.mma import bf16_mma_m16n8k16_f32
 from b12x._lib.program_cache import program_cache
+from b12x._lib.sm80_pipeline import target_is_pre_hopper
 from b12x._lib.utils.device import current_cuda_stream
 from b12x._lib.utils.pointers import make_ptr
 
@@ -30,6 +31,7 @@ from ._tensor_core import (
     _atomic_add_gpu_u32,
     _flat,
     _ld_global_cg_v4_f32,
+    _ld_tc_weight_v4_u32,
     _st_global_release_u32,
     _st_global_wb_v4_f32,
 )
@@ -77,6 +79,7 @@ class DualBf16TCGemvKernel:
             w -= 1
         self.warps = w
         self.chunks_per_warp = self.chunks_per_split // self.warps
+        self._is_sm89 = target_is_pre_hopper()
 
     def _shared_storage_cls(self):
         class SharedStorage:
@@ -175,10 +178,10 @@ class DualBf16TCGemvKernel:
             offset = Int64(chunk * 128 + quad * 32)
             pa = w_base + Int64(row_a) * w_stride * 2 + offset
             pb = w_base + Int64(row_b) * w_stride * 2 + offset
-            wa0, wa1, wa2, wa3 = ld_global_nc_v4_u32(pa)
-            wa4, wa5, wa6, wa7 = ld_global_nc_v4_u32(pa + Int64(16))
-            wb0, wb1, wb2, wb3 = ld_global_nc_v4_u32(pb)
-            wb4, wb5, wb6, wb7 = ld_global_nc_v4_u32(pb + Int64(16))
+            wa0, wa1, wa2, wa3 = _ld_tc_weight_v4_u32(pa, self._is_sm89)
+            wa4, wa5, wa6, wa7 = _ld_tc_weight_v4_u32(pa + Int64(16), self._is_sm89)
+            wb0, wb1, wb2, wb3 = _ld_tc_weight_v4_u32(pb, self._is_sm89)
+            wb4, wb5, wb6, wb7 = _ld_tc_weight_v4_u32(pb + Int64(16), self._is_sm89)
             wa = (wa0, wa1, wa2, wa3, wa4, wa5, wa6, wa7)
             wb = (wb0, wb1, wb2, wb3, wb4, wb5, wb6, wb7)
             for mt in cutlass.range_constexpr(self.max_m_tiles):
@@ -209,9 +212,9 @@ class DualBf16TCGemvKernel:
         )
         if cutlass.const_expr(self.warps > 1):
             for mt in cutlass.range_constexpr(self.max_m_tiles):
-                base = ((mt * self.warps + warp) * _LANES + lane) * 4
+                wbase = (mt * self.warps + warp) * 4
                 for e in cutlass.range_constexpr(4):
-                    partials[base + e] = acc[mt, e]
+                    partials[(wbase + e) * _LANES + lane] = acc[mt, e]
             cute.arch.sync_threads()
 
         if cutlass.const_expr(self.split_k == 1):
@@ -223,11 +226,11 @@ class DualBf16TCGemvKernel:
                     t3 = acc[mt, 3] if cutlass.const_expr(self.warps == 1) else Float32(0.0)
                     if cutlass.const_expr(self.warps > 1):
                         for w in cutlass.range_constexpr(self.warps):
-                            pbase = ((mt * self.warps + w) * _LANES + lane) * 4
-                            t0 = t0 + partials[pbase + 0]
-                            t1 = t1 + partials[pbase + 1]
-                            t2 = t2 + partials[pbase + 2]
-                            t3 = t3 + partials[pbase + 3]
+                            wbase = (mt * self.warps + w) * 4
+                            t0 = t0 + partials[(wbase + 0) * _LANES + lane]
+                            t1 = t1 + partials[(wbase + 1) * _LANES + lane]
+                            t2 = t2 + partials[(wbase + 2) * _LANES + lane]
+                            t3 = t3 + partials[(wbase + 3) * _LANES + lane]
                     f_lo = first + group
                     f_hi = first + group + 8
                     r0 = Int32(mt * 8) + quad * 2
@@ -266,11 +269,11 @@ class DualBf16TCGemvKernel:
                     t3 = acc[mt, 3] if cutlass.const_expr(self.warps == 1) else Float32(0.0)
                     if cutlass.const_expr(self.warps > 1):
                         for w in cutlass.range_constexpr(self.warps):
-                            pbase = ((mt * self.warps + w) * _LANES + lane) * 4
-                            t0 = t0 + partials[pbase + 0]
-                            t1 = t1 + partials[pbase + 1]
-                            t2 = t2 + partials[pbase + 2]
-                            t3 = t3 + partials[pbase + 3]
+                            wbase = (mt * self.warps + w) * 4
+                            t0 = t0 + partials[(wbase + 0) * _LANES + lane]
+                            t1 = t1 + partials[(wbase + 1) * _LANES + lane]
+                            t2 = t2 + partials[(wbase + 2) * _LANES + lane]
+                            t3 = t3 + partials[(wbase + 3) * _LANES + lane]
                     vaddr = scratch_base + (sbase + Int64((mt * _LANES + lane) * 4)) * Int64(4)
                     _st_global_wb_v4_f32(vaddr, t0, t1, t2, t3)
             cute.arch.sync_threads()
@@ -369,7 +372,7 @@ def compile_dual_tc_projection(
             Int64(n_b),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "gemm.bf16_projection.dual_tc_multirow", 1, key
+                "gemm.bf16_projection.dual_tc_multirow", 2, key
             ),
         )
 

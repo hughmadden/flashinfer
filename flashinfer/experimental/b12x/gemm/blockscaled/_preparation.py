@@ -32,6 +32,7 @@ from ._tuning import (
     effective_a16_config,
     functional_mxfp8_quantization,
     mxfp8_a16_dequant,
+    mxfp8_sm89_a16_dequant,
     quantized_expected_m,
     quantized_query,
 )
@@ -105,7 +106,7 @@ def _pad_activation_scale_rows(query, lowering):
 
 
 @program_cache(scope="preparation")
-def compile_packed(
+def _compile_packed_cached(
     query_payload,
     config_payload,
     dense_payload,
@@ -113,6 +114,8 @@ def compile_packed(
     ordinal,
     sm_count,
     capability,
+    w11a,
+    w12d,
 ):
     import cutlass
     from . import _quantize, _reduce
@@ -149,6 +152,41 @@ def compile_packed(
                         config.split_k,
                         config.mma_warps or 8,
                         config.tile_n or 16,
+                        w11a=w11a,
+                        w12d=w12d,
+                    ),
+                    **activation_program,
+                }
+            if config.a16_backend == "simt_gemv":
+                if config.split_k is not None and config.split_k < 0:
+                    from ._mxfp8_simt_gemv import compile_mxfp8_simt_streamk_gemv
+
+                    num_ctas = abs(int(config.split_k)) * int(sm_count)
+                    return {
+                        "gemm": compile_mxfp8_simt_streamk_gemv(
+                            ordinal,
+                            query.out_features,
+                            query.in_features,
+                            query.padded_in_features,
+                            rows_per_tile=config.tile_m,
+                            cols_per_tile=config.tile_n,
+                            block_threads=(config.mma_warps or 4) * 32,
+                            num_ctas=num_ctas,
+                        ),
+                        **activation_program,
+                    }
+                from ._mxfp8_simt_gemv import compile_mxfp8_simt_gemv
+
+                return {
+                    "gemm": compile_mxfp8_simt_gemv(
+                        ordinal,
+                        query.out_features,
+                        query.in_features,
+                        query.padded_in_features,
+                        rows_per_tile=config.tile_m,
+                        cols_per_cta=config.tile_n,
+                        block_threads=(config.mma_warps or 2) * 32,
+                        w11a=w11a,
                     ),
                     **activation_program,
                 }
@@ -163,6 +201,40 @@ def compile_packed(
                         config.tile_m,
                         query.recipe,
                     )
+                }
+            if (
+                tuple(capability) == (8, 9)
+                and query.recipe == "mxfp8"
+                and config.a16_backend == "auto"
+            ):
+                from ._dequant import (
+                    DEQUANT_BLOCK_K,
+                    DEQUANT_BLOCK_R,
+                    _dequantize_mxfp8,
+                )
+
+                k = query.in_features
+                return {
+                    **activation_program,
+                    "dequant": _dequantize_mxfp8.warmup(
+                        torch.float8_e4m3fn,
+                        torch.uint8,
+                        torch.bfloat16,
+                        query.out_features,
+                        0,
+                        K=k,
+                        BLOCK_R=DEQUANT_BLOCK_R,
+                        BLOCK_K=DEQUANT_BLOCK_K,
+                        W_K=query.padded_in_features,
+                        grid=(
+                            triton.cdiv(query.out_features, DEQUANT_BLOCK_R),
+                            triton.cdiv(k, DEQUANT_BLOCK_K),
+                            1,
+                        ),
+                        num_warps=4,
+                        num_stages=1,
+                        enable_fp_fusion=False,
+                    ),
                 }
             bn, bk, slices = effective_a16_config(query, config)
             gemm = _module__lib_dense_gemm_compile._get_compiled_dense_gemm(
@@ -186,7 +258,7 @@ def compile_packed(
                     True, True, False, slices, False, False
                 ),
                 sm_count,
-                f"sm_{capability[0]}{capability[1]}a",
+                f"sm_{capability[0]}{capability[1]}{'a' if capability[0] >= 9 else ''}",
                 "tma",
                 query.recipe in BLOCK_CODECS and config.tile_m == 8,
                 False,
@@ -211,15 +283,17 @@ def compile_packed(
                     _dequantize_mxfp8,
                 )
 
-                k = query.padded_in_features
+                k = query.in_features
                 programs["dequant"] = _dequantize_mxfp8.warmup(
                     torch.float8_e4m3fn,
                     torch.uint8,
                     torch.bfloat16,
                     query.out_features,
+                    0,
                     K=k,
                     BLOCK_R=DEQUANT_BLOCK_R,
                     BLOCK_K=DEQUANT_BLOCK_K,
+                    W_K=query.padded_in_features,
                     grid=(
                         triton.cdiv(query.out_features, DEQUANT_BLOCK_R),
                         triton.cdiv(k, DEQUANT_BLOCK_K),
@@ -294,6 +368,40 @@ def compile_packed(
         return programs
 
 
+def compile_packed(
+    query_payload,
+    config_payload,
+    dense_payload,
+    short_dense_payload,
+    ordinal,
+    sm_count,
+    capability,
+):
+    from ..bf16_gemv._tensor_core import (
+        sm89_w11a_gemv_enabled,
+        sm89_w12d_gemv_enabled,
+    )
+
+    is_sm89 = tuple(capability) == (8, 9)
+    w11a = sm89_w11a_gemv_enabled() if is_sm89 else False
+    w12d = sm89_w12d_gemv_enabled() if is_sm89 else False
+    return _compile_packed_cached(
+        query_payload,
+        config_payload,
+        dense_payload,
+        short_dense_payload,
+        ordinal,
+        sm_count,
+        capability,
+        w11a,
+        w12d,
+    )
+
+
+compile_packed.cache_clear = _compile_packed_cached.cache_clear
+compile_packed.cache_info = _compile_packed_cached.cache_info
+
+
 def _mxfp8_bases_nbytes(query):
     from b12x.gemm._shared.wo_mxfp8 import (
         MXFP8_SCALE_K_TILE,
@@ -331,20 +439,48 @@ def _workspace_bytes(query, config, device=None):
 def _projection_workspace_bytes(query, config, device):
     if config.mode == "a16":
         if config.a16_backend == "tc_gemv":
-            from ._mxfp8_tc_gemv import mxfp8_tc_gemv_workspace_bytes
+            from ._mxfp8_tc_gemv import (
+                mxfp8_tc_gemv_active_k,
+                mxfp8_tc_gemv_workspace_bytes,
+            )
 
+            active_k = mxfp8_tc_gemv_active_k(
+                query.in_features, query.padded_in_features
+            )
+            sms = 114 if device is None else device.sm_count
             return mxfp8_tc_gemv_workspace_bytes(
                 query.num_tokens,
                 query.out_features,
                 config.split_k,
                 config.tile_n or 16,
+                active_k=active_k,
+                sm_count=sms,
             )
+        if config.a16_backend == "simt_gemv":
+            if config.split_k is not None and config.split_k < 0:
+                from ._mxfp8_simt_gemv import mxfp8_simt_streamk_scratch_bytes
+
+                sms = 114 if device is None else device.sm_count
+                return mxfp8_simt_streamk_scratch_bytes(
+                    config.tile_m,
+                    query.out_features,
+                    query.in_features,
+                    abs(int(config.split_k)) * sms,
+                    cols_per_tile=config.tile_n,
+                )
+            return 0
+        if (
+            device is not None
+            and device.compute_capability == (8, 9)
+            and mxfp8_sm89_a16_dequant(query, config, device)
+        ):
+            return query.out_features * query.in_features * 2
         slices = effective_a16_config(query, config)[2]
         partials = (
             slices * query.num_tokens * query.out_features * 4 if slices > 1 else 0
         )
         if mxfp8_a16_dequant(query, config):
-            return max(partials, query.out_features * query.padded_in_features * 2)
+            return max(partials, query.out_features * query.in_features * 2)
         return partials
     if functional_mxfp8_quantization(query, config):
         if not query.codegen["split_k_atomic"] or not query.allow_bf16_atomic_reduction:
@@ -459,7 +595,10 @@ class _PackedExecutionState:
             raise ValueError(
                 "packed execution exceeds its capacity or differs from its exact M"
             )
-        is_tc_gemv = config.mode == "a16" and config.a16_backend == "tc_gemv"
+        is_tc_gemv = config.mode == "a16" and config.a16_backend in (
+            "tc_gemv",
+            "simt_gemv",
+        )
         source_layout_ok = source.is_contiguous() or (
             is_tc_gemv
             and source.ndim == 2
@@ -609,11 +748,14 @@ class _PackedExecutionState:
             if (
                 config.mode == "a16"
                 and "dequant" in self.programs
-                and m >= MXFP8_A16_DEQUANT_MIN_ROWS
+                and (
+                    m >= MXFP8_A16_DEQUANT_MIN_ROWS
+                    or "gemm" not in self.programs
+                )
             ):
                 from ._dequant import DEQUANT_BLOCK_K, DEQUANT_BLOCK_R
 
-                k = q.padded_in_features
+                k = q.in_features
                 weight = (
                     workspace[: q.out_features * k * 2]
                     .view(torch.bfloat16)
@@ -630,9 +772,11 @@ class _PackedExecutionState:
                     scale_bytes,
                     weight,
                     q.out_features,
+                    1 if scales.ndim == 3 else 0,
                     k,
                     DEQUANT_BLOCK_R,
                     DEQUANT_BLOCK_K,
+                    q.padded_in_features,
                 )
                 torch.mm(
                     source.view(m, q.in_features),
@@ -642,15 +786,42 @@ class _PackedExecutionState:
                 return out
             if config.mode == "a16" and config.a16_backend == "tc_gemv":
                 src_2d = source if source.ndim == 2 else source.view(m, q.in_features)
+                need_ws = config.split_k > 1 or (
+                    config.split_k < 0 and self.required_workspace > 0
+                )
                 self.programs["gemm"](
                     src_2d,
                     values,
                     scale_bytes,
                     out.view(m, q.out_features),
-                    workspace if config.split_k > 1 else None,
+                    workspace if need_ws else None,
                     self.tc_flags,
                     cuda_stream_to_int(stream),
+                    linear_scales=(scales.ndim == 3),
                 )
+                return out
+            if config.mode == "a16" and config.a16_backend == "simt_gemv":
+                src_2d = source if source.ndim == 2 else source.view(m, q.in_features)
+                if config.split_k is not None and config.split_k < 0:
+                    self.programs["gemm"](
+                        src_2d,
+                        values,
+                        scale_bytes,
+                        out.view(m, q.out_features),
+                        workspace if self.required_workspace > 0 else None,
+                        self.tc_flags,
+                        cuda_stream_to_int(stream),
+                        linear_scales=(scales.ndim == 3),
+                    )
+                else:
+                    self.programs["gemm"](
+                        src_2d,
+                        values,
+                        scale_bytes,
+                        out.view(m, q.out_features),
+                        cuda_stream_to_int(stream),
+                        linear_scales=(scales.ndim == 3),
+                    )
                 return out
             if config.mode == "a16":
                 import cutlass
@@ -732,7 +903,10 @@ class _PackedExecutionState:
             )
             core.run(
                 (packed_values.view(m, stored_k, 1), scale_view),
-                (values.view(q.out_features, stored_k, 1), scales),
+                (
+                    values.view(q.out_features, stored_k, 1),
+                    scales if nvfp4 else scales.view(torch.float8_e8m0fnu),
+                ),
                 out=out.view(m, q.out_features, 1),
                 alpha=alpha,
                 stream=stream,
@@ -834,28 +1008,81 @@ def _plan_bf16(query: BlockscaledQuery, *, invocation=FrozenMapping(), override=
         if (
             config.mode == "a16"
             and config.a16_backend == "tc_gemv"
-            and config.split_k > 1
+            and config.split_k is not None
+            and (config.split_k > 1 or config.split_k < 0)
         ):
-            from ._mxfp8_tc_gemv import _FLAGS_CACHE, mxfp8_tc_gemv_flags_bytes
-
-            n_per_cta = config.tile_n or 16
-            fbytes = mxfp8_tc_gemv_flags_bytes(
-                query.out_features, config.split_k, n_per_cta
+            from ._mxfp8_tc_gemv import (
+                _FLAGS_CACHE,
+                mxfp8_tc_gemv_active_k,
+                mxfp8_tc_gemv_flags_bytes,
             )
-            fkey = (
-                device.ordinal,
+
+            n_per_cta = 8 if config.split_k < 0 else (config.tile_n or 16)
+            active_k = mxfp8_tc_gemv_active_k(
+                query.in_features, query.padded_in_features
+            )
+            fbytes = mxfp8_tc_gemv_flags_bytes(
                 query.out_features,
-                query.padded_in_features,
                 config.split_k,
                 n_per_cta,
+                active_k=active_k,
+                sm_count=device.identity.sm_count,
             )
-            persistent.append(
-                PersistentMemory(
-                    ("blockscaled.mxfp8_tc_gemv_flags", *fkey),
-                    fbytes,
-                    fbytes if fkey in _FLAGS_CACHE else 0,
+            if fbytes > 0:
+                fkey = (
+                    device.ordinal,
+                    query.out_features,
+                    query.padded_in_features,
+                    config.split_k,
+                    n_per_cta,
                 )
+                persistent.append(
+                    PersistentMemory(
+                        ("blockscaled.mxfp8_tc_gemv_flags", *fkey),
+                        fbytes,
+                        fbytes if fkey in _FLAGS_CACHE else 0,
+                    )
+                )
+        if (
+            config.mode == "a16"
+            and config.a16_backend == "simt_gemv"
+            and config.split_k is not None
+            and config.split_k < 0
+        ):
+            from ._mxfp8_simt_gemv import (
+                _MXFP8_SIMT_STREAMK_FLAGS_CACHE,
+                _mxfp8_simt_streamk_geometry,
+                mxfp8_simt_streamk_flags_bytes,
             )
+
+            num_ctas = abs(int(config.split_k)) * device.identity.sm_count
+            fbytes = mxfp8_simt_streamk_flags_bytes(
+                query.out_features,
+                query.in_features,
+                num_ctas,
+                cols_per_tile=config.tile_n,
+            )
+            if fbytes > 0:
+                _, _, eff_ctas, _, _, _ = _mxfp8_simt_streamk_geometry(
+                    query.out_features,
+                    query.in_features,
+                    num_ctas,
+                    cols_per_tile=config.tile_n,
+                )
+                fkey = (
+                    device.ordinal,
+                    query.out_features,
+                    query.in_features,
+                    eff_ctas,
+                    config.tile_n,
+                )
+                persistent.append(
+                    PersistentMemory(
+                        ("blockscaled.mxfp8_simt_streamk_flags", *fkey),
+                        fbytes,
+                        fbytes if fkey in _MXFP8_SIMT_STREAMK_FLAGS_CACHE else 0,
+                    )
+                )
         return MemoryRequirements(scratch, tuple(persistent))
 
     def materialize(selection, device):
@@ -953,7 +1180,8 @@ def _plan_bf16(query: BlockscaledQuery, *, invocation=FrozenMapping(), override=
         if (
             config.mode == "a16"
             and config.a16_backend == "tc_gemv"
-            and config.split_k > 1
+            and config.split_k is not None
+            and (config.split_k > 1 or (config.split_k < 0 and needed > 0))
         ):
             from ._mxfp8_tc_gemv import cached_mxfp8_tc_gemv_flags
 
@@ -962,7 +1190,23 @@ def _plan_bf16(query: BlockscaledQuery, *, invocation=FrozenMapping(), override=
                 query.out_features,
                 query.padded_in_features,
                 config.split_k,
-                config.tile_n or 16,
+                8 if config.split_k < 0 else (config.tile_n or 16),
+            )
+        elif (
+            config.mode == "a16"
+            and config.a16_backend == "simt_gemv"
+            and config.split_k is not None
+            and config.split_k < 0
+            and needed > 0
+        ):
+            from ._mxfp8_simt_gemv import cached_mxfp8_simt_streamk_flags
+
+            tc_flags = cached_mxfp8_simt_streamk_flags(
+                resolved_device,
+                query.out_features,
+                query.in_features,
+                abs(int(config.split_k)) * device.identity.sm_count,
+                cols_per_tile=config.tile_n,
             )
         return _PackedExecutionState(
             query,
