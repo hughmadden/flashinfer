@@ -4,6 +4,7 @@
 - ``mhc``: fused RMSNorm + hyper-connection residual mixing + projection
   (DeepSeek-style mHC), pre/post/post-pre phases.
 - ``torch_rmsnorm``: caller-owned BF16 RMSNorm with Torch's vectorized FP32 reduction order.
+- ``overlay_project``: in-place per-row low-rank runtime overlay projection.
 """
 
 from __future__ import annotations
@@ -11,7 +12,7 @@ from __future__ import annotations
 import importlib
 from typing import Any
 
-_OP_MODULES = ("hyperconnection", "mhc", "torch_rmsnorm")
+_OP_MODULES = ("hyperconnection", "mhc", "overlay_project", "torch_rmsnorm")
 
 
 def __getattr__(name: str) -> Any:
