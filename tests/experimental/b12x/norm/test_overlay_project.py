@@ -1,0 +1,254 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
+# SPDX-License-Identifier: Apache-2.0
+"""Tests for prepared per-row low-rank runtime overlay projection."""
+
+import pytest
+import torch
+
+from b12x.norm import overlay_project
+from b12x.preparation import PreparationSession, PreparedCall
+
+
+def test_preparation_catalog_resolves_overlay_project_contract():
+    from b12x.preparation.catalog import TUNING_COMPONENTS
+
+    registrations = [
+        entry
+        for entry in TUNING_COMPONENTS
+        if entry.op_qualname == "norm.overlay_project"
+    ]
+    assert len(registrations) == 1
+    assert registrations[0].load() is overlay_project.TUNING
+
+
+@pytest.mark.parametrize("width", [0, -4, 3, True, 2**24 + 4])
+def test_query_rejects_unsupported_hidden_size(width):
+    with pytest.raises(ValueError, match="multiple of four"):
+        overlay_project.OverlayProjectQuery(hidden_size=width)
+
+
+def test_reference_preserves_stock_rows_and_matches_exact_low_rank_math():
+    torch.manual_seed(42)
+    hidden, tokens = 5120, 6
+    x = torch.randn((tokens, hidden), dtype=torch.bfloat16)
+    x_orig = x.clone()
+    requests = torch.tensor([0, 1, 0, 2, 1, 3], dtype=torch.int64)
+    # Req 0: stock (0.0), Req 1: drowzeys rank-1 (slot 1), Req 2: asymmetric rank-3 (slot 2), Req 3: stock
+    overlay_slots = torch.tensor([0.0, 1.0, 2.0, 0.0], dtype=torch.float32)
+
+    max_overlays, num_sites, num_layers = 4, 2, 40
+    meta = torch.zeros((max_overlays, num_sites, num_layers, 4), dtype=torch.int32)
+    scales = torch.zeros((max_overlays, num_sites, num_layers), dtype=torch.float32)
+    pool = torch.zeros((16, hidden), dtype=torch.float32)
+
+    # Slot 1: symmetric rank-1 (drowzeys style, alpha=3.5 on layer 10 site 0, c_off_p1=0)
+    r = torch.randn(hidden, dtype=torch.float32)
+    r = r / r.norm()
+    pool[0] = r
+    meta[0, 0, 10] = torch.tensor([0, 0, 1, 0], dtype=torch.int32)
+    scales[0, 0, 10] = 3.5
+
+    # Slot 2: asymmetric rank-3 A(B^T y) on layer 10 site 0
+    A = torch.randn((3, hidden), dtype=torch.float32) * 0.05
+    B = torch.randn((3, hidden), dtype=torch.float32) * 0.05
+    pool[1:4] = A
+    pool[4:7] = B
+    meta[1, 0, 10] = torch.tensor([1, 4, 3, 0], dtype=torch.int32)
+    scales[1, 0, 10] = 1.25
+
+    overlay_project.reference_apply(
+        x, requests, overlay_slots, meta, scales, pool, site=0, layer=10
+    )
+
+    # Stock rows (tokens 0, 2, 5) must be bit-identical
+    for idx in (0, 2, 5):
+        assert torch.equal(x[idx].view(torch.int16), x_orig[idx].view(torch.int16))
+
+    # Slot 1 rows (tokens 1, 4) match y - 3.5 * r * (r^T y)
+    for idx in (1, 4):
+        y = x_orig[idx].float()
+        expected = (y - 3.5 * (y @ r) * r).to(torch.bfloat16)
+        assert torch.equal(x[idx].view(torch.int16), expected.view(torch.int16))
+
+    # Slot 2 row (token 3) matches y - 1.25 * A^T (B y)
+    y = x_orig[3].float()
+    expected = (y - 1.25 * (A.T @ (B @ y))).to(torch.bfloat16)
+    assert torch.equal(x[3].view(torch.int16), expected.view(torch.int16))
+
+    # Unedited layer (layer 9) leaves every row bit-identical
+    x_layer9 = x_orig.clone()
+    overlay_project.reference_apply(
+        x_layer9, requests, overlay_slots, meta, scales, pool, site=0, layer=9
+    )
+    assert torch.equal(x_layer9.view(torch.int16), x_orig.view(torch.int16))
+
+
+def test_reference_exact_grimjim_norm_preserving_and_tp_linearity():
+    """Prove y' = c * y - alpha * a * (b^T y) matches grimjim norm-preserving W_out @ x
+    and commutes linearly across TP rank partials."""
+    torch.manual_seed(1017)
+    hidden, in_dim, tokens, tp = 256, 128, 4, 4
+    W = torch.randn((hidden, in_dim), dtype=torch.float32) * 0.1
+    u = torch.randn(hidden, dtype=torch.float32)
+    u = u / u.norm()
+    alpha = 3.2
+
+    # Reference grimjim norm-preserving biprojection (WARMIND-1017 EXPLAINER.md §1.2)
+    d = W.norm(dim=1)
+    W_hat = W / d[:, None]
+    W_hat_p = W_hat - alpha * torch.outer(u, u @ W_hat)
+    n = W_hat_p.norm(dim=1)
+    W_out = (d / n)[:, None] * W_hat_p
+
+    # Exact overlay decomposition: c = 1/n, a = (d/n)*u, b = u/d
+    c_vec = 1.0 / n
+    a_vec = (d / n) * u
+    b_vec = u / d
+
+    meta = torch.zeros((1, 2, 4, 4), dtype=torch.int32)
+    scales = torch.zeros((1, 2, 4), dtype=torch.float32)
+    pool = torch.zeros((4, hidden), dtype=torch.float32)
+    pool[0] = a_vec
+    pool[1] = b_vec
+    pool[2] = c_vec
+    meta[0, 0, 1] = torch.tensor([0, 1, 1, 3], dtype=torch.int32)
+    scales[0, 0, 1] = alpha
+
+    inp = torch.randn((tokens, in_dim), dtype=torch.float32)
+    expected_full = (inp @ W_out.T).to(torch.bfloat16)
+
+    # 1. Full activation overlay
+    y_full = (inp @ W.T).to(torch.bfloat16)
+    requests = torch.zeros(tokens, dtype=torch.int64)
+    overlay_slots = torch.tensor([1.0], dtype=torch.float32)
+    overlay_project.reference_apply(
+        y_full, requests, overlay_slots, meta, scales, pool, site=0, layer=1
+    )
+    torch.testing.assert_close(y_full, expected_full, atol=2e-2, rtol=2e-2)
+
+    # 2. TP-sharded partial outputs projected per rank BEFORE AllReduce sum
+    shard = in_dim // tp
+    partial_sum = torch.zeros((tokens, hidden), dtype=torch.float32)
+    for rank in range(tp):
+        sl = slice(rank * shard, (rank + 1) * shard)
+        y_rank = (inp[:, sl] @ W[:, sl].T).to(torch.bfloat16)
+        overlay_project.reference_apply(
+            y_rank, requests, overlay_slots, meta, scales, pool, site=0, layer=1
+        )
+        partial_sum += y_rank.float()
+    torch.testing.assert_close(
+        partial_sum.to(torch.bfloat16), expected_full, atol=3e-2, rtol=3e-2
+    )
+
+
+def test_reference_4stream_glp_projection():
+    torch.manual_seed(7)
+    hidden, tokens, streams = 128, 3, 4
+    x = torch.randn((tokens, streams, hidden), dtype=torch.bfloat16)
+    x_orig = x.clone()
+    requests = torch.tensor([0, 1, 0], dtype=torch.int64)
+    overlay_slots = torch.tensor([0.0, 1.0], dtype=torch.float32)
+    meta = torch.zeros((2, 2, 4, 4), dtype=torch.int32)
+    scales = torch.zeros((2, 2, 4), dtype=torch.float32)
+    pool = torch.zeros((4, hidden), dtype=torch.float32)
+    d = torch.randn(hidden, dtype=torch.float32)
+    d = d / d.norm()
+    pool[0] = d
+    meta[0, 1, 2] = torch.tensor([0, 0, 1, 0], dtype=torch.int32)
+    scales[0, 1, 2] = 0.75
+
+    overlay_project.reference_apply(
+        x, requests, overlay_slots, meta, scales, pool, site=1, layer=2
+    )
+    assert torch.equal(x[0].view(torch.int16), x_orig[0].view(torch.int16))
+    assert torch.equal(x[2].view(torch.int16), x_orig[2].view(torch.int16))
+    for s in range(streams):
+        y = x_orig[1, s].float()
+        expected = (y - 0.75 * (y @ d) * d).to(torch.bfloat16)
+        assert torch.equal(x[1, s].view(torch.int16), expected.view(torch.int16))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires assigned CUDA GPU")
+@pytest.mark.parametrize("streams,single_request", [(1, False), (1, True), (4, False)])
+@torch.no_grad()
+def test_cuda_graph_matches_reference_and_preserves_stock_bits(streams, single_request):
+    torch.cuda.set_device(0)
+    rng = torch.Generator(device="cuda").manual_seed(2026)
+    tokens, hidden = 8, 5120
+    shape = (tokens, hidden) if streams == 1 else (tokens, streams, hidden)
+    x = torch.randn(shape, device="cuda", dtype=torch.bfloat16, generator=rng)
+    requests = torch.tensor([0, 1, 0, 2, 1, 0, 2, 3], device="cuda", dtype=torch.int64)
+    overlay_slots = torch.tensor(
+        [1.0 if single_request else 0.0, 1.0, 2.0, 0.0],
+        device="cuda",
+        dtype=torch.float32,
+    )
+    meta = torch.zeros((4, 2, 40, 4), device="cuda", dtype=torch.int32)
+    scales = torch.zeros((4, 2, 40), device="cuda", dtype=torch.float32)
+    pool = torch.zeros((16, hidden), device="cuda", dtype=torch.float32)
+
+    r = torch.randn(hidden, device="cuda", dtype=torch.float32, generator=rng)
+    r = r / r.norm()
+    pool[0] = r
+    meta[0, 0, 10] = torch.tensor([0, 0, 1, 0], device="cuda", dtype=torch.int32)
+    scales[0, 0, 10] = 3.5
+
+    A = torch.randn((3, hidden), device="cuda", dtype=torch.float32, generator=rng) * 0.05
+    B = torch.randn((3, hidden), device="cuda", dtype=torch.float32, generator=rng) * 0.05
+    c = 1.0 + torch.randn(hidden, device="cuda", dtype=torch.float32, generator=rng) * 0.05
+    pool[1:4] = A
+    pool[4:7] = B
+    pool[7] = c
+    meta[1, 0, 10] = torch.tensor([1, 4, 3, 8], device="cuda", dtype=torch.int32)
+    scales[1, 0, 10] = 1.25
+
+    query = overlay_project.query_from_call(
+        x, requests, overlay_slots, meta, scales, pool,
+        site=0, layer=10, max_rank=16, single_request=single_request,
+    )
+    plan = overlay_project.plan(query, device=x.device)
+    with PreparationSession(device=x.device, autotune=False) as session:
+        session.prepare(
+            (
+                plan.request(
+                    name="overlay_project",
+                    prepare_call=lambda state: PreparedCall(
+                        run=lambda: state.run(
+                            x, requests, overlay_slots, meta, scales, pool, site=0, layer=10
+                        ),
+                        output=x,
+                    ),
+                ),
+            )
+        )
+
+        def forward(buf):
+            return overlay_project.run(
+                buf, requests, overlay_slots, meta, scales, pool, site=0, layer=10, plan=plan
+            )
+
+        compiled = torch.compile(forward, fullgraph=True)
+        compiled(x)
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with session.capture(), torch.cuda.graph(graph):
+            compiled(x)
+        session.freeze()
+
+        seed = torch.randn(shape, device="cuda", dtype=torch.bfloat16, generator=rng)
+        x.copy_(seed)
+        expected = seed.clone()
+        overlay_project.reference_apply(
+            expected, requests, overlay_slots, meta, scales, pool,
+            site=0, layer=10, single_request=single_request,
+        )
+        graph.replay()
+        torch.cuda.synchronize()
+
+        if not single_request:
+            # Stock rows must be strictly bit-identical
+            for idx in (0, 2, 5, 7):
+                assert torch.equal(x[idx].view(torch.int16), seed[idx].view(torch.int16))
+        torch.testing.assert_close(x, expected, atol=1e-2, rtol=1e-2)
+        graph.reset()
