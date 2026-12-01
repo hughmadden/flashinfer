@@ -650,9 +650,15 @@ def _bucket(query):
                 setup["hier4x2_quant_min_packs"]
             )
         elif setup.get("sm89_w11b"):
-            from .pcie_oneshot import sm89_w12d_hier4x2_quant_min_bytes
+            from .pcie_oneshot import (
+                sm89_w12d_hier4x2_fp32_quant_min_bytes,
+                sm89_w12d_hier4x2_quant_min_bytes,
+            )
 
-            w12d_q_bytes = sm89_w12d_hier4x2_quant_min_bytes()
+            if call.get("dtype") == "float32":
+                w12d_q_bytes = sm89_w12d_hier4x2_fp32_quant_min_bytes()
+            else:
+                w12d_q_bytes = sm89_w12d_hier4x2_quant_min_bytes()
             if w12d_q_bytes > 0:
                 alternatives[name]["w12d_quant_min_bytes"] = int(w12d_q_bytes)
         if "hier4x2_2stage_max_packs" in setup:

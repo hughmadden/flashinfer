@@ -108,10 +108,10 @@ class ActivationSpec:
             raise TypeError("swiglu_clamp_after_silu must be a boolean")
         if self.swiglu_clamp_after_silu and (
             self.nonlinearity != "silu"
-            or self.mode not in (ActivationMode.A4, ActivationMode.A16)
+            or self.mode not in (ActivationMode.A4, ActivationMode.A8, ActivationMode.A16)
         ):
             raise ValueError(
-                "post-SiLU clamping requires SiLU with A4 or A16 activations"
+                "post-SiLU clamping requires SiLU with A4, A8, or A16 activations"
             )
 
 
@@ -299,13 +299,13 @@ def plan_weights(
             )
             or (
                 source.format.value == "modelopt_nvfp4"
-                and activation.mode in (ActivationMode.A4, ActivationMode.A16)
+                and activation.mode in (ActivationMode.A4, ActivationMode.A8, ActivationMode.A16)
             )
         )
         and (not activation.a16_max_tokens or activation.mode is ActivationMode.A16)
     ):
         raise ValueError(
-            "CSF scale compression requires gated native MXFP4 A8/A16 or NVFP4 A4/A16"
+            "CSF scale compression requires gated native MXFP4 A8/A16 or NVFP4 A4/A8/A16"
         )
 
     if isinstance(source, PackedSource):
@@ -631,9 +631,12 @@ def _prepare_weights(
                 "input_scale and intermediate_scale must be supplied together"
             )
         elif input_scale is None:
-            if plan.source.format.value == "modelopt_nvfp4":
+            if (
+                plan.source.format.value == "modelopt_nvfp4"
+                and plan.activation.mode is ActivationMode.A4
+            ):
                 raise ValueError(
-                    "ModelOpt NVFP4 A4/A8 preparation requires activation scales"
+                    "ModelOpt NVFP4 A4 preparation requires activation scales"
                 )
             input_scale = (torch.empty if allocate is None else allocate)(
                 (plan.geometry.num_experts,),

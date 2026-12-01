@@ -636,7 +636,7 @@ def compile_oneshot_surface(query_payload, ordinal):
             use_sm89_w11b = (
                 bool(setup.get("sm89_w11b", False))
                 and query.world_size == 8
-                and call["dtype"] == "bfloat16"
+                and call["dtype"] in ("bfloat16", "float32")
                 and bool(call["stage_input"])
                 and int(setup.get("hier4x2_2stage_max_packs", 0)) == 0
             )
@@ -671,6 +671,7 @@ def compile_oneshot_surface(query_payload, ordinal):
                         sync_min_packs=sync_min_packs,
                         i7_sync_min_packs=i7_sync_min_packs,
                         w13c=use_sm89_w13c,
+                        dtype_name=call["dtype"],
                     )
                 else:
                     compiled[variant] = get_oneshot_launcher(

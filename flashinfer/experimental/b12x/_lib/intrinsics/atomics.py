@@ -137,7 +137,7 @@ def red_add_global_v4_f32(
     loc=None,
     ip=None,
 ):
-    """Reduce-add four FP32 elements at a 16-byte-aligned address."""
+    """Reduce-add four FP32 elements at a 16-byte-aligned address (SM90+)."""
     llvm.inline_asm(
         None,
         [
@@ -148,6 +148,40 @@ def red_add_global_v4_f32(
             Float32(val3).ir_value(loc=loc, ip=ip),
         ],
         "red.relaxed.gpu.global.v4.f32.add [$0], {$1, $2, $3, $4};",
+        "l,f,f,f,f",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def red_add_global_v4_f32_scalar(
+    addr: Int64,
+    val0: Float32,
+    val1: Float32,
+    val2: Float32,
+    val3: Float32,
+    *,
+    loc=None,
+    ip=None,
+):
+    """SM80/SM89-compatible scalar fallback for 4x contiguous FP32 global reduce-add."""
+    llvm.inline_asm(
+        None,
+        [
+            Int64(addr).ir_value(loc=loc, ip=ip),
+            Float32(val0).ir_value(loc=loc, ip=ip),
+            Float32(val1).ir_value(loc=loc, ip=ip),
+            Float32(val2).ir_value(loc=loc, ip=ip),
+            Float32(val3).ir_value(loc=loc, ip=ip),
+        ],
+        "red.relaxed.gpu.global.add.f32 [$0], $1;\n"
+        "red.relaxed.gpu.global.add.f32 [$0+4], $2;\n"
+        "red.relaxed.gpu.global.add.f32 [$0+8], $3;\n"
+        "red.relaxed.gpu.global.add.f32 [$0+12], $4;",
         "l,f,f,f,f",
         has_side_effects=True,
         is_align_stack=False,

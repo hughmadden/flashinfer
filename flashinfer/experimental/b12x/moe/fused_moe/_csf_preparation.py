@@ -23,7 +23,7 @@ def prepare_csf_block_weights(plan, weights, *, allocate=None):
     nvfp4 = isinstance(weights, Nvfp4CsfWeights)
     mode = plan.activation.mode
     if mode not in (
-        (ActivationMode.A4, ActivationMode.A16)
+        (ActivationMode.A4, ActivationMode.A8, ActivationMode.A16)
         if nvfp4
         else (ActivationMode.A8, ActivationMode.A16)
     ):
@@ -203,7 +203,7 @@ def prepare_csf_block_weights(plan, weights, *, allocate=None):
             zip(sources, tables, (rotation, 0), (n, h), strict=True)
         )
     )
-    decoder = Nvfp4CsfDecoder.prepare(*planes, *outputs)
+    decoder = Nvfp4CsfDecoder.prepare(*planes, *outputs, allocate=allocate)
     impl_plan = replace(prepared._impl.plan, csf_inline_scales=True)
     return replace(
         prepared,

@@ -198,6 +198,22 @@ def _is_sm89_device(device: torch.device | int | None = None) -> bool:
     return _device_compute_capability(device) == (8, 9)
 
 
+def _is_sm89_w4a8_supported(
+    quant_mode: str,
+    source_format: str,
+    device: torch.device | int | None,
+    k: int,
+    n: int,
+) -> bool:
+    if not _is_sm89_device(device):
+        return False
+    if quant_mode == "w4a8_mx" and source_format == "fp4_e8m0_k32":
+        return int(k) % 32 == 0 and int(n) % 32 == 0
+    if quant_mode == "w4a8_nvfp4" and source_format == "modelopt_nvfp4":
+        return int(k) % 64 == 0 and int(n) % 64 == 0
+    return False
+
+
 def _current_compute_capability() -> tuple[int, int] | None:
     """Return the active CUDA device capability without repeated driver queries."""
 
@@ -900,10 +916,11 @@ class TPMoEScratchCaps:
         if type(self.swiglu_clamp_after_silu) is not bool:
             raise TypeError("swiglu_clamp_after_silu must be a boolean")
         if self.swiglu_clamp_after_silu and (
-            quant_mode not in {"nvfp4", "w4a16"} or self.activation != "silu"
+            quant_mode not in {"nvfp4", "w4a8_nvfp4", "w4a16"}
+            or self.activation != "silu"
         ):
             raise ValueError(
-                "post-SiLU clamping requires SiLU with A4 or A16 activations"
+                "post-SiLU clamping requires SiLU with A4, A8, or A16 activations"
             )
         if self.core_token_counts is not None:
             object.__setattr__(
@@ -4099,17 +4116,11 @@ def _plan_core_workspace(
             ),
         )
 
-    # SM89 W4A8 MXFP4 uses its own unpadded N32/K32 kernels and compact scratch
+    # SM89 W4A8 MXFP4 / NVFP4 uses its own unpadded N32/K32 kernels and compact scratch
     # arena; avoid allocating SM120 dynamic workspace buffers on top of it.
-    if (
-        implementation == "dynamic"
-        and quant_mode == "w4a8_mx"
-        and source_format == "fp4_e8m0_k32"
-        and _is_sm89_device(device)
-        and k % 32 == 0
-        and n % 32 == 0
+    if implementation == "dynamic" and _is_sm89_w4a8_supported(
+        quant_mode, source_format, device, k, n
     ):
-        from b12x._lib.utils.device import get_num_sm
         from b12x.moe._shared.kernels.w4a8_sm89 import sm89_w4a8_scratch_nbytes
 
         max_tokens_cap = max(1, routed_rows // max(1, num_topk))
@@ -6383,6 +6394,55 @@ def _get_weight_views(
             activation_spec=activation_spec,
             cache=cache,
         )
+    if (
+        quant_mode == "w4a8_nvfp4"
+        and _is_sm89_device(w1_fp4.device)
+        and int(k) % 64 == 0
+        and int(n) % 64 == 0
+    ):
+        # SM89 W4A8 NVFP4 weights are repacked in-place to unpadded N32/K32
+        # lane-major layout during preparation (already in w13 half order) and
+        # scales stay in destination-0 MMA-swizzled E4M3 K16 layout.
+        if not w1_alphas.is_contiguous() or not w2_alphas.is_contiguous():
+            raise ValueError("w1_alphas and w2_alphas must be contiguous")
+        w1_scale_storage, w2_scale_storage = (
+            (w1_blockscale, w2_blockscale) if scale_views is None else scale_views
+        )
+        key = (
+            w1_fp4.data_ptr(),
+            w1_scale_storage.data_ptr(),
+            w2_fp4.data_ptr(),
+            w2_scale_storage.data_ptr(),
+            w1_alphas.data_ptr(),
+            w2_alphas.data_ptr(),
+            activation_spec.activation,
+            "w4a8_nvfp4_sm89",
+        )
+        last_wkey, last_wval = _LAST_WEIGHTS if cache is None else (None, None)
+        if last_wkey == key:
+            return last_wval
+        weight_cache = _WEIGHT_CACHE if cache is None else cache
+        cached = weight_cache.get(key)
+        if cached is not None:
+            if cache is None:
+                _LAST_WEIGHTS = (key, cached)
+            return cached
+        views = _WeightViews(
+            w13=w1_fp4,
+            down=w2_fp4,
+            w13_sf=w1_scale_storage,
+            down_sf=w2_scale_storage,
+            w1_alpha=w1_alphas.reshape(-1),
+            w2_alpha=w2_alphas,
+            w1_storage=w1_fp4,
+            w1_scale_storage=w1_scale_storage,
+            w2_storage=w2_fp4,
+            w2_scale_storage=w2_scale_storage,
+        )
+        weight_cache[key] = views
+        if cache is None:
+            _LAST_WEIGHTS = (key, views)
+        return views
     if quant_mode == "w4a8_mx" and w1_fp4.dim() != 3:
         # In-place N256/K128-repacked storage (tiny_decode band): view flat as the
         # source-native 3-D shape for pointer plumbing. The prep rotation
@@ -7397,6 +7457,36 @@ def prepare_b12x_fp4_moe_weights(
     canonical_w1 = w1_fp4
     canonical_s1 = w1_blockscale
     canonical_a1 = w1_runtime_alphas
+    if (
+        plan.quant_modes == frozenset({"w4a8_nvfp4"})
+        and plan.source_format == "modelopt_nvfp4"
+        and _is_sm89_device(w1_fp4.device)
+        and plan.hidden_size % 64 == 0
+        and plan.intermediate_size % 64 == 0
+    ):
+        is_gated = is_gated_moe_activation(plan.activation)
+        w1_rows = _activation_w1_rows(plan.activation, plan.intermediate_size)
+        if plan.w13_layout == "w31" and is_gated:
+            _ensure_w13_kernel_order_inplace(
+                w1_fp4,
+                w1_blockscale,
+                n=plan.intermediate_size,
+                k=plan.hidden_size,
+                quant_mode="w4a8_nvfp4",
+            )
+        _logical_weight_to_w4a8_n64_inplace(
+            w1_fp4,
+            size_k=plan.hidden_size,
+            size_n=w1_rows,
+            group_rows=plan.intermediate_size if is_gated else None,
+            align=32,
+        )
+        _logical_weight_to_w4a8_n64_inplace(
+            w2_fp4,
+            size_k=plan.intermediate_size,
+            size_n=plan.hidden_size,
+            align=32,
+        )
     if canonical_a1.ndim == 2:
         if plan.quant_modes != frozenset({"nvfp4"}) or not is_gated_moe_activation(
             plan.activation
@@ -7842,13 +7932,7 @@ def plan_tp_moe_execution(
     dynamic_tile_n = None
     max_tokens_per_launch = num_tokens
     if implementation == "dynamic":
-        if (
-            _is_sm89_device(device)
-            and quant_mode == "w4a8_mx"
-            and source_format == "fp4_e8m0_k32"
-            and k % 32 == 0
-            and n % 32 == 0
-        ):
+        if _is_sm89_w4a8_supported(quant_mode, source_format, device, k, n):
             dynamic_tile_m = (
                 int(decode_config.dynamic_tile_m)
                 if decode_config.dynamic_tile_m is not None
@@ -8131,7 +8215,10 @@ def _validate_workspace(
     if (
         isinstance(workspace, TPDynamicWorkspace)
         and plan.deterministic_output
-        and not (plan.quant_mode == "w4a8_mx" and _is_sm89_device(plan.device))
+        and not (
+            plan.quant_mode in ("w4a8_mx", "w4a8_nvfp4")
+            and _is_sm89_device(plan.device)
+        )
         and workspace.route_output.numel() < plan.routed_rows * plan.k
     ):
         raise ValueError(
@@ -14424,15 +14511,12 @@ def b12x_moe_fp4(*, binding: TPMoEFP4Binding) -> torch.Tensor:
         raise ValueError("output must be contiguous")
 
     sm89_launches = binding.sm89_launches
-    if sm89_launches is None and (
-        quant_mode == "w4a8_mx"
-        and source_format == "fp4_e8m0_k32"
-        and _is_sm89_device(device)
-        and k % 32 == 0
-        and n % 32 == 0
+    if sm89_launches is None and _is_sm89_w4a8_supported(
+        quant_mode, source_format, device, k, n
     ):
         from b12x.moe._shared.kernels.w4a8_sm89 import compile_sm89_w4a8_moe
 
+        is_nvfp4 = quant_mode == "w4a8_nvfp4"
         sm89_launches = compile_sm89_w4a8_moe(
             ordinal=(
                 device.index if device.index is not None else torch.cuda.current_device()
@@ -14450,7 +14534,8 @@ def b12x_moe_fp4(*, binding: TPMoEFP4Binding) -> torch.Tensor:
             deterministic_output=plan.deterministic_output,
             raw_routes=raw_routes,
             prequantized_input=prequantized_input,
-            csf_inline_scales=inline_scales is not None,
+            csf_inline_scales=(not is_nvfp4) and (inline_scales is not None),
+            nvfp4_k16=is_nvfp4,
         )
     if sm89_launches is not None:
         from b12x.moe._shared.kernels.w4a8_sm89 import launch_sm89_w4a8_moe

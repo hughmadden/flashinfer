@@ -45,7 +45,11 @@ from b12x._lib.compile_plan import (
     program_keys,
     record_program,
 )
-from b12x._lib.intrinsics.packed import fp8x4_e4m3_to_bfloat2x2_native_sm120
+from b12x._lib.intrinsics.packed import (
+    fp8x4_e4m3_to_bfloat2x2_native_sm120,
+    fp8x4_e4m3_to_bfloat2x2_via_f16,
+)
+from b12x._lib.sm80_pipeline import target_is_pre_hopper
 from b12x._lib.intrinsics.memory import (
     ld_global_nc_v4_u32,
     shared_ptr_to_u32,
@@ -184,7 +188,9 @@ class _SelectedPositionPagedForwardKernel:
         selection_groups: int = 1,
         first_position: int = -1,
         gate_stride: int = -1,
+        pre_hopper: bool = False,
     ) -> None:
+        self.pre_hopper = bool(pre_hopper)
         self.q_heads = int(q_heads)
         self.head_dim = int(head_dim)
         self.gate_stride = int(gate_stride)
@@ -265,10 +271,16 @@ class _SelectedPositionPagedForwardKernel:
                     source, source_base + dimension_base.to(Int64)
                 )
             x0, x1, x2, x3 = ld_global_nc_v4_u32(address)
-        y00, y01 = fp8x4_e4m3_to_bfloat2x2_native_sm120(x0)
-        y10, y11 = fp8x4_e4m3_to_bfloat2x2_native_sm120(x1)
-        y20, y21 = fp8x4_e4m3_to_bfloat2x2_native_sm120(x2)
-        y30, y31 = fp8x4_e4m3_to_bfloat2x2_native_sm120(x3)
+        if const_expr(self.pre_hopper):
+            y00, y01 = fp8x4_e4m3_to_bfloat2x2_via_f16(x0)
+            y10, y11 = fp8x4_e4m3_to_bfloat2x2_via_f16(x1)
+            y20, y21 = fp8x4_e4m3_to_bfloat2x2_via_f16(x2)
+            y30, y31 = fp8x4_e4m3_to_bfloat2x2_via_f16(x3)
+        else:
+            y00, y01 = fp8x4_e4m3_to_bfloat2x2_native_sm120(x0)
+            y10, y11 = fp8x4_e4m3_to_bfloat2x2_native_sm120(x1)
+            y20, y21 = fp8x4_e4m3_to_bfloat2x2_native_sm120(x2)
+            y30, y31 = fp8x4_e4m3_to_bfloat2x2_native_sm120(x3)
         destination0 = shared_ptr_to_u32(
             destination.iterator
             + cute.crd2idx((token, dimension_base), destination.layout)
@@ -359,7 +371,7 @@ class _SelectedPositionPagedForwardKernel:
         )
         tiled_mma_qk = self._tiled_mma_qk()
         tiled_mma_pv = self._tiled_mma_pv()
-        self.kernel(
+        kernel_call = self.kernel(
             query,
             key_cache,
             value_cache,
@@ -385,12 +397,20 @@ class _SelectedPositionPagedForwardKernel:
             probability_layout,
             tiled_mma_qk,
             tiled_mma_pv,
-        ).launch(
-            grid=(rows, self.kv_heads, splits),
-            block=(self.threads, 1, 1),
-            cluster=(1, 1, 1),
-            stream=stream,
         )
+        if const_expr(self.pre_hopper):
+            kernel_call.launch(
+                grid=(rows, self.kv_heads, splits),
+                block=(self.threads, 1, 1),
+                stream=stream,
+            )
+        else:
+            kernel_call.launch(
+                grid=(rows, self.kv_heads, splits),
+                block=(self.threads, 1, 1),
+                cluster=(1, 1, 1),
+                stream=stream,
+            )
 
     @cute.jit
     def _mma_selected_tile(
@@ -902,7 +922,7 @@ class _SelectedPositionPagedForwardKernel:
         softmax = Softmax.create(
             score_scale,
             cute.size(score_mn_layout.shape[0]),
-            arch=120,
+            arch=89 if self.pre_hopper else 120,
         )
         softmax.reset()
 
@@ -1492,23 +1512,24 @@ def _compile(
         ) = key
         request_id_type = Int32 if request_id_bits == 32 else Int64
         kv_type = Float8E4M3FN if kv_dtype == torch.float8_e4m3fn else BFloat16
-        kernel = _SelectedPositionPagedForwardKernel(
-            q_heads=q_heads,
-            kv_heads=kv_heads,
-            kv_is_fp8=kv_dtype == torch.float8_e4m3fn,
-            direct_output=direct_output,
-            return_lse=return_lse,
-            kv_warps=kv_warps,
-            page_size=page_size,
-            key_strides=key_strides,
-            value_strides=value_strides,
-            selection_width=selection_width,
-            head_dim=head_dim,
-            selection_groups=selection_groups,
-            first_position=first_position,
-            gate_stride=gate_stride,
-        )
         with torch.cuda.device(key[0]):
+            kernel = _SelectedPositionPagedForwardKernel(
+                q_heads=q_heads,
+                kv_heads=kv_heads,
+                kv_is_fp8=kv_dtype == torch.float8_e4m3fn,
+                direct_output=direct_output,
+                return_lse=return_lse,
+                kv_warps=kv_warps,
+                page_size=page_size,
+                key_strides=key_strides,
+                value_strides=value_strides,
+                selection_width=selection_width,
+                head_dim=head_dim,
+                selection_groups=selection_groups,
+                first_position=first_position,
+                gate_stride=gate_stride,
+                pre_hopper=target_is_pre_hopper(),
+            )
             raise_if_kernel_resolution_frozen(
                 "cute.compile",
                 target=kernel,

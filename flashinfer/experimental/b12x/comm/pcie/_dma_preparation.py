@@ -222,11 +222,11 @@ class _DmaExecutionState:
     def prime(self, inp, *, out) -> None:
         """Prime the actual caller-owned collective transport after loading code."""
         if self.runtime._fp8 and (
-            inp.dtype is not torch.bfloat16
+            inp.dtype not in (torch.bfloat16, torch.float32)
             or inp.numel() // self.runtime.world_size % 128
         ):
             raise ValueError(
-                "compressed DMA preparation requires a BF16 priming input with "
+                "compressed DMA preparation requires a BF16 or FP32 priming input with "
                 "128-element shard alignment"
             )
         self.runtime._prime_prepared(self)

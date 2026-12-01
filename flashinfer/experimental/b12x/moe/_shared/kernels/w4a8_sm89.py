@@ -87,6 +87,8 @@ SM89_W13C_FC1_COALESCED_EPILOGUE_ENV = "B12X_SM89_W13C_FC1_COALESCED_EPILOGUE"
 SM89_W13C_FC1_WARPS_LARGE_M_ENV = "B12X_SM89_W13C_FC1_WARPS_LARGE_M"
 SM89_W13C_PREFILL_PIPE_ENV = "B12X_SM89_W13C_PREFILL_PIPE"
 SM89_DECODE_MMA_ENV = "B12X_SM89_MOE_MMA"
+SM89_NVFP4_DECODE_MMA_ENV = "B12X_SM89_NVFP4_DECODE_MMA"
+SM89_NVFP4_PREFILL_MMA_ENV = "B12X_SM89_NVFP4_PREFILL_MMA"
 SM89_PREFILL_MMA_ENV = "B12X_SM89_MOE_PREFILL_MMA"
 SM89_PREFILL_THRESHOLD_ENV = "B12X_SM89_MOE_PREFILL_THRESHOLD"
 SM89_FC1_KSPLIT_ENV = "B12X_SM89_MOE_FC1_KSPLIT"
@@ -282,6 +284,26 @@ def sm89_decode_mma_mode() -> str:
     if raw not in _MMA_MODES:
         raise ValueError(
             f"{SM89_DECODE_MMA_ENV} must be one of {_MMA_MODES}, got {raw!r}"
+        )
+    return raw
+
+
+def sm89_nvfp4_decode_mma_mode() -> str:
+    """Decode MMA mode for SM89 NVFP4 K16 MoE (default ``f16``: 100% exact K16 scales)."""
+    raw = os.environ.get(SM89_NVFP4_DECODE_MMA_ENV, "f16").strip().lower()
+    if raw not in _MMA_MODES:
+        raise ValueError(
+            f"{SM89_NVFP4_DECODE_MMA_ENV} must be one of {_MMA_MODES}, got {raw!r}"
+        )
+    return raw
+
+
+def sm89_nvfp4_prefill_mma_mode() -> str:
+    """Prefill MMA mode for SM89 NVFP4 K16 MoE (default ``f16``: exact K16, 10-op prescale)."""
+    raw = os.environ.get(SM89_NVFP4_PREFILL_MMA_ENV, "f16").strip().lower()
+    if raw not in _MMA_MODES:
+        raise ValueError(
+            f"{SM89_NVFP4_PREFILL_MMA_ENV} must be one of {_MMA_MODES}, got {raw!r}"
         )
     return raw
 
@@ -1389,6 +1411,243 @@ def _ue8m0_dyn_byte_value(word: Uint32, byte_idx: Int32) -> Float32:
     return u32_as_f32(((word >> shift) & Uint32(255)) << Uint32(23))
 
 
+@dsl_user_op
+def _e4m3_pair_to_f32(word: Uint32, pair_idx: int, *, loc=None, ip=None):
+    """Exact E4M3FNx2 -> (Float32, Float32) for low (pair_idx=0) or high (pair_idx=1) 16 bits."""
+    if int(pair_idx) == 0:
+        asm_text = """
+        {
+            .reg .b16 e4_pair, h0, h1;
+            .reg .b32 h2;
+            cvt.u16.u32 e4_pair, $2;
+            cvt.rn.f16x2.e4m3x2 h2, e4_pair;
+            mov.b32 {h0, h1}, h2;
+            cvt.f32.f16 $0, h0;
+            cvt.f32.f16 $1, h1;
+        }
+        """
+    else:
+        asm_text = """
+        {
+            .reg .b16 e4_pair, h0, h1;
+            .reg .b32 hi32, h2;
+            shr.u32 hi32, $2, 16;
+            cvt.u16.u32 e4_pair, hi32;
+            cvt.rn.f16x2.e4m3x2 h2, e4_pair;
+            mov.b32 {h0, h1}, h2;
+            cvt.f32.f16 $0, h0;
+            cvt.f32.f16 $1, h1;
+        }
+        """
+    res = _asm(
+        llvm.StructType.get_literal([T.f32(), T.f32()]),
+        [Uint32(word).ir_value(loc=loc, ip=ip)],
+        asm_text,
+        "=f,=f,r",
+        side_effects=False,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Float32(llvm.extractvalue(T.f32(), res, [0], loc=loc, ip=ip)),
+        Float32(llvm.extractvalue(T.f32(), res, [1], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def _rcp_approx_f32(value: Float32, *, loc=None, ip=None) -> Float32:
+    return Float32(
+        _asm(
+            T.f32(),
+            [Float32(value).ir_value(loc=loc, ip=ip)],
+            "rcp.approx.ftz.f32 $0, $1;",
+            "=f,f",
+            side_effects=False,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _scale_e4m3x4_by_f32(word: Uint32, scale: Float32, *, loc=None, ip=None) -> Uint32:
+    """Scale 4 packed E4M3FN bytes by FP32 ``scale`` via F16x2 and re-pack to E4M3FNx4."""
+    return Uint32(
+        _asm(
+            T.i32(),
+            [
+                Uint32(word).ir_value(loc=loc, ip=ip),
+                Float32(scale).ir_value(loc=loc, ip=ip),
+            ],
+            """
+            {
+                .reg .b16 b01, b23, o01, o23, sf16;
+                .reg .b32 hi32, h01, h23, sf2;
+                cvt.rn.f16.f32 sf16, $2;
+                mov.b32 sf2, {sf16, sf16};
+                cvt.u16.u32 b01, $1;
+                shr.u32 hi32, $1, 16;
+                cvt.u16.u32 b23, hi32;
+                cvt.rn.f16x2.e4m3x2 h01, b01;
+                cvt.rn.f16x2.e4m3x2 h23, b23;
+                mul.f16x2 h01, h01, sf2;
+                mul.f16x2 h23, h23, sf2;
+                cvt.rn.satfinite.e4m3x2.f16x2 o01, h01;
+                cvt.rn.satfinite.e4m3x2.f16x2 o23, h23;
+                mov.b32 $0, {o01, o23};
+            }
+            """,
+            "=r,r,f",
+            side_effects=False,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _select_f32_by_k16_lane(v0: Float32, v1: Float32, *, loc=None, ip=None) -> Float32:
+    """Select ``v0`` for lanes ``(lane & 3) in {0, 1}`` (k=0..15) or ``v1`` for ``{2, 3}`` (k=16..31)."""
+    return Float32(
+        _asm(
+            T.f32(),
+            [
+                Float32(v0).ir_value(loc=loc, ip=ip),
+                Float32(v1).ir_value(loc=loc, ip=ip),
+            ],
+            """
+            {
+                .reg .u32 lid, bit;
+                .reg .pred p;
+                mov.u32 lid, %laneid;
+                and.b32 bit, lid, 2;
+                setp.ne.u32 p, bit, 0;
+                selp.f32 $0, $2, $1, p;
+            }
+            """,
+            "=f,f,f",
+            side_effects=False,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _f32_to_f16x2_splat(v: Float32, *, loc=None, ip=None) -> Uint32:
+    """Convert FP32 scalar to packed ``{f16(v), f16(v)}``."""
+    return Uint32(
+        _asm(
+            T.i32(),
+            [Float32(v).ir_value(loc=loc, ip=ip)],
+            """
+            {
+                .reg .b16 h;
+                cvt.rn.f16.f32 h, $1;
+                mov.b32 $0, {h, h};
+            }
+            """,
+            "=r,f",
+            side_effects=False,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _mul_f16x2(x: Uint32, y: Uint32, *, loc=None, ip=None) -> Uint32:
+    """Packed FP16x2 multiplication."""
+    return Uint32(
+        _asm(
+            T.i32(),
+            [
+                Uint32(x).ir_value(loc=loc, ip=ip),
+                Uint32(y).ir_value(loc=loc, ip=ip),
+            ],
+            "mul.f16x2 $0, $1, $2;",
+            "=r,r,r",
+            side_effects=False,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+def _scale_a_f16_k16_lane(
+    a_f16,
+    s_lo0: Float32,
+    s_lo1: Float32,
+    s_hi0: Float32,
+    s_hi1: Float32,
+):
+    """Bit-exact K16 NVFP4 prescale of pre-converted F16x2 weight fragments.
+
+    Every lane ``c = lane & 3`` holds 8 consecutive K elements ``8*c..8*c+7``:
+    ``c in {0, 1}`` belongs strictly to K16 half 0 (``s0``), and ``c in {2, 3}``
+    belongs strictly to K16 half 1 (``s1``). Because E2M1 has 2 mantissa bits
+    and E4M3 has 3 mantissa bits (5 <= 10 FP16 mantissa bits) and every nonzero
+    product lies in ``[2^-10, 2688]`` (strictly inside FP16 normal range),
+    multiplying ``a_f16`` by the lane's K16 scale is 100% bit-exact.
+    """
+    a0l, a1l, a0h, a1h, a2l, a3l, a2h, a3h = a_f16
+    s_lo = _f32_to_f16x2_splat(_select_f32_by_k16_lane(s_lo0, s_lo1))
+    s_hi = _f32_to_f16x2_splat(_select_f32_by_k16_lane(s_hi0, s_hi1))
+    return (
+        _mul_f16x2(a0l, s_lo),
+        _mul_f16x2(a1l, s_hi),
+        _mul_f16x2(a0h, s_lo),
+        _mul_f16x2(a1h, s_hi),
+        _mul_f16x2(a2l, s_lo),
+        _mul_f16x2(a3l, s_hi),
+        _mul_f16x2(a2h, s_lo),
+        _mul_f16x2(a3h, s_hi),
+    )
+
+
+def _fold_nvfp4_k16_to_e4m3(
+    a,
+    s_lo0: Float32,
+    s_lo1: Float32,
+    s_hi0: Float32,
+    s_hi1: Float32,
+):
+    """Fold K16 NVFP4 scales into E4M3 weight fragments for 384 TF/s SM89 FP8 MMA.
+
+    Each lane ``c = lane & 3`` holds 8 consecutive K elements ``8*c..8*c+7`` in
+    ``(a0, a2)`` (row g) and ``(a1, a3)`` (row g+8): ``c in {0, 1}`` belongs to
+    K16 half 0 (``s0``), and ``c in {2, 3}`` belongs to K16 half 1 (``s1``).
+    Scaling each lane's fragments by ``64 * (s_lane / s_max)`` keeps
+    ``|w_e2m1 * 64 * ratio| <= 384`` (never saturating E4M3 max 448), preserves
+    the dominant K16 half bit-exactly, and gives 6 bits of extra exponent
+    headroom to the smaller K16 half.
+    """
+    a0, a1, a2, a3 = a
+    s_lo_max = fmax_f32(s_lo0, s_lo1)
+    s_hi_max = fmax_f32(s_hi0, s_hi1)
+    s_lo_lane = _select_f32_by_k16_lane(s_lo0, s_lo1)
+    s_hi_lane = _select_f32_by_k16_lane(s_hi0, s_hi1)
+    # Smallest positive E4M3FN is 2^-9 (~1.95e-3 >> 1e-12). When s_*_max == 0,
+    # both half scales are 0 so s_lane * inv == 0.0 without branches or NaNs.
+    inv_lo = _fmul_rn(
+        Float32(64.0), _rcp_approx_f32(fmax_f32(s_lo_max, Float32(1.0e-12)))
+    )
+    inv_hi = _fmul_rn(
+        Float32(64.0), _rcp_approx_f32(fmax_f32(s_hi_max, Float32(1.0e-12)))
+    )
+    r_lo = _fmul_rn(s_lo_lane, inv_lo)
+    r_hi = _fmul_rn(s_hi_lane, inv_hi)
+    f_a0 = _scale_e4m3x4_by_f32(a0, r_lo)
+    f_a2 = _scale_e4m3x4_by_f32(a2, r_lo)
+    f_a1 = _scale_e4m3x4_by_f32(a1, r_hi)
+    f_a3 = _scale_e4m3x4_by_f32(a3, r_hi)
+    return (
+        (f_a0, f_a1, f_a2, f_a3),
+        _fmul_rn(s_lo_max, Float32(0.015625)),
+        _fmul_rn(s_hi_max, Float32(0.015625)),
+    )
+
+
 def _relabel_a(a_lo: Uint32, a_hi: Uint32):
     """Expand two packed E2M1 u32 words (rows g, g+8) into 4 E4M3 u32 fragments."""
     a0, a2 = e2m1x8_to_e4m3x8(a_lo)
@@ -1778,6 +2037,97 @@ def _promoted_mma_f16_preconv_1n(
     acc[m, 3] = _ffma(d3, _fmul_rn(s_hi, sa1), acc[m, 3])
 
 
+def _promoted_mma_f16_preconv_k16(
+    acc,
+    n: int,
+    m: int,
+    a_f16,
+    b_f16,
+    s_lo0: Float32,
+    s_lo1: Float32,
+    s_hi0: Float32,
+    s_hi1: Float32,
+    sa0: Float32,
+    sa1: Float32,
+):
+    """Exact K16-scaled SM89 F16 MMA via bit-exact F16x2 per-lane weight prescaling."""
+    a0l, a1l, a0h, a1h, a2l, a3l, a2h, a3h = _scale_a_f16_k16_lane(
+        a_f16, s_lo0, s_lo1, s_hi0, s_hi1
+    )
+    b0l, b0h, b1l, b1h = b_f16
+    zero = Float32(0)
+    d0, d1, d2, d3 = f16_mma_m16n8k16_f32(
+        zero, zero, zero, zero, a0l, a1l, a0h, a1h, b0l, b0h
+    )
+    d0, d1, d2, d3 = f16_mma_m16n8k16_f32(
+        d0, d1, d2, d3, a2l, a3l, a2h, a3h, b1l, b1h
+    )
+    acc[n, m, 0] = _ffma(d0, sa0, acc[n, m, 0])
+    acc[n, m, 1] = _ffma(d1, sa1, acc[n, m, 1])
+    acc[n, m, 2] = _ffma(d2, sa0, acc[n, m, 2])
+    acc[n, m, 3] = _ffma(d3, sa1, acc[n, m, 3])
+
+
+def _promoted_mma_f16_preconv_k16_1m(
+    acc,
+    n: int,
+    a_f16,
+    b_f16,
+    s_lo0: Float32,
+    s_lo1: Float32,
+    s_hi0: Float32,
+    s_hi1: Float32,
+    sa0: Float32,
+    sa1: Float32,
+):
+    """Single-m-tile exact K16 F16 MMA into ``acc[n, 0..3]`` (1M x 8N prefill)."""
+    a0l, a1l, a0h, a1h, a2l, a3l, a2h, a3h = _scale_a_f16_k16_lane(
+        a_f16, s_lo0, s_lo1, s_hi0, s_hi1
+    )
+    b0l, b0h, b1l, b1h = b_f16
+    zero = Float32(0)
+    d0, d1, d2, d3 = f16_mma_m16n8k16_f32(
+        zero, zero, zero, zero, a0l, a1l, a0h, a1h, b0l, b0h
+    )
+    d0, d1, d2, d3 = f16_mma_m16n8k16_f32(
+        d0, d1, d2, d3, a2l, a3l, a2h, a3h, b1l, b1h
+    )
+    acc[n, 0] = _ffma(d0, sa0, acc[n, 0])
+    acc[n, 1] = _ffma(d1, sa1, acc[n, 1])
+    acc[n, 2] = _ffma(d2, sa0, acc[n, 2])
+    acc[n, 3] = _ffma(d3, sa1, acc[n, 3])
+
+
+def _promoted_mma_f16_preconv_k16_1n(
+    acc,
+    m: int,
+    a_f16,
+    b_f16,
+    s_lo0: Float32,
+    s_lo1: Float32,
+    s_hi0: Float32,
+    s_hi1: Float32,
+    sa0: Float32,
+    sa1: Float32,
+):
+    """Single-n-tile exact K16 F16 MMA into ``acc[m, 0..3]`` (one_tile decode)."""
+    a0l, a1l, a0h, a1h, a2l, a3l, a2h, a3h = _scale_a_f16_k16_lane(
+        a_f16, s_lo0, s_lo1, s_hi0, s_hi1
+    )
+    b0l, b0h, b1l, b1h = b_f16
+    zero = Float32(0)
+    d0, d1, d2, d3 = f16_mma_m16n8k16_f32(
+        zero, zero, zero, zero, a0l, a1l, a0h, a1h, b0l, b0h
+    )
+    d0, d1, d2, d3 = f16_mma_m16n8k16_f32(
+        d0, d1, d2, d3, a2l, a3l, a2h, a3h, b1l, b1h
+    )
+    acc[m, 0] = _ffma(d0, sa0, acc[m, 0])
+    acc[m, 1] = _ffma(d1, sa1, acc[m, 1])
+    acc[m, 2] = _ffma(d2, sa0, acc[m, 2])
+    acc[m, 3] = _ffma(d3, sa1, acc[m, 3])
+
+
 def _promoted_mma_f16(
     acc,
     n: int,
@@ -2012,6 +2362,41 @@ class _UnpaddedPlane:
         )
         is_tail = Int64(Int32(k_block >= full_limit))
         return full_addr + is_tail * (tail_addr - full_addr)
+
+
+class _Nvfp4SwizzledScalePlane:
+    """Byte addressing for destination-0 MMA-swizzled NVFP4 E4M3 K16 scales.
+
+    Matches ``swizzle_block_scale`` and ``Nvfp4CsfDecoder`` ``destination == 0``:
+    ``[E, align_up(rows, 128) // 128, align_up(k // 16, 4) // 4, 32, 4, 4]``
+    where one 32-bit word at ``(e, nt, kt64, r32, n32)`` holds 4 consecutive
+    K16 E4M3FN scales for ``k = kt64*64 + {0, 16, 32, 48}``:
+      - low 16 bits  (bytes 0, 1) = K32 block ``2*kt64``     (k16_0, k16_1)
+      - high 16 bits (bytes 2, 3) = K32 block ``2*kt64 + 1`` (k16_2, k16_3)
+    Each successive K64 tile ``kt64`` advances by a constant 512 bytes.
+    """
+
+    def __init__(self, rows: int, k: int) -> None:
+        self.rows = int(rows)
+        self.k = int(k)
+        self.rows_padded = _align_up(self.rows, 128)
+        self.k_cols = self.k // 16
+        self.k_cols_padded = _align_up(self.k_cols, 4)
+        self.k_t64 = self.k_cols_padded // 4
+        self.nt_stride = self.k_t64 * 512
+        self.expert_bytes = (self.rows_padded // 128) * self.nt_stride
+
+    def k64_addr(self, base: Int64, expert: Int64, global_row: Int32) -> Int64:
+        nt = global_row >> Int32(7)
+        n32 = (global_row >> Int32(5)) & Int32(3)
+        r32 = global_row & Int32(31)
+        return (
+            base
+            + expert * Int64(self.expert_bytes)
+            + Int64(nt) * Int64(self.nt_stride)
+            + Int64(r32) * Int64(16)
+            + Int64(n32) * Int64(4)
+        )
 
 
 def _load_tail_scale_word(tail_addr: Int64, tail_k_blocks: int) -> Uint32:
@@ -3609,6 +3994,7 @@ class _Sm89DecodeFc1Kernel:
         prefetch2: bool = False,
         w12c: bool = False,
         w13c_coalesced_epilogue: bool = False,
+        nvfp4_k16: bool = False,
     ) -> None:
         self.hidden = int(hidden)
         self.intermediate = int(intermediate)
@@ -3621,7 +4007,8 @@ class _Sm89DecodeFc1Kernel:
         self.mma = mma
         self.one_tile = bool(one_tile)
         self.num_experts = int(num_experts)
-        self.csf_inline = bool(csf_inline)
+        self.nvfp4_k16 = bool(nvfp4_k16)
+        self.csf_inline = False if self.nvfp4_k16 else bool(csf_inline)
         self.weight_evict_first = bool(weight_evict_first)
         self.stream_k = bool(stream_k)
         self.stream_k_max_ctas = int(stream_k_max_ctas)
@@ -3635,6 +4022,9 @@ class _Sm89DecodeFc1Kernel:
         self.n_w_chunks = 2 if self.is_gated else 1
         w1_rows = (2 * self.intermediate) if self.is_gated else self.intermediate
         self.plane = _UnpaddedPlane(w1_rows, self.hidden, self.intermediate)
+        self.nvfp4_scale = (
+            _Nvfp4SwizzledScalePlane(w1_rows, self.hidden) if self.nvfp4_k16 else None
+        )
         self.csf = (
             _Sm89CsfPlane(self.num_experts, w1_rows, self.hidden, self.intermediate)
             if self.csf_inline
@@ -3970,6 +4360,25 @@ class _Sm89DecodeFc1Kernel:
             col_words[1, 1] = _load_act_scale_u32(a1_1 + Int64(kt_val) * Int64(4), aligned_k4)
 
     @cute.jit
+    def _fc1_reload_nvfp4_hi_scales(
+        self,
+        row_words,
+        up_s_addr: Int64,
+        gate_s_addr: Int64,
+        byte_off: Int64,
+        g: Int32,
+    ):
+        se0 = _ld_nc_u32(up_s_addr + byte_off)
+        up_w = _tile_row_words(se0, g)
+        for q in cutlass.range_constexpr(4):
+            row_words[q] = up_w[q]
+        if cutlass.const_expr(self.is_gated):
+            se1 = _ld_nc_u32(gate_s_addr + byte_off)
+            gt_w = _tile_row_words(se1, g)
+            for q in cutlass.range_constexpr(4):
+                row_words[4 + q] = gt_w[q]
+
+    @cute.jit
     def _fc1_compute_k32_1n(
         self,
         acc,
@@ -3984,7 +4393,36 @@ class _Sm89DecodeFc1Kernel:
         n_m_tiles = 4 if self.is_gated else 2
         b0_0 = acts[slot, 0]
         b0_1 = acts[slot, 1]
-        if cutlass.const_expr(self.mma == "f16"):
+        if cutlass.const_expr(self.nvfp4_k16):
+            pair_idx = u_idx & 1
+            if cutlass.const_expr(self.mma == "f16"):
+                b0_f16 = _cvt_b_f16(b0_0, b0_1)
+                for m in cutlass.range_constexpr(n_m_tiles):
+                    a = (
+                        _relabel_a_fast(weights[slot, 2 * m], weights[slot, 2 * m + 1])
+                        if cutlass.const_expr(self.w12c)
+                        else _relabel_a(weights[slot, 2 * m], weights[slot, 2 * m + 1])
+                    )
+                    a_f16 = _cvt_a_f16(a)
+                    s_lo0, s_lo1 = _e4m3_pair_to_f32(row_words[2 * m], pair_idx)
+                    s_hi0, s_hi1 = _e4m3_pair_to_f32(row_words[2 * m + 1], pair_idx)
+                    _promoted_mma_f16_preconv_k16_1n(
+                        acc, m, a_f16, b0_f16, s_lo0, s_lo1, s_hi0, s_hi1, sa0, sa1
+                    )
+            else:
+                for m in cutlass.range_constexpr(n_m_tiles):
+                    a = (
+                        _relabel_a_fast(weights[slot, 2 * m], weights[slot, 2 * m + 1])
+                        if cutlass.const_expr(self.w12c)
+                        else _relabel_a(weights[slot, 2 * m], weights[slot, 2 * m + 1])
+                    )
+                    s_lo0, s_lo1 = _e4m3_pair_to_f32(row_words[2 * m], pair_idx)
+                    s_hi0, s_hi1 = _e4m3_pair_to_f32(row_words[2 * m + 1], pair_idx)
+                    a_f, s_lo, s_hi = _fold_nvfp4_k16_to_e4m3(
+                        a, s_lo0, s_lo1, s_hi0, s_hi1
+                    )
+                    _promoted_mma_fp8_1n(acc, m, a_f, b0_0, b0_1, s_lo, s_hi, sa0, sa1)
+        elif cutlass.const_expr(self.mma == "f16"):
             b0_f16 = _cvt_b_f16(b0_0, b0_1)
             for m in cutlass.range_constexpr(n_m_tiles):
                 a = (
@@ -4274,7 +4712,71 @@ class _Sm89DecodeFc1Kernel:
         n_m_tiles = 4 if self.is_gated else 2
         b0_0 = acts[slot, 0, 0]
         b0_1 = acts[slot, 0, 1]
-        if cutlass.const_expr(self.mma == "f16"):
+        if cutlass.const_expr(self.nvfp4_k16):
+            pair_idx = u_idx & 1
+            if cutlass.const_expr(self.mma == "f16"):
+                b0_f16 = _cvt_b_f16(b0_0, b0_1)
+                if not two:
+                    for m in cutlass.range_constexpr(n_m_tiles):
+                        a = (
+                            _relabel_a_fast(weights[slot, 2 * m], weights[slot, 2 * m + 1])
+                            if cutlass.const_expr(self.w12c)
+                            else _relabel_a(weights[slot, 2 * m], weights[slot, 2 * m + 1])
+                        )
+                        a_f16 = _cvt_a_f16(a)
+                        s_lo0, s_lo1 = _e4m3_pair_to_f32(row_words[2 * m], pair_idx)
+                        s_hi0, s_hi1 = _e4m3_pair_to_f32(row_words[2 * m + 1], pair_idx)
+                        _promoted_mma_f16_preconv_k16(
+                            acc, 0, m, a_f16, b0_f16, s_lo0, s_lo1, s_hi0, s_hi1, sa0, sa1
+                        )
+                else:
+                    b1_f16 = _cvt_b_f16(acts[slot, 1, 0], acts[slot, 1, 1])
+                    for m in cutlass.range_constexpr(n_m_tiles):
+                        a = (
+                            _relabel_a_fast(weights[slot, 2 * m], weights[slot, 2 * m + 1])
+                            if cutlass.const_expr(self.w12c)
+                            else _relabel_a(weights[slot, 2 * m], weights[slot, 2 * m + 1])
+                        )
+                        a_f16 = _cvt_a_f16(a)
+                        s_lo0, s_lo1 = _e4m3_pair_to_f32(row_words[2 * m], pair_idx)
+                        s_hi0, s_hi1 = _e4m3_pair_to_f32(row_words[2 * m + 1], pair_idx)
+                        _promoted_mma_f16_preconv_k16(
+                            acc, 0, m, a_f16, b0_f16, s_lo0, s_lo1, s_hi0, s_hi1, sa0, sa1
+                        )
+                        _promoted_mma_f16_preconv_k16(
+                            acc, 1, m, a_f16, b1_f16, s_lo0, s_lo1, s_hi0, s_hi1, sb0, sb1
+                        )
+            else:
+                if not two:
+                    for m in cutlass.range_constexpr(n_m_tiles):
+                        a = (
+                            _relabel_a_fast(weights[slot, 2 * m], weights[slot, 2 * m + 1])
+                            if cutlass.const_expr(self.w12c)
+                            else _relabel_a(weights[slot, 2 * m], weights[slot, 2 * m + 1])
+                        )
+                        s_lo0, s_lo1 = _e4m3_pair_to_f32(row_words[2 * m], pair_idx)
+                        s_hi0, s_hi1 = _e4m3_pair_to_f32(row_words[2 * m + 1], pair_idx)
+                        a_f, s_lo, s_hi = _fold_nvfp4_k16_to_e4m3(
+                            a, s_lo0, s_lo1, s_hi0, s_hi1
+                        )
+                        _promoted_mma_fp8(acc, 0, m, a_f, b0_0, b0_1, s_lo, s_hi, sa0, sa1)
+                else:
+                    b1_0 = acts[slot, 1, 0]
+                    b1_1 = acts[slot, 1, 1]
+                    for m in cutlass.range_constexpr(n_m_tiles):
+                        a = (
+                            _relabel_a_fast(weights[slot, 2 * m], weights[slot, 2 * m + 1])
+                            if cutlass.const_expr(self.w12c)
+                            else _relabel_a(weights[slot, 2 * m], weights[slot, 2 * m + 1])
+                        )
+                        s_lo0, s_lo1 = _e4m3_pair_to_f32(row_words[2 * m], pair_idx)
+                        s_hi0, s_hi1 = _e4m3_pair_to_f32(row_words[2 * m + 1], pair_idx)
+                        a_f, s_lo, s_hi = _fold_nvfp4_k16_to_e4m3(
+                            a, s_lo0, s_lo1, s_hi0, s_hi1
+                        )
+                        _promoted_mma_fp8(acc, 0, m, a_f, b0_0, b0_1, s_lo, s_hi, sa0, sa1)
+                        _promoted_mma_fp8(acc, 1, m, a_f, b1_0, b1_1, s_lo, s_hi, sb0, sb1)
+        elif cutlass.const_expr(self.mma == "f16"):
             b0_f16 = _cvt_b_f16(b0_0, b0_1)
             if not two:
                 for m in cutlass.range_constexpr(n_m_tiles):
@@ -4499,6 +5001,12 @@ class _Sm89DecodeFc1Kernel:
                 up_src_e = expert * Int64(self.csf.sections)
                 up_base_u8 = self.csf.load_base_u8(s_base, up_src_e, own_row)
                 up_s_addr, up_s_stride, up_s_tail = Int64(0), Int64(0), Int64(0)
+            elif cutlass.const_expr(self.nvfp4_k16):
+                up_src_e = Int64(0)
+                up_base_u8 = Uint32(0)
+                up_s_addr = self.nvfp4_scale.k64_addr(s_base, expert, own_row)
+                up_s_stride = Int64(1024)
+                up_s_tail = up_s_addr + Int64(plane.full_k_tiles) * Int64(1024)
             else:
                 up_src_e = Int64(0)
                 up_base_u8 = Uint32(0)
@@ -4517,6 +5025,14 @@ class _Sm89DecodeFc1Kernel:
                         Int64(0),
                         Int64(0),
                     )
+                elif cutlass.const_expr(self.nvfp4_k16):
+                    gt_src_e = Int64(0)
+                    gt_base_u8 = Uint32(0)
+                    gate_s_addr = self.nvfp4_scale.k64_addr(
+                        s_base, expert, Int32(self.intermediate) + own_row
+                    )
+                    gate_s_stride = Int64(1024)
+                    gate_s_tail = gate_s_addr + Int64(plane.full_k_tiles) * Int64(1024)
                 else:
                     gt_src_e = Int64(0)
                     gt_base_u8 = Uint32(0)
@@ -4637,6 +5153,14 @@ class _Sm89DecodeFc1Kernel:
                                     gate_chunk, gate_kstride, b0, 0,
                                     nxt_kt * Int32(4), w_l2_policy,
                                 )
+                            if cutlass.const_expr(self.nvfp4_k16):
+                                self._fc1_reload_nvfp4_hi_scales(
+                                    row_words,
+                                    up_s_addr,
+                                    gate_s_addr,
+                                    Int64(kt) * Int64(1024) + Int64(512),
+                                    g,
+                                )
                             sa0_2 = _ue8m0_byte_value(col_words[0], 2)
                             sa1_2 = _ue8m0_byte_value(col_words[1], 2)
                             self._fc1_compute_k32_1n(
@@ -4709,6 +5233,14 @@ class _Sm89DecodeFc1Kernel:
                                     gate_chunk, gate_kstride, b0, nxt_s,
                                     k_block0 + Int32(u + 1), w_l2_policy,
                                 )
+                                if cutlass.const_expr(self.nvfp4_k16 and u == 2):
+                                    self._fc1_reload_nvfp4_hi_scales(
+                                        row_words,
+                                        up_s_addr,
+                                        gate_s_addr,
+                                        Int64(kt) * Int64(1024) + Int64(512),
+                                        g,
+                                    )
                                 sa0 = _ue8m0_byte_value(col_words[0], u)
                                 sa1 = _ue8m0_byte_value(col_words[1], u)
                                 self._fc1_compute_k32_1n(
@@ -4771,6 +5303,14 @@ class _Sm89DecodeFc1Kernel:
                                     gate_chunk, gate_kstride, b0, nxt_s,
                                     k_block0 + Int32(u + 1), w_l2_policy,
                                 )
+                                if cutlass.const_expr(self.nvfp4_k16 and u == 2):
+                                    self._fc1_reload_nvfp4_hi_scales(
+                                        row_words,
+                                        up_s_addr,
+                                        gate_s_addr,
+                                        Int64(kt) * Int64(1024) + Int64(512),
+                                        g,
+                                    )
                                 sa0 = _ue8m0_byte_value(col_words[0], u)
                                 sa1 = _ue8m0_byte_value(col_words[1], u)
                                 self._fc1_compute_k32_1n(
@@ -4832,6 +5372,13 @@ class _Sm89DecodeFc1Kernel:
                                     if cutlass.const_expr(self.is_gated)
                                     else Uint32(0)
                                 )
+                        elif cutlass.const_expr(self.nvfp4_k16):
+                            up_entry = _ld_nc_u32(up_s_tail)
+                            gt_entry = (
+                                _ld_nc_u32(gate_s_tail)
+                                if cutlass.const_expr(self.is_gated)
+                                else Uint32(0)
+                            )
                         else:
                             up_entry = _load_tail_scale_word(up_s_tail, tb)
                             gt_entry = (
@@ -4858,6 +5405,10 @@ class _Sm89DecodeFc1Kernel:
                                 gate_chunk, gate_kstride, b0, 0, k_block0 + Int32(u),
                                 w_l2_policy,
                             )
+                            if cutlass.const_expr(self.nvfp4_k16 and u == 2):
+                                self._fc1_reload_nvfp4_hi_scales(
+                                    row_words, up_s_tail, gate_s_tail, Int64(512), g
+                                )
                             sa0 = _ue8m0_byte_value(col_words[0], u)
                             sa1 = _ue8m0_byte_value(col_words[1], u)
                             self._fc1_compute_k32_1n(
@@ -5113,6 +5664,14 @@ class _Sm89DecodeFc1Kernel:
                                     gate_chunk, gate_kstride, b0, b1, two, nxt_s,
                                     k_block0 + Int32(u + 1), w_l2_policy,
                                 )
+                                if cutlass.const_expr(self.nvfp4_k16 and u == 2):
+                                    self._fc1_reload_nvfp4_hi_scales(
+                                        row_words,
+                                        up_s_addr,
+                                        gate_s_addr,
+                                        Int64(kt) * Int64(1024) + Int64(512),
+                                        g,
+                                    )
                                 sa0 = _ue8m0_byte_value(col_words[0, 0], u)
                                 sa1 = _ue8m0_byte_value(col_words[0, 1], u)
                                 sb0 = Float32(0.0)
@@ -5187,6 +5746,14 @@ class _Sm89DecodeFc1Kernel:
                                     gate_chunk, gate_kstride, b0, b1, two, nxt_s,
                                     k_block0 + Int32(u + 1), w_l2_policy,
                                 )
+                                if cutlass.const_expr(self.nvfp4_k16 and u == 2):
+                                    self._fc1_reload_nvfp4_hi_scales(
+                                        row_words,
+                                        up_s_addr,
+                                        gate_s_addr,
+                                        Int64(kt) * Int64(1024) + Int64(512),
+                                        g,
+                                    )
                                 sa0 = _ue8m0_byte_value(col_words[0, 0], u)
                                 sa1 = _ue8m0_byte_value(col_words[0, 1], u)
                                 sb0 = Float32(0.0)
@@ -5260,6 +5827,13 @@ class _Sm89DecodeFc1Kernel:
                                     if cutlass.const_expr(self.is_gated)
                                     else Uint32(0)
                                 )
+                        elif cutlass.const_expr(self.nvfp4_k16):
+                            up_entry = _ld_nc_u32(up_s_tail)
+                            gt_entry = (
+                                _ld_nc_u32(gate_s_tail)
+                                if cutlass.const_expr(self.is_gated)
+                                else Uint32(0)
+                            )
                         else:
                             up_entry = _load_tail_scale_word(up_s_tail, tb)
                             gt_entry = (
@@ -5293,6 +5867,10 @@ class _Sm89DecodeFc1Kernel:
                                 gate_chunk, gate_kstride, b0, b1, two, 0,
                                 k_block0 + Int32(u), w_l2_policy,
                             )
+                            if cutlass.const_expr(self.nvfp4_k16 and u == 2):
+                                self._fc1_reload_nvfp4_hi_scales(
+                                    row_words, up_s_tail, gate_s_tail, Int64(512), g
+                                )
                             sa0 = _ue8m0_byte_value(col_words[0, 0], u)
                             sa1 = _ue8m0_byte_value(col_words[0, 1], u)
                             sb0 = Float32(0.0)
@@ -5768,6 +6346,7 @@ class _Sm89DecodeFc2Kernel:
         prefetch2: bool = False,
         w12c: bool = False,
         w13c_coalesced_store: bool = False,
+        nvfp4_k16: bool = False,
     ) -> None:
         self.hidden = int(hidden)
         self.intermediate = int(intermediate)
@@ -5775,7 +6354,8 @@ class _Sm89DecodeFc2Kernel:
         self.one_tile = bool(one_tile)
         self.num_experts = int(num_experts)
         self.topk = int(topk)
-        self.csf_inline = bool(csf_inline)
+        self.nvfp4_k16 = bool(nvfp4_k16)
+        self.csf_inline = False if self.nvfp4_k16 else bool(csf_inline)
         self.weight_evict_first = bool(weight_evict_first)
         self.fused_reduce = bool(fused_reduce)
         self.output_dtype = str(output_dtype)
@@ -5783,6 +6363,11 @@ class _Sm89DecodeFc2Kernel:
         self.w12c = bool(w12c)
         self.w13c_coalesced_store = bool(w13c_coalesced_store) and self.w12c
         self.plane = _UnpaddedPlane(self.hidden, self.intermediate, self.hidden)
+        self.nvfp4_scale = (
+            _Nvfp4SwizzledScalePlane(self.hidden, self.intermediate)
+            if self.nvfp4_k16
+            else None
+        )
         self.csf = (
             _Sm89CsfPlane(self.num_experts, self.hidden, self.intermediate, self.hidden)
             if self.csf_inline
@@ -5981,6 +6566,9 @@ class _Sm89DecodeFc2Kernel:
                 s_base, csf_vo, expert, rg1, r_chunk0, nr1,
                 kt_tail, tb, base1_u8, r_local, lane, warp_csf_smem,
             )
+        elif cutlass.const_expr(self.nvfp4_k16):
+            scale_entries[0] = _ld_nc_u32(s0_tail)
+            scale_entries[1] = _ld_nc_u32(s1_tail)
         else:
             scale_entries[0] = _load_tail_scale_word(s0_tail, tb)
             scale_entries[1] = _load_tail_scale_word(s1_tail, tb)
@@ -6139,6 +6727,9 @@ class _Sm89DecodeFc2Kernel:
             )
             scale_entries[0] = w0
             scale_entries[1] = w1
+        elif cutlass.const_expr(self.nvfp4_k16):
+            scale_entries[0] = _ld_nc_u32(s0_tail)
+            scale_entries[1] = _ld_nc_u32(s1_tail)
         else:
             scale_entries[0] = _load_tail_scale_word(s0_tail, tb)
             scale_entries[1] = _load_tail_scale_word(s1_tail, tb)
@@ -6233,6 +6824,8 @@ class _Sm89DecodeFc2Kernel:
                 s_base, csf_vo, expert, rg0, r_chunk0, nr0,
                 kt_tail, tb, base0_u8, r_local, lane, warp_csf_smem, f0, e0,
             )
+        elif cutlass.const_expr(self.nvfp4_k16):
+            scale_entry[0] = _ld_nc_u32(s_tail)
         else:
             scale_entry[0] = _load_tail_scale_word(s_tail, tb)
         col_words[0, 0] = _load_act_scale_tail(a0_0 + Int64(k_block0), tb, True)
@@ -6241,6 +6834,33 @@ class _Sm89DecodeFc2Kernel:
             if two:
                 col_words[1, 0] = _load_act_scale_tail(a1_0 + Int64(k_block0), tb, True)
                 col_words[1, 1] = _load_act_scale_tail(a1_1 + Int64(k_block0), tb, True)
+
+    @cute.jit
+    def _fc2_reload_nvfp4_hi_scales_2c(
+        self,
+        row_words,
+        s0_addr: Int64,
+        s1_addr: Int64,
+        byte_off: Int64,
+        g: Int32,
+    ):
+        w0 = _tile_row_words(_ld_nc_u32(s0_addr + byte_off), g)
+        w1 = _tile_row_words(_ld_nc_u32(s1_addr + byte_off), g)
+        for q in cutlass.range_constexpr(4):
+            row_words[q] = w0[q]
+            row_words[4 + q] = w1[q]
+
+    @cute.jit
+    def _fc2_reload_nvfp4_hi_scales(
+        self,
+        row_words,
+        s_addr: Int64,
+        byte_off: Int64,
+        g: Int32,
+    ):
+        w = _tile_row_words(_ld_nc_u32(s_addr + byte_off), g)
+        for q in cutlass.range_constexpr(4):
+            row_words[q] = w[q]
 
     @cute.jit
     def _fc2_compute_k32_2c_1n(
@@ -6256,7 +6876,36 @@ class _Sm89DecodeFc2Kernel:
     ):
         b0_0 = acts[slot, 0, 0]
         b0_1 = acts[slot, 0, 1]
-        if cutlass.const_expr(self.mma == "f16"):
+        if cutlass.const_expr(self.nvfp4_k16):
+            pair_idx = u_idx & 1
+            if cutlass.const_expr(self.mma == "f16"):
+                b0_f16 = _cvt_b_f16(b0_0, b0_1)
+                for m in cutlass.range_constexpr(4):
+                    a = (
+                        _relabel_a_fast(weights[slot, 2 * m], weights[slot, 2 * m + 1])
+                        if cutlass.const_expr(self.w12c)
+                        else _relabel_a(weights[slot, 2 * m], weights[slot, 2 * m + 1])
+                    )
+                    a_f16 = _cvt_a_f16(a)
+                    s_lo0, s_lo1 = _e4m3_pair_to_f32(row_words[2 * m], pair_idx)
+                    s_hi0, s_hi1 = _e4m3_pair_to_f32(row_words[2 * m + 1], pair_idx)
+                    _promoted_mma_f16_preconv_k16_1n(
+                        acc, m, a_f16, b0_f16, s_lo0, s_lo1, s_hi0, s_hi1, sa0, sa1
+                    )
+            else:
+                for m in cutlass.range_constexpr(4):
+                    a = (
+                        _relabel_a_fast(weights[slot, 2 * m], weights[slot, 2 * m + 1])
+                        if cutlass.const_expr(self.w12c)
+                        else _relabel_a(weights[slot, 2 * m], weights[slot, 2 * m + 1])
+                    )
+                    s_lo0, s_lo1 = _e4m3_pair_to_f32(row_words[2 * m], pair_idx)
+                    s_hi0, s_hi1 = _e4m3_pair_to_f32(row_words[2 * m + 1], pair_idx)
+                    a_f, s_lo, s_hi = _fold_nvfp4_k16_to_e4m3(
+                        a, s_lo0, s_lo1, s_hi0, s_hi1
+                    )
+                    _promoted_mma_fp8_1n(acc, m, a_f, b0_0, b0_1, s_lo, s_hi, sa0, sa1)
+        elif cutlass.const_expr(self.mma == "f16"):
             b0_f16 = _cvt_b_f16(b0_0, b0_1)
             for m in cutlass.range_constexpr(4):
                 a = (
@@ -6296,7 +6945,71 @@ class _Sm89DecodeFc2Kernel:
     ):
         b0_0 = acts[slot, 0, 0]
         b0_1 = acts[slot, 0, 1]
-        if cutlass.const_expr(self.mma == "f16"):
+        if cutlass.const_expr(self.nvfp4_k16):
+            pair_idx = u_idx & 1
+            if cutlass.const_expr(self.mma == "f16"):
+                b0_f16 = _cvt_b_f16(b0_0, b0_1)
+                if not two:
+                    for m in cutlass.range_constexpr(4):
+                        a = (
+                            _relabel_a_fast(weights[slot, 2 * m], weights[slot, 2 * m + 1])
+                            if cutlass.const_expr(self.w12c)
+                            else _relabel_a(weights[slot, 2 * m], weights[slot, 2 * m + 1])
+                        )
+                        a_f16 = _cvt_a_f16(a)
+                        s_lo0, s_lo1 = _e4m3_pair_to_f32(row_words[2 * m], pair_idx)
+                        s_hi0, s_hi1 = _e4m3_pair_to_f32(row_words[2 * m + 1], pair_idx)
+                        _promoted_mma_f16_preconv_k16(
+                            acc, 0, m, a_f16, b0_f16, s_lo0, s_lo1, s_hi0, s_hi1, sa0, sa1
+                        )
+                else:
+                    b1_f16 = _cvt_b_f16(acts[slot, 1, 0], acts[slot, 1, 1])
+                    for m in cutlass.range_constexpr(4):
+                        a = (
+                            _relabel_a_fast(weights[slot, 2 * m], weights[slot, 2 * m + 1])
+                            if cutlass.const_expr(self.w12c)
+                            else _relabel_a(weights[slot, 2 * m], weights[slot, 2 * m + 1])
+                        )
+                        a_f16 = _cvt_a_f16(a)
+                        s_lo0, s_lo1 = _e4m3_pair_to_f32(row_words[2 * m], pair_idx)
+                        s_hi0, s_hi1 = _e4m3_pair_to_f32(row_words[2 * m + 1], pair_idx)
+                        _promoted_mma_f16_preconv_k16(
+                            acc, 0, m, a_f16, b0_f16, s_lo0, s_lo1, s_hi0, s_hi1, sa0, sa1
+                        )
+                        _promoted_mma_f16_preconv_k16(
+                            acc, 1, m, a_f16, b1_f16, s_lo0, s_lo1, s_hi0, s_hi1, sb0, sb1
+                        )
+            else:
+                if not two:
+                    for m in cutlass.range_constexpr(4):
+                        a = (
+                            _relabel_a_fast(weights[slot, 2 * m], weights[slot, 2 * m + 1])
+                            if cutlass.const_expr(self.w12c)
+                            else _relabel_a(weights[slot, 2 * m], weights[slot, 2 * m + 1])
+                        )
+                        s_lo0, s_lo1 = _e4m3_pair_to_f32(row_words[2 * m], pair_idx)
+                        s_hi0, s_hi1 = _e4m3_pair_to_f32(row_words[2 * m + 1], pair_idx)
+                        a_f, s_lo, s_hi = _fold_nvfp4_k16_to_e4m3(
+                            a, s_lo0, s_lo1, s_hi0, s_hi1
+                        )
+                        _promoted_mma_fp8(acc, 0, m, a_f, b0_0, b0_1, s_lo, s_hi, sa0, sa1)
+                else:
+                    b1_0 = acts[slot, 1, 0]
+                    b1_1 = acts[slot, 1, 1]
+                    for m in cutlass.range_constexpr(4):
+                        a = (
+                            _relabel_a_fast(weights[slot, 2 * m], weights[slot, 2 * m + 1])
+                            if cutlass.const_expr(self.w12c)
+                            else _relabel_a(weights[slot, 2 * m], weights[slot, 2 * m + 1])
+                        )
+                        s_lo0, s_lo1 = _e4m3_pair_to_f32(row_words[2 * m], pair_idx)
+                        s_hi0, s_hi1 = _e4m3_pair_to_f32(row_words[2 * m + 1], pair_idx)
+                        a_f, s_lo, s_hi = _fold_nvfp4_k16_to_e4m3(
+                            a, s_lo0, s_lo1, s_hi0, s_hi1
+                        )
+                        _promoted_mma_fp8(acc, 0, m, a_f, b0_0, b0_1, s_lo, s_hi, sa0, sa1)
+                        _promoted_mma_fp8(acc, 1, m, a_f, b1_0, b1_1, s_lo, s_hi, sb0, sb1)
+        elif cutlass.const_expr(self.mma == "f16"):
             b0_f16 = _cvt_b_f16(b0_0, b0_1)
             if not two:
                 for m in cutlass.range_constexpr(4):
@@ -6415,6 +7128,8 @@ class _Sm89DecodeFc2Kernel:
                 s_base, csf_vo, expert, rg0, r_chunk0, nr0,
                 kt_tail, tb, base0_u8, r_local, lane, warp_csf_smem,
             )
+        elif cutlass.const_expr(self.nvfp4_k16):
+            scale_entry[0] = _ld_nc_u32(s_tail)
         else:
             scale_entry[0] = _load_tail_scale_word(s_tail, tb)
         col_words[0, 0] = _load_act_scale_tail(a0_0 + Int64(k_block0), tb, True)
@@ -6469,7 +7184,36 @@ class _Sm89DecodeFc2Kernel:
     ):
         b0_0 = acts[slot, 0, 0]
         b0_1 = acts[slot, 0, 1]
-        if cutlass.const_expr(self.mma == "f16"):
+        if cutlass.const_expr(self.nvfp4_k16):
+            pair_idx = u_idx & 1
+            if cutlass.const_expr(self.mma == "f16"):
+                b0_f16 = _cvt_b_f16(b0_0, b0_1)
+                for m in cutlass.range_constexpr(2):
+                    a = (
+                        _relabel_a_fast(weights[slot, 2 * m], weights[slot, 2 * m + 1])
+                        if cutlass.const_expr(self.w12c)
+                        else _relabel_a(weights[slot, 2 * m], weights[slot, 2 * m + 1])
+                    )
+                    a_f16 = _cvt_a_f16(a)
+                    s_lo0, s_lo1 = _e4m3_pair_to_f32(row_words[2 * m], pair_idx)
+                    s_hi0, s_hi1 = _e4m3_pair_to_f32(row_words[2 * m + 1], pair_idx)
+                    _promoted_mma_f16_preconv_k16_1n(
+                        acc, m, a_f16, b0_f16, s_lo0, s_lo1, s_hi0, s_hi1, sa0, sa1
+                    )
+            else:
+                for m in cutlass.range_constexpr(2):
+                    a = (
+                        _relabel_a_fast(weights[slot, 2 * m], weights[slot, 2 * m + 1])
+                        if cutlass.const_expr(self.w12c)
+                        else _relabel_a(weights[slot, 2 * m], weights[slot, 2 * m + 1])
+                    )
+                    s_lo0, s_lo1 = _e4m3_pair_to_f32(row_words[2 * m], pair_idx)
+                    s_hi0, s_hi1 = _e4m3_pair_to_f32(row_words[2 * m + 1], pair_idx)
+                    a_f, s_lo, s_hi = _fold_nvfp4_k16_to_e4m3(
+                        a, s_lo0, s_lo1, s_hi0, s_hi1
+                    )
+                    _promoted_mma_fp8_1n(acc, m, a_f, b0_0, b0_1, s_lo, s_hi, sa0, sa1)
+        elif cutlass.const_expr(self.mma == "f16"):
             b0_f16 = _cvt_b_f16(b0_0, b0_1)
             for m in cutlass.range_constexpr(2):
                 a = (
@@ -6509,7 +7253,71 @@ class _Sm89DecodeFc2Kernel:
     ):
         b0_0 = acts[slot, 0, 0]
         b0_1 = acts[slot, 0, 1]
-        if cutlass.const_expr(self.mma == "f16"):
+        if cutlass.const_expr(self.nvfp4_k16):
+            pair_idx = u_idx & 1
+            if cutlass.const_expr(self.mma == "f16"):
+                b0_f16 = _cvt_b_f16(b0_0, b0_1)
+                if not two:
+                    for m in cutlass.range_constexpr(2):
+                        a = (
+                            _relabel_a_fast(weights[slot, 2 * m], weights[slot, 2 * m + 1])
+                            if cutlass.const_expr(self.w12c)
+                            else _relabel_a(weights[slot, 2 * m], weights[slot, 2 * m + 1])
+                        )
+                        a_f16 = _cvt_a_f16(a)
+                        s_lo0, s_lo1 = _e4m3_pair_to_f32(row_words[2 * m], pair_idx)
+                        s_hi0, s_hi1 = _e4m3_pair_to_f32(row_words[2 * m + 1], pair_idx)
+                        _promoted_mma_f16_preconv_k16(
+                            acc, 0, m, a_f16, b0_f16, s_lo0, s_lo1, s_hi0, s_hi1, sa0, sa1
+                        )
+                else:
+                    b1_f16 = _cvt_b_f16(acts[slot, 1, 0], acts[slot, 1, 1])
+                    for m in cutlass.range_constexpr(2):
+                        a = (
+                            _relabel_a_fast(weights[slot, 2 * m], weights[slot, 2 * m + 1])
+                            if cutlass.const_expr(self.w12c)
+                            else _relabel_a(weights[slot, 2 * m], weights[slot, 2 * m + 1])
+                        )
+                        a_f16 = _cvt_a_f16(a)
+                        s_lo0, s_lo1 = _e4m3_pair_to_f32(row_words[2 * m], pair_idx)
+                        s_hi0, s_hi1 = _e4m3_pair_to_f32(row_words[2 * m + 1], pair_idx)
+                        _promoted_mma_f16_preconv_k16(
+                            acc, 0, m, a_f16, b0_f16, s_lo0, s_lo1, s_hi0, s_hi1, sa0, sa1
+                        )
+                        _promoted_mma_f16_preconv_k16(
+                            acc, 1, m, a_f16, b1_f16, s_lo0, s_lo1, s_hi0, s_hi1, sb0, sb1
+                        )
+            else:
+                if not two:
+                    for m in cutlass.range_constexpr(2):
+                        a = (
+                            _relabel_a_fast(weights[slot, 2 * m], weights[slot, 2 * m + 1])
+                            if cutlass.const_expr(self.w12c)
+                            else _relabel_a(weights[slot, 2 * m], weights[slot, 2 * m + 1])
+                        )
+                        s_lo0, s_lo1 = _e4m3_pair_to_f32(row_words[2 * m], pair_idx)
+                        s_hi0, s_hi1 = _e4m3_pair_to_f32(row_words[2 * m + 1], pair_idx)
+                        a_f, s_lo, s_hi = _fold_nvfp4_k16_to_e4m3(
+                            a, s_lo0, s_lo1, s_hi0, s_hi1
+                        )
+                        _promoted_mma_fp8(acc, 0, m, a_f, b0_0, b0_1, s_lo, s_hi, sa0, sa1)
+                else:
+                    b1_0 = acts[slot, 1, 0]
+                    b1_1 = acts[slot, 1, 1]
+                    for m in cutlass.range_constexpr(2):
+                        a = (
+                            _relabel_a_fast(weights[slot, 2 * m], weights[slot, 2 * m + 1])
+                            if cutlass.const_expr(self.w12c)
+                            else _relabel_a(weights[slot, 2 * m], weights[slot, 2 * m + 1])
+                        )
+                        s_lo0, s_lo1 = _e4m3_pair_to_f32(row_words[2 * m], pair_idx)
+                        s_hi0, s_hi1 = _e4m3_pair_to_f32(row_words[2 * m + 1], pair_idx)
+                        a_f, s_lo, s_hi = _fold_nvfp4_k16_to_e4m3(
+                            a, s_lo0, s_lo1, s_hi0, s_hi1
+                        )
+                        _promoted_mma_fp8(acc, 0, m, a_f, b0_0, b0_1, s_lo, s_hi, sa0, sa1)
+                        _promoted_mma_fp8(acc, 1, m, a_f, b1_0, b1_1, s_lo, s_hi, sb0, sb1)
+        elif cutlass.const_expr(self.mma == "f16"):
             b0_f16 = _cvt_b_f16(b0_0, b0_1)
             if not two:
                 for m in cutlass.range_constexpr(2):
@@ -6780,6 +7588,13 @@ class _Sm89DecodeFc2Kernel:
                     if cutlass.const_expr(self.csf_inline):
                         s0_addr, s0_stride, s0_tail = Int64(0), Int64(0), Int64(0)
                         s1_addr, s1_stride, s1_tail = Int64(0), Int64(0), Int64(0)
+                    elif cutlass.const_expr(self.nvfp4_k16):
+                        s0_addr = self.nvfp4_scale.k64_addr(s_base, expert, own_row0)
+                        s0_stride = Int64(1024)
+                        s0_tail = s0_addr + Int64(plane.full_k_tiles) * Int64(1024)
+                        s1_addr = self.nvfp4_scale.k64_addr(s_base, expert, own_row1)
+                        s1_stride = Int64(1024)
+                        s1_tail = s1_addr + Int64(plane.full_k_tiles) * Int64(1024)
                     else:
                         s0_addr, s0_stride, s0_tail = plane.scale_tile_addrs(
                             s_base, expert, 0, own_row0
@@ -7001,6 +7816,14 @@ class _Sm89DecodeFc2Kernel:
                                         c1_chunk, c1_kstride, b0, b1, two,
                                         nxt_s, k_block0 + Int32(u + 1), w_l2_policy,
                                     )
+                                    if cutlass.const_expr(self.nvfp4_k16 and u == 2):
+                                        self._fc2_reload_nvfp4_hi_scales_2c(
+                                            row_words,
+                                            s0_addr,
+                                            s1_addr,
+                                            Int64(kt) * Int64(1024) + Int64(512),
+                                            g,
+                                        )
                                     sa0 = _ue8m0_byte_value(col_words[0, 0], u)
                                     sa1 = _ue8m0_byte_value(col_words[0, 1], u)
                                     if cutlass.const_expr(self.one_tile):
@@ -7114,6 +7937,10 @@ class _Sm89DecodeFc2Kernel:
                                             c1_chunk, c1_kstride, b0, b1, two,
                                             nxt_s, k_block0 + Int32(u + 1), w_l2_policy,
                                         )
+                                    if cutlass.const_expr(self.nvfp4_k16 and u == 2):
+                                        self._fc2_reload_nvfp4_hi_scales_2c(
+                                            row_words, s0_tail, s1_tail, Int64(512), g
+                                        )
                                     sa0 = _ue8m0_byte_value(col_words[0, 0], u)
                                     sa1 = _ue8m0_byte_value(col_words[0, 1], u)
                                     if cutlass.const_expr(self.one_tile):
@@ -7162,6 +7989,14 @@ class _Sm89DecodeFc2Kernel:
                                         c1_chunk, c1_kstride, b0, b1, two,
                                         nxt_s, k_block0 + Int32(u + 1), w_l2_policy,
                                     )
+                                    if cutlass.const_expr(self.nvfp4_k16 and u == 2):
+                                        self._fc2_reload_nvfp4_hi_scales_2c(
+                                            row_words,
+                                            s0_addr,
+                                            s1_addr,
+                                            Int64(kt) * Int64(1024) + Int64(512),
+                                            g,
+                                        )
                                     sa0 = _ue8m0_byte_value(col_words[0, 0], u)
                                     sa1 = _ue8m0_byte_value(col_words[0, 1], u)
                                     if cutlass.const_expr(self.one_tile):
@@ -7257,6 +8092,10 @@ class _Sm89DecodeFc2Kernel:
                                             weights, acts, c0_chunk, c0_kstride,
                                             c1_chunk, c1_kstride, b0, b1, two,
                                             nxt_s, k_block0 + Int32(u + 1), w_l2_policy,
+                                        )
+                                    if cutlass.const_expr(self.nvfp4_k16 and u == 2):
+                                        self._fc2_reload_nvfp4_hi_scales_2c(
+                                            row_words, s0_tail, s1_tail, Int64(512), g
                                         )
                                     sa0 = _ue8m0_byte_value(col_words[0, 0], u)
                                     sa1 = _ue8m0_byte_value(col_words[0, 1], u)
@@ -7500,6 +8339,10 @@ class _Sm89DecodeFc2Kernel:
                     own_row = row0 + r_local
                     if cutlass.const_expr(self.csf_inline):
                         s_addr, s_stride, s_tail = Int64(0), Int64(0), Int64(0)
+                    elif cutlass.const_expr(self.nvfp4_k16):
+                        s_addr = self.nvfp4_scale.k64_addr(s_base, expert, own_row)
+                        s_stride = Int64(1024)
+                        s_tail = s_addr + Int64(plane.full_k_tiles) * Int64(1024)
                     else:
                         s_addr, s_stride, s_tail = plane.scale_tile_addrs(
                             s_base, expert, 0, own_row
@@ -7689,6 +8532,13 @@ class _Sm89DecodeFc2Kernel:
                                         weights, acts, chunk, kstride, b0, b1, two,
                                         nxt_s, k_block0 + Int32(u + 1), w_l2_policy,
                                     )
+                                    if cutlass.const_expr(self.nvfp4_k16 and u == 2):
+                                        self._fc2_reload_nvfp4_hi_scales(
+                                            row_words,
+                                            s_addr,
+                                            Int64(kt) * Int64(1024) + Int64(512),
+                                            g,
+                                        )
                                     sa0 = _ue8m0_byte_value(col_words[0, 0], u)
                                     sa1 = _ue8m0_byte_value(col_words[0, 1], u)
                                     if cutlass.const_expr(self.one_tile):
@@ -7792,6 +8642,10 @@ class _Sm89DecodeFc2Kernel:
                                             weights, acts, chunk, kstride, b0, b1, two,
                                             nxt_s, k_block0 + Int32(u + 1), w_l2_policy,
                                         )
+                                    if cutlass.const_expr(self.nvfp4_k16 and u == 2):
+                                        self._fc2_reload_nvfp4_hi_scales(
+                                            row_words, s_tail, Int64(512), g
+                                        )
                                     sa0 = _ue8m0_byte_value(col_words[0, 0], u)
                                     sa1 = _ue8m0_byte_value(col_words[0, 1], u)
                                     if cutlass.const_expr(self.one_tile):
@@ -7837,6 +8691,13 @@ class _Sm89DecodeFc2Kernel:
                                         weights, acts, chunk, kstride, b0, b1, two,
                                         nxt_s, k_block0 + Int32(u + 1), w_l2_policy,
                                     )
+                                    if cutlass.const_expr(self.nvfp4_k16 and u == 2):
+                                        self._fc2_reload_nvfp4_hi_scales(
+                                            row_words,
+                                            s_addr,
+                                            Int64(kt) * Int64(1024) + Int64(512),
+                                            g,
+                                        )
                                     sa0 = _ue8m0_byte_value(col_words[0, 0], u)
                                     sa1 = _ue8m0_byte_value(col_words[0, 1], u)
                                     if cutlass.const_expr(self.one_tile):
@@ -7926,6 +8787,10 @@ class _Sm89DecodeFc2Kernel:
                                         self._fc2_load_k32(
                                             weights, acts, chunk, kstride, b0, b1, two,
                                             nxt_s, k_block0 + Int32(u + 1), w_l2_policy,
+                                        )
+                                    if cutlass.const_expr(self.nvfp4_k16 and u == 2):
+                                        self._fc2_reload_nvfp4_hi_scales(
+                                            row_words, s_tail, Int64(512), g
                                         )
                                     sa0 = _ue8m0_byte_value(col_words[0, 0], u)
                                     sa1 = _ue8m0_byte_value(col_words[0, 1], u)
@@ -10064,6 +10929,7 @@ class _Sm89PrefillFc1V2Kernel:
         persistent_max_ctas: int = 0,
         w12c: bool = False,
         w13c_pipe: bool = False,
+        nvfp4_k16: bool = False,
     ) -> None:
         self.hidden = int(hidden)
         self.intermediate = int(intermediate)
@@ -10081,7 +10947,8 @@ class _Sm89PrefillFc1V2Kernel:
         self.stages = 3 if int(stages) == 3 else 2
         self.weight_evict_first = bool(weight_evict_first)
         self.num_experts = int(num_experts)
-        self.csf_inline = bool(csf_inline)
+        self.nvfp4_k16 = bool(nvfp4_k16)
+        self.csf_inline = False if self.nvfp4_k16 else bool(csf_inline)
         self.persistent_max_ctas = int(persistent_max_ctas)
         self.w12c = bool(w12c)
         self.w13c_pipe = bool(w13c_pipe) and self.w12c
@@ -10089,6 +10956,11 @@ class _Sm89PrefillFc1V2Kernel:
         self.blocks_i = (self.intermediate + 63) // 64
         self.int_scale_stride = _align_up(self.intermediate // 32, 4)
         self.plane = _UnpaddedPlane(2 * self.intermediate, self.hidden, self.intermediate)
+        self.nvfp4_scale = (
+            _Nvfp4SwizzledScalePlane(2 * self.intermediate, self.hidden)
+            if self.nvfp4_k16
+            else None
+        )
         self.csf = (
             _Sm89CsfPlane(
                 self.num_experts, 2 * self.intermediate, self.hidden, self.intermediate
@@ -10233,6 +11105,32 @@ class _Sm89PrefillFc1V2Kernel:
                 )
         _cp_async_commit_group()
 
+    def _prep_k32_scales(self, a, sw_lo_w, sw_hi_w, sw_lo_w1, sw_hi_w1, u: int):
+        if cutlass.const_expr(self.nvfp4_k16):
+            w_lo = sw_lo_w if cutlass.const_expr(u < 2) else sw_lo_w1
+            w_hi = sw_hi_w if cutlass.const_expr(u < 2) else sw_hi_w1
+            pair_u = u & 1
+            s_lo0, s_lo1 = _e4m3_pair_to_f32(w_lo, pair_u)
+            s_hi0, s_hi1 = _e4m3_pair_to_f32(w_hi, pair_u)
+            if cutlass.const_expr(self.mma == "f16"):
+                return a, Float32(0.0), Float32(0.0), s_lo0, s_lo1, s_hi0, s_hi1
+            a_f, s_lo, s_hi = _fold_nvfp4_k16_to_e4m3(a, s_lo0, s_lo1, s_hi0, s_hi1)
+            return a_f, s_lo, s_hi, s_lo0, s_lo1, s_hi0, s_hi1
+        s_lo = _ue8m0_byte_value(sw_lo_w, u)
+        s_hi = _ue8m0_byte_value(sw_hi_w, u)
+        z = Float32(0.0)
+        return a, s_lo, s_hi, z, z, z, z
+
+    def _mma_f16_1m(
+        self, acc, n: int, a_f16, b_f16, s_lo, s_hi, s_lo0, s_lo1, s_hi0, s_hi1, sa0, sa1
+    ):
+        if cutlass.const_expr(self.nvfp4_k16):
+            _promoted_mma_f16_preconv_k16_1m(
+                acc, n, a_f16, b_f16, s_lo0, s_lo1, s_hi0, s_hi1, sa0, sa1
+            )
+        else:
+            _promoted_mma_f16_preconv_1m(acc, n, a_f16, b_f16, s_lo, s_hi, sa0, sa1)
+
     @cute.jit
     def _run_tile(
         self,
@@ -10366,6 +11264,19 @@ class _Sm89PrefillFc1V2Kernel:
             if cutlass.const_expr(self.csf_inline):
                 sw_lo_addr, sw_lo_stride = Int64(0), Int64(0)
                 sw_hi_addr, sw_hi_stride = Int64(0), Int64(0)
+            elif cutlass.const_expr(self.nvfp4_k16):
+                own_row_lo = row0_warp + g
+                safe_row_lo = own_row_lo if ch_valid else Int32(0)
+                safe_row_hi = (own_row_lo + Int32(8)) if ch_valid else Int32(0)
+                sec_row_off = Int32(w_sec_w) * Int32(self.intermediate)
+                sw_lo_addr = self.nvfp4_scale.k64_addr(
+                    s_base, expert, sec_row_off + safe_row_lo
+                )
+                sw_hi_addr = self.nvfp4_scale.k64_addr(
+                    s_base, expert, sec_row_off + safe_row_hi
+                )
+                sw_lo_stride = Int64(1024)
+                sw_hi_stride = Int64(1024)
             else:
                 own_row_lo = row0_warp + g
                 safe_row_lo = own_row_lo if ch_valid else Int32(0)
@@ -10413,6 +11324,8 @@ class _Sm89PrefillFc1V2Kernel:
             # Overlap kt=0 scale/CSF decode behind prologue cp.async wait.
             sw_lo_w = Uint32(0)
             sw_hi_w = Uint32(0)
+            sw_lo_w1 = Uint32(0)
+            sw_hi_w1 = Uint32(0)
             if ch_valid and k_tiles > 0:
                 if cutlass.const_expr(self.csf_inline):
                     if cutlass.const_expr(self.csf_prefetch_bounds):
@@ -10431,6 +11344,9 @@ class _Sm89PrefillFc1V2Kernel:
                 else:
                     sw_lo_w = _ld_nc_u32(sw_lo_addr)
                     sw_hi_w = _ld_nc_u32(sw_hi_addr)
+                    if cutlass.const_expr(self.nvfp4_k16):
+                        sw_lo_w1 = _ld_nc_u32(sw_lo_addr + Int64(512))
+                        sw_hi_w1 = _ld_nc_u32(sw_hi_addr + Int64(512))
 
             if cutlass.const_expr(prefetch_init > 1):
                 _cp_async_wait_group(prefetch_init - 1)
@@ -10493,8 +11409,11 @@ class _Sm89PrefillFc1V2Kernel:
                                 else w_cur
                             )
                             a = _relabel_a_fast(w_cur[0], w_cur[1])
-                            s_lo = _ue8m0_byte_value(sw_lo_w, u)
-                            s_hi = _ue8m0_byte_value(sw_hi_w, u)
+                            a, s_lo, s_hi, s_lo0, s_lo1, s_hi0, s_hi1 = (
+                                self._prep_k32_scales(
+                                    a, sw_lo_w, sw_hi_w, sw_lo_w1, sw_hi_w1, u
+                                )
+                            )
                             swz_col = (
                                 ((Int32(2 * u) + c_hi) ^ g_swz) << Int32(4)
                             ) + sub8
@@ -10511,10 +11430,10 @@ class _Sm89PrefillFc1V2Kernel:
                                                 bv_n0, bv_n1 = _ld_shared_v2_u32(
                                                     sa_u_base + Int32((n_loc + 1) * 1024)
                                                 )
-                                            _promoted_mma_f16_preconv_1m(
+                                            self._mma_f16_1m(
                                                 acc, n_loc, a_f16,
                                                 _cvt_b_f16(bv_c0, bv_c1),
-                                                s_lo, s_hi,
+                                                s_lo, s_hi, s_lo0, s_lo1, s_hi0, s_hi1,
                                                 _ue8m0_byte_value(sa_w[n_loc, 0], u),
                                                 _ue8m0_byte_value(sa_w[n_loc, 1], u),
                                             )
@@ -10532,10 +11451,10 @@ class _Sm89PrefillFc1V2Kernel:
                                                         bv_n0, bv_n1 = _ld_shared_v2_u32(
                                                             sa_u_base + Int32((n_loc + 1) * 1024)
                                                         )
-                                                _promoted_mma_f16_preconv_1m(
+                                                self._mma_f16_1m(
                                                     acc, n_loc, a_f16,
                                                     _cvt_b_f16(bv_c0, bv_c1),
-                                                    s_lo, s_hi,
+                                                    s_lo, s_hi, s_lo0, s_lo1, s_hi0, s_hi1,
                                                     _ue8m0_byte_value(sa_w[n_loc, 0], u),
                                                     _ue8m0_byte_value(sa_w[n_loc, 1], u),
                                                 )
@@ -10552,15 +11471,15 @@ class _Sm89PrefillFc1V2Kernel:
                                         bv1 = _ld_shared_v2_u32(
                                             sa_u_base + Int32(n1 * 1024)
                                         )
-                                        _promoted_mma_f16_preconv_1m(
+                                        self._mma_f16_1m(
                                             acc, n0, a_f16, _cvt_b_f16(bv0[0], bv0[1]),
-                                            s_lo, s_hi,
+                                            s_lo, s_hi, s_lo0, s_lo1, s_hi0, s_hi1,
                                             _ue8m0_byte_value(sa_w[n0, 0], u),
                                             _ue8m0_byte_value(sa_w[n0, 1], u),
                                         )
-                                        _promoted_mma_f16_preconv_1m(
+                                        self._mma_f16_1m(
                                             acc, n1, a_f16, _cvt_b_f16(bv1[0], bv1[1]),
-                                            s_lo, s_hi,
+                                            s_lo, s_hi, s_lo0, s_lo1, s_hi0, s_hi1,
                                             _ue8m0_byte_value(sa_w[n1, 0], u),
                                             _ue8m0_byte_value(sa_w[n1, 1], u),
                                         )
@@ -10570,10 +11489,10 @@ class _Sm89PrefillFc1V2Kernel:
                                             b_v = _ld_shared_v2_u32(
                                                 sa_u_base + Int32(n_loc * 1024)
                                             )
-                                            _promoted_mma_f16_preconv_1m(
+                                            self._mma_f16_1m(
                                                 acc, n_loc, a_f16,
                                                 _cvt_b_f16(b_v[0], b_v[1]),
-                                                s_lo, s_hi,
+                                                s_lo, s_hi, s_lo0, s_lo1, s_hi0, s_hi1,
                                                 _ue8m0_byte_value(sa_w[n_loc, 0], u),
                                                 _ue8m0_byte_value(sa_w[n_loc, 1], u),
                                             )
@@ -10679,8 +11598,11 @@ class _Sm89PrefillFc1V2Kernel:
                                 else w_cur
                             )
                             a = _relabel_a_fast(w_cur[0], w_cur[1])
-                            s_lo = _ue8m0_byte_value(sw_lo_w, u)
-                            s_hi = _ue8m0_byte_value(sw_hi_w, u)
+                            a, s_lo, s_hi, s_lo0, s_lo1, s_hi0, s_hi1 = (
+                                self._prep_k32_scales(
+                                    a, sw_lo_w, sw_hi_w, sw_lo_w1, sw_hi_w1, u
+                                )
+                            )
                             swz_col = (
                                 ((Int32(2 * u) + c_hi) ^ g_swz) << Int32(4)
                             ) + sub8
@@ -10697,10 +11619,10 @@ class _Sm89PrefillFc1V2Kernel:
                                                 bv_n0, bv_n1 = _ld_shared_v2_u32(
                                                     sa_u_base + Int32((n + 1) * 1024)
                                                 )
-                                            _promoted_mma_f16_preconv_1m(
+                                            self._mma_f16_1m(
                                                 acc, n, a_f16,
                                                 _cvt_b_f16(bv_c0, bv_c1),
-                                                s_lo, s_hi,
+                                                s_lo, s_hi, s_lo0, s_lo1, s_hi0, s_hi1,
                                                 _ue8m0_byte_value(sa_w[n, 0], u),
                                                 _ue8m0_byte_value(sa_w[n, 1], u),
                                             )
@@ -10718,10 +11640,10 @@ class _Sm89PrefillFc1V2Kernel:
                                                         bv_n0, bv_n1 = _ld_shared_v2_u32(
                                                             sa_u_base + Int32((n + 1) * 1024)
                                                         )
-                                                _promoted_mma_f16_preconv_1m(
+                                                self._mma_f16_1m(
                                                     acc, n, a_f16,
                                                     _cvt_b_f16(bv_c0, bv_c1),
-                                                    s_lo, s_hi,
+                                                    s_lo, s_hi, s_lo0, s_lo1, s_hi0, s_hi1,
                                                     _ue8m0_byte_value(sa_w[n, 0], u),
                                                     _ue8m0_byte_value(sa_w[n, 1], u),
                                                 )
@@ -10738,15 +11660,15 @@ class _Sm89PrefillFc1V2Kernel:
                                         bv1 = _ld_shared_v2_u32(
                                             sa_u_base + Int32(n1 * 1024)
                                         )
-                                        _promoted_mma_f16_preconv_1m(
+                                        self._mma_f16_1m(
                                             acc, n0, a_f16, _cvt_b_f16(bv0[0], bv0[1]),
-                                            s_lo, s_hi,
+                                            s_lo, s_hi, s_lo0, s_lo1, s_hi0, s_hi1,
                                             _ue8m0_byte_value(sa_w[n0, 0], u),
                                             _ue8m0_byte_value(sa_w[n0, 1], u),
                                         )
-                                        _promoted_mma_f16_preconv_1m(
+                                        self._mma_f16_1m(
                                             acc, n1, a_f16, _cvt_b_f16(bv1[0], bv1[1]),
-                                            s_lo, s_hi,
+                                            s_lo, s_hi, s_lo0, s_lo1, s_hi0, s_hi1,
                                             _ue8m0_byte_value(sa_w[n1, 0], u),
                                             _ue8m0_byte_value(sa_w[n1, 1], u),
                                         )
@@ -10756,10 +11678,10 @@ class _Sm89PrefillFc1V2Kernel:
                                             b_v = _ld_shared_v2_u32(
                                                 sa_u_base + Int32(n * 1024)
                                             )
-                                            _promoted_mma_f16_preconv_1m(
+                                            self._mma_f16_1m(
                                                 acc, n, a_f16,
                                                 _cvt_b_f16(b_v[0], b_v[1]),
-                                                s_lo, s_hi,
+                                                s_lo, s_hi, s_lo0, s_lo1, s_hi0, s_hi1,
                                                 _ue8m0_byte_value(sa_w[n, 0], u),
                                                 _ue8m0_byte_value(sa_w[n, 1], u),
                                             )
@@ -10847,8 +11769,11 @@ class _Sm89PrefillFc1V2Kernel:
                         for u in cutlass.range_constexpr(4):
                             w_pair = _ld_shared_v2_u32(sw_stage + Int32(u * 512))
                             a = _relabel_a(w_pair[0], w_pair[1])
-                            s_lo = _ue8m0_byte_value(sw_lo_w, u)
-                            s_hi = _ue8m0_byte_value(sw_hi_w, u)
+                            a, s_lo, s_hi, s_lo0, s_lo1, s_hi0, s_hi1 = (
+                                self._prep_k32_scales(
+                                    a, sw_lo_w, sw_hi_w, sw_lo_w1, sw_hi_w1, u
+                                )
+                            )
                             swz_col = (
                                 ((Int32(2 * u) + c_hi) ^ g_swz) << Int32(4)
                             ) + sub8
@@ -10862,13 +11787,17 @@ class _Sm89PrefillFc1V2Kernel:
                                         )
                                         sa0 = _ue8m0_byte_value(sa_w[n, 0], u)
                                         sa1 = _ue8m0_byte_value(sa_w[n, 1], u)
-                                        _promoted_mma_f16_preconv_1m(
+                                        self._mma_f16_1m(
                                             acc,
                                             n,
                                             a_f16,
                                             _cvt_b_f16(b_v[0], b_v[1]),
                                             s_lo,
                                             s_hi,
+                                            s_lo0,
+                                            s_lo1,
+                                            s_hi0,
+                                            s_hi1,
                                             sa0,
                                             sa1,
                                         )
@@ -10919,6 +11848,13 @@ class _Sm89PrefillFc1V2Kernel:
                         else:
                             sw_lo_w = _ld_nc_u32(sw_lo_addr + Int64(kt_p1) * sw_lo_stride)
                             sw_hi_w = _ld_nc_u32(sw_hi_addr + Int64(kt_p1) * sw_hi_stride)
+                            if cutlass.const_expr(self.nvfp4_k16):
+                                sw_lo_w1 = _ld_nc_u32(
+                                    sw_lo_addr + Int64(kt_p1) * sw_lo_stride + Int64(512)
+                                )
+                                sw_hi_w1 = _ld_nc_u32(
+                                    sw_hi_addr + Int64(kt_p1) * sw_hi_stride + Int64(512)
+                                )
 
                 if nxt_kt < Int32(k_tiles):
                     _cp_async_wait_group(self.stages - 2)
@@ -11276,6 +12212,7 @@ class _Sm89PrefillFc2V2Kernel:
         output_dtype: str = "bfloat16",
         w12c: bool = False,
         w13c_pipe: bool = False,
+        nvfp4_k16: bool = False,
     ) -> None:
         self.hidden = int(hidden)
         self.intermediate = int(intermediate)
@@ -11287,13 +12224,19 @@ class _Sm89PrefillFc2V2Kernel:
         self.stages = 2 if int(stages) == 2 else 3
         self.weight_evict_first = bool(weight_evict_first)
         self.num_experts = int(num_experts)
-        self.csf_inline = bool(csf_inline)
+        self.nvfp4_k16 = bool(nvfp4_k16)
+        self.csf_inline = False if self.nvfp4_k16 else bool(csf_inline)
         self.persistent_max_ctas = int(persistent_max_ctas)
         self.fused_cast = bool(fused_cast) and (self.scatter_mode == "atomic_f32")
         self.output_dtype = str(output_dtype)
         self.w12c = bool(w12c)
         self.w13c_pipe = bool(w13c_pipe) and self.w12c
         self.plane = _UnpaddedPlane(self.hidden, self.intermediate, self.hidden)
+        self.nvfp4_scale = (
+            _Nvfp4SwizzledScalePlane(self.hidden, self.intermediate)
+            if self.nvfp4_k16
+            else None
+        )
         self.csf = (
             _Sm89CsfPlane(self.num_experts, self.hidden, self.intermediate, self.hidden)
             if self.csf_inline
@@ -11635,6 +12578,29 @@ class _Sm89PrefillFc2V2Kernel:
                                 pk = _pack_f16x2(v0, v1)
                             _st_global_u32(route_addr + Int64(col_pair) * Int64(2), pk)
 
+    def _prep_k32_scales_fc2(self, a, sw0_cur, sw1_cur, k_sub: int):
+        if cutlass.const_expr(self.nvfp4_k16):
+            s_lo0, s_lo1 = _e4m3_pair_to_f32(sw0_cur, k_sub)
+            s_hi0, s_hi1 = _e4m3_pair_to_f32(sw1_cur, k_sub)
+            if cutlass.const_expr(self.mma == "f16"):
+                return a, Float32(0.0), Float32(0.0), s_lo0, s_lo1, s_hi0, s_hi1
+            a_f, s_lo, s_hi = _fold_nvfp4_k16_to_e4m3(a, s_lo0, s_lo1, s_hi0, s_hi1)
+            return a_f, s_lo, s_hi, s_lo0, s_lo1, s_hi0, s_hi1
+        s_lo = _ue8m0_byte_value(sw0_cur, k_sub)
+        s_hi = _ue8m0_byte_value(sw1_cur, k_sub)
+        z = Float32(0.0)
+        return a, s_lo, s_hi, z, z, z, z
+
+    def _mma_f16_1m(
+        self, acc, n: int, a_f16, b_f16, s_lo, s_hi, s_lo0, s_lo1, s_hi0, s_hi1, sa0, sa1
+    ):
+        if cutlass.const_expr(self.nvfp4_k16):
+            _promoted_mma_f16_preconv_k16_1m(
+                acc, n, a_f16, b_f16, s_lo0, s_lo1, s_hi0, s_hi1, sa0, sa1
+            )
+        else:
+            _promoted_mma_f16_preconv_1m(acc, n, a_f16, b_f16, s_lo, s_hi, sa0, sa1)
+
     @cute.jit
     def _run_tile(
         self,
@@ -11727,6 +12693,14 @@ class _Sm89PrefillFc2V2Kernel:
             if cutlass.const_expr(self.csf_inline):
                 s_lo_addr, s_lo_stride, s_lo_tail = Int64(0), Int64(0), Int64(0)
                 s_hi_addr, s_hi_stride, s_hi_tail = Int64(0), Int64(0), Int64(0)
+            elif cutlass.const_expr(self.nvfp4_k16):
+                row_lo = row0 + r_warp0 + g
+                s_lo_addr = self.nvfp4_scale.k64_addr(s_base, expert, row_lo)
+                s_hi_addr = self.nvfp4_scale.k64_addr(
+                    s_base, expert, row_lo + Int32(8)
+                )
+                s_lo_stride, s_lo_tail = Int64(512), Int64(0)
+                s_hi_stride, s_hi_tail = Int64(512), Int64(0)
             else:
                 row_lo = row0 + r_warp0 + g
                 s_lo_addr, s_lo_stride, s_lo_tail = plane.scale_tile_addrs(
@@ -11749,7 +12723,10 @@ class _Sm89PrefillFc2V2Kernel:
                     )
 
             # Overlap kt=0 CSF/scale decode behind prologue cp.async wait.
-            if cutlass.const_expr(plane.full_k_tiles > 0):
+            if cutlass.const_expr(self.nvfp4_k16):
+                sw_words[0] = _ld_nc_u32(s_lo_addr)
+                sw_words[1] = _ld_nc_u32(s_hi_addr)
+            elif cutlass.const_expr(plane.full_k_tiles > 0):
                 if cutlass.const_expr(self.csf_inline):
                     if cutlass.const_expr(self.csf_prefetch_bounds):
                         f_init = _shfl_idx(csf_f0, Int32(0))
@@ -11814,8 +12791,12 @@ class _Sm89PrefillFc2V2Kernel:
                 kb0 = ks_idx * Int32(2)
                 # Shift once per stage (0 or 16) so inner k_sub loop uses static 2-op shifts.
                 shift16 = (ks_idx & Int32(1)).to(Uint32) << Uint32(4)
-                sw0_cur = sw_words[0] >> shift16
-                sw1_cur = sw_words[1] >> shift16
+                if cutlass.const_expr(self.nvfp4_k16):
+                    sw0_cur = sw_words[0]
+                    sw1_cur = sw_words[1]
+                else:
+                    sw0_cur = sw_words[0] >> shift16
+                    sw1_cur = sw_words[1] >> shift16
 
                 sa_sc_stage = sA_sc_base + cur * Int32(256)
                 if cutlass.const_expr(self.w12c):
@@ -11877,8 +12858,9 @@ class _Sm89PrefillFc2V2Kernel:
                                 if cutlass.const_expr(k_sub == 0)
                                 else _relabel_a_fast(w_n0, w_n1)
                             )
-                            s_lo = _ue8m0_byte_value(sw0_cur, k_sub)
-                            s_hi = _ue8m0_byte_value(sw1_cur, k_sub)
+                            a, s_lo, s_hi, s_lo0, s_lo1, s_hi0, s_hi1 = (
+                                self._prep_k32_scales_fc2(a, sw0_cur, sw1_cur, k_sub)
+                            )
                             swz_col = (
                                 ((Int32(k_sub * 2) + c_hi) ^ g_swz) << Int32(4)
                             ) + sub8
@@ -11894,9 +12876,9 @@ class _Sm89PrefillFc2V2Kernel:
                                             bv_n0, bv_n1 = _ld_shared_v2_u32(
                                                 sa_u_base + Int32((n + 1) * 512)
                                             )
-                                        _promoted_mma_f16_preconv_1m(
+                                        self._mma_f16_1m(
                                             acc, n, a_f16, _cvt_b_f16(bv_c0, bv_c1),
-                                            s_lo, s_hi,
+                                            s_lo, s_hi, s_lo0, s_lo1, s_hi0, s_hi1,
                                             _ue8m0_byte_value(sa_w[n, 0], k_sub),
                                             _ue8m0_byte_value(sa_w[n, 1], k_sub),
                                         )
@@ -11914,9 +12896,9 @@ class _Sm89PrefillFc2V2Kernel:
                                                     bv_n0, bv_n1 = _ld_shared_v2_u32(
                                                         sa_u_base + Int32((n + 1) * 512)
                                                     )
-                                            _promoted_mma_f16_preconv_1m(
+                                            self._mma_f16_1m(
                                                 acc, n, a_f16, _cvt_b_f16(bv_c0, bv_c1),
-                                                s_lo, s_hi,
+                                                s_lo, s_hi, s_lo0, s_lo1, s_hi0, s_hi1,
                                                 _ue8m0_byte_value(sa_w[n, 0], k_sub),
                                                 _ue8m0_byte_value(sa_w[n, 1], k_sub),
                                             )
@@ -11970,8 +12952,9 @@ class _Sm89PrefillFc2V2Kernel:
                                 if cutlass.const_expr(self.w12c)
                                 else _relabel_a(w_pair[0], w_pair[1])
                             )
-                            s_lo = _ue8m0_byte_value(sw0_cur, k_sub)
-                            s_hi = _ue8m0_byte_value(sw1_cur, k_sub)
+                            a, s_lo, s_hi, s_lo0, s_lo1, s_hi0, s_hi1 = (
+                                self._prep_k32_scales_fc2(a, sw0_cur, sw1_cur, k_sub)
+                            )
                             swz_col = (
                                 ((Int32(k_sub * 2) + c_hi) ^ g_swz) << Int32(4)
                             ) + sub8
@@ -11988,15 +12971,15 @@ class _Sm89PrefillFc2V2Kernel:
                                         bv1 = _ld_shared_v2_u32(
                                             sa_u_base + Int32(n1 * 512)
                                         )
-                                        _promoted_mma_f16_preconv_1m(
+                                        self._mma_f16_1m(
                                             acc, n0, a_f16, _cvt_b_f16(bv0[0], bv0[1]),
-                                            s_lo, s_hi,
+                                            s_lo, s_hi, s_lo0, s_lo1, s_hi0, s_hi1,
                                             _ue8m0_byte_value(sa_w[n0, 0], k_sub),
                                             _ue8m0_byte_value(sa_w[n0, 1], k_sub),
                                         )
-                                        _promoted_mma_f16_preconv_1m(
+                                        self._mma_f16_1m(
                                             acc, n1, a_f16, _cvt_b_f16(bv1[0], bv1[1]),
-                                            s_lo, s_hi,
+                                            s_lo, s_hi, s_lo0, s_lo1, s_hi0, s_hi1,
                                             _ue8m0_byte_value(sa_w[n1, 0], k_sub),
                                             _ue8m0_byte_value(sa_w[n1, 1], k_sub),
                                         )
@@ -12008,13 +12991,17 @@ class _Sm89PrefillFc2V2Kernel:
                                             )
                                             sa0 = _ue8m0_byte_value(sa_w[n, 0], k_sub)
                                             sa1 = _ue8m0_byte_value(sa_w[n, 1], k_sub)
-                                            _promoted_mma_f16_preconv_1m(
+                                            self._mma_f16_1m(
                                                 acc,
                                                 n,
                                                 a_f16,
                                                 _cvt_b_f16(b_v[0], b_v[1]),
                                                 s_lo,
                                                 s_hi,
+                                                s_lo0,
+                                                s_lo1,
+                                                s_hi0,
+                                                s_hi1,
                                                 sa0,
                                                 sa1,
                                             )
@@ -12059,8 +13046,17 @@ class _Sm89PrefillFc2V2Kernel:
                                                 sa1,
                                             )
 
-                # Prefetch next K128 tile scales before cp.async wait (on odd ks_idx).
-                if ((ks_idx & Int32(1)) == Int32(1)) and (
+                # Prefetch next scale word before cp.async wait.
+                if cutlass.const_expr(self.nvfp4_k16):
+                    if (ks_idx + Int32(1)) < Int32(k_stages):
+                        nxt_ks_s = ks_idx + Int32(1)
+                        sw_words[0] = _ld_nc_u32(
+                            s_lo_addr + Int64(nxt_ks_s) * s_lo_stride
+                        )
+                        sw_words[1] = _ld_nc_u32(
+                            s_hi_addr + Int64(nxt_ks_s) * s_hi_stride
+                        )
+                elif ((ks_idx & Int32(1)) == Int32(1)) and (
                     (ks_idx + Int32(1)) < Int32(k_stages)
                 ):
                     nxt_kt = (ks_idx + Int32(1)) >> Int32(1)
@@ -15342,22 +16338,26 @@ def _compile_fc1(
     w12c: bool = False,
     w13c_coalesced_epilogue: bool = False,
     w13c_pipe: bool = False,
+    nvfp4_k16: bool = False,
 ):
-    eff_stream_k = (not prefill) and bool(stream_k)
+    eff_nvfp4_k16 = bool(nvfp4_k16)
+    eff_stream_k = (not prefill) and (not eff_nvfp4_k16) and bool(stream_k)
     eff_stream_k_ctas = int(stream_k_max_ctas) if eff_stream_k else 0
     eff_k_split = 1 if (prefill or eff_stream_k) else int(k_split)
     eff_one_tile = False if prefill else bool(one_tile)
-    eff_prefetch2 = (not prefill) and eff_one_tile and bool(prefetch2)
+    eff_prefetch2 = (not prefill) and (not eff_nvfp4_k16) and eff_one_tile and bool(prefetch2)
     eff_warps = None if prefill else warps_override
     act_norm = normalize_moe_activation(activation)
     use_v3 = (
         bool(prefill)
+        and (not eff_nvfp4_k16)
         and bool(prefill_v3)
         and is_gated_moe_activation(act_norm)
         and int(hidden) % 128 == 0
     )
     use_v4 = (
         bool(prefill)
+        and (not eff_nvfp4_k16)
         and (not use_v3)
         and bool(prefill_v4)
         and is_gated_moe_activation(act_norm)
@@ -15368,13 +16368,13 @@ def _compile_fc1(
         bool(prefill)
         and (not use_v3)
         and (not use_v4)
-        and bool(prefill_v2)
+        and (bool(prefill_v2) or eff_nvfp4_k16)
         and is_gated_moe_activation(act_norm)
         and int(hidden) % 128 == 0
     )
     eff_stages = 2 if use_v4 else (int(prefill_stages) if (use_v3 or use_v2) else _PREFILL_STAGES)
     eff_weight_evict_first = bool(weight_evict_first)
-    eff_csf_inline = bool(csf_inline)
+    eff_csf_inline = False if eff_nvfp4_k16 else bool(csf_inline)
     eff_experts = int(num_experts) if eff_csf_inline else 1
     eff_persist = int(persistent_max_ctas) if prefill else 0
     eff_w12c = bool(w12c) and ((not prefill) or use_v2)
@@ -15428,6 +16428,7 @@ def _compile_fc1(
             persistent_max_ctas=eff_persist,
             w12c=eff_w12c,
             w13c_pipe=eff_w13c_pipe,
+            nvfp4_k16=eff_nvfp4_k16,
         )
     elif prefill:
         kernel = _Sm89PrefillFc1Kernel(
@@ -15465,6 +16466,7 @@ def _compile_fc1(
             prefetch2=eff_prefetch2,
             w12c=eff_w12c,
             w13c_coalesced_epilogue=eff_w13c_coal,
+            nvfp4_k16=eff_nvfp4_k16,
         )
     key = (
         bool(prefill),
@@ -15493,7 +16495,7 @@ def _compile_fc1(
         bool(eff_w12c),
         bool(eff_w13c_coal),
         bool(eff_w13c_pipe),
-    )
+    ) + (("nvfp4_k16",) if eff_nvfp4_k16 else ())
     raise_if_kernel_resolution_frozen("cute.compile", target=kernel, cache_key=key)
     with torch.cuda.device(ordinal):
         if prefill:
@@ -15558,13 +16560,16 @@ def _compile_fc2(
     w12c: bool = False,
     w13c_coalesced_store: bool = False,
     w13c_pipe: bool = False,
+    nvfp4_k16: bool = False,
 ):
+    eff_nvfp4_k16 = bool(nvfp4_k16)
     eff_one_tile = False if prefill else bool(one_tile)
-    eff_prefetch2 = (not prefill) and eff_one_tile and bool(prefetch2)
+    eff_prefetch2 = (not prefill) and (not eff_nvfp4_k16) and eff_one_tile and bool(prefetch2)
     eff_bn = None if prefill else bn_override
-    use_v3 = bool(prefill) and bool(prefill_v3) and int(hidden) % 128 == 0
+    use_v3 = bool(prefill) and (not eff_nvfp4_k16) and bool(prefill_v3) and int(hidden) % 128 == 0
     use_v4 = (
         bool(prefill)
+        and (not eff_nvfp4_k16)
         and (not use_v3)
         and bool(prefill_v4)
         and int(hidden) % 128 == 0
@@ -15573,12 +16578,12 @@ def _compile_fc2(
         bool(prefill)
         and (not use_v3)
         and (not use_v4)
-        and bool(prefill_v2)
+        and (bool(prefill_v2) or eff_nvfp4_k16)
         and int(hidden) % 128 == 0
     )
     eff_stages = int(prefill_stages) if (use_v4 or use_v3 or use_v2) else _PREFILL_STAGES
     eff_weight_evict_first = bool(weight_evict_first)
-    eff_csf_inline = bool(csf_inline)
+    eff_csf_inline = False if eff_nvfp4_k16 else bool(csf_inline)
     eff_experts = int(num_experts) if eff_csf_inline else 1
     eff_fused_reduce = (not prefill) and bool(fused_reduce)
     eff_fused_cast = (
@@ -15616,7 +16621,7 @@ def _compile_fc2(
         bool(eff_w12c),
         bool(eff_w13c_store),
         bool(eff_w13c_pipe),
-    )
+    ) + (("nvfp4_k16",) if eff_nvfp4_k16 else ())
     with torch.cuda.device(ordinal):
         if prefill:
             if use_v3:
@@ -15663,6 +16668,7 @@ def _compile_fc2(
                     output_dtype=output_dtype,
                     w12c=eff_w12c,
                     w13c_pipe=eff_w13c_pipe,
+                    nvfp4_k16=eff_nvfp4_k16,
                 )
             else:
                 kernel = _Sm89PrefillFc2Kernel(
@@ -15738,6 +16744,7 @@ def _compile_fc2(
             prefetch2=eff_prefetch2,
             w12c=eff_w12c,
             w13c_coalesced_store=eff_w13c_store,
+            nvfp4_k16=eff_nvfp4_k16,
         )
         raise_if_kernel_resolution_frozen("cute.compile", target=kernel, cache_key=key)
         final_out_type = _cute_out_type(output_dtype)
@@ -15829,18 +16836,22 @@ def compile_sm89_w4a8_moe(
     raw_routes: bool = False,
     prequantized_input: bool = False,
     csf_inline_scales: bool = False,
+    nvfp4_k16: bool = False,
 ) -> Sm89W4A8Launches:
     """Compile and attach all native programs for one SM89 W4A8 MoE capacity."""
+    eff_nvfp4_k16 = bool(nvfp4_k16)
     prefill = sm89_use_prefill(max_tokens)
     act_norm = normalize_moe_activation(activation)
     use_v3 = (
         prefill
+        and (not eff_nvfp4_k16)
         and sm89_prefill_v3_enabled(max_tokens)
         and is_gated_moe_activation(act_norm)
         and int(hidden_size) % 128 == 0
     )
     use_v4 = (
         prefill
+        and (not eff_nvfp4_k16)
         and (not use_v3)
         and sm89_prefill_v4_enabled(
             max_tokens, num_topk=num_topk, num_experts=num_experts
@@ -15849,7 +16860,7 @@ def compile_sm89_w4a8_moe(
         and int(hidden_size) % 128 == 0
         and int(intermediate_size) % 32 == 0
     )
-    prefill_v2 = sm89_prefill_v2_enabled(max_tokens)
+    prefill_v2 = True if eff_nvfp4_k16 else sm89_prefill_v2_enabled(max_tokens)
     use_v2 = (
         prefill
         and (not use_v3)
@@ -15858,8 +16869,10 @@ def compile_sm89_w4a8_moe(
         and is_gated_moe_activation(act_norm)
         and int(hidden_size) % 128 == 0
     )
-    one_tile_allowed = sm89_decode_one_tile_enabled()
-    one_tile_max_m = sm89_w13c_one_tile_max_m()
+    one_tile_allowed = True if eff_nvfp4_k16 else sm89_decode_one_tile_enabled()
+    one_tile_max_m = (
+        max(128, int(max_tokens)) if eff_nvfp4_k16 else sm89_w13c_one_tile_max_m()
+    )
     one_tile = (
         not prefill
         and one_tile_allowed
@@ -15870,11 +16883,28 @@ def compile_sm89_w4a8_moe(
         if prefill
         else (_DECODE_GROUP_M_ONE_TILE if one_tile else _DECODE_GROUP_M)
     )
-    mma = sm89_prefill_mma_mode() if prefill else sm89_decode_mma_mode()
+    mma = (
+        (
+            sm89_nvfp4_prefill_mma_mode()
+            if eff_nvfp4_k16
+            else sm89_prefill_mma_mode()
+        )
+        if prefill
+        else (
+            sm89_nvfp4_decode_mma_mode()
+            if eff_nvfp4_k16
+            else sm89_decode_mma_mode()
+        )
+    )
     device = torch.device("cuda", ordinal)
     sm_count = get_num_sm(device)
     total_k_tiles = ((int(hidden_size) // 32) + 3) // 4
-    stream_k = (not prefill) and sm89_decode_streamk_enabled() and total_k_tiles >= 2
+    stream_k = (
+        (not prefill)
+        and (not eff_nvfp4_k16)
+        and sm89_decode_streamk_enabled()
+        and total_k_tiles >= 2
+    )
     streamk_max_ctas = (
         sm_count * sm89_decode_streamk_ctas_per_sm() if stream_k else 0
     )
@@ -15904,8 +16934,10 @@ def compile_sm89_w4a8_moe(
     fc1_stages = stages_ov if stages_ov is not None else 2
     fc2_stages = stages_ov if stages_ov is not None else 3
     weight_evict_first = sm89_weight_evict_first_enabled()
-    use_csf_inline = bool(csf_inline_scales)
-    decode_prefetch2 = (not prefill) and sm89_decode_prefetch2_enabled()
+    use_csf_inline = False if eff_nvfp4_k16 else bool(csf_inline_scales)
+    decode_prefetch2 = (
+        (not prefill) and (not eff_nvfp4_k16) and sm89_decode_prefetch2_enabled()
+    )
     rg_wide = prefill and sm89_route_group_wide_enabled()
     w12c = sm89_moe_w12c_enabled()
     w13c = sm89_w13c_moe_enabled()
@@ -16015,6 +17047,7 @@ def compile_sm89_w4a8_moe(
         w12c=w12c,
         w13c_coalesced_epilogue=w13c_fc1_coal,
         w13c_pipe=w13c_pipe,
+        nvfp4_k16=eff_nvfp4_k16,
     )
     fc2 = _compile_fc2(
         ordinal,
@@ -16041,6 +17074,7 @@ def compile_sm89_w4a8_moe(
         w12c=w12c,
         w13c_coalesced_store=w13c_fc2_coal,
         w13c_pipe=w13c_pipe,
+        nvfp4_k16=eff_nvfp4_k16,
     )
     if not prefill:
         fc2_blocks_h = _Sm89DecodeFc2Kernel(
@@ -16113,6 +17147,7 @@ def compile_sm89_w4a8_moe(
                 prefetch2=decode_prefetch2,
                 w12c=w12c,
                 w13c_coalesced_epilogue=w13c_fc1_coal,
+                nvfp4_k16=eff_nvfp4_k16,
             )
             if fc1_split_one_tile:
                 rg_m8_max_m = one_tile_max_m
@@ -16170,6 +17205,7 @@ def compile_sm89_w4a8_moe(
                     prefetch2=decode_prefetch2,
                     w12c=w12c,
                     w13c_coalesced_store=w13c_fc2_coal,
+                    nvfp4_k16=eff_nvfp4_k16,
                 )
     elif not prefill and int(max_tokens) > _DECODE_ONE_TILE_MAX_TOKENS:
         # Shared-capacity plan already in one_tile (e.g. max_tokens=128, one_tile_max_m=128):
@@ -16223,6 +17259,7 @@ def compile_sm89_w4a8_moe(
                 prefetch2=decode_prefetch2,
                 w12c=w12c,
                 w13c_coalesced_epilogue=w13c_fc1_coal,
+                nvfp4_k16=eff_nvfp4_k16,
             )
         bn_m8, fr_m8 = _resolve_decode_fc2_policy(
             _DECODE_ONE_TILE_MAX_TOKENS,
@@ -16259,6 +17296,7 @@ def compile_sm89_w4a8_moe(
                 prefetch2=decode_prefetch2,
                 w12c=w12c,
                 w13c_coalesced_store=w13c_fc2_coal,
+                nvfp4_k16=eff_nvfp4_k16,
             )
 
     # Optional mid-M FC2 bucket for shared-capacity decode plans where M<=fused_reduce_max_m
@@ -16308,6 +17346,7 @@ def compile_sm89_w4a8_moe(
                         prefetch2=decode_prefetch2,
                         w12c=w12c,
                         w13c_coalesced_store=w13c_fc2_coal,
+                        nvfp4_k16=eff_nvfp4_k16,
                     )
 
     fc1_m1 = None
@@ -16352,6 +17391,7 @@ def compile_sm89_w4a8_moe(
                 prefetch2=decode_prefetch2,
                 w12c=w12c,
                 w13c_coalesced_epilogue=w13c_fc1_coal,
+                nvfp4_k16=eff_nvfp4_k16,
             )
         if int(max_tokens) > 2:
             ks_m2 = sm89_fc1_k_split(
@@ -16401,6 +17441,7 @@ def compile_sm89_w4a8_moe(
                         prefetch2=decode_prefetch2,
                         w12c=w12c,
                         w13c_coalesced_epilogue=w13c_fc1_coal,
+                        nvfp4_k16=eff_nvfp4_k16,
                     )
                 )
 
@@ -16872,6 +17913,8 @@ __all__ = [
     "SM89_DECODE_FC2_BN_ENV",
     "SM89_DECODE_FUSED_REDUCE_ENV",
     "SM89_DECODE_MMA_ENV",
+    "SM89_NVFP4_DECODE_MMA_ENV",
+    "SM89_NVFP4_PREFILL_MMA_ENV",
     "SM89_DECODE_ONE_TILE_ENV",
     "SM89_DECODE_PREFETCH2_ENV",
     "SM89_DECODE_STREAMK_CTAS_PER_SM_ENV",
@@ -16905,6 +17948,7 @@ __all__ = [
     "sm89_decode_fc2_bn_override",
     "sm89_decode_fused_reduce_enabled",
     "sm89_decode_mma_mode",
+    "sm89_nvfp4_decode_mma_mode",
     "sm89_decode_one_tile_enabled",
     "sm89_decode_prefetch2_enabled",
     "sm89_decode_streamk_ctas_per_sm",

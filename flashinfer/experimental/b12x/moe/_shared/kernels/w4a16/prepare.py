@@ -276,14 +276,14 @@ def _make_workspace(
     *,
     max_blocks_per_sm: int = 4,
     min_elements: int = 0,
+    allocate=None,
 ) -> torch.Tensor:
     props = torch.cuda.get_device_properties(device)
     sms = int(props.multi_processor_count)
-    return torch.zeros(
-        (max(sms * int(max_blocks_per_sm) + 2, int(min_elements)),),
-        dtype=torch.int32,
-        device=device,
-    )
+    shape = (max(sms * int(max_blocks_per_sm) + 2, int(min_elements)),)
+    if allocate is None:
+        return torch.zeros(shape, dtype=torch.int32, device=device)
+    return allocate(shape, dtype=torch.int32, device=device).zero_()
 
 
 def _scale_perms() -> tuple[list[int], list[int]]:
@@ -910,7 +910,7 @@ def _prepare_w4a16_packed_weights(
         w2=packed_w2,
         w2_scale=packed_w2_scale,
         w2_global_scale=packed_w2_global_scale,
-        workspace=_make_workspace(w13_fp4.device, max_blocks_per_sm=4),
+        workspace=_make_workspace(w13_fp4.device, max_blocks_per_sm=4, allocate=allocate),
         hidden_size=hidden_size,
         intermediate_size=intermediate_size,
         num_experts=num_experts,
@@ -1040,7 +1040,7 @@ def prepare_w4a16_modelopt_native_weights(
         w2=w2_fp4,
         w2_scale=w2_blockscale,
         w2_global_scale=native_w2_global_scale,
-        workspace=_make_workspace(w13_fp4.device, max_blocks_per_sm=4),
+        workspace=_make_workspace(w13_fp4.device, max_blocks_per_sm=4, allocate=allocate),
         hidden_size=hidden_size,
         intermediate_size=intermediate_size,
         num_experts=num_experts,
@@ -1155,7 +1155,7 @@ def prepare_w4a16_e8m0_native_weights(
         w2=w2_fp4,
         w2_scale=packed_w2_scale,
         w2_global_scale=w2_global,
-        workspace=_make_workspace(w13_fp4.device, max_blocks_per_sm=4),
+        workspace=_make_workspace(w13_fp4.device, max_blocks_per_sm=4, allocate=allocate),
         hidden_size=hidden_size,
         intermediate_size=intermediate_size,
         num_experts=num_experts,
@@ -1356,7 +1356,7 @@ def prepare_w4a16_fp4_e8m0_k32_weights(
         w2=packed_w2,
         w2_scale=packed_w2_scale,
         w2_global_scale=w2_global_scale.contiguous(),
-        workspace=_make_workspace(w13_fp4.device, max_blocks_per_sm=4),
+        workspace=_make_workspace(w13_fp4.device, max_blocks_per_sm=4, allocate=allocate),
         hidden_size=hidden_size,
         intermediate_size=intermediate_size,
         num_experts=num_experts,

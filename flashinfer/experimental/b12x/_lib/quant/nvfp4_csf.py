@@ -1073,7 +1073,7 @@ class Nvfp4CsfDecoder:
     mapped_indexed_programs: tuple | None = None
 
     @classmethod
-    def prepare(cls, first, second, out13, out2, *, indexed_scales=None):
+    def prepare(cls, first, second, out13, out2, *, indexed_scales=None, allocate=None):
         from b12x._lib.quant.csf_routing import compile_csf_active_experts
 
         for plane, output in ((first, out13), (second, out2)):
@@ -1110,8 +1110,8 @@ class Nvfp4CsfDecoder:
                 )
                 for ids64 in (False, True)
             ),
-            torch.empty(
-                first.num_experts, dtype=torch.int32, device=first.fixed.device
+            (torch.empty if allocate is None else allocate)(
+                (first.num_experts,), dtype=torch.int32, device=first.fixed.device
             ),
             indexed_scales=indexed_scales,
             bitmap_routes=first.geometry[3] in range(4, 10),

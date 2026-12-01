@@ -28,7 +28,9 @@ import cutlass
 from b12x._lib.intrinsics.mma import f16_mma_m16n8k16_f32
 from b12x._lib.intrinsics.mma import f16_mma_rhs_fragments_as_mma_a_m16n8k16_f32
 from b12x._lib.intrinsics.packed import fp8x4_e4m3_to_bfloat2x2_native_sm120
+from b12x._lib.intrinsics.packed import fp8x4_e4m3_to_bfloat2x2_via_f16
 from b12x._lib.intrinsics.packed import fp8x4_e4m3_to_half2x2
+from b12x._lib.sm80_pipeline import target_is_pre_hopper
 from b12x._lib.intrinsics.memory import get_ptr_as_int64
 from b12x._lib.intrinsics.packed import half2_mul
 from b12x._lib.intrinsics.packed import half2_to_float2_scaled
@@ -67,6 +69,7 @@ from b12x._lib.intrinsics.trellis import q8_0_pair_to_bf16x2
 from b12x._lib.intrinsics.atomics import red_add_global_bf16x2
 from b12x._lib.intrinsics.atomics import red_add_global_release_i32
 from b12x._lib.intrinsics.atomics import red_add_global_v4_f32
+from b12x._lib.intrinsics.atomics import red_add_global_v4_f32_scalar
 from b12x._lib.intrinsics.memory import shared_ptr_to_u32
 from b12x._lib.intrinsics.atomics import st_global_i32
 from b12x._lib.intrinsics.memory import st_global_v4_f32
@@ -489,6 +492,7 @@ class W4A16GemmKernel:
                     "whole-K preload requires at most four native weight tiles"
                 )
         self.max_m_blocks = int(max_m_blocks)
+        self.pre_hopper = target_is_pre_hopper()
         if torch.cuda.is_available():
             props = torch.cuda.get_device_properties(torch.cuda.current_device())
             self.sms = int(props.multi_processor_count)
@@ -752,7 +756,10 @@ class W4A16GemmKernel:
         if cutlass.const_expr(self.native_nvfp4_scales):
             if cutlass.const_expr(self.is_fp16):
                 return fp8x4_e4m3_to_half2x2(packed)
-            s0, s1 = fp8x4_e4m3_to_bfloat2x2_native_sm120(packed)
+            if cutlass.const_expr(self.pre_hopper):
+                s0, s1 = fp8x4_e4m3_to_bfloat2x2_via_f16(packed)
+            else:
+                s0, s1 = fp8x4_e4m3_to_bfloat2x2_native_sm120(packed)
             # The bitwise FP4 decoder produces values scaled by 2**-126.
             # All finite E4M3 scales remain representable after a 2**119 lift;
             # the remaining factor of 128 is applied with the weight global.
@@ -3580,6 +3587,9 @@ class W4A16GemmKernel:
             if cutlass.const_expr(self.is_fp16):
                 o0, o1 = fp8x4_e4m3_to_half2x2(e_lo)
                 o2, o3 = fp8x4_e4m3_to_half2x2(e_hi)
+            elif cutlass.const_expr(self.pre_hopper):
+                o0, o1 = fp8x4_e4m3_to_bfloat2x2_via_f16(e_lo)
+                o2, o3 = fp8x4_e4m3_to_bfloat2x2_via_f16(e_hi)
             else:
                 o0, o1 = fp8x4_e4m3_to_bfloat2x2_native_sm120(e_lo)
                 o2, o3 = fp8x4_e4m3_to_bfloat2x2_native_sm120(e_hi)
@@ -5305,8 +5315,16 @@ class W4A16GemmKernel:
                             q10, q11 = q10 * scale, q11 * scale
                             q20, q21 = q20 * scale, q21 * scale
                             q30, q31 = q30 * scale, q31 * scale
-                        red_add_global_v4_f32(out_addr, q00, q01, q10, q11)
-                        red_add_global_v4_f32(out_addr + Int64(16), q20, q21, q30, q31)
+                        if cutlass.const_expr(self.pre_hopper):
+                            red_add_global_v4_f32_scalar(out_addr, q00, q01, q10, q11)
+                            red_add_global_v4_f32_scalar(
+                                out_addr + Int64(16), q20, q21, q30, q31
+                            )
+                        else:
+                            red_add_global_v4_f32(out_addr, q00, q01, q10, q11)
+                            red_add_global_v4_f32(
+                                out_addr + Int64(16), q20, q21, q30, q31
+                            )
                     else:
                         out_idx = Int64(token_idx) * Int64(c_gl_stride) + Int64(
                             col_word
@@ -5387,8 +5405,16 @@ class W4A16GemmKernel:
                             q10, q11 = q10 * scale, q11 * scale
                             q20, q21 = q20 * scale, q21 * scale
                             q30, q31 = q30 * scale, q31 * scale
-                        red_add_global_v4_f32(out_addr, q00, q01, q10, q11)
-                        red_add_global_v4_f32(out_addr + Int64(16), q20, q21, q30, q31)
+                        if cutlass.const_expr(self.pre_hopper):
+                            red_add_global_v4_f32_scalar(out_addr, q00, q01, q10, q11)
+                            red_add_global_v4_f32_scalar(
+                                out_addr + Int64(16), q20, q21, q30, q31
+                            )
+                        else:
+                            red_add_global_v4_f32(out_addr, q00, q01, q10, q11)
+                            red_add_global_v4_f32(
+                                out_addr + Int64(16), q20, q21, q30, q31
+                            )
                     else:
                         out_idx = Int64(token_idx) * Int64(c_gl_stride) + Int64(
                             col_word

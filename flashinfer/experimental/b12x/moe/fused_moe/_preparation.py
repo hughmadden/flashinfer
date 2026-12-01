@@ -58,6 +58,8 @@ def _sm89_env_cache_key() -> tuple[str, ...]:
         os.environ.get("B12X_SM89_MOE_WEIGHT_EVICT_FIRST", ""),
         os.environ.get("B12X_SM89_MOE_ROUTE_GROUP_WIDE", ""),
         os.environ.get("B12X_SM89_MOE_MMA", ""),
+        os.environ.get("B12X_SM89_NVFP4_DECODE_MMA", ""),
+        os.environ.get("B12X_SM89_NVFP4_PREFILL_MMA", ""),
         os.environ.get("B12X_SM89_MOE_PREFILL_MMA", ""),
         os.environ.get("B12X_SM89_MOE_FC1_WARPS", ""),
     )
@@ -1036,12 +1038,12 @@ def _compact_launches(plan, caps):
 def _sm89_launches(plan, caps):
     from . import _impl
 
-    if not (
-        _impl._is_sm89_device(plan.device)
-        and plan.quant_mode == "w4a8_mx"
-        and caps.weight_plan.source_format == "fp4_e8m0_k32"
-        and plan.k % 32 == 0
-        and plan.n % 32 == 0
+    if not _impl._is_sm89_w4a8_supported(
+        plan.quant_mode,
+        caps.weight_plan.source_format,
+        plan.device,
+        plan.k,
+        plan.n,
     ):
         return None
     from b12x.moe._shared.kernels.w4a8_sm89 import compile_sm89_w4a8_moe
@@ -1051,6 +1053,7 @@ def _sm89_launches(plan, caps):
         if plan.device.index is not None
         else torch.cuda.current_device()
     )
+    is_nvfp4 = plan.quant_mode == "w4a8_nvfp4"
     return compile_sm89_w4a8_moe(
         ordinal=ordinal,
         max_tokens=int(caps.max_tokens),
@@ -1067,8 +1070,11 @@ def _sm89_launches(plan, caps):
         raw_routes=caps.output_layout == "routes",
         prequantized_input=bool(caps.prequantized_input),
         csf_inline_scales=bool(
-            caps.weight_plan.csf_inline_scales and plan.decode_config.csf_inline_scales
+            (not is_nvfp4)
+            and caps.weight_plan.csf_inline_scales
+            and plan.decode_config.csf_inline_scales
         ),
+        nvfp4_k16=is_nvfp4,
     )
 
 
@@ -1973,10 +1979,12 @@ def _dynamic_route_plan_payloads(plan, caps):
 
     if plan.implementation != "dynamic":
         return ()
-    if (
-        _impl._is_sm89_device(plan.device)
-        and plan.quant_mode == "w4a8_mx"
-        and caps.weight_plan.source_format == "fp4_e8m0_k32"
+    if _impl._is_sm89_w4a8_supported(
+        plan.quant_mode,
+        caps.weight_plan.source_format,
+        plan.device,
+        plan.k,
+        plan.n,
     ):
         return ()
     dynamic = _dynamic_program_arguments(plan, caps)

@@ -1433,6 +1433,55 @@ def _store_bf16x8(
 
 
 @cute.jit
+def _load_f32x4(
+    src: cute.Tensor, elem0: Int64
+) -> tuple[Float32, Float32, Float32, Float32]:
+    return ld_global_v4_f32(get_ptr_as_int64(src, elem0))
+
+
+@cute.jit
+def _store_f32x4(
+    dst: cute.Tensor,
+    elem0: Int64,
+    v0: Float32,
+    v1: Float32,
+    v2: Float32,
+    v3: Float32,
+) -> None:
+    st_global_v4_f32(get_ptr_as_int64(dst, elem0), v0, v1, v2, v3)
+
+
+@cute.jit
+def _load_f32x8(
+    src: cute.Tensor, elem0: Int64
+) -> tuple[
+    Float32, Float32, Float32, Float32, Float32, Float32, Float32, Float32
+]:
+    addr = get_ptr_as_int64(src, elem0)
+    v0, v1, v2, v3 = ld_global_v4_f32(addr)
+    v4, v5, v6, v7 = ld_global_v4_f32(addr + Int64(16))
+    return v0, v1, v2, v3, v4, v5, v6, v7
+
+
+@cute.jit
+def _store_f32x8(
+    dst: cute.Tensor,
+    elem0: Int64,
+    v0: Float32,
+    v1: Float32,
+    v2: Float32,
+    v3: Float32,
+    v4: Float32,
+    v5: Float32,
+    v6: Float32,
+    v7: Float32,
+) -> None:
+    addr = get_ptr_as_int64(dst, elem0)
+    st_global_v4_f32(addr, v0, v1, v2, v3)
+    st_global_v4_f32(addr + Int64(16), v4, v5, v6, v7)
+
+
+@cute.jit
 def _load_u32x2(
     payload: cute.Tensor, word0: Int64, aligned8
 ) -> tuple[Uint32, Uint32]:
@@ -2085,8 +2134,9 @@ class _AddLaunch:
 
 
 class _QuantLaunch:
-    def __init__(self, codec: str) -> None:
+    def __init__(self, codec: str, io_dtype: str = "bf16") -> None:
         self._codec = codec
+        self._io_dtype = io_dtype
 
     @cute.jit
     def __call__(
@@ -2150,9 +2200,12 @@ class _QuantLaunch:
                 v7 = Float32(0.0)
                 elem0 = block * Int64(_QUANT_BLOCK) + Int64(h_lane) * Int64(8)
                 if active:
-                    v0, v1, v2, v3, v4, v5, v6, v7 = _load_bf16x8(
-                        src, elem0, src_aligned16
-                    )
+                    if cutlass.const_expr(self._io_dtype == "fp32"):
+                        v0, v1, v2, v3, v4, v5, v6, v7 = _load_f32x8(src, elem0)
+                    else:
+                        v0, v1, v2, v3, v4, v5, v6, v7 = _load_bf16x8(
+                            src, elem0, src_aligned16
+                        )
                 if cutlass.const_expr(self._codec in ("i6", "i4")):
                     v0, v1, v2, v3, v4, v5, v6, v7 = _wht32_unnorm_x8(
                         v0, v1, v2, v3, v4, v5, v6, v7, h_lane
@@ -2184,7 +2237,10 @@ class _QuantLaunch:
             step = Int64(gdim) * Int64(_WARPS_PER_CTA)
             while block < blocks:
                 elem0 = block * Int64(_QUANT_BLOCK) + Int64(lane) * Int64(4)
-                v0, v1, v2, v3 = _load_bf16x4(src, elem0)
+                if cutlass.const_expr(self._io_dtype == "fp32"):
+                    v0, v1, v2, v3 = _load_f32x4(src, elem0)
+                else:
+                    v0, v1, v2, v3 = _load_bf16x4(src, elem0)
                 if cutlass.const_expr(self._codec == "mx"):
                     amax = _warp_amax_8(v0, v1, v2, v3)
                     scale_byte = _mx_scale_byte(amax)
@@ -2262,9 +2318,12 @@ def _decode_payload(
 
 
 class _DequantStoreLaunch:
-    def __init__(self, codec: str, wait: bool = False) -> None:
+    def __init__(
+        self, codec: str, wait: bool = False, io_dtype: str = "bf16"
+    ) -> None:
         self._codec = codec
         self.wait = bool(wait)
+        self._io_dtype = io_dtype
 
     @cute.jit
     def __call__(
@@ -2360,19 +2419,24 @@ class _DequantStoreLaunch:
                     )
                 if active:
                     elem0 = block * Int64(_QUANT_BLOCK) + Int64(h_lane) * Int64(8)
-                    _store_bf16x8(
-                        out,
-                        elem0,
-                        v0,
-                        v1,
-                        v2,
-                        v3,
-                        v4,
-                        v5,
-                        v6,
-                        v7,
-                        out_aligned16,
-                    )
+                    if cutlass.const_expr(self._io_dtype == "fp32"):
+                        _store_f32x8(
+                            out, elem0, v0, v1, v2, v3, v4, v5, v6, v7
+                        )
+                    else:
+                        _store_bf16x8(
+                            out,
+                            elem0,
+                            v0,
+                            v1,
+                            v2,
+                            v3,
+                            v4,
+                            v5,
+                            v6,
+                            v7,
+                            out_aligned16,
+                        )
                 warp_block0 += step
         else:
             block = Int64(bidx) * Int64(_WARPS_PER_CTA) + Int64(warp)
@@ -2382,7 +2446,10 @@ class _DequantStoreLaunch:
                     self._codec, payload, scales, block, lane
                 )
                 elem0 = block * Int64(_QUANT_BLOCK) + Int64(lane) * Int64(4)
-                _store_bf16x4(out, elem0, v0, v1, v2, v3)
+                if cutlass.const_expr(self._io_dtype == "fp32"):
+                    _store_f32x4(out, elem0, v0, v1, v2, v3)
+                else:
+                    _store_bf16x4(out, elem0, v0, v1, v2, v3)
                 block += step
         if cutlass.const_expr(self.wait):
             cute.arch.sync_threads()
@@ -2396,11 +2463,14 @@ class _DequantStoreLaunch:
 
 
 class _DequantAddStoreLaunch:
-    """Fused dequant + add local + store BF16 (skips quantization on final RS hop)."""
+    """Fused dequant + add local + store (skips quantization on final RS hop)."""
 
-    def __init__(self, codec: str, wait: bool = False) -> None:
+    def __init__(
+        self, codec: str, wait: bool = False, io_dtype: str = "bf16"
+    ) -> None:
         self._codec = codec
         self.wait = bool(wait)
+        self._io_dtype = io_dtype
 
     @cute.jit
     def __call__(
@@ -2494,9 +2564,12 @@ class _DequantAddStoreLaunch:
                 r6 = Float32(0.0)
                 r7 = Float32(0.0)
                 if active:
-                    a0, a1, a2, a3, a4, a5, a6, a7 = _load_bf16x8(
-                        local, elem0, local_aligned16
-                    )
+                    if cutlass.const_expr(self._io_dtype == "fp32"):
+                        a0, a1, a2, a3, a4, a5, a6, a7 = _load_f32x8(local, elem0)
+                    else:
+                        a0, a1, a2, a3, a4, a5, a6, a7 = _load_bf16x8(
+                            local, elem0, local_aligned16
+                        )
                     q0, q1, q2, q3, q4, q5, q6, q7, sc = _decode_payload_x8_raw(
                         self._codec, payload_in, scales_in, block, h_lane, pin_aligned8
                     )
@@ -2513,30 +2586,50 @@ class _DequantAddStoreLaunch:
                         r0, r1, r2, r3, r4, r5, r6, r7, h_lane
                     )
                 if active:
-                    _store_bf16x8(
-                        out,
-                        elem0,
-                        r0 + a0,
-                        r1 + a1,
-                        r2 + a2,
-                        r3 + a3,
-                        r4 + a4,
-                        r5 + a5,
-                        r6 + a6,
-                        r7 + a7,
-                        out_aligned16,
-                    )
+                    if cutlass.const_expr(self._io_dtype == "fp32"):
+                        _store_f32x8(
+                            out,
+                            elem0,
+                            r0 + a0,
+                            r1 + a1,
+                            r2 + a2,
+                            r3 + a3,
+                            r4 + a4,
+                            r5 + a5,
+                            r6 + a6,
+                            r7 + a7,
+                        )
+                    else:
+                        _store_bf16x8(
+                            out,
+                            elem0,
+                            r0 + a0,
+                            r1 + a1,
+                            r2 + a2,
+                            r3 + a3,
+                            r4 + a4,
+                            r5 + a5,
+                            r6 + a6,
+                            r7 + a7,
+                            out_aligned16,
+                        )
                 warp_block0 += step
         else:
             block = Int64(bidx) * Int64(_WARPS_PER_CTA) + Int64(warp)
             step = Int64(gdim) * Int64(_WARPS_PER_CTA)
             while block < blocks:
                 elem0 = block * Int64(_QUANT_BLOCK) + Int64(lane) * Int64(4)
-                a0, a1, a2, a3 = _load_bf16x4(local, elem0)
+                if cutlass.const_expr(self._io_dtype == "fp32"):
+                    a0, a1, a2, a3 = _load_f32x4(local, elem0)
+                else:
+                    a0, a1, a2, a3 = _load_bf16x4(local, elem0)
                 b0, b1, b2, b3 = _decode_payload(
                     self._codec, payload_in, scales_in, block, lane
                 )
-                _store_bf16x4(out, elem0, a0 + b0, a1 + b1, a2 + b2, a3 + b3)
+                if cutlass.const_expr(self._io_dtype == "fp32"):
+                    _store_f32x4(out, elem0, a0 + b0, a1 + b1, a2 + b2, a3 + b3)
+                else:
+                    _store_bf16x4(out, elem0, a0 + b0, a1 + b1, a2 + b2, a3 + b3)
                 block += step
         if cutlass.const_expr(self.wait):
             cute.arch.sync_threads()
@@ -2933,10 +3026,17 @@ class _DequantAccum9Launch:
 
 
 class _DequantAddQuantLaunch:
-    def __init__(self, codec: str, store_bf16: bool, wait: bool = False) -> None:
+    def __init__(
+        self,
+        codec: str,
+        store_bf16: bool,
+        wait: bool = False,
+        io_dtype: str = "bf16",
+    ) -> None:
         self._codec = codec
         self._store_bf16 = bool(store_bf16)
         self.wait = bool(wait)
+        self._io_dtype = io_dtype
 
     @cute.jit
     def __call__(
@@ -3031,17 +3131,28 @@ class _DequantAddQuantLaunch:
                 lw1 = Uint32(0)
                 lw2 = Uint32(0)
                 lw3 = Uint32(0)
+                a0 = Float32(0.0)
+                a1 = Float32(0.0)
+                a2 = Float32(0.0)
+                a3 = Float32(0.0)
+                a4 = Float32(0.0)
+                a5 = Float32(0.0)
+                a6 = Float32(0.0)
+                a7 = Float32(0.0)
                 pin0 = Uint32(0)
                 pin1 = Uint32(0)
                 scale_in = Float32(0.0)
                 scale_in_word = Uint32(0)
                 local_addr = get_ptr_as_int64(local, elem0)
                 if active:
-                    if local_aligned16:
-                        lw0, lw1, lw2, lw3 = ld_global_v4_u32(local_addr)
+                    if cutlass.const_expr(self._io_dtype == "fp32"):
+                        a0, a1, a2, a3, a4, a5, a6, a7 = _load_f32x8(local, elem0)
                     else:
-                        lw0, lw1 = _ld_global_v2_u32(local_addr)
-                        lw2, lw3 = _ld_global_v2_u32(local_addr + Int64(8))
+                        if local_aligned16:
+                            lw0, lw1, lw2, lw3 = ld_global_v4_u32(local_addr)
+                        else:
+                            lw0, lw1 = _ld_global_v2_u32(local_addr)
+                            lw2, lw3 = _ld_global_v2_u32(local_addr + Int64(8))
                     if cutlass.const_expr(self._codec == "i6"):
                         blk_word = block * Int64(24)
                         pin0 = _ld_global_u32(
@@ -3086,10 +3197,11 @@ class _DequantAddQuantLaunch:
                             scale_in = _ld_global_f32(
                                 get_ptr_as_int64(scales_in, block)
                             )
-                a0, a1 = _unpack_bf16x2(lw0)
-                a2, a3 = _unpack_bf16x2(lw1)
-                a4, a5 = _unpack_bf16x2(lw2)
-                a6, a7 = _unpack_bf16x2(lw3)
+                if cutlass.const_expr(self._io_dtype != "fp32"):
+                    a0, a1 = _unpack_bf16x2(lw0)
+                    a2, a3 = _unpack_bf16x2(lw1)
+                    a4, a5 = _unpack_bf16x2(lw2)
+                    a6, a7 = _unpack_bf16x2(lw3)
                 if cutlass.const_expr(self._codec == "i6"):
                     a0, a1, a2, a3, a4, a5, a6, a7 = _wht32_unnorm_x8(
                         a0, a1, a2, a3, a4, a5, a6, a7, h_lane
@@ -3156,16 +3268,34 @@ class _DequantAddQuantLaunch:
                             v0, v1, v2, v3, v4, v5, v6, v7, h_lane
                         )
                     if active:
-                        _store_bf16x8(
-                            out, elem0, v0, v1, v2, v3, v4, v5, v6, v7, out_aligned16
-                        )
+                        if cutlass.const_expr(self._io_dtype == "fp32"):
+                            _store_f32x8(
+                                out, elem0, v0, v1, v2, v3, v4, v5, v6, v7
+                            )
+                        else:
+                            _store_bf16x8(
+                                out,
+                                elem0,
+                                v0,
+                                v1,
+                                v2,
+                                v3,
+                                v4,
+                                v5,
+                                v6,
+                                v7,
+                                out_aligned16,
+                            )
                 warp_block0 += step
         else:
             block = Int64(bidx) * Int64(_WARPS_PER_CTA) + Int64(warp)
             step = Int64(gdim) * Int64(_WARPS_PER_CTA)
             while block < blocks:
                 elem0 = block * Int64(_QUANT_BLOCK) + Int64(lane) * Int64(4)
-                a0, a1, a2, a3 = _load_bf16x4(local, elem0)
+                if cutlass.const_expr(self._io_dtype == "fp32"):
+                    a0, a1, a2, a3 = _load_f32x4(local, elem0)
+                else:
+                    a0, a1, a2, a3 = _load_bf16x4(local, elem0)
                 b0, b1, b2, b3 = _decode_payload(
                     self._codec, payload_in, scales_in, block, lane
                 )
@@ -3221,7 +3351,10 @@ class _DequantAddQuantLaunch:
                     get_ptr_as_int64(payload_out, elem0 // Int64(4)), packed
                 )
                 if cutlass.const_expr(self._store_bf16):
-                    _store_bf16x4(out, elem0, v0, v1, v2, v3)
+                    if cutlass.const_expr(self._io_dtype == "fp32"):
+                        _store_f32x4(out, elem0, v0, v1, v2, v3)
+                    else:
+                        _store_bf16x4(out, elem0, v0, v1, v2, v3)
                 block += step
         if cutlass.const_expr(self.wait):
             cute.arch.sync_threads()
@@ -3357,13 +3490,16 @@ def _compiled_add(dtype_name: str, wait=False) -> Callable:
 
 
 @functools.cache
-def _compiled_quant(codec: str) -> Callable:
-    launch = _QuantLaunch(codec)
+def _compiled_quant(codec: str, io_dtype: str = "bf16") -> Callable:
+    launch = _QuantLaunch(codec, io_dtype)
+    key = (codec,) if io_dtype == "bf16" else (codec, io_dtype)
+    dtype = _dtype_type(io_dtype)
+    align = 16 if io_dtype == "fp32" else 8
     return _compile(
         "comm.pcie_dma.quant",
-        (codec,),
+        key,
         launch,
-        _fake_ptr(cutlass.BFloat16, 8),
+        _fake_ptr(dtype, align),
         _fake_ptr(_payload_type(codec), 4),
         _fake_ptr(_scale_type(codec), 4),
         Int64(1),
@@ -3372,13 +3508,18 @@ def _compiled_quant(codec: str) -> Callable:
 
 
 @functools.cache
-def _compiled_dequant_store(codec: str, wait: bool = False) -> Callable:
-    launch = _DequantStoreLaunch(codec, wait)
+def _compiled_dequant_store(
+    codec: str, wait: bool = False, io_dtype: str = "bf16"
+) -> Callable:
+    launch = _DequantStoreLaunch(codec, wait, io_dtype)
+    key = (codec, bool(wait)) if io_dtype == "bf16" else (codec, bool(wait), io_dtype)
+    dtype = _dtype_type(io_dtype)
+    align = 16 if io_dtype == "fp32" else 8
     return _compile(
         "comm.pcie_dma.dequant_store",
-        (codec, bool(wait)),
+        key,
         launch,
-        _fake_ptr(cutlass.BFloat16, 8),
+        _fake_ptr(dtype, align),
         _fake_ptr(_payload_type(codec), 4),
         _fake_ptr(_scale_type(codec), 4),
         _fake_ptr(Uint32, 4),
@@ -3390,14 +3531,19 @@ def _compiled_dequant_store(codec: str, wait: bool = False) -> Callable:
 
 
 @functools.cache
-def _compiled_dequant_add_store(codec: str, wait: bool = False) -> Callable:
-    launch = _DequantAddStoreLaunch(codec, wait)
+def _compiled_dequant_add_store(
+    codec: str, wait: bool = False, io_dtype: str = "bf16"
+) -> Callable:
+    launch = _DequantAddStoreLaunch(codec, wait, io_dtype)
+    key = (codec, bool(wait)) if io_dtype == "bf16" else (codec, bool(wait), io_dtype)
+    dtype = _dtype_type(io_dtype)
+    align = 16 if io_dtype == "fp32" else 8
     return _compile(
         "comm.pcie_dma.dequant_add_store",
-        (codec, bool(wait)),
+        key,
         launch,
-        _fake_ptr(cutlass.BFloat16, 8),
-        _fake_ptr(cutlass.BFloat16, 8),
+        _fake_ptr(dtype, align),
+        _fake_ptr(dtype, align),
         _fake_ptr(_payload_type(codec), 4),
         _fake_ptr(_scale_type(codec), 4),
         _fake_ptr(Uint32, 4),
@@ -3435,15 +3581,22 @@ def _compiled_dequant_accum(codec: str, nsrc: int) -> Callable:
 
 @functools.cache
 def _compiled_dequant_add_quant(
-    codec: str, store_bf16: bool, wait: bool = False
+    codec: str, store_bf16: bool, wait: bool = False, io_dtype: str = "bf16"
 ) -> Callable:
-    launch = _DequantAddQuantLaunch(codec, store_bf16, wait)
+    launch = _DequantAddQuantLaunch(codec, store_bf16, wait, io_dtype)
+    key = (
+        (codec, bool(store_bf16), bool(wait))
+        if io_dtype == "bf16"
+        else (codec, bool(store_bf16), bool(wait), io_dtype)
+    )
+    dtype = _dtype_type(io_dtype)
+    align = 16 if io_dtype == "fp32" else 8
     return _compile(
         "comm.pcie_dma.dequant_add_quant",
-        (codec, bool(store_bf16), bool(wait)),
+        key,
         launch,
-        _fake_ptr(cutlass.BFloat16, 8),
-        _fake_ptr(cutlass.BFloat16, 8),
+        _fake_ptr(dtype, align),
+        _fake_ptr(dtype, align),
         _fake_ptr(_payload_type(codec), 4),
         _fake_ptr(_scale_type(codec), 4),
         _fake_ptr(_payload_type(codec), 4),
@@ -3522,6 +3675,15 @@ class DmaLaunchers:
     wait_dequant_add_store: Callable | None = None
     wait_dequant_add_quant_false: Callable | None = None
     wait_dequant_add_quant_true: Callable | None = None
+    quant_fp32: Callable | None = None
+    dequant_store_fp32: Callable | None = None
+    dequant_add_store_fp32: Callable | None = None
+    dequant_add_quant_false_fp32: Callable | None = None
+    dequant_add_quant_true_fp32: Callable | None = None
+    wait_dequant_store_fp32: Callable | None = None
+    wait_dequant_add_store_fp32: Callable | None = None
+    wait_dequant_add_quant_false_fp32: Callable | None = None
+    wait_dequant_add_quant_true_fp32: Callable | None = None
 
     @property
     def __b12x_dependencies__(self):
@@ -3543,6 +3705,15 @@ class DmaLaunchers:
             self.wait_dequant_add_store,
             self.wait_dequant_add_quant_false,
             self.wait_dequant_add_quant_true,
+            self.quant_fp32,
+            self.dequant_store_fp32,
+            self.dequant_add_store_fp32,
+            self.dequant_add_quant_false_fp32,
+            self.dequant_add_quant_true_fp32,
+            self.wait_dequant_store_fp32,
+            self.wait_dequant_add_store_fp32,
+            self.wait_dequant_add_quant_false_fp32,
+            self.wait_dequant_add_quant_true_fp32,
         )
 
     @property
@@ -3604,6 +3775,39 @@ def compile_launchers(*, world_size: int, wire_mode: str) -> DmaLaunchers:
         if compressed
         else None,
         wait_dequant_add_quant_true=_compiled_dequant_add_quant(codec, True, True)
+        if compressed
+        else None,
+        quant_fp32=_compiled_quant(codec, "fp32") if compressed else None,
+        dequant_store_fp32=_compiled_dequant_store(codec, False, "fp32")
+        if compressed
+        else None,
+        dequant_add_store_fp32=_compiled_dequant_add_store(codec, False, "fp32")
+        if compressed
+        else None,
+        dequant_add_quant_false_fp32=_compiled_dequant_add_quant(
+            codec, False, False, "fp32"
+        )
+        if compressed
+        else None,
+        dequant_add_quant_true_fp32=_compiled_dequant_add_quant(
+            codec, True, False, "fp32"
+        )
+        if compressed
+        else None,
+        wait_dequant_store_fp32=_compiled_dequant_store(codec, True, "fp32")
+        if compressed
+        else None,
+        wait_dequant_add_store_fp32=_compiled_dequant_add_store(codec, True, "fp32")
+        if compressed
+        else None,
+        wait_dequant_add_quant_false_fp32=_compiled_dequant_add_quant(
+            codec, False, True, "fp32"
+        )
+        if compressed
+        else None,
+        wait_dequant_add_quant_true_fp32=_compiled_dequant_add_quant(
+            codec, True, True, "fp32"
+        )
         if compressed
         else None,
     )
@@ -3746,14 +3950,24 @@ class DmaKernels:
         )
 
     def _quant(
-        self, codec: str, src_ptr: int, payload_ptr: int, scales_ptr: int, elems: int
+        self,
+        codec: str,
+        src_ptr: int,
+        payload_ptr: int,
+        scales_ptr: int,
+        elems: int,
+        *,
+        io_dtype: str = "bf16",
     ) -> None:
         blocks = int(elems) // _QUANT_BLOCK
-        raw = self._require_launchers().quant
+        launchers = self._require_launchers()
+        raw = launchers.quant_fp32 if io_dtype == "fp32" else launchers.quant
         if raw is None:
             raise RuntimeError("DMA quantization launcher was not prepared")
+        dtype = _dtype_type(io_dtype)
+        align = 16 if io_dtype == "fp32" else 8
         raw(
-            _ptr(cutlass.BFloat16, src_ptr, 8),
+            _ptr(dtype, src_ptr, align),
             _ptr(_payload_type(codec), payload_ptr, 4),
             _ptr(_scale_type(codec), scales_ptr, 4),
             blocks,
@@ -3770,15 +3984,29 @@ class DmaKernels:
         elems: int,
         *,
         wait=None,
+        io_dtype: str = "bf16",
     ) -> None:
         blocks = int(elems) // _QUANT_BLOCK
         launchers = self._require_launchers()
-        raw = launchers.dequant_store if wait is None else launchers.wait_dequant_store
+        if io_dtype == "fp32":
+            raw = (
+                launchers.dequant_store_fp32
+                if wait is None
+                else launchers.wait_dequant_store_fp32
+            )
+        else:
+            raw = (
+                launchers.dequant_store
+                if wait is None
+                else launchers.wait_dequant_store
+            )
         if raw is None:
             raise RuntimeError("DMA dequantization launcher was not prepared")
+        dtype = _dtype_type(io_dtype)
+        align = 16 if io_dtype == "fp32" else 8
         w_flag, w_cnt, w_arr = (0, 0, 0) if wait is None else wait
         raw(
-            _ptr(cutlass.BFloat16, out_ptr, 8),
+            _ptr(dtype, out_ptr, align),
             _ptr(_payload_type(codec), payload_ptr, 4),
             _ptr(_scale_type(codec), scales_ptr, 4),
             _ptr(Uint32, w_flag, 4),
@@ -3799,20 +4027,30 @@ class DmaKernels:
         elems: int,
         *,
         wait=None,
+        io_dtype: str = "bf16",
     ) -> None:
         blocks = int(elems) // _QUANT_BLOCK
         launchers = self._require_launchers()
-        raw = (
-            launchers.dequant_add_store
-            if wait is None
-            else launchers.wait_dequant_add_store
-        )
+        if io_dtype == "fp32":
+            raw = (
+                launchers.dequant_add_store_fp32
+                if wait is None
+                else launchers.wait_dequant_add_store_fp32
+            )
+        else:
+            raw = (
+                launchers.dequant_add_store
+                if wait is None
+                else launchers.wait_dequant_add_store
+            )
         if raw is None:
             raise RuntimeError("DMA dequant-add-store launcher was not prepared")
+        dtype = _dtype_type(io_dtype)
+        align = 16 if io_dtype == "fp32" else 8
         w_flag, w_cnt, w_arr = (0, 0, 0) if wait is None else wait
         raw(
-            _ptr(cutlass.BFloat16, out_ptr, 8),
-            _ptr(cutlass.BFloat16, local_ptr, 8),
+            _ptr(dtype, out_ptr, align),
+            _ptr(dtype, local_ptr, align),
             _ptr(_payload_type(codec), payload_in_ptr, 4),
             _ptr(_scale_type(codec), scales_in_ptr, 4),
             _ptr(Uint32, w_flag, 4),
@@ -3870,27 +4108,44 @@ class DmaKernels:
         store_bf16: bool,
         *,
         wait=None,
+        io_dtype: str = "bf16",
     ) -> None:
         blocks = int(elems) // _QUANT_BLOCK
         launchers = self._require_launchers()
-        if wait is None:
-            raw = (
-                launchers.dequant_add_quant_true
-                if store_bf16
-                else launchers.dequant_add_quant_false
-            )
+        if io_dtype == "fp32":
+            if wait is None:
+                raw = (
+                    launchers.dequant_add_quant_true_fp32
+                    if store_bf16
+                    else launchers.dequant_add_quant_false_fp32
+                )
+            else:
+                raw = (
+                    launchers.wait_dequant_add_quant_true_fp32
+                    if store_bf16
+                    else launchers.wait_dequant_add_quant_false_fp32
+                )
         else:
-            raw = (
-                launchers.wait_dequant_add_quant_true
-                if store_bf16
-                else launchers.wait_dequant_add_quant_false
-            )
+            if wait is None:
+                raw = (
+                    launchers.dequant_add_quant_true
+                    if store_bf16
+                    else launchers.dequant_add_quant_false
+                )
+            else:
+                raw = (
+                    launchers.wait_dequant_add_quant_true
+                    if store_bf16
+                    else launchers.wait_dequant_add_quant_false
+                )
         if raw is None:
             raise RuntimeError("DMA quantized reduction launcher was not prepared")
+        dtype = _dtype_type(io_dtype)
+        align = 16 if io_dtype == "fp32" else 8
         w_flag, w_cnt, w_arr = (0, 0, 0) if wait is None else wait
         raw(
-            _ptr(cutlass.BFloat16, out_ptr, 8),
-            _ptr(cutlass.BFloat16, local_ptr, 8),
+            _ptr(dtype, out_ptr, align),
+            _ptr(dtype, local_ptr, align),
             _ptr(_payload_type(codec), payload_in_ptr, 4),
             _ptr(_scale_type(codec), scales_in_ptr, 4),
             _ptr(_payload_type(codec), payload_out_ptr, 4),
@@ -3901,6 +4156,33 @@ class DmaKernels:
             blocks,
             _grid_for_quant_blocks(blocks, codec=codec, wait=(wait is not None)),
             current_cuda_stream(),
+        )
+
+    def compressed_ops(self, codec: str, *, io_dtype: str = "bf16"):
+        """Return (quantize, dequantize_store, dequantize_add_store, dequantize_add_quant) bound to codec and io_dtype."""
+        return (
+            lambda src, payload, scales, elems: self._quant(
+                codec, src, payload, scales, elems, io_dtype=io_dtype
+            ),
+            lambda out, payload, scales, elems, *, wait=None: self._dequant_store(
+                codec, out, payload, scales, elems, wait=wait, io_dtype=io_dtype
+            ),
+            lambda out, local, pin, sin, elems, *, wait=None: self._dequant_add_store(
+                codec, out, local, pin, sin, elems, wait=wait, io_dtype=io_dtype
+            ),
+            lambda out, local, pin, sin, pout, sout, elems, store_uncomp, *, wait=None: self._dequant_add_quant(
+                codec,
+                out,
+                local,
+                pin,
+                sin,
+                pout,
+                sout,
+                elems,
+                store_uncomp,
+                wait=wait,
+                io_dtype=io_dtype,
+            ),
         )
 
 

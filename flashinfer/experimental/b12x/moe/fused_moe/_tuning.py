@@ -404,6 +404,8 @@ def _nvfp4_query(query):
 
 def _csf_inline_eligible(query, config, device=None):
     """Only prepared compact CSF payloads expose inline scale candidates."""
+    if _is_sm89_w4a8_nvfp4(query, device):
+        return False
     if _is_sm89_w4a8_mx(query, device):
         return bool(
             query.csf_inline_scales
@@ -662,7 +664,7 @@ def validate_moe_decode_config(
         raise ValueError(f"unsupported MoE backend {config.backend!r}")
     if query.prequantized_input and (
         config.backend != "dynamic"
-        or query.quant_mode != "w4a8_mx"
+        or query.quant_mode not in {"w4a8_mx", "w4a8_nvfp4"}
         or config.dynamic_route_mode == "direct"
         or config.dynamic_tile_m not in {32, 64, 128}
     ):
@@ -805,6 +807,21 @@ def _is_sm89_w4a8_mx(query: MoeDecodeQuery, device: DeviceIdentity | None) -> bo
     )
 
 
+def _is_sm89_w4a8_nvfp4(query: MoeDecodeQuery, device: DeviceIdentity | None) -> bool:
+    return bool(
+        device is not None
+        and device.compute_capability == (8, 9)
+        and query.quant_mode == "w4a8_nvfp4"
+        and query.source_format == "modelopt_nvfp4"
+        and query.hidden_size % 64 == 0
+        and query.intermediate_size % 64 == 0
+    )
+
+
+def _is_sm89_w4a8(query: MoeDecodeQuery, device: DeviceIdentity | None) -> bool:
+    return _is_sm89_w4a8_mx(query, device) or _is_sm89_w4a8_nvfp4(query, device)
+
+
 def _sm89_w4a8_default_config(query: MoeDecodeQuery) -> MoeDecodeConfig:
     from b12x.moe._shared.kernels.activations import is_gated_moe_activation
     from b12x.moe._shared.kernels.w4a8_sm89 import (
@@ -813,9 +830,11 @@ def _sm89_w4a8_default_config(query: MoeDecodeQuery) -> MoeDecodeConfig:
         sm89_use_prefill,
     )
 
+    is_nvfp4 = query.quant_mode == "w4a8_nvfp4"
     prefill = sm89_use_prefill(query.num_tokens)
     use_v3 = (
-        prefill
+        (not is_nvfp4)
+        and prefill
         and sm89_prefill_v3_enabled(query.num_tokens)
         and is_gated_moe_activation(query.activation)
         and query.hidden_size % 128 == 0
@@ -828,7 +847,7 @@ def _sm89_w4a8_default_config(query: MoeDecodeQuery) -> MoeDecodeConfig:
         dynamic_route_mode="grouped",
         w4a16_route_mode=None,
         csf_inline_scales=bool(
-            query.csf_inline_scales and sm89_csf_inline_enabled()
+            (not is_nvfp4) and query.csf_inline_scales and sm89_csf_inline_enabled()
         ),
     )
 
@@ -840,7 +859,7 @@ def _csf_default_config(query, config, device):
         or device is None
         or device.compute_capability not in ((8, 9), (12, 0))
         or _compact_w4a8_query(query)
-        or _is_sm89_w4a8_mx(query, device)
+        or _is_sm89_w4a8(query, device)
     ):
         return config
     nvfp4 = _nvfp4_query(query)
@@ -908,7 +927,7 @@ def _default_config(
                 "multi-recipe MoE requires an explicit default recipe route"
             )
         query = replace(query, quant_mode=non_a16[0])
-    if _is_sm89_w4a8_mx(query, device):
+    if _is_sm89_w4a8(query, device):
         return _sm89_w4a8_default_config(query)
     config = _heuristic_moe_decode_config(query, device)
     config = replace(
@@ -1099,7 +1118,7 @@ def _launch_parameter_space(query, device):
 
 
 def _tuning_parameters(query, device):
-    if _is_sm89_w4a8_mx(query, device):
+    if _is_sm89_w4a8(query, device):
         cfg = _sm89_w4a8_default_config(query)
         return ParameterSpace.create(
             TUNING.knobs,

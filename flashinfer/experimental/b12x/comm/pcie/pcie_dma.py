@@ -221,6 +221,16 @@ def _parse_min_wire_piece_bytes(
     return value, explicit
 
 
+def _fp32_compressed_enabled(device: object = None) -> bool:
+    """Enable compressed wire transport for FP32 tensors (default ON on SM89)."""
+    raw = os.getenv("B12X_PCIE_DMA_FP32_COMPRESSED", "").strip().lower()
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    return _is_sm89_cuda_device(device)
+
+
 def _wire_codec_for_mode(fp8_mode: str) -> str:
     mode = str(fp8_mode)
     if mode.startswith("i8"):
@@ -1542,7 +1552,13 @@ class PCIeDmaAllReduce:
 
         compressed_eligible = (
             bool(self._fp8)
-            and inp.dtype == torch.bfloat16
+            and (
+                inp.dtype == torch.bfloat16
+                or (
+                    inp.dtype == torch.float32
+                    and _fp32_compressed_enabled(self.device)
+                )
+            )
             and shard_elems % FP8_QUANT_BLOCK == 0
         )
         wire_codec = _wire_codec_for_mode(self._fp8) if compressed_eligible else "e4m3"
@@ -1554,12 +1570,17 @@ class PCIeDmaAllReduce:
             "mx_ring",
         )
         total_bytes = inp.numel() * elem
-        a2a_wire = compressed_eligible and self._fp8 in (
-            "a2a",
-            "i8_a2a",
-            "i6_a2a",
-            "i4_a2a",
-            "mx_a2a",
+        a2a_wire = (
+            compressed_eligible
+            and inp.dtype == torch.bfloat16
+            and self._fp8
+            in (
+                "a2a",
+                "i8_a2a",
+                "i6_a2a",
+                "i4_a2a",
+                "mx_a2a",
+            )
         )
         compressed_ag = compressed_eligible and self._fp8 in (
             "ag",
@@ -1607,26 +1628,10 @@ class PCIeDmaAllReduce:
             )
         if a2a_wire:
             return self._all_reduce_fp8(inp, out, shard_elems, wire_codec=wire_codec)
-        if wire_codec == "i8":
-            quantize = kernels.dma_quant_i8
-            dequantize_store = kernels.dma_dequant_store_i8
-            dequantize_add_quant = kernels.dma_dequant_add_quant_i8
-        elif wire_codec == "i6":
-            quantize = kernels.dma_quant_i6
-            dequantize_store = kernels.dma_dequant_store_i6
-            dequantize_add_quant = kernels.dma_dequant_add_quant_i6
-        elif wire_codec == "i4":
-            quantize = kernels.dma_quant_i4
-            dequantize_store = kernels.dma_dequant_store_i4
-            dequantize_add_quant = kernels.dma_dequant_add_quant_i4
-        elif wire_codec == "mx":
-            quantize = kernels.dma_quant_mx
-            dequantize_store = kernels.dma_dequant_store_mx
-            dequantize_add_quant = kernels.dma_dequant_add_quant_mx
-        else:
-            quantize = kernels.dma_quant
-            dequantize_store = kernels.dma_dequant_store
-            dequantize_add_quant = kernels.dma_dequant_add_quant
+        io_dtype = "fp32" if inp.dtype == torch.float32 else "bf16"
+        quantize, dequantize_store, _, dequantize_add_quant = kernels.compressed_ops(
+            wire_codec, io_dtype=io_dtype
+        )
 
         base = out.data_ptr()
 
@@ -2094,36 +2099,12 @@ class PCIeDmaAllReduce:
         flag_stream = self._flag_stream
 
         if compressed_ring:
-            if wire_codec == "i8":
-                quantize = kernels.dma_quant_i8
-                dequantize_add_quant = kernels.dma_dequant_add_quant_i8
-                dequantize_store = kernels.dma_dequant_store_i8
-                payload_bytes = shard_elems
-                scales_bytes = shard_elems // FP8_QUANT_BLOCK * 4
-            elif wire_codec == "i6":
-                quantize = kernels.dma_quant_i6
-                dequantize_add_quant = kernels.dma_dequant_add_quant_i6
-                dequantize_store = kernels.dma_dequant_store_i6
-                payload_bytes = shard_elems // FP8_QUANT_BLOCK * 96
-                scales_bytes = shard_elems // FP8_QUANT_BLOCK * 8
-            elif wire_codec == "i4":
-                quantize = kernels.dma_quant_i4
-                dequantize_add_quant = kernels.dma_dequant_add_quant_i4
-                dequantize_store = kernels.dma_dequant_store_i4
-                payload_bytes = shard_elems // FP8_QUANT_BLOCK * 64
-                scales_bytes = shard_elems // FP8_QUANT_BLOCK * 8
-            elif wire_codec == "mx":
-                quantize = kernels.dma_quant_mx
-                dequantize_add_quant = kernels.dma_dequant_add_quant_mx
-                dequantize_store = kernels.dma_dequant_store_mx
-                payload_bytes = shard_elems
-                scales_bytes = shard_elems // FP8_QUANT_BLOCK * 4
-            else:
-                quantize = kernels.dma_quant
-                dequantize_add_quant = kernels.dma_dequant_add_quant
-                dequantize_store = kernels.dma_dequant_store
-                payload_bytes = shard_elems
-                scales_bytes = shard_elems // FP8_QUANT_BLOCK * 4
+            io_dtype = "fp32" if inp.dtype == torch.float32 else "bf16"
+            quantize, dequantize_store, _, dequantize_add_quant = (
+                kernels.compressed_ops(wire_codec, io_dtype=io_dtype)
+            )
+            payload_bytes = _compressed_payload_bytes(shard_elems, wire_codec)
+            scales_bytes = _compressed_scales_bytes(shard_elems, wire_codec)
             slice_bytes = payload_bytes + scales_bytes
             stage_base = self._fp8_stage.data_ptr()
             stage_stride = self._fp8_stage_stride
@@ -2405,26 +2386,12 @@ class PCIeDmaAllReduce:
         shard_bytes = shard_elems * elem
         compressed = bool(compressed_codec)
         if compressed:
-            if compressed_codec == "i8":
-                dequantize_store = kernels.dma_dequant_store_i8
-                payload_bytes = shard_elems
-                scales_bytes = shard_elems // FP8_QUANT_BLOCK * 4
-            elif compressed_codec == "i6":
-                dequantize_store = kernels.dma_dequant_store_i6
-                payload_bytes = shard_elems // FP8_QUANT_BLOCK * 96
-                scales_bytes = shard_elems // FP8_QUANT_BLOCK * 8
-            elif compressed_codec == "i4":
-                dequantize_store = kernels.dma_dequant_store_i4
-                payload_bytes = shard_elems // FP8_QUANT_BLOCK * 64
-                scales_bytes = shard_elems // FP8_QUANT_BLOCK * 8
-            elif compressed_codec == "mx":
-                dequantize_store = kernels.dma_dequant_store_mx
-                payload_bytes = shard_elems
-                scales_bytes = shard_elems // FP8_QUANT_BLOCK * 4
-            else:
-                dequantize_store = kernels.dma_dequant_store
-                payload_bytes = shard_elems
-                scales_bytes = shard_elems // FP8_QUANT_BLOCK * 4
+            io_dtype = "fp32" if out.dtype == torch.float32 else "bf16"
+            _, dequantize_store, _, _ = kernels.compressed_ops(
+                compressed_codec, io_dtype=io_dtype
+            )
+            payload_bytes = _compressed_payload_bytes(shard_elems, compressed_codec)
+            scales_bytes = _compressed_scales_bytes(shard_elems, compressed_codec)
             wire_bytes = payload_bytes + scales_bytes
         else:
             payload_bytes = shard_elems
@@ -2619,26 +2586,11 @@ class PCIeDmaAllReduce:
             )
         if compressed_ag:
             kernels = self._kernels
-            if wire_codec == "i8":
-                quantize = kernels.dma_quant_i8
-                dequantize_store = kernels.dma_dequant_store_i8
-                payload_bytes = shard_elems
-            elif wire_codec == "i6":
-                quantize = kernels.dma_quant_i6
-                dequantize_store = kernels.dma_dequant_store_i6
-                payload_bytes = shard_elems // FP8_QUANT_BLOCK * 96
-            elif wire_codec == "i4":
-                quantize = kernels.dma_quant_i4
-                dequantize_store = kernels.dma_dequant_store_i4
-                payload_bytes = shard_elems // FP8_QUANT_BLOCK * 64
-            elif wire_codec == "mx":
-                quantize = kernels.dma_quant_mx
-                dequantize_store = kernels.dma_dequant_store_mx
-                payload_bytes = shard_elems
-            else:
-                quantize = kernels.dma_quant
-                dequantize_store = kernels.dma_dequant_store
-                payload_bytes = shard_elems
+            io_dtype = "fp32" if inp.dtype == torch.float32 else "bf16"
+            quantize, dequantize_store, _, _ = kernels.compressed_ops(
+                wire_codec, io_dtype=io_dtype
+            )
+            payload_bytes = _compressed_payload_bytes(shard_elems, wire_codec)
             stage_ptr = (
                 self._fp8_stage.data_ptr() + self.rank * self._fp8_stage_stride
             )
@@ -2702,26 +2654,10 @@ class PCIeDmaAllReduce:
         flag_stream = self._flag_stream
 
         if compressed_ring:
-            if wire_codec == "i8":
-                quantize = kernels.dma_quant_i8
-                dequantize_add_quant = kernels.dma_dequant_add_quant_i8
-                dequantize_store = kernels.dma_dequant_store_i8
-            elif wire_codec == "i6":
-                quantize = kernels.dma_quant_i6
-                dequantize_add_quant = kernels.dma_dequant_add_quant_i6
-                dequantize_store = kernels.dma_dequant_store_i6
-            elif wire_codec == "i4":
-                quantize = kernels.dma_quant_i4
-                dequantize_add_quant = kernels.dma_dequant_add_quant_i4
-                dequantize_store = kernels.dma_dequant_store_i4
-            elif wire_codec == "mx":
-                quantize = kernels.dma_quant_mx
-                dequantize_add_quant = kernels.dma_dequant_add_quant_mx
-                dequantize_store = kernels.dma_dequant_store_mx
-            else:
-                quantize = kernels.dma_quant
-                dequantize_add_quant = kernels.dma_dequant_add_quant
-                dequantize_store = kernels.dma_dequant_store
+            io_dtype = "fp32" if inp.dtype == torch.float32 else "bf16"
+            quantize, dequantize_store, _, dequantize_add_quant = (
+                kernels.compressed_ops(wire_codec, io_dtype=io_dtype)
+            )
             payload_bytes = _compressed_payload_bytes(shard_elems, wire_codec)
             slice_bytes = _compressed_wire_bytes(shard_elems, wire_codec)
             stage_base = self._fp8_stage.data_ptr()
@@ -3152,16 +3088,10 @@ class PCIeDmaAllReduce:
         shard_bytes = shard_elems * elem
         compressed = bool(compressed_codec)
         if compressed:
-            if compressed_codec == "i8":
-                dequantize_store = kernels.dma_dequant_store_i8
-            elif compressed_codec == "i6":
-                dequantize_store = kernels.dma_dequant_store_i6
-            elif compressed_codec == "i4":
-                dequantize_store = kernels.dma_dequant_store_i4
-            elif compressed_codec == "mx":
-                dequantize_store = kernels.dma_dequant_store_mx
-            else:
-                dequantize_store = kernels.dma_dequant_store
+            io_dtype = "fp32" if out.dtype == torch.float32 else "bf16"
+            _, dequantize_store, _, _ = kernels.compressed_ops(
+                compressed_codec, io_dtype=io_dtype
+            )
             payload_bytes = _compressed_payload_bytes(shard_elems, compressed_codec)
             wire_bytes = _compressed_wire_bytes(shard_elems, compressed_codec)
         else:
@@ -3941,7 +3871,13 @@ class PCIeDmaAllReduce:
         compressed_ring = (
             fp8_mode in ("ring", "i8_ring", "i6_ring", "i4_ring", "mx_ring")
             and fp8_stage is not None
-            and inp.dtype == torch.bfloat16
+            and (
+                inp.dtype == torch.bfloat16
+                or (
+                    inp.dtype == torch.float32
+                    and _fp32_compressed_enabled(self.device)
+                )
+            )
             and shard_elems % FP8_QUANT_BLOCK == 0
         )
         wire_codec = _wire_codec_for_mode(fp8_mode) if compressed_ring else "e4m3"
@@ -3981,34 +3917,10 @@ class PCIeDmaAllReduce:
         steps = world - 1
 
         if compressed_ring:
-            if wire_codec == "i8":
-                quantize = kernels.dma_quant_i8
-                dequantize_add_quant = kernels.dma_dequant_add_quant_i8
-                dequantize_add_store = getattr(
-                    kernels, "dma_dequant_add_store_i8", None
-                )
-            elif wire_codec == "i6":
-                quantize = kernels.dma_quant_i6
-                dequantize_add_quant = kernels.dma_dequant_add_quant_i6
-                dequantize_add_store = getattr(
-                    kernels, "dma_dequant_add_store_i6", None
-                )
-            elif wire_codec == "i4":
-                quantize = kernels.dma_quant_i4
-                dequantize_add_quant = kernels.dma_dequant_add_quant_i4
-                dequantize_add_store = getattr(
-                    kernels, "dma_dequant_add_store_i4", None
-                )
-            elif wire_codec == "mx":
-                quantize = kernels.dma_quant_mx
-                dequantize_add_quant = kernels.dma_dequant_add_quant_mx
-                dequantize_add_store = getattr(
-                    kernels, "dma_dequant_add_store_mx", None
-                )
-            else:
-                quantize = kernels.dma_quant
-                dequantize_add_quant = kernels.dma_dequant_add_quant
-                dequantize_add_store = getattr(kernels, "dma_dequant_add_store", None)
+            io_dtype = "fp32" if inp.dtype == torch.float32 else "bf16"
+            quantize, _, dequantize_add_store, dequantize_add_quant = (
+                kernels.compressed_ops(wire_codec, io_dtype=io_dtype)
+            )
             stage_base = fp8_stage.data_ptr()
 
             def fp8_recv_scratch_piece(owner: int, step: int, piece: int) -> int:
