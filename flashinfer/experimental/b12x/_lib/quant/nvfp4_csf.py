@@ -388,9 +388,11 @@ class _Pair:
         fuse_tasks=False,
         packed_routes=None,
         mapped=False,
+        has_slot_to_expert=False,
     ):
         self.fuse_tasks = fuse_tasks
         self.mapped = mapped
+        self.has_slot_to_expert = bool(has_slot_to_expert)
         if mapped and packed_routes is not None:
             raise ValueError("Mapped CSF expansion uses standalone route packing")
         self.packed_routes = None
@@ -424,6 +426,10 @@ class _Pair:
         self.compact_pair = isinstance(
             self.first, CompactBlockStoragePlane
         ) and isinstance(self.second, CompactBlockStoragePlane)
+        if self.has_slot_to_expert and not self.compact_pair:
+            raise ValueError(
+                "slot_to_expert CSF indirection requires compact block storage planes"
+            )
         self.shared_words = 0
         if self.compact_pair:
             first_words = (
@@ -491,10 +497,12 @@ class _Pair:
         packed_indices_ptr: cute.Pointer,
         packed_experts_ptr: cute.Pointer,
         packed_count_ptr: cute.Pointer,
+        slot_to_expert_ptr: cute.Pointer,
+        src_experts: Int32,
         stream: cuda.CUstream,
     ):
-        first = self.first.tensors(f13, e13, p13, o13, lut13, experts, bytes13)
-        second = self.second.tensors(f2, e2, p2, o2, lut2, experts, bytes2)
+        first = self.first.tensors(f13, e13, p13, o13, lut13, src_experts, bytes13)
+        second = self.second.tensors(f2, e2, p2, o2, lut2, src_experts, bytes2)
         ids = cute.make_tensor(ids_ptr, cute.make_layout((capacity,)))
         barrier_count = cute.make_tensor(
             barrier_count_ptr, cute.make_layout((barrier_slots,))
@@ -521,6 +529,8 @@ class _Pair:
             packed_indices_ptr,
             packed_experts_ptr,
             packed_count_ptr,
+            cute.make_tensor(slot_to_expert_ptr, cute.make_layout((experts,))),
+            src_experts,
         ).launch(
             grid=(
                 capacity * Int32(self.first.tasks + self.second.tasks)
@@ -553,6 +563,8 @@ class _Pair:
         packed_indices_ptr: cute.Pointer,
         packed_experts_ptr: cute.Pointer,
         packed_count_ptr: cute.Pointer,
+        slot_to_expert,
+        src_experts: Int32,
     ):
         tid, _, _ = cute.arch.thread_idx()
         block, _, _ = cute.arch.block_idx()
@@ -668,25 +680,35 @@ class _Pair:
                             task_expert[prefix + tile] = expert
                             task_begin[prefix + tile] = tile * task_block_m
                             tile += Int32(32)
-                if cutlass.const_expr(self.compact_pair):
-                    # Each CTA executes exactly one plane or route-metadata branch.
-                    if task < Int32(self.first.tasks):
-                        self.first.decode(first, expert, task, Int32(tid), shared)
+                src_expert = expert
+                if cutlass.const_expr(self.has_slot_to_expert):
+                    src_expert = slot_to_expert[expert].to(Int32)
+                if src_expert >= Int32(0) and src_expert < src_experts:
+                    if cutlass.const_expr(self.compact_pair):
+                        # Each CTA executes exactly one plane or route-metadata branch.
+                        if task < Int32(self.first.tasks):
+                            self.first.decode(
+                                first, src_expert, task, Int32(tid), shared, expert
+                            )
+                        else:
+                            self.second.decode(
+                                second,
+                                src_expert,
+                                task - Int32(self.first.tasks),
+                                Int32(tid),
+                                shared,
+                                expert,
+                            )
                     else:
-                        self.second.decode(
-                            second,
-                            expert,
-                            task - Int32(self.first.tasks),
-                            Int32(tid),
-                            shared,
-                        )
-                else:
-                    if task < Int32(self.first.tasks):
-                        self.first.decode(first, expert, task, Int32(tid))
-                    else:
-                        self.second.decode(
-                            second, expert, task - Int32(self.first.tasks), Int32(tid)
-                        )
+                        if task < Int32(self.first.tasks):
+                            self.first.decode(first, src_expert, task, Int32(tid))
+                        else:
+                            self.second.decode(
+                                second,
+                                src_expert,
+                                task - Int32(self.first.tasks),
+                                Int32(tid),
+                            )
 
 
 @program_cache
@@ -698,8 +720,17 @@ def compile_nvfp4_csf_pair(
     fuse_tasks=False,
     packed_routes=None,
     mapped=False,
+    has_slot_to_expert=False,
 ):
-    launch = _Pair(first, second, indexed, fuse_tasks, packed_routes, mapped)
+    launch = _Pair(
+        first,
+        second,
+        indexed,
+        fuse_tasks,
+        packed_routes,
+        mapped,
+        has_slot_to_expert=has_slot_to_expert,
+    )
     key = (
         first,
         second,
@@ -708,6 +739,7 @@ def compile_nvfp4_csf_pair(
         bool(fuse_tasks),
         packed_routes,
         bool(mapped),
+        bool(has_slot_to_expert),
     )
     raise_if_kernel_resolution_frozen("cute.compile", target=launch, cache_key=key)
     plane = (
@@ -745,25 +777,30 @@ def compile_nvfp4_csf_pair(
         make_ptr(cutlass.Int32, 4, cute.AddressSpace.gmem, assumed_align=4),
         make_ptr(cutlass.Int32, 4, cute.AddressSpace.gmem, assumed_align=4),
         make_ptr(cutlass.Int32, 4, cute.AddressSpace.gmem, assumed_align=4),
+        make_ptr(cutlass.Int32, 4, cute.AddressSpace.gmem, assumed_align=4),
+        1,
         current_cuda_stream(),
-        compile_spec=KernelCompileSpec.from_key("quant.nvfp4_csf_pair", 13, key),
+        compile_spec=KernelCompileSpec.from_key("quant.nvfp4_csf_pair", 14, key),
     )
 
 
-def _matches_scale_output(plane, output):
+def _matches_scale_output(plane, output, *, expected_experts=None):
+    num_experts = (
+        plane.num_experts if expected_experts is None else int(expected_experts)
+    )
     if plane.geometry[3] in range(4, 10):
         return (
             output.dtype
             in (torch.uint8, torch.int32, torch.float8_e4m3fn, torch.float8_e8m0fnu)
             and output.ndim >= 1
-            and output.shape[0] == plane.num_experts
+            and output.shape[0] == num_experts
             and output.numel() * output.element_size()
-            == plane.num_experts * plane.rows * plane.columns
+            == num_experts * plane.rows * plane.columns
         )
     expected = (
-        (plane.num_experts, plane.columns, plane.rows)
+        (num_experts, plane.columns, plane.rows)
         if plane.layout
-        else (plane.num_experts, plane.rows, plane.columns)
+        else (num_experts, plane.rows, plane.columns)
     )
     return (
         output.dtype in (torch.uint8, torch.float8_e4m3fn)
@@ -786,6 +823,7 @@ def decode_nvfp4_csf_pair(
     task_block_m=0,
     packed_routes=None,
     expert_map=None,
+    slot_to_expert=None,
 ):
     """Launch the precompiled pair into caller-owned native NVFP4 scale grids.
 
@@ -806,15 +844,29 @@ def decode_nvfp4_csf_pair(
         raise ValueError(
             "Mapped CSF expansion requires direct routes and a contiguous CUDA int32 map"
         )
+    if slot_to_expert is not None and (
+        slot_to_expert.dtype != torch.int32
+        or slot_to_expert.device != first.fixed.device
+        or slot_to_expert.ndim != 1
+        or not slot_to_expert.is_contiguous()
+        or packed_routes is not None
+        or indexed_scales is not None
+    ):
+        raise ValueError(
+            "slot_to_expert CSF indirection requires a contiguous CUDA int32 vector without packed_routes or indexed_scales"
+        )
     if (
         ids.dtype not in (torch.int32, torch.int64)
         or not ids.is_contiguous()
         or ids.device != first.fixed.device
     ):
         raise ValueError("NVFP4-CSF routes must be contiguous CUDA int32/int64")
+    dst_experts = (
+        first.num_experts if slot_to_expert is None else int(slot_to_expert.numel())
+    )
     for batch, out in ((first, out13), (second, out2)):
         if (
-            not _matches_scale_output(batch, out)
+            not _matches_scale_output(batch, out, expected_experts=dst_experts)
             or not out.is_contiguous()
             or out.device != batch.fixed.device
         ):
@@ -826,8 +878,8 @@ def decode_nvfp4_csf_pair(
         and out2.data_ptr() < out13.data_ptr() + out13.numel() * out13.element_size()
     ):
         raise ValueError("NVFP4-CSF output buffers must not overlap")
-    capacity = first.num_experts if mode == 3 else ids.numel()
-    if mode == 2 and capacity != first.num_experts:
+    capacity = dst_experts if mode == 3 else ids.numel()
+    if mode == 2 and capacity != dst_experts:
         raise ValueError("NVFP4-CSF count routing requires one count per expert")
     if not capacity and packed_routes is None:
         if barriers is not None or task_metadata is not None:
@@ -850,7 +902,7 @@ def decode_nvfp4_csf_pair(
     if task_metadata is not None and (
         len(task_metadata) != 3
         or task_block_m <= 0
-        or task_metadata[0].shape != (first.num_experts,)
+        or task_metadata[0].shape != (dst_experts,)
         or task_metadata[1].shape != task_metadata[2].shape
         or task_metadata[1].ndim != 1
         or any(
@@ -887,6 +939,7 @@ def decode_nvfp4_csf_pair(
             indexed_scales is not None,
             task_metadata is not None,
             mapped=expert_map is not None,
+            has_slot_to_expert=slot_to_expert is not None,
         )
 
     sources = []
@@ -907,6 +960,7 @@ def decode_nvfp4_csf_pair(
         sources,
         ids,
         expert_map,
+        slot_to_expert,
         out13,
         out2,
         None if barriers is None else barriers[0],
@@ -918,6 +972,7 @@ def decode_nvfp4_csf_pair(
         None if packed_routes is None else packed_routes[0],
         None if packed_routes is None else packed_routes[1],
         None if packed_routes is None else packed_routes[2],
+        dst_experts,
         first.num_experts,
         capacity,
         mode,
@@ -943,6 +998,7 @@ def _decode_pair_op(
     sources: list[torch.Tensor],
     ids: torch.Tensor,
     expert_map: torch.Tensor | None,
+    slot_to_expert: torch.Tensor | None,
     out13: torch.Tensor,
     out2: torch.Tensor,
     barrier_count: torch.Tensor | None,
@@ -955,6 +1011,7 @@ def _decode_pair_op(
     packed_experts: torch.Tensor | None,
     packed_count: torch.Tensor | None,
     num_experts: int,
+    src_experts: int,
     capacity: int,
     routing_mode: int,
     program_handle: int,
@@ -1025,6 +1082,10 @@ def _decode_pair_op(
         device_ptr(
             sources[2] if packed_count is None else packed_count, cutlass.Int32, 4
         ),
+        device_ptr(
+            sources[2] if slot_to_expert is None else slot_to_expert, cutlass.Int32, 4
+        ),
+        src_experts,
         current_cuda_stream(),
     )
 
@@ -1034,6 +1095,7 @@ def _decode_pair_fake(
     sources,
     ids,
     expert_map,
+    slot_to_expert,
     out13,
     out2,
     barrier_count,
@@ -1046,6 +1108,7 @@ def _decode_pair_fake(
     packed_experts,
     packed_count,
     num_experts,
+    src_experts,
     capacity,
     routing_mode,
     program_handle,
@@ -1071,15 +1134,39 @@ class Nvfp4CsfDecoder:
     mapped_programs: tuple | None = None
     mapped_routing_programs: tuple | None = None
     mapped_indexed_programs: tuple | None = None
+    slot_programs: tuple | None = None
+    mapped_slot_programs: tuple | None = None
 
     @classmethod
-    def prepare(cls, first, second, out13, out2, *, indexed_scales=None, allocate=None):
+    def prepare(
+        cls,
+        first,
+        second,
+        out13,
+        out2,
+        *,
+        indexed_scales=None,
+        allocate=None,
+        slot_to_expert: bool = False,
+    ):
         from b12x._lib.quant.csf_routing import compile_csf_active_experts
 
+        expected_experts = int(out13.shape[0]) if slot_to_expert else None
+        if slot_to_expert and (
+            out13.ndim < 1
+            or out2.ndim < 1
+            or int(out13.shape[0]) != int(out2.shape[0])
+            or int(out13.shape[0]) > first.num_experts
+        ):
+            raise ValueError(
+                "NVFP4-CSF slot_to_expert scratch must have matching slot count <= num_experts"
+            )
         for plane, output in ((first, out13), (second, out2)):
             plane.validate()
             if (
-                not _matches_scale_output(plane, output)
+                not _matches_scale_output(
+                    plane, output, expected_experts=expected_experts
+                )
                 or output.device != plane.fixed.device
                 or not output.is_contiguous()
             ):
@@ -1147,10 +1234,42 @@ class Nvfp4CsfDecoder:
                 if indexed_scales is not None
                 else None
             ),
+            slot_programs=(
+                tuple(
+                    compile_nvfp4_csf_pair(
+                        first.geometry,
+                        second.geometry,
+                        ids64,
+                        has_slot_to_expert=True,
+                    )
+                    for ids64 in (False, True)
+                )
+                if slot_to_expert
+                else None
+            ),
+            mapped_slot_programs=(
+                tuple(
+                    compile_nvfp4_csf_pair(
+                        first.geometry,
+                        second.geometry,
+                        ids64,
+                        mapped=True,
+                        has_slot_to_expert=True,
+                    )
+                    for ids64 in (False, True)
+                )
+                if slot_to_expert
+                else None
+            ),
         )
 
-    def decode_all(self, out13, out2):
-        """Expand every expert on the current stream, as long prefills do."""
+    def decode_all(self, out13, out2, *, slot_to_expert=None):
+        """Expand every expert (or every mapped slot) on the current stream."""
+        program = (
+            self.programs[0]
+            if slot_to_expert is None
+            else (None if self.slot_programs is None else self.slot_programs[0])
+        )
         decode_nvfp4_csf_pair(
             self.first,
             self.second,
@@ -1158,11 +1277,20 @@ class Nvfp4CsfDecoder:
             out13,
             out2,
             mode=3,
-            program=self.programs[0],
+            program=program,
+            slot_to_expert=slot_to_expert,
         )
 
     def decode(
-        self, ids, out13, out2, *, barriers=None, packed_routes=None, expert_map=None
+        self,
+        ids,
+        out13,
+        out2,
+        *,
+        barriers=None,
+        packed_routes=None,
+        expert_map=None,
+        slot_to_expert=None,
     ):
         from b12x._lib.quant.csf_routing import mark_active_experts
 
@@ -1176,6 +1304,7 @@ class Nvfp4CsfDecoder:
                 or packed_routes[0].numel() < geometry[2]
                 or packed_routes[1].numel() < geometry[3]
                 or expert_map is not None
+                or slot_to_expert is not None
             ):
                 raise ValueError("Packed CSF routes exceed their prepared geometry")
             decode_nvfp4_csf_pair(
@@ -1192,8 +1321,13 @@ class Nvfp4CsfDecoder:
         # Build presence once for batch decode. Repeated token routes do not
         # imply that every expert is active. Long prefills bound the scan work
         # by expanding the complete, statically sized expert set instead.
+        dst_experts = (
+            self.first.num_experts
+            if slot_to_expert is None
+            else int(slot_to_expert.numel())
+        )
         mode = 0
-        if ids.numel() >= 16 * self.first.num_experts:
+        if ids.numel() >= 16 * dst_experts:
             mode = 3
             expert_map = None
         elif ids.numel() >= 64 and not self.direct_routes:
@@ -1202,19 +1336,45 @@ class Nvfp4CsfDecoder:
                 if expert_map is None
                 else self.mapped_routing_programs
             )
-            mark_active_experts(
-                ids, self.active, routing[int(ids.dtype == torch.int64)], expert_map
+            if dst_experts > self.active.numel():
+                raise ValueError(
+                    "slot_to_expert length exceeds CSF decoder active scratch capacity"
+                )
+            active = (
+                self.active if slot_to_expert is None else self.active[:dst_experts]
             )
-            ids, mode = self.active, 2
+            mark_active_experts(
+                ids, active, routing[int(ids.dtype == torch.int64)], expert_map
+            )
+            ids, mode = active, 2
             expert_map = None
         # Short route lists retain direct duplicate checks. Equal-size spans
         # avoid assigning a large gate/up slab and a small down slab the same
         # CTA budget. Presence and full-expert expansion retain their slab grid.
-        indexed = self.indexed_programs is not None and mode == 0
-        if expert_map is None:
-            programs = self.indexed_programs if indexed else self.programs
+        indexed = (
+            self.indexed_programs is not None
+            and mode == 0
+            and slot_to_expert is None
+        )
+        if slot_to_expert is not None:
+            slot_progs = (
+                self.slot_programs
+                if expert_map is None
+                else self.mapped_slot_programs
+            )
+            program = (
+                None
+                if slot_progs is None
+                else slot_progs[int(ids.dtype == torch.int64)]
+            )
         else:
-            programs = self.mapped_indexed_programs if indexed else self.mapped_programs
+            if expert_map is None:
+                programs = self.indexed_programs if indexed else self.programs
+            else:
+                programs = (
+                    self.mapped_indexed_programs if indexed else self.mapped_programs
+                )
+            program = programs[int(ids.dtype == torch.int64)]
         decode_nvfp4_csf_pair(
             self.first,
             self.second,
@@ -1222,8 +1382,9 @@ class Nvfp4CsfDecoder:
             out13,
             out2,
             mode=mode,
-            program=programs[int(ids.dtype == torch.int64)],
+            program=program,
             barriers=barriers,
             indexed_scales=self.indexed_scales if indexed else None,
             expert_map=expert_map,
+            slot_to_expert=slot_to_expert,
         )

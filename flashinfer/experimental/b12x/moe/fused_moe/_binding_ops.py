@@ -282,6 +282,7 @@ def prepared_moe_out(
     output_expert_map: torch.Tensor | None,
     scales_expanded: bool,
     a4_prefill: bool | None,
+    slot_to_expert: torch.Tensor | None = None,
 ) -> None:
     state = require_prepared(plan_from_handle(plan_handle), "moe.decode", a.device)
     binding = state.bind(
@@ -296,6 +297,7 @@ def prepared_moe_out(
         layer_idx=layer_idx,
         route_expert_map=route_expert_map,
         output_expert_map=output_expert_map,
+        slot_to_expert=slot_to_expert,
         scales_expanded=scales_expanded,
         a4_prefill=a4_prefill,
         _scale_buffers=scale_storage or scale_inputs,
@@ -322,6 +324,7 @@ def _fake(
     output_expert_map,
     scales_expanded,
     a4_prefill,
+    slot_to_expert=None,
 ) -> None:
     pass
 
@@ -368,6 +371,7 @@ def prepared_moe_prequant_out(
     output_expert_map: torch.Tensor | None,
     scales_expanded: bool,
     a4_prefill: bool | None,
+    slot_to_expert: torch.Tensor | None = None,
 ) -> None:
     state = require_prepared(plan_from_handle(plan_handle), "moe.decode", a.device)
     binding = state.bind(
@@ -384,6 +388,7 @@ def prepared_moe_prequant_out(
         layer_idx=layer_idx,
         route_expert_map=route_expert_map,
         output_expert_map=output_expert_map,
+        slot_to_expert=slot_to_expert,
         scales_expanded=scales_expanded,
         a4_prefill=a4_prefill,
         _scale_buffers=scale_storage or scale_inputs,
@@ -412,6 +417,7 @@ def _fake_prequant(
     output_expert_map,
     scales_expanded,
     a4_prefill,
+    slot_to_expert=None,
 ) -> None:
     pass
 
@@ -507,6 +513,7 @@ def prepared_moe_mxfp8_out(
     output_expert_map: torch.Tensor | None,
     scales_expanded: bool,
     a4_prefill: bool | None,
+    slot_to_expert: torch.Tensor | None = None,
 ) -> None:
     state = require_prepared(plan_from_handle(plan_handle), "moe.decode", a.device)
     binding = state.bind(
@@ -522,6 +529,7 @@ def prepared_moe_mxfp8_out(
         layer_idx=layer_idx,
         route_expert_map=route_expert_map,
         output_expert_map=output_expert_map,
+        slot_to_expert=slot_to_expert,
         scales_expanded=scales_expanded,
         a4_prefill=a4_prefill,
         _scale_buffers=scale_storage or scale_inputs,
@@ -549,5 +557,6 @@ def _fake_mxfp8(
     output_expert_map,
     scales_expanded,
     a4_prefill,
+    slot_to_expert=None,
 ) -> None:
     pass

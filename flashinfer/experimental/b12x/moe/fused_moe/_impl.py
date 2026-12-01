@@ -1056,6 +1056,7 @@ class TPMoEScratchPlan:
         layer_idx: int | None = None,
         route_expert_map: torch.Tensor | None = None,
         output_expert_map: torch.Tensor | None = None,
+        slot_to_expert: torch.Tensor | None = None,
         a_scales: torch.Tensor | None = None,
         scales_expanded: bool = False,
         a4_prefill: bool | None = None,
@@ -1139,6 +1140,10 @@ class TPMoEScratchPlan:
             do_init=False,
         )
         if self._core_workspace_plan.projection_mixed_trellis:
+            if slot_to_expert is not None:
+                raise ValueError(
+                    "slot_to_expert is not supported for projection-mixed trellis plans"
+                )
             return _bind_projection_mixed_trellis_from_views(
                 scratch_plan=self,
                 tensors=tensors,
@@ -1263,6 +1268,7 @@ class TPMoEScratchPlan:
             layer_idx=layer_idx,
             route_expert_map=route_expert_map,
             output_expert_map=output_expert_map,
+            slot_to_expert=slot_to_expert,
             fused_launch=fused_launch,
             topk_sum_launch=topk_sum_launch,
             route_pack_launches=route_pack_launches,
@@ -1369,6 +1375,7 @@ class TPMoEFP4Binding:
     route_block_size_m: int | None = None
     route_expert_map: torch.Tensor | None = None
     output_expert_map: torch.Tensor | None = None
+    slot_to_expert: torch.Tensor | None = None
     fused_launch: object | None = None
     topk_sum_launch: object | None = None
     route_pack_launches: object | None = None
@@ -3149,6 +3156,7 @@ def _build_tp_moe_fp4_binding_from_views(
     layer_idx: int | None = None,
     route_expert_map: torch.Tensor | None = None,
     output_expert_map: torch.Tensor | None = None,
+    slot_to_expert: torch.Tensor | None = None,
     fused_launch: object | None = None,
     topk_sum_launch: object | None = None,
     route_pack_launches: object | None = None,
@@ -3267,6 +3275,23 @@ def _build_tp_moe_fp4_binding_from_views(
             raise ValueError(
                 f"{name} must be contiguous int32[{plan.route_E}] on {a.device}"
             )
+    if slot_to_expert is not None:
+        if plan.implementation != "w4a16":
+            raise ValueError("slot_to_expert is only supported for W4A16 plans")
+        if (decode_config is not None and decode_config.csf_inline_scales) or (
+            execution_plan is not None
+            and execution_plan.decode_config.csf_inline_scales
+        ):
+            raise ValueError("slot_to_expert is incompatible with csf_inline_scales")
+        if (
+            slot_to_expert.dtype != torch.int32
+            or slot_to_expert.device != a.device
+            or tuple(slot_to_expert.shape) != (plan.weight_E,)
+            or not slot_to_expert.is_contiguous()
+        ):
+            raise ValueError(
+                f"slot_to_expert must be contiguous int32[{plan.weight_E}] on {a.device}"
+            )
     output_cast_target = None
     if plan.full_rotation:
         if topk_weights.dtype != torch.float32:
@@ -3355,6 +3380,7 @@ def _build_tp_moe_fp4_binding_from_views(
             route_block_size_m=plan.route_block_size_m,
             route_expert_map=route_expert_map,
             output_expert_map=output_expert_map,
+            slot_to_expert=slot_to_expert,
             fused_launch=fused_launch,
             topk_sum_launch=topk_sum_launch,
             route_pack_launches=route_pack_launches,
@@ -9657,7 +9683,8 @@ def _prewarm_w4a16_planned_launches(
         # fused-sum launch variant for the supported decode sizes so the binding
         # can dispatch to it instead of the general fused launch.
         build_tc_decode = bool(
-            not collect_activation_amax
+            (props.major, props.minor) >= (9, 0)
+            and not collect_activation_amax
             and weight_layout in {"packed", "iq2_xs", "iq2_xxs", "q8_0"}
             and element_dtype == "bf16"
             and is_gated_moe_activation(workspace.activation)
@@ -9854,7 +9881,8 @@ def _prewarm_w4a16_planned_launches(
                         total_ms,
                     )
         mapped_tc_decode = bool(
-            not full_rotation
+            (props.major, props.minor) >= (9, 0)
+            and not full_rotation
             and weight_layout in {"packed", "iq2_xs", "iq2_xxs", "q8_0"}
             and element_dtype == "bf16"
             and is_gated_moe_activation(workspace.activation)
@@ -10326,6 +10354,7 @@ def build_tp_moe_fp4_binding(
     layer_idx: int | None = None,
     route_expert_map: torch.Tensor | None = None,
     output_expert_map: torch.Tensor | None = None,
+    slot_to_expert: torch.Tensor | None = None,
 ) -> TPMoEFP4Binding:
     workspace = scratch
     if not isinstance(experts, B12XFP4ExpertWeights):
@@ -10464,7 +10493,10 @@ def build_tp_moe_fp4_binding(
         layer_idx=layer_idx,
         route_expert_map=route_expert_map,
         output_expert_map=output_expert_map,
+        slot_to_expert=slot_to_expert,
     )
+    if slot_to_expert is not None and not isinstance(workspace, TPW4A16Workspace):
+        raise ValueError("slot_to_expert is only supported for W4A16 plans")
     if isinstance(workspace, TPW4A16Workspace):
         if quant_mode != "w4a16":
             raise ValueError(
@@ -10532,6 +10564,19 @@ def build_tp_moe_fp4_binding(
                         f"{name} must be contiguous int32[{workspace.route_E}] "
                         f"on {a.device}"
                     )
+        if slot_to_expert is not None:
+            if plan.decode_config.csf_inline_scales:
+                raise ValueError("slot_to_expert is incompatible with csf_inline_scales")
+            if (
+                slot_to_expert.dtype != torch.int32
+                or slot_to_expert.device != a.device
+                or tuple(slot_to_expert.shape) != (workspace.weight_E,)
+                or not slot_to_expert.is_contiguous()
+            ):
+                raise ValueError(
+                    f"slot_to_expert must be contiguous int32[{workspace.weight_E}] "
+                    f"on {a.device}"
+                )
         route_mode = plan.decode_config.w4a16_route_mode
         if route_mode is None:
             raise RuntimeError("W4A16 MoE configuration is missing its route mode")
@@ -13974,6 +14019,8 @@ def b12x_moe_fp4(*, binding: TPMoEFP4Binding) -> torch.Tensor:
     inline_scales = None
     routes_packed = False
     if experts.nvfp4_csf is not None and plan.decode_config.csf_inline_scales:
+        if binding.slot_to_expert is not None:
+            raise ValueError("slot_to_expert is incompatible with csf_inline_scales")
         inline_scales = (
             experts.nvfp4_csf.first.scales,
             experts.nvfp4_csf.second.scales,
@@ -14004,6 +14051,7 @@ def b12x_moe_fp4(*, binding: TPMoEFP4Binding) -> torch.Tensor:
             if binding.csf_route_pack
             else None,
             expert_map=binding.route_expert_map,
+            slot_to_expert=binding.slot_to_expert,
         )
         routes_packed = binding.csf_route_pack
     workspace = None

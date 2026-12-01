@@ -738,7 +738,8 @@ def _w4a16_primary_launches(scratch, caps) -> _W4A16PrimaryLaunches:
         direct = direct_mapped = None
         if weight_layout in BLOCK_CODECS:
             if (
-                caps.decode_config.w4a16_route_mode != "packed"
+                (props.major, props.minor) >= (9, 0)
+                and caps.decode_config.w4a16_route_mode != "packed"
                 and tokens <= 8
                 and core.activation in {"silu", "relu2"}
                 and not caps.deterministic_output
@@ -1269,9 +1270,13 @@ def compile_nvfp4_csf_programs(payload, ordinal):
     from b12x._lib.quant.nvfp4_csf import compile_nvfp4_csf_pair
     from b12x._lib.quant.csf_routing import compile_csf_active_experts
 
-    first, second, indexed, bitmap_routes = payload
+    if len(payload) == 5:
+        first, second, indexed, bitmap_routes, has_slot_to_expert = payload
+    else:
+        first, second, indexed, bitmap_routes = payload
+        has_slot_to_expert = False
     with torch.cuda.device(ordinal):
-        return tuple(
+        programs = tuple(
             compile_nvfp4_csf_pair(first, second, ids64, use_index, mapped=mapped)
             for mapped in (False, True)
             for ids64 in (False, True)
@@ -1283,6 +1288,19 @@ def compile_nvfp4_csf_programs(payload, ordinal):
             for mapped in (False, True)
             for ids64 in (False, True)
         )
+        if has_slot_to_expert:
+            programs += tuple(
+                compile_nvfp4_csf_pair(
+                    first,
+                    second,
+                    ids64,
+                    mapped=mapped,
+                    has_slot_to_expert=True,
+                )
+                for mapped in (False, True)
+                for ids64 in (False, True)
+            )
+        return programs
 
 
 @program_cache(scope="preparation")
@@ -1490,6 +1508,7 @@ class _FusedMoeState:
             and decoder.packed_route_geometry is not None
             and binding.route_pack_launches is not None
             and binding.route_expert_map is None
+            and binding.slot_to_expert is None
             and not binding.scales_expanded
             and not self.config.csf_inline_scales
             and binding.a4_prefill_launches is None
@@ -1679,6 +1698,7 @@ def plan(
             lsc.second.geometry,
             lsc.indexed_programs is not None,
             lsc.bitmap_routes,
+            *((True,) if lsc.slot_programs is not None else ()),
         )
     )
     expansions = (
@@ -1733,6 +1753,7 @@ def plan(
         def packed_expansion_arguments(config, device, scale_config=None):
             if (
                 lsc is None
+                or lsc.slot_programs is not None
                 or config.w4a16_route_mode != "packed"
                 or config.csf_inline_scales
             ):
@@ -1886,6 +1907,10 @@ def plan(
                 launchers.extend(scale_decoder.routing_programs)
                 launchers.extend(scale_decoder.mapped_programs)
                 launchers.extend(scale_decoder.mapped_routing_programs)
+                if scale_decoder.slot_programs is not None:
+                    launchers.extend(scale_decoder.slot_programs)
+                if scale_decoder.mapped_slot_programs is not None:
+                    launchers.extend(scale_decoder.mapped_slot_programs)
             elif lsc_payload:
                 launchers.extend(
                     compile_nvfp4_csf_programs(lsc_payload, device.ordinal)

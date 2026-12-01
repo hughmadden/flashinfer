@@ -239,6 +239,35 @@ def compile_expansion(query_payload, config_payload, ordinal):
     return programs, routing, task_programs, mapped_programs, mapped_routing
 
 
+@program_cache(scope="preparation")
+def compile_slot_expansion(query_payload, config_payload, ordinal):
+    values = dict(query_payload)
+    values.setdefault("autotune_effort", AutotuneEffort.DEFAULT)
+    query = CsfExpansionQuery(**values)
+    config = CsfExpansionConfig.from_config(config_payload)
+    geometries = tuple(
+        (
+            *geometry[:7],
+            config.groups_per_task,
+            int(config.shared_exceptions),
+            *geometry[7:],
+        )
+        for geometry in (query.first, query.second)
+    )
+    with torch.cuda.device(ordinal):
+        slot_programs = tuple(
+            compile_nvfp4_csf_pair(*geometries, ids64, has_slot_to_expert=True)
+            for ids64 in (False, True)
+        )
+        mapped_slot_programs = tuple(
+            compile_nvfp4_csf_pair(
+                *geometries, ids64, mapped=True, has_slot_to_expert=True
+            )
+            for ids64 in (False, True)
+        )
+    return slot_programs, mapped_slot_programs
+
+
 def _scratch(experts, device):
     return (
         ScratchBufferSpec(
@@ -256,9 +285,20 @@ class _Binding:
     ids: torch.Tensor
     out13: torch.Tensor
     out2: torch.Tensor
+    expert_map: torch.Tensor | None = None
+    slot_to_expert: torch.Tensor | None = None
 
     def run(self):
-        self.decoder.decode(self.ids, self.out13, self.out2)
+        if self.expert_map is None and self.slot_to_expert is None:
+            self.decoder.decode(self.ids, self.out13, self.out2)
+        else:
+            self.decoder.decode(
+                self.ids,
+                self.out13,
+                self.out2,
+                expert_map=self.expert_map,
+                slot_to_expert=self.slot_to_expert,
+            )
 
 
 @dataclass(frozen=True)
@@ -274,6 +314,8 @@ class _ExpansionState:
     task_programs: tuple
     mapped_programs: tuple
     mapped_routing: tuple
+    slot_programs: tuple | None = None
+    mapped_slot_programs: tuple | None = None
 
     def decoder(self, scratch):
         active = scratch_tensor(
@@ -291,9 +333,11 @@ class _ExpansionState:
             direct_routes=self.direct_routes,
             mapped_programs=self.mapped_programs,
             mapped_routing_programs=self.mapped_routing,
+            slot_programs=self.slot_programs,
+            mapped_slot_programs=self.mapped_slot_programs,
         )
 
-    def bind(self, *, ids, out13, out2, scratch):
+    def bind(self, *, ids, out13, out2, scratch, expert_map=None, slot_to_expert=None):
         if (ids.numel(), str(ids.dtype).removeprefix("torch."), ids.device) != (
             self.query.routes,
             self.query.ids_dtype,
@@ -302,7 +346,14 @@ class _ExpansionState:
             raise ValueError(
                 "CSF routes differ from the prepared capacity, dtype, or device"
             )
-        return _Binding(self.decoder(scratch), ids, out13, out2)
+        return _Binding(
+            self.decoder(scratch),
+            ids,
+            out13,
+            out2,
+            expert_map=expert_map,
+            slot_to_expert=slot_to_expert,
+        )
 
     def run(self, binding):
         binding.run()
@@ -316,6 +367,7 @@ def plan_csf_block_expansion(
     ids_dtype=torch.int32,
     invocation=FrozenMapping(),
     override=None,
+    slot_to_expert: bool = False,
 ):
     """Declare an expansion sweep without compiling or allocating GPU storage."""
     for plane in (first, second):
@@ -332,7 +384,7 @@ def plan_csf_block_expansion(
     )
 
     def compile_jobs(config, device):
-        return (
+        jobs = (
             CompileJob.create(
                 "b12x._lib.quant.csf_blocks_tuning:compile_expansion",
                 _program_query_payload(query),
@@ -340,6 +392,16 @@ def plan_csf_block_expansion(
                 CompileJob.DEVICE_ORDINAL,
             ),
         )
+        if slot_to_expert:
+            jobs += (
+                CompileJob.create(
+                    "b12x._lib.quant.csf_blocks_tuning:compile_slot_expansion",
+                    _program_query_payload(query),
+                    TUNING.encode_config(config),
+                    CompileJob.DEVICE_ORDINAL,
+                ),
+            )
+        return jobs
 
     def materialize(selection, device):
         if first.fixed.device != torch.device("cuda", device.ordinal):
@@ -360,6 +422,13 @@ def plan_csf_block_expansion(
                 device.ordinal,
             )
         )
+        slot_programs = mapped_slot_programs = None
+        if slot_to_expert:
+            slot_programs, mapped_slot_programs = compile_slot_expansion(
+                _program_query_payload(query),
+                TUNING.encode_config(config),
+                device.ordinal,
+            )
         return _ExpansionState(
             query,
             *planes,
@@ -371,8 +440,12 @@ def plan_csf_block_expansion(
             task_programs,
             mapped_programs,
             mapped_routing,
+            slot_programs=slot_programs,
+            mapped_slot_programs=mapped_slot_programs,
         )
 
+    if slot_to_expert and not invocation.get("slot_to_expert"):
+        invocation = FrozenMapping({**invocation.to_dict(), "slot_to_expert": True})
     return Plan(
         contract=TUNING,
         query=query,

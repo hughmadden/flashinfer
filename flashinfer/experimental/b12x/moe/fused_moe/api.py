@@ -177,6 +177,10 @@ def plan_scale_expansion(
         routes=routes,
         ids_dtype=ids_dtype,
         invocation=invocation,
+        slot_to_expert=bool(
+            decoder.slot_programs is not None
+            or experts.num_experts < decoder.first.num_experts
+        ),
     )
 
 
@@ -278,6 +282,7 @@ def run(*, binding: Binding):
                 binding.output_expert_map,
                 binding.scales_expanded,
                 binding.compiler_a4_prefill,
+                binding.slot_to_expert,
             )
             return output
     from ._token_outer import TokenOuterBinding
@@ -287,7 +292,11 @@ def run(*, binding: Binding):
     return _run(binding=binding)
 
 
-def expand_scales(experts: PreparedExperts) -> bool:
+def expand_scales(
+    experts: PreparedExperts,
+    *,
+    slot_to_expert: torch.Tensor | None = None,
+) -> bool:
     """Expand every expert's NVFP4-CSF scales into its scratch on the experts' device stream.
 
     A later ``bind(..., scales_expanded=True)`` for these experts skips the
@@ -302,7 +311,14 @@ def expand_scales(experts: PreparedExperts) -> bool:
     if decoder is None:
         return False
     with torch.cuda.device(experts.device):
-        decoder.decode_all(impl.w1_blockscale, impl.w2_blockscale)
+        if slot_to_expert is None:
+            decoder.decode_all(impl.w1_blockscale, impl.w2_blockscale)
+        else:
+            decoder.decode_all(
+                impl.w1_blockscale,
+                impl.w2_blockscale,
+                slot_to_expert=slot_to_expert,
+            )
     return True
 
 

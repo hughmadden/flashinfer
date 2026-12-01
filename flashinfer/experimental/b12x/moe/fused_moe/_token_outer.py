@@ -694,6 +694,7 @@ class TokenOuterBinding:
     layer_idx: object = None
     route_expert_map: object = None
     output_expert_map: object = None
+    slot_to_expert: object = None
     scales_expanded: bool = False
     router_logits: torch.Tensor | None = None
     selected_logits: torch.Tensor | None = None
@@ -958,6 +959,7 @@ class State:
             "activation_amax",
             "route_expert_map",
             "output_expert_map",
+            "slot_to_expert",
             "a4_prefill",
         ):
             if kwargs.get(name) is not None:

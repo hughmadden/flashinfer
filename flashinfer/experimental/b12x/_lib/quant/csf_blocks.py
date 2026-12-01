@@ -1299,7 +1299,11 @@ class CompactBlockStoragePlane:
             self.patch_group_records(storage, group, lane, target, first, end)
 
     @cute.jit
-    def decode_prefetched_group(self, storage, output, expert, task, tid, shared=None):
+    def decode_prefetched_group(
+        self, storage, output, expert, task, tid, shared=None, dst_expert=None
+    ):
+        if cutlass.const_expr(dst_expert is None):
+            dst_expert = expert
         if cutlass.const_expr(shared is None):
             smem = cutlass.utils.SmemAllocator()
             shared = smem.allocate_tensor(
@@ -1308,7 +1312,7 @@ class CompactBlockStoragePlane:
         warp, lane = tid // Int32(32), tid % Int32(32)
         if warp < Int32(self.warps):
             value_offset = self.group_value_offset(storage)
-            expert_output = output + Int64(expert) * Int64(self.rows * self.columns)
+            expert_output = output + Int64(dst_expert) * Int64(self.rows * self.columns)
             target = cute.recast_ptr(
                 shared.iterator, dtype=cutlass.Uint8
             ) + warp * Int32(512)
@@ -1367,15 +1371,19 @@ class CompactBlockStoragePlane:
                     )
 
     @cute.jit
-    def decode(self, tensors, expert, task, tid, shared=None):
+    def decode(self, tensors, expert, task, tid, shared=None, dst_expert=None):
         if cutlass.const_expr(self.uses_prefetched_group):
-            self.decode_prefetched_group(*tensors, expert, task, tid, shared)
+            self.decode_prefetched_group(
+                *tensors, expert, task, tid, shared, dst_expert
+            )
         else:
-            self.decode_staged(tensors, expert, task, tid, shared)
+            self.decode_staged(tensors, expert, task, tid, shared, dst_expert)
 
     @cute.jit
-    def decode_staged(self, tensors, expert, task, tid, shared=None):
+    def decode_staged(self, tensors, expert, task, tid, shared=None, dst_expert=None):
         storage, output = tensors
+        if cutlass.const_expr(dst_expert is None):
+            dst_expert = expert
         if cutlass.const_expr(self.shared_exceptions and shared is None):
             smem = cutlass.utils.SmemAllocator()
             shared = smem.allocate_tensor(
@@ -1384,7 +1392,7 @@ class CompactBlockStoragePlane:
                 byte_alignment=16,
             )
         warp, lane = tid // Int32(32), tid % Int32(32)
-        expert_output = output + Int64(expert) * Int64(self.rows * self.columns)
+        expert_output = output + Int64(dst_expert) * Int64(self.rows * self.columns)
         for chunk in cutlass.range_constexpr(self.groups_per_task // self.warps):
             local_group = Int32(chunk * self.warps) + warp
             group = task * Int32(self.groups_per_task) + local_group

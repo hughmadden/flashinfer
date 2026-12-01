@@ -1037,7 +1037,8 @@ def run_w4a16_moe(
         )
     )
     use_tc_decode = bool(
-        (not collect_activation_amax)
+        (props.major, props.minor) >= (9, 0)
+        and (not collect_activation_amax)
         and route_mode != "packed"
         and (fused_launch is None or preplanned_tc_decode)
         and weight_layout in {"packed", "iq2_xs", "iq2_xxs", "q8_0"}

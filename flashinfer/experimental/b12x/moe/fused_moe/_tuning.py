@@ -430,6 +430,7 @@ def _csf_inline_eligible(query, config, device=None):
     if query.csf_inline_scales and config.backend == "w4a16":
         return bool(
             query.quant_mode == "w4a16"
+            and query.route_num_experts in (None, 0, query.num_experts)
             and query.source_format in {"modelopt_nvfp4", "fp4_e8m0_k32"}
             and query.w4a16_scale_format in {"e4m3_k16", "e8m0_k32"}
             and query.hidden_size % 128 == 0
