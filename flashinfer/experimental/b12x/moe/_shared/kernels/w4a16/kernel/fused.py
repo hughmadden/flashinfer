@@ -1339,101 +1339,35 @@ class W4A16FusedMoeKernel:
             table_addr = Int64(smem_base + Int32(self.lut_e4m3_smem_off))
             fc1_phase_lut = table_addr
             fc2_phase_lut = table_addr
-        if cutlass.const_expr(self.full_rotation):
-            if cutlass.const_expr(self.intermediate_hadamard):
-                self._run_input_rotation_intermediate_hadamard(
-                    rotation_input_flat,
-                    a_bf16_flat,
-                    suh_gate_flat,
-                    packed_route_indices,
-                    block_expert_ids,
-                    packed_route_count,
-                    expert_map_flat,
-                    weight_num_experts,
-                    route_num_experts,
-                    tid,
-                    cta,
-                    grid_x,
-                    active_m,
-                )
-            else:
-                self._run_input_rotation(
-                    rotation_input_flat,
-                    a_bf16_flat,
-                    a_alt_bf16_flat,
-                    suh_gate_flat,
-                    suh_up_flat,
-                    packed_route_indices,
-                    block_expert_ids,
-                    packed_route_count,
-                    expert_map_flat,
-                    weight_num_experts,
-                    route_num_experts,
-                    tid,
-                    cta,
-                    grid_x,
-                    active_m,
-                )
-            self._grid_barrier(locks_i32_flat, tid, grid_x)
+        run_moe = Int32(1)
         if cutlass.const_expr(
-            (self.tc_decode_fused_sum and self.weight_layout not in BLOCK_CODECS)
-            or self.prefill_fused_sum_fp32
+            not self.direct_topk_routes and not self.fc1.dense_route_fast_path
         ):
-            # FC2 route reduction atomically accumulates into one row per token.
-            # Every CTA zeroes a grid-strided slice before FC1. The mandatory
-            # post-FC1 grid barrier orders these stores before every FC2 atomic.
-            # ``tc_zero_output=False`` is valid only when a paired launch has
-            # already zeroed the same output and participates in that barrier.
-            if cutlass.const_expr(self.tc_zero_output):
-                zidx = cta * Int32(self.cta_threads) + tid
-                zstride = grid_x * Int32(self.cta_threads)
-                zzero = (
-                    cutlass.Float32(0.0)
-                    if cutlass.const_expr(self.prefill_fused_sum_fp32)
-                    else self._cast_elem(cutlass.Float32(0.0))
-                )
-                if cutlass.const_expr(self.prefill_fused_sum_fp32):
-                    zidx_i64 = Int64(zidx)
-                    zstride_i64 = Int64(zstride)
-                    ztotal_i64 = Int64(active_m) * Int64(self.hidden_size)
-                    while zidx_i64 < ztotal_i64:
-                        fc2_bf16_flat[zidx_i64] = zzero
-                        zidx_i64 += zstride_i64
-                else:
-                    ztotal = active_m * Int32(self.hidden_size)
-                    while zidx < ztotal:
-                        fc2_bf16_flat[zidx] = zzero
-                        zidx += zstride
-
-        if cutlass.const_expr(self.activation_is_gated):
-            self.fc1._run_persistent_gemm(
-                a_bf16_flat,
-                a_alt_bf16_flat,
-                w13_i32_flat,
-                fc1_bf16_flat,
-                w13_scales_i32_flat,
-                w13_global_scale,
-                packed_route_indices,
-                block_expert_ids,
-                packed_route_count,
-                topk_weights_flat,
-                fc1_c_tmp_f32_flat,
-                locks_i32_flat,
-                fc1_phase_lut,
-                smem_base,
-                tid,
-                cta,
-                grid_x,
-                active_m,
-                fc1_emit_tile,
-            )
-            self._grid_barrier(locks_i32_flat, tid, grid_x)
+            if packed_route_count[Int32(0)].to(Int32) <= Int32(0):
+                run_moe = Int32(0)
+        if run_moe == Int32(0):
+            # Empty packed launch (e.g. bounce Pass 2 with 0 overflow routes):
+            # grid-uniform fast exit skips FC1, activation, zero_fc2_output,
+            # FC2, and software grid barriers. W4A16TopKSumKernel checks
+            # expert_map/valid bounds and never reads unmapped fc2 rows; when
+            # prefill_fused_sum_fp32 owns the output accumulator, still zero it.
+            if cutlass.const_expr(
+                self.prefill_fused_sum_fp32 and self.tc_zero_output
+            ):
+                zidx_i64 = Int64(cta * Int32(self.cta_threads) + tid)
+                zstride_i64 = Int64(grid_x * Int32(self.cta_threads))
+                ztotal_i64 = Int64(active_m) * Int64(self.hidden_size)
+                zzero = cutlass.Float32(0.0)
+                while zidx_i64 < ztotal_i64:
+                    fc2_bf16_flat[zidx_i64] = zzero
+                    zidx_i64 += zstride_i64
+        else:
             if cutlass.const_expr(self.full_rotation):
                 if cutlass.const_expr(self.intermediate_hadamard):
-                    self._run_activation_intermediate_hadamard(
-                        fc1_bf16_flat,
-                        activated_bf16_flat,
-                        rot_scales_flat,
+                    self._run_input_rotation_intermediate_hadamard(
+                        rotation_input_flat,
+                        a_bf16_flat,
+                        suh_gate_flat,
                         packed_route_indices,
                         block_expert_ids,
                         packed_route_count,
@@ -1446,10 +1380,12 @@ class W4A16FusedMoeKernel:
                         active_m,
                     )
                 else:
-                    self._run_activation_compact(
-                        fc1_bf16_flat,
-                        activated_bf16_flat,
-                        rot_scales_flat,
+                    self._run_input_rotation(
+                        rotation_input_flat,
+                        a_bf16_flat,
+                        a_alt_bf16_flat,
+                        suh_gate_flat,
+                        suh_up_flat,
                         packed_route_indices,
                         block_expert_ids,
                         packed_route_count,
@@ -1461,100 +1397,189 @@ class W4A16FusedMoeKernel:
                         grid_x,
                         active_m,
                     )
-            else:
-                self._run_activation(
+                self._grid_barrier(locks_i32_flat, tid, grid_x)
+            if cutlass.const_expr(
+                (self.tc_decode_fused_sum and self.weight_layout not in BLOCK_CODECS)
+                or self.prefill_fused_sum_fp32
+            ):
+                # FC2 route reduction atomically accumulates into one row per token.
+                # Every CTA zeroes a grid-strided slice before FC1. The mandatory
+                # post-FC1 grid barrier orders these stores before every FC2 atomic.
+                # ``tc_zero_output=False`` is valid only when a paired launch has
+                # already zeroed the same output and participates in that barrier.
+                if cutlass.const_expr(self.tc_zero_output):
+                    zidx = cta * Int32(self.cta_threads) + tid
+                    zstride = grid_x * Int32(self.cta_threads)
+                    zzero = (
+                        cutlass.Float32(0.0)
+                        if cutlass.const_expr(self.prefill_fused_sum_fp32)
+                        else self._cast_elem(cutlass.Float32(0.0))
+                    )
+                    if cutlass.const_expr(self.prefill_fused_sum_fp32):
+                        zidx_i64 = Int64(zidx)
+                        zstride_i64 = Int64(zstride)
+                        ztotal_i64 = Int64(active_m) * Int64(self.hidden_size)
+                        while zidx_i64 < ztotal_i64:
+                            fc2_bf16_flat[zidx_i64] = zzero
+                            zidx_i64 += zstride_i64
+                    else:
+                        ztotal = active_m * Int32(self.hidden_size)
+                        while zidx < ztotal:
+                            fc2_bf16_flat[zidx] = zzero
+                            zidx += zstride
+
+            if cutlass.const_expr(self.activation_is_gated):
+                self.fc1._run_persistent_gemm(
+                    a_bf16_flat,
+                    a_alt_bf16_flat,
+                    w13_i32_flat,
                     fc1_bf16_flat,
+                    w13_scales_i32_flat,
+                    w13_global_scale,
+                    packed_route_indices,
+                    block_expert_ids,
+                    packed_route_count,
+                    topk_weights_flat,
+                    fc1_c_tmp_f32_flat,
+                    locks_i32_flat,
+                    fc1_phase_lut,
+                    smem_base,
+                    tid,
+                    cta,
+                    grid_x,
+                    active_m,
+                    fc1_emit_tile,
+                )
+                self._grid_barrier(locks_i32_flat, tid, grid_x)
+                if cutlass.const_expr(self.full_rotation):
+                    if cutlass.const_expr(self.intermediate_hadamard):
+                        self._run_activation_intermediate_hadamard(
+                            fc1_bf16_flat,
+                            activated_bf16_flat,
+                            rot_scales_flat,
+                            packed_route_indices,
+                            block_expert_ids,
+                            packed_route_count,
+                            expert_map_flat,
+                            weight_num_experts,
+                            route_num_experts,
+                            tid,
+                            cta,
+                            grid_x,
+                            active_m,
+                        )
+                    else:
+                        self._run_activation_compact(
+                            fc1_bf16_flat,
+                            activated_bf16_flat,
+                            rot_scales_flat,
+                            packed_route_indices,
+                            block_expert_ids,
+                            packed_route_count,
+                            expert_map_flat,
+                            weight_num_experts,
+                            route_num_experts,
+                            tid,
+                            cta,
+                            grid_x,
+                            active_m,
+                        )
+                else:
+                    self._run_activation(
+                        fc1_bf16_flat,
+                        activated_bf16_flat,
+                        rot_scales_flat,
+                        tid,
+                        cta,
+                        grid_x,
+                        active_m,
+                    )
+            else:
+                self.fc1._run_persistent_gemm(
+                    a_bf16_flat,
+                    a_alt_bf16_flat,
+                    w13_i32_flat,
                     activated_bf16_flat,
-                    rot_scales_flat,
+                    w13_scales_i32_flat,
+                    w13_global_scale,
+                    packed_route_indices,
+                    block_expert_ids,
+                    packed_route_count,
+                    topk_weights_flat,
+                    fc1_c_tmp_f32_flat,
+                    locks_i32_flat,
+                    fc1_phase_lut,
+                    smem_base,
+                    tid,
+                    cta,
+                    grid_x,
+                    active_m,
+                    fc1_emit_tile,
+                )
+            self._grid_barrier(locks_i32_flat, tid, grid_x)
+            if cutlass.const_expr(self.collect_activation_amax):
+                self._collect_activation_amax_epilogue(
+                    a_bf16_flat,
+                    activated_bf16_flat,
+                    packed_route_indices,
+                    block_expert_ids,
+                    packed_route_count,
+                    activation_amax_flat,
+                    layer_idx,
+                    smem_base,
                     tid,
                     cta,
                     grid_x,
                     active_m,
                 )
-        else:
-            self.fc1._run_persistent_gemm(
-                a_bf16_flat,
-                a_alt_bf16_flat,
-                w13_i32_flat,
+            if cutlass.const_expr(
+                self.zero_fc2_output and not self.prefill_fused_sum_fp32
+            ):
+                self._zero_fc2_output(fc2_bf16_flat, tid, cta, grid_x, active_m)
+                self._grid_barrier(locks_i32_flat, tid, grid_x)
+            fc2_store = fc2_bf16_flat
+            if cutlass.const_expr(
+                self.tc_decode_fused_sum and self.weight_layout in BLOCK_CODECS
+            ):
+                # FC1 storage is reusable after the activation handoff.
+                fc2_store = fc1_bf16_flat
+            self.fc2._run_persistent_gemm(
                 activated_bf16_flat,
-                w13_scales_i32_flat,
-                w13_global_scale,
+                activated_bf16_flat,
+                w2_i32_flat,
+                fc2_store,
+                w2_scales_i32_flat,
+                w2_global_scale,
                 packed_route_indices,
                 block_expert_ids,
                 packed_route_count,
                 topk_weights_flat,
-                fc1_c_tmp_f32_flat,
+                fc2_c_tmp_f32_flat,
                 locks_i32_flat,
-                fc1_phase_lut,
+                fc2_phase_lut,
                 smem_base,
                 tid,
                 cta,
                 grid_x,
-                active_m,
-                fc1_emit_tile,
+                active_m * Int32(self.top_k),
+                fc2_emit_tile,
             )
-        self._grid_barrier(locks_i32_flat, tid, grid_x)
-        if cutlass.const_expr(self.collect_activation_amax):
-            self._collect_activation_amax_epilogue(
-                a_bf16_flat,
-                activated_bf16_flat,
-                packed_route_indices,
-                block_expert_ids,
-                packed_route_count,
-                activation_amax_flat,
-                layer_idx,
-                smem_base,
-                tid,
-                cta,
-                grid_x,
-                active_m,
-            )
-        if cutlass.const_expr(self.zero_fc2_output and not self.prefill_fused_sum_fp32):
-            self._zero_fc2_output(fc2_bf16_flat, tid, cta, grid_x, active_m)
-            self._grid_barrier(locks_i32_flat, tid, grid_x)
-        fc2_store = fc2_bf16_flat
-        if cutlass.const_expr(
-            self.tc_decode_fused_sum and self.weight_layout in BLOCK_CODECS
-        ):
-            # FC1 storage is reusable after the activation handoff.
-            fc2_store = fc1_bf16_flat
-        self.fc2._run_persistent_gemm(
-            activated_bf16_flat,
-            activated_bf16_flat,
-            w2_i32_flat,
-            fc2_store,
-            w2_scales_i32_flat,
-            w2_global_scale,
-            packed_route_indices,
-            block_expert_ids,
-            packed_route_count,
-            topk_weights_flat,
-            fc2_c_tmp_f32_flat,
-            locks_i32_flat,
-            fc2_phase_lut,
-            smem_base,
-            tid,
-            cta,
-            grid_x,
-            active_m * Int32(self.top_k),
-            fc2_emit_tile,
-        )
-        if cutlass.const_expr(
-            self.tc_decode_fused_sum and self.weight_layout in BLOCK_CODECS
-        ):
-            self._grid_barrier(locks_i32_flat, tid, grid_x)
-            self._sum_iq2_xs_routes(
-                fc1_bf16_flat,
-                fc2_bf16_flat,
-                packed_route_indices,
-                expert_map_flat,
-                weight_num_experts,
-                route_num_experts,
-                tid,
-                cta,
-                grid_x,
-                active_m,
-            )
+            if cutlass.const_expr(
+                self.tc_decode_fused_sum and self.weight_layout in BLOCK_CODECS
+            ):
+                self._grid_barrier(locks_i32_flat, tid, grid_x)
+                self._sum_iq2_xs_routes(
+                    fc1_bf16_flat,
+                    fc2_bf16_flat,
+                    packed_route_indices,
+                    expert_map_flat,
+                    weight_num_experts,
+                    route_num_experts,
+                    tid,
+                    cta,
+                    grid_x,
+                    active_m,
+                )
 
     @cute.jit
     def _sum_iq2_xs_routes(

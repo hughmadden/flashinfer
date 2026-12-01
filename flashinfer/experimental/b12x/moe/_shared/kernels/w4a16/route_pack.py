@@ -361,6 +361,8 @@ def _pack_topk_routes_sort_kernel(
     HAS_EXPERT_MAP: tl.constexpr,
     BLOCK_T: tl.constexpr,
 ):
+    if tl.load(expert_offsets + NUM_EXPERTS) <= 0:
+        return
     pid = tl.program_id(0)
     offsets = pid * BLOCK_T + tl.arange(0, BLOCK_T)
     raw_ids = tl.load(topk_ids + offsets, mask=offsets < live_numel, other=-1)
