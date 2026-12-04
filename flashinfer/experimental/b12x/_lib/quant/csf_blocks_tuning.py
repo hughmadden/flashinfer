@@ -9,6 +9,7 @@ Routing capacities below 64 retain direct checks; capacities at least sixteen
 times the expert count expand every expert at every effort.
 """
 
+import os
 from dataclasses import asdict, dataclass, field, replace
 
 import torch
@@ -124,6 +125,27 @@ def _parameters(query, device):
         efficiency_predicates=(lambda p: p["groups_per_task"] not in (1, 64),),
         autotune_effort=query.autotune_effort,
     )
+
+
+_VALID_CSF_GROUPS = (1, 2, 4, 8, 16, 32, 64)
+
+
+def sm89_csf_groups_per_task() -> int:
+    """Return the default SM89 CSF `groups_per_task` setting.
+
+    Env override ``B12X_SM89_CSF_GROUPS_PER_TASK`` accepts ``auto`` (default
+    ``16`` with 4 KiB SMEM looped prefetched expansion) or an explicit power of
+    two in ``{1, 2, 4, 8, 16, 32, 64}`` for A/B benchmarking.
+    """
+    raw = os.environ.get("B12X_SM89_CSF_GROUPS_PER_TASK", "").strip().lower()
+    if raw in ("", "auto"):
+        return 16
+    val = int(raw)
+    if val not in _VALID_CSF_GROUPS:
+        raise ValueError(
+            f"B12X_SM89_CSF_GROUPS_PER_TASK must be 'auto' or in {_VALID_CSF_GROUPS}, got {raw!r}"
+        )
+    return val
 
 
 TUNING = TuningContract(

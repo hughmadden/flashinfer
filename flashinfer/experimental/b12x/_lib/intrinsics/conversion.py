@@ -922,3 +922,676 @@ def cvt_e2m1x8_f32(
             asm_dialect=llvm.AsmDialect.AD_ATT,
         )
     )
+
+
+# =============================================================================
+# SM89 (Ada) FP8 / UE8M0 / E2M1 Conversion Helpers
+# =============================================================================
+
+
+@dsl_user_op
+def ue8m0x2_to_bf16x2_sm89(scale_byte: Uint32, *, loc=None, ip=None) -> Uint32:
+    """Broadcast a single UE8M0 exponent byte (low 8 bits) to a packed BF16x2 scale.
+
+    Bit-exact match to SM120 ``cvt.rn.bf16x2.ue8m0x2`` for all 256 byte values:
+      * ``s == 0``     -> ``0x00400040`` (BF16 subnormal ``2^-127``)
+      * ``1 <= s <= 254`` -> ``(s << 7) | (s << 23)`` (BF16 normal ``2^(s-127)``)
+      * ``s == 255``   -> ``0x7FC07FC0`` (BF16 canonical qNaN)
+    """
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [Uint32(scale_byte).ir_value(loc=loc, ip=ip)],
+            """
+            {
+                .reg .pred p_zero, p_nan;
+                .reg .b32 s, lo, hi, packed;
+                and.b32 s, $1, 0xff;
+                setp.eq.u32 p_zero, s, 0;
+                setp.eq.u32 p_nan, s, 255;
+                shl.b32 lo, s, 7;
+                shl.b32 hi, s, 23;
+                or.b32 packed, lo, hi;
+                selp.b32 packed, 0x00400040, packed, p_zero;
+                selp.b32 $0, 0x7FC07FC0, packed, p_nan;
+            }
+            """,
+            "=r,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def ue8m0_to_sm89_bias(scale_byte: Uint32, *, loc=None, ip=None) -> Uint32:
+    """Precompute the packed BF16 exponent bias ``((s - 15) << 7)`` for SM89 dequant.
+
+    Hoisted once per 16-weight group (1 scale byte shared across 4 packed u32s):
+      * For normal scales ``s in [15..246]``, the result is in ``[0x0000..0x7380]``
+        (unsigned ``<= 0x7380``) and feeds ``mad.lo.u32`` directly.
+      * For extreme scales ``s < 15`` or ``s > 246`` (including ``s == 0`` and
+        ``s == 255``), the unsigned result is ``> 0x7380`` and triggers the exact
+        FP32 fallback, which recovers ``s = (bias_s32 >> 7) + 15`` losslessly.
+    """
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [Uint32(scale_byte).ir_value(loc=loc, ip=ip)],
+            """
+            {
+                .reg .b32 s, d;
+                and.b32 s, $1, 0xff;
+                sub.u32 d, s, 15;
+                shl.b32 $0, d, 7;
+            }
+            """,
+            "=r,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def e4m3x4_scaled_to_bf16x2x2_sm89(
+    packed4: Uint32, factors_bf16x2: Uint32, *, loc=None, ip=None
+) -> Tuple[Uint32, Uint32]:
+    """Decode 4 packed E4M3 bytes and multiply by a broadcast BF16x2 power-of-2 scale.
+
+    0-ULP bit-exact across all 65,536 ``(e4m3, ue8m0)`` pairs (and arbitrary BF16
+    scales). Every nonzero finite E4M3 becomes a normal FP16 with zero low 7 bits
+    after ``cvt.rn.f16x2.e4m3x2`` (``E_fp16 in [6..23]``), so for normal power-of-2
+    scales ``s in [15..246]`` scaling to BF16 is pure packed integer + ``min.f16x2``
+    bit arithmetic with zero FP32 widening or ``cvt.rn.bf16x2.f32``. Extreme scales,
+    non-power-of-2 scales, and E4M3 NaN fall back to exact FP32 arithmetic.
+    """
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32()]),
+        [
+            Uint32(packed4).ir_value(loc=loc, ip=ip),
+            Uint32(factors_bf16x2).ir_value(loc=loc, ip=ip),
+        ],
+        """
+        {
+            .reg .pred p_slow;
+            .reg .b16 e01, e23, h0, h1, h2, h3;
+            .reg .b32 lo, bias, m_chk, nan_chk, c_one;
+            .reg .b32 h01, h23, abs01, abs23, m01, m23, nz01, nz23, r01, r23, sc_bits;
+            .reg .f32 f0, f1, f2, f3, sc;
+
+            mov.b32 {e01, e23}, $2;
+            cvt.rn.f16x2.e4m3x2 h01, e01;
+            cvt.rn.f16x2.e4m3x2 h23, e23;
+
+            and.b32 lo, $3, 0xFFFF;
+            sub.u32 bias, lo, 0x0780;
+            setp.gt.u32 p_slow, bias, 0x7380;
+            and.b32 m_chk, lo, 0x7F;
+            setp.ne.or.u32 p_slow, m_chk, 0, p_slow;
+            and.b32 nan_chk, $2, 0x7F7F7F7F;
+            add.u32 nan_chk, nan_chk, 0x01010101;
+            and.b32 nan_chk, nan_chk, 0x80808080;
+            setp.ne.or.u32 p_slow, nan_chk, 0, p_slow;
+            @p_slow bra E4M3X4_SLOW;
+
+            mov.b32 c_one, 0x00010001;
+            and.b32 abs01, h01, 0x7FFF7FFF;
+            and.b32 abs23, h23, 0x7FFF7FFF;
+            shr.u32 m01, abs01, 3;
+            shr.u32 m23, abs23, 3;
+            min.f16x2 nz01, abs01, c_one;
+            min.f16x2 nz23, abs23, c_one;
+            mad.lo.u32 r01, nz01, bias, m01;
+            mad.lo.u32 r23, nz23, bias, m23;
+            lop3.b32 $0, r01, h01, 0x80008000, 0xF8;
+            lop3.b32 $1, r23, h23, 0x80008000, 0xF8;
+            bra E4M3X4_DONE;
+
+        E4M3X4_SLOW:
+            mov.b32 {h0, h1}, h01;
+            mov.b32 {h2, h3}, h23;
+            cvt.f32.f16 f0, h0;
+            cvt.f32.f16 f1, h1;
+            cvt.f32.f16 f2, h2;
+            cvt.f32.f16 f3, h3;
+            shl.b32 sc_bits, $3, 16;
+            mov.b32 sc, sc_bits;
+            mul.f32 f0, f0, sc;
+            mul.f32 f1, f1, sc;
+            mul.f32 f2, f2, sc;
+            mul.f32 f3, f3, sc;
+            cvt.rn.bf16x2.f32 $0, f1, f0;
+            cvt.rn.bf16x2.f32 $1, f3, f2;
+        E4M3X4_DONE:
+        }
+        """,
+        "=r,=r,r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), res, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), res, [1], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def e4m3x8_scaled_to_bf16x2x4_sm89(
+    p0: Uint32, p1: Uint32, scale_bias: Uint32, *, loc=None, ip=None
+) -> Tuple[Uint32, Uint32, Uint32, Uint32]:
+    """Decode 8 packed E4M3 bytes (2 u32s) with one precomputed ``ue8m0_to_sm89_bias``.
+
+    Batches 4 packed ``f16x2 -> bf16x2`` conversions per range check (4-wide ILP,
+    4x fewer slow convert instructions than FP32 widening), while preserving
+    0-ULP bit-exactness across all 65,536 ``(e4m3, ue8m0)`` pairs via the cold
+    FP32 fallback.
+    """
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32(), T.i32(), T.i32()]),
+        [
+            Uint32(p0).ir_value(loc=loc, ip=ip),
+            Uint32(p1).ir_value(loc=loc, ip=ip),
+            Uint32(scale_bias).ir_value(loc=loc, ip=ip),
+        ],
+        """
+        {
+            .reg .pred p_slow, p_z, p_nan;
+            .reg .b16 e01, e23, e45, e67, h0, h1, h2, h3;
+            .reg .s32 s_rec;
+            .reg .b32 n0, n1, c_one, sc_bits;
+            .reg .b32 h01, h23, h45, h67;
+            .reg .b32 abs01, abs23, abs45, abs67;
+            .reg .b32 m01, m23, m45, m67;
+            .reg .b32 nz01, nz23, nz45, nz67;
+            .reg .b32 r01, r23, r45, r67;
+            .reg .f32 f0, f1, f2, f3, f4, f5, f6, f7, sc;
+
+            mov.b32 {e01, e23}, $4;
+            mov.b32 {e45, e67}, $5;
+            cvt.rn.f16x2.e4m3x2 h01, e01;
+            cvt.rn.f16x2.e4m3x2 h23, e23;
+            cvt.rn.f16x2.e4m3x2 h45, e45;
+            cvt.rn.f16x2.e4m3x2 h67, e67;
+
+            setp.gt.u32 p_slow, $6, 0x7380;
+            and.b32 n0, $4, 0x7F7F7F7F;
+            add.u32 n0, n0, 0x01010101;
+            and.b32 n1, $5, 0x7F7F7F7F;
+            add.u32 n1, n1, 0x01010101;
+            lop3.b32 n0, n0, n1, 0x80808080, 0xA8;
+            setp.ne.or.u32 p_slow, n0, 0, p_slow;
+            @p_slow bra E4M3X8_SLOW;
+
+            mov.b32 c_one, 0x00010001;
+            and.b32 abs01, h01, 0x7FFF7FFF;
+            and.b32 abs23, h23, 0x7FFF7FFF;
+            and.b32 abs45, h45, 0x7FFF7FFF;
+            and.b32 abs67, h67, 0x7FFF7FFF;
+            shr.u32 m01, abs01, 3;
+            shr.u32 m23, abs23, 3;
+            shr.u32 m45, abs45, 3;
+            shr.u32 m67, abs67, 3;
+            min.f16x2 nz01, abs01, c_one;
+            min.f16x2 nz23, abs23, c_one;
+            min.f16x2 nz45, abs45, c_one;
+            min.f16x2 nz67, abs67, c_one;
+            mad.lo.u32 r01, nz01, $6, m01;
+            mad.lo.u32 r23, nz23, $6, m23;
+            mad.lo.u32 r45, nz45, $6, m45;
+            mad.lo.u32 r67, nz67, $6, m67;
+            lop3.b32 $0, r01, h01, 0x80008000, 0xF8;
+            lop3.b32 $1, r23, h23, 0x80008000, 0xF8;
+            lop3.b32 $2, r45, h45, 0x80008000, 0xF8;
+            lop3.b32 $3, r67, h67, 0x80008000, 0xF8;
+            bra E4M3X8_DONE;
+
+        E4M3X8_SLOW:
+            shr.s32 s_rec, $6, 7;
+            add.s32 s_rec, s_rec, 15;
+            setp.eq.s32 p_z, s_rec, 0;
+            setp.eq.s32 p_nan, s_rec, 255;
+            shl.b32 sc_bits, s_rec, 23;
+            selp.b32 sc_bits, 0x00400000, sc_bits, p_z;
+            selp.b32 sc_bits, 0x7FC00000, sc_bits, p_nan;
+            mov.b32 sc, sc_bits;
+
+            mov.b32 {h0, h1}, h01;
+            mov.b32 {h2, h3}, h23;
+            cvt.f32.f16 f0, h0;
+            cvt.f32.f16 f1, h1;
+            cvt.f32.f16 f2, h2;
+            cvt.f32.f16 f3, h3;
+            mul.f32 f0, f0, sc;
+            mul.f32 f1, f1, sc;
+            mul.f32 f2, f2, sc;
+            mul.f32 f3, f3, sc;
+
+            mov.b32 {h0, h1}, h45;
+            mov.b32 {h2, h3}, h67;
+            cvt.f32.f16 f4, h0;
+            cvt.f32.f16 f5, h1;
+            cvt.f32.f16 f6, h2;
+            cvt.f32.f16 f7, h3;
+            mul.f32 f4, f4, sc;
+            mul.f32 f5, f5, sc;
+            mul.f32 f6, f6, sc;
+            mul.f32 f7, f7, sc;
+
+            cvt.rn.bf16x2.f32 $0, f1, f0;
+            cvt.rn.bf16x2.f32 $1, f3, f2;
+            cvt.rn.bf16x2.f32 $2, f5, f4;
+            cvt.rn.bf16x2.f32 $3, f7, f6;
+        E4M3X8_DONE:
+        }
+        """,
+        "=r,=r,=r,=r,r,r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), res, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), res, [1], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), res, [2], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), res, [3], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def ue8m0_to_f32_sm89(scale_byte: Uint32, *, loc=None, ip=None) -> Float32:
+    """Convert low-byte UE8M0 scale (0..255) to exact FP32 power of 2 on SM89.
+
+    Matches SM120 ``cvt.rn.bf16x2.ue8m0x2`` edge encodings bit-for-bit:
+      * ``s == 0``       -> ``0x00400000`` (``2^-127`` FP32 subnormal)
+      * ``1 <= s <= 254`` -> ``s << 23`` (``2^(s - 127)``)
+      * ``s == 255``     -> ``0x7FC00000`` (canonical FP32 qNaN)
+    """
+    return Float32(
+        llvm.inline_asm(
+            T.f32(),
+            [Uint32(scale_byte).ir_value(loc=loc, ip=ip)],
+            """
+            {
+                .reg .pred p_zero, p_nan;
+                .reg .b32 s, bits;
+                and.b32 s, $1, 0xff;
+                setp.eq.u32 p_zero, s, 0;
+                setp.eq.u32 p_nan, s, 255;
+                shl.b32 bits, s, 23;
+                selp.b32 bits, 0x00400000, bits, p_zero;
+                selp.b32 bits, 0x7FC00000, bits, p_nan;
+                mov.b32 $0, bits;
+            }
+            """,
+            "=f,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def e4m3x8_scaled_to_bf16x2x4_sm89_f32(
+    p0: Uint32, p1: Uint32, scale_f32: Float32, *, loc=None, ip=None
+) -> Tuple[Uint32, Uint32, Uint32, Uint32]:
+    """Branchless, zero-vote, low-register SM89 E4M3x8 * UE8M0 -> BF16x2x4 (0-ULP exact).
+
+    Uses SM89 native ``cvt.rn.f16x2.e4m3x2`` + ``cvt.f32.f16`` + non-FTZ
+    ``mul.rn.f32`` + ``cvt.rn.bf16x2.f32`` with only 4 temporary FP32 registers
+    and zero branches or warp votes. Because every finite E4M3 value has <=4
+    significant bits and UE8M0(0..254) is an exact power of 2, intermediate FP32
+    multiplication introduces zero double rounding down to 12 bits below BF16's
+    smallest subnormal (``2^-133``), yielding 0-ULP bit-exact parity with SM120
+    across all 65,536 ``(e4m3, ue8m0)`` pairs including subnormals, signed zero,
+    overflow to +/-Inf, and NaN.
+    """
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32(), T.i32(), T.i32()]),
+        [
+            Uint32(p0).ir_value(loc=loc, ip=ip),
+            Uint32(p1).ir_value(loc=loc, ip=ip),
+            Float32(scale_f32).ir_value(loc=loc, ip=ip),
+        ],
+        """
+        {
+            .reg .b16 e01, e23, h0, h1;
+            .reg .b32 hp0, hp1;
+            .reg .f32 f0, f1, f2, f3;
+
+            mov.b32 {e01, e23}, $4;
+            cvt.rn.f16x2.e4m3x2 hp0, e01;
+            cvt.rn.f16x2.e4m3x2 hp1, e23;
+            mov.b32 {h0, h1}, hp0;
+            cvt.f32.f16 f0, h0;
+            cvt.f32.f16 f1, h1;
+            mul.rn.f32 f0, f0, $6;
+            mul.rn.f32 f1, f1, $6;
+            cvt.rn.bf16x2.f32 $0, f1, f0;
+            mov.b32 {h0, h1}, hp1;
+            cvt.f32.f16 f2, h0;
+            cvt.f32.f16 f3, h1;
+            mul.rn.f32 f2, f2, $6;
+            mul.rn.f32 f3, f3, $6;
+            cvt.rn.bf16x2.f32 $1, f3, f2;
+
+            mov.b32 {e01, e23}, $5;
+            cvt.rn.f16x2.e4m3x2 hp0, e01;
+            cvt.rn.f16x2.e4m3x2 hp1, e23;
+            mov.b32 {h0, h1}, hp0;
+            cvt.f32.f16 f0, h0;
+            cvt.f32.f16 f1, h1;
+            mul.rn.f32 f0, f0, $6;
+            mul.rn.f32 f1, f1, $6;
+            cvt.rn.bf16x2.f32 $2, f1, f0;
+            mov.b32 {h0, h1}, hp1;
+            cvt.f32.f16 f2, h0;
+            cvt.f32.f16 f3, h1;
+            mul.rn.f32 f2, f2, $6;
+            mul.rn.f32 f3, f3, $6;
+            cvt.rn.bf16x2.f32 $3, f3, f2;
+        }
+        """,
+        "=&r,=&r,=&r,=&r,r,r,f",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), res, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), res, [1], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), res, [2], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), res, [3], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def e4m3x8_scaled_to_f32x8_sm89(
+    p0: Uint32, p1: Uint32, scale_f32: Float32, *, loc=None, ip=None
+) -> Tuple[Float32, Float32, Float32, Float32, Float32, Float32, Float32, Float32]:
+    """Branchless SM89 E4M3x8 * UE8M0 -> 8x FP32 for SIMT GEMV (skips BF16 repack)."""
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal(
+            [T.f32(), T.f32(), T.f32(), T.f32(), T.f32(), T.f32(), T.f32(), T.f32()]
+        ),
+        [
+            Uint32(p0).ir_value(loc=loc, ip=ip),
+            Uint32(p1).ir_value(loc=loc, ip=ip),
+            Float32(scale_f32).ir_value(loc=loc, ip=ip),
+        ],
+        """
+        {
+            .reg .b16 e01, e23, h0, h1;
+            .reg .b32 hp0, hp1;
+
+            mov.b32 {e01, e23}, $8;
+            cvt.rn.f16x2.e4m3x2 hp0, e01;
+            cvt.rn.f16x2.e4m3x2 hp1, e23;
+            mov.b32 {h0, h1}, hp0;
+            cvt.f32.f16 $0, h0;
+            cvt.f32.f16 $1, h1;
+            mul.rn.f32 $0, $0, $10;
+            mul.rn.f32 $1, $1, $10;
+            mov.b32 {h0, h1}, hp1;
+            cvt.f32.f16 $2, h0;
+            cvt.f32.f16 $3, h1;
+            mul.rn.f32 $2, $2, $10;
+            mul.rn.f32 $3, $3, $10;
+
+            mov.b32 {e01, e23}, $9;
+            cvt.rn.f16x2.e4m3x2 hp0, e01;
+            cvt.rn.f16x2.e4m3x2 hp1, e23;
+            mov.b32 {h0, h1}, hp0;
+            cvt.f32.f16 $4, h0;
+            cvt.f32.f16 $5, h1;
+            mul.rn.f32 $4, $4, $10;
+            mul.rn.f32 $5, $5, $10;
+            mov.b32 {h0, h1}, hp1;
+            cvt.f32.f16 $6, h0;
+            cvt.f32.f16 $7, h1;
+            mul.rn.f32 $6, $6, $10;
+            mul.rn.f32 $7, $7, $10;
+        }
+        """,
+        "=&f,=&f,=&f,=&f,=&f,=&f,=&f,=&f,r,r,f",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Float32(llvm.extractvalue(T.f32(), res, [0], loc=loc, ip=ip)),
+        Float32(llvm.extractvalue(T.f32(), res, [1], loc=loc, ip=ip)),
+        Float32(llvm.extractvalue(T.f32(), res, [2], loc=loc, ip=ip)),
+        Float32(llvm.extractvalue(T.f32(), res, [3], loc=loc, ip=ip)),
+        Float32(llvm.extractvalue(T.f32(), res, [4], loc=loc, ip=ip)),
+        Float32(llvm.extractvalue(T.f32(), res, [5], loc=loc, ip=ip)),
+        Float32(llvm.extractvalue(T.f32(), res, [6], loc=loc, ip=ip)),
+        Float32(llvm.extractvalue(T.f32(), res, [7], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def e4m3x8_scaled_to_bf16x2x4_sm89_lowreg(
+    p0: Uint32, p1: Uint32, scale_bias: Uint32, *, loc=None, ip=None
+) -> Tuple[Uint32, Uint32, Uint32, Uint32]:
+    """Zero-vote SM89 E4M3x8 * UE8M0 -> BF16x2x4 bit-hack with low-register FP32 fallback.
+
+    Avoids warp-wide ``vote.sync`` and reuses just two FP32 registers in the
+    cold fallback path while preserving 0-ULP exactness across all 65,536 pairs.
+    """
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32(), T.i32(), T.i32()]),
+        [
+            Uint32(p0).ir_value(loc=loc, ip=ip),
+            Uint32(p1).ir_value(loc=loc, ip=ip),
+            Uint32(scale_bias).ir_value(loc=loc, ip=ip),
+        ],
+        """
+        {
+            .reg .pred p_slow, p_z, p_nan;
+            .reg .b16 e01, e23, e45, e67, h0, h1;
+            .reg .s32 s_rec;
+            .reg .b32 n0, n1, c_one, sc_bits;
+            .reg .b32 h01, h23, h45, h67;
+            .reg .b32 abs01, abs23, abs45, abs67;
+            .reg .b32 m01, m23, m45, m67;
+            .reg .b32 nz01, nz23, nz45, nz67;
+            .reg .b32 r01, r23, r45, r67;
+            .reg .f32 f0, f1, sc;
+
+            mov.b32 {e01, e23}, $4;
+            mov.b32 {e45, e67}, $5;
+            cvt.rn.f16x2.e4m3x2 h01, e01;
+            cvt.rn.f16x2.e4m3x2 h23, e23;
+            cvt.rn.f16x2.e4m3x2 h45, e45;
+            cvt.rn.f16x2.e4m3x2 h67, e67;
+
+            setp.gt.u32 p_slow, $6, 0x7380;
+            and.b32 n0, $4, 0x7F7F7F7F;
+            add.u32 n0, n0, 0x01010101;
+            and.b32 n1, $5, 0x7F7F7F7F;
+            add.u32 n1, n1, 0x01010101;
+            lop3.b32 n0, n0, n1, 0x80808080, 0xA8;
+            setp.ne.or.u32 p_slow, n0, 0, p_slow;
+            @p_slow bra E4M3X8_LR_SLOW;
+
+            mov.b32 c_one, 0x00010001;
+            and.b32 abs01, h01, 0x7FFF7FFF;
+            and.b32 abs23, h23, 0x7FFF7FFF;
+            and.b32 abs45, h45, 0x7FFF7FFF;
+            and.b32 abs67, h67, 0x7FFF7FFF;
+            shr.u32 m01, abs01, 3;
+            shr.u32 m23, abs23, 3;
+            shr.u32 m45, abs45, 3;
+            shr.u32 m67, abs67, 3;
+            min.f16x2 nz01, abs01, c_one;
+            min.f16x2 nz23, abs23, c_one;
+            min.f16x2 nz45, abs45, c_one;
+            min.f16x2 nz67, abs67, c_one;
+            mad.lo.u32 r01, nz01, $6, m01;
+            mad.lo.u32 r23, nz23, $6, m23;
+            mad.lo.u32 r45, nz45, $6, m45;
+            mad.lo.u32 r67, nz67, $6, m67;
+            lop3.b32 $0, r01, h01, 0x80008000, 0xF8;
+            lop3.b32 $1, r23, h23, 0x80008000, 0xF8;
+            lop3.b32 $2, r45, h45, 0x80008000, 0xF8;
+            lop3.b32 $3, r67, h67, 0x80008000, 0xF8;
+            bra E4M3X8_LR_DONE;
+
+        E4M3X8_LR_SLOW:
+            shr.s32 s_rec, $6, 7;
+            add.s32 s_rec, s_rec, 15;
+            setp.eq.s32 p_z, s_rec, 0;
+            setp.eq.s32 p_nan, s_rec, 255;
+            shl.b32 sc_bits, s_rec, 23;
+            selp.b32 sc_bits, 0x00400000, sc_bits, p_z;
+            selp.b32 sc_bits, 0x7FC00000, sc_bits, p_nan;
+            mov.b32 sc, sc_bits;
+
+            mov.b32 {h0, h1}, h01;
+            cvt.f32.f16 f0, h0;
+            cvt.f32.f16 f1, h1;
+            mul.rn.f32 f0, f0, sc;
+            mul.rn.f32 f1, f1, sc;
+            cvt.rn.bf16x2.f32 $0, f1, f0;
+
+            mov.b32 {h0, h1}, h23;
+            cvt.f32.f16 f0, h0;
+            cvt.f32.f16 f1, h1;
+            mul.rn.f32 f0, f0, sc;
+            mul.rn.f32 f1, f1, sc;
+            cvt.rn.bf16x2.f32 $1, f1, f0;
+
+            mov.b32 {h0, h1}, h45;
+            cvt.f32.f16 f0, h0;
+            cvt.f32.f16 f1, h1;
+            mul.rn.f32 f0, f0, sc;
+            mul.rn.f32 f1, f1, sc;
+            cvt.rn.bf16x2.f32 $2, f1, f0;
+
+            mov.b32 {h0, h1}, h67;
+            cvt.f32.f16 f0, h0;
+            cvt.f32.f16 f1, h1;
+            mul.rn.f32 f0, f0, sc;
+            mul.rn.f32 f1, f1, sc;
+            cvt.rn.bf16x2.f32 $3, f1, f0;
+        E4M3X8_LR_DONE:
+        }
+        """,
+        "=&r,=&r,=&r,=&r,r,r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), res, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), res, [1], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), res, [2], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), res, [3], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def e2m1x8_to_e4m3x8_sm89(
+    packed_u32: Uint32, *, loc=None, ip=None
+) -> Tuple[Uint32, Uint32]:
+    """Expand 8 packed E2M1 nibbles into 8 E4M3 bytes via SM80+ ``prmt`` LUTs."""
+    return e2m1x8_to_e4m3x8(packed_u32, loc=loc, ip=ip)
+
+
+@dsl_user_op
+def fp32x2_to_e2m1x2_sm89(
+    v0: Float32, v1: Float32, *, loc=None, ip=None
+) -> Uint32:
+    """Branchless FP32x2 -> packed E2M1x2 (low byte of Uint32, v0 in [3:0], v1 in [7:4]).
+
+    Implements IEEE round-to-nearest-even with saturation to +/-6.0 matching
+    ``cvt.rn.satfinite.e2m1x2.f32`` using SM50+ PTX.
+    """
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [
+                Float32(v0).ir_value(loc=loc, ip=ip),
+                Float32(v1).ir_value(loc=loc, ip=ip),
+            ],
+            """
+            {
+                .reg .pred p0, p1, p2, p3, p4, p5, p6;
+                .reg .f32 ax;
+                .reg .b32 bits, s, m, inc, n0, n1;
+
+                // Element 0 -> low nibble [3:0]
+                mov.b32 bits, $1;
+                and.b32 s, bits, 0x80000000;
+                shr.u32 s, s, 28;
+                abs.f32 ax, $1;
+                setp.gt.f32 p0, ax, 0f3e800000;   // > 0.25 (tie to 0.0)
+                setp.ge.f32 p1, ax, 0f3f400000;   // >= 0.75 (tie to 1.0)
+                setp.gt.f32 p2, ax, 0f3fa00000;   // > 1.25 (tie to 1.0)
+                setp.ge.f32 p3, ax, 0f3fe00000;   // >= 1.75 (tie to 2.0)
+                setp.gt.f32 p4, ax, 0f40200000;   // > 2.5  (tie to 2.0)
+                setp.ge.f32 p5, ax, 0f40600000;   // >= 3.5 (tie to 4.0)
+                setp.gt.f32 p6, ax, 0f40a00000;   // > 5.0  (tie to 4.0)
+                selp.u32 m, 1, 0, p0;
+                selp.u32 inc, 1, 0, p1; add.u32 m, m, inc;
+                selp.u32 inc, 1, 0, p2; add.u32 m, m, inc;
+                selp.u32 inc, 1, 0, p3; add.u32 m, m, inc;
+                selp.u32 inc, 1, 0, p4; add.u32 m, m, inc;
+                selp.u32 inc, 1, 0, p5; add.u32 m, m, inc;
+                selp.u32 inc, 1, 0, p6; add.u32 m, m, inc;
+                or.b32 n0, m, s;
+
+                // Element 1 -> high nibble [7:4]
+                mov.b32 bits, $2;
+                and.b32 s, bits, 0x80000000;
+                shr.u32 s, s, 28;
+                abs.f32 ax, $2;
+                setp.gt.f32 p0, ax, 0f3e800000;
+                setp.ge.f32 p1, ax, 0f3f400000;
+                setp.gt.f32 p2, ax, 0f3fa00000;
+                setp.ge.f32 p3, ax, 0f3fe00000;
+                setp.gt.f32 p4, ax, 0f40200000;
+                setp.ge.f32 p5, ax, 0f40600000;
+                setp.gt.f32 p6, ax, 0f40a00000;
+                selp.u32 m, 1, 0, p0;
+                selp.u32 inc, 1, 0, p1; add.u32 m, m, inc;
+                selp.u32 inc, 1, 0, p2; add.u32 m, m, inc;
+                selp.u32 inc, 1, 0, p3; add.u32 m, m, inc;
+                selp.u32 inc, 1, 0, p4; add.u32 m, m, inc;
+                selp.u32 inc, 1, 0, p5; add.u32 m, m, inc;
+                selp.u32 inc, 1, 0, p6; add.u32 m, m, inc;
+                or.b32 n1, m, s;
+
+                shl.b32 n1, n1, 4;
+                or.b32 $0, n0, n1;
+            }
+            """,
+            "=r,f,f",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
