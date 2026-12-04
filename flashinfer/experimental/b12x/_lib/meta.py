@@ -45,7 +45,7 @@ class OpMeta:
     group: str
     api_style: Literal["planned", "oneshot", "stateful"]
     entry_points: tuple[str, ...]
-    archs: tuple[str, ...] = ("sm120a", "sm121a")
+    archs: tuple[str, ...] = ("sm89", "sm120a", "sm121a")
     dtypes: tuple[str, ...] = ()
     recipes: tuple[str, ...] = ()
     requires: tuple[str, ...] = ()

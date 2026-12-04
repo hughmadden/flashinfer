@@ -175,11 +175,32 @@ def half2_to_float2_scaled(
 @dsl_user_op
 def bfloat2_mul(a: Uint32, b: Uint32, *, loc=None, ip=None) -> Uint32:
     """Multiply two BFloat2 values element-wise: (a.x*b.x, a.y*b.y)."""
+    from b12x._lib.sm80_pipeline import target_is_pre_hopper
+
+    ptx = (
+        """
+        {
+            .reg .b16 al, ah, bl, bh;
+            .reg .f32 fal, fah, fbl, fbh, pl, ph;
+            mov.b32 {al, ah}, $1;
+            mov.b32 {bl, bh}, $2;
+            cvt.f32.bf16 fal, al;
+            cvt.f32.bf16 fah, ah;
+            cvt.f32.bf16 fbl, bl;
+            cvt.f32.bf16 fbh, bh;
+            mul.rn.f32 pl, fal, fbl;
+            mul.rn.f32 ph, fah, fbh;
+            cvt.rn.bf16x2.f32 $0, ph, pl;
+        }
+        """
+        if target_is_pre_hopper()
+        else "mul.bf16x2 $0, $1, $2;"
+    )
     return Uint32(
         llvm.inline_asm(
             T.i32(),
             [Uint32(a).ir_value(loc=loc, ip=ip), Uint32(b).ir_value(loc=loc, ip=ip)],
-            "mul.bf16x2 $0, $1, $2;",
+            ptx,
             "=r,r,r",
             has_side_effects=False,
             is_align_stack=False,
@@ -353,11 +374,32 @@ def cvt_bf16x2x2_to_e4m3x4(lo: Uint32, hi: Uint32, *, loc=None, ip=None) -> Uint
 @dsl_user_op
 def bfloat2_add(a: Uint32, b: Uint32, *, loc=None, ip=None) -> Uint32:
     """Add two BFloat2 values element-wise: (a.x+b.x, a.y+b.y)."""
+    from b12x._lib.sm80_pipeline import target_is_pre_hopper
+
+    ptx = (
+        """
+        {
+            .reg .b16 al, ah, bl, bh;
+            .reg .f32 fal, fah, fbl, fbh, sl, sh;
+            mov.b32 {al, ah}, $1;
+            mov.b32 {bl, bh}, $2;
+            cvt.f32.bf16 fal, al;
+            cvt.f32.bf16 fah, ah;
+            cvt.f32.bf16 fbl, bl;
+            cvt.f32.bf16 fbh, bh;
+            add.rn.f32 sl, fal, fbl;
+            add.rn.f32 sh, fah, fbh;
+            cvt.rn.bf16x2.f32 $0, sh, sl;
+        }
+        """
+        if target_is_pre_hopper()
+        else "add.bf16x2 $0, $1, $2;"
+    )
     return Uint32(
         llvm.inline_asm(
             T.i32(),
             [Uint32(a).ir_value(loc=loc, ip=ip), Uint32(b).ir_value(loc=loc, ip=ip)],
-            "add.bf16x2 $0, $1, $2;",
+            ptx,
             "=r,r,r",
             has_side_effects=False,
             is_align_stack=False,
@@ -535,10 +577,13 @@ def fp8x4_e4m3_to_bfloat2x2_native_sm120(
 ) -> Tuple[Uint32, Uint32]:
     """Widen four packed E4M3 values with SM120a's direct BF16 conversion.
 
-    ``cvt.rn.bf16x2.e4m3x2`` requires PTX ISA 9.2 and an architecture-specific
-    SM120 target. Callers must therefore keep this helper behind an SM120-only
-    compiled entry instead of using it in a portable kernel specialization.
+    Falls back to the exact FP16 intermediate conversion on pre-Hopper (SM89)
+    targets where PTX 9.2 ``cvt.rn.bf16x2.e4m3x2`` is unavailable.
     """
+    from b12x._lib.sm80_pipeline import target_is_pre_hopper
+
+    if target_is_pre_hopper():
+        return fp8x4_e4m3_to_bfloat2x2_via_f16(packed, loc=loc, ip=ip)
     result = llvm.inline_asm(
         llvm.StructType.get_literal([T.i32(), T.i32()]),
         [Uint32(packed).ir_value(loc=loc, ip=ip)],
@@ -1064,11 +1109,32 @@ def bfloat2_habs2(x: Uint32, *, loc=None, ip=None) -> Uint32:
 @dsl_user_op
 def bfloat2_hmax2(a: Uint32, b: Uint32, *, loc=None, ip=None) -> Uint32:
     """BFloat16x2 max - element-wise max of 2 bf16 pairs."""
+    from b12x._lib.sm80_pipeline import target_is_pre_hopper
+
+    ptx = (
+        """
+        {
+            .reg .b16 al, ah, bl, bh;
+            .reg .f32 fal, fah, fbl, fbh, ml, mh;
+            mov.b32 {al, ah}, $1;
+            mov.b32 {bl, bh}, $2;
+            cvt.f32.bf16 fal, al;
+            cvt.f32.bf16 fah, ah;
+            cvt.f32.bf16 fbl, bl;
+            cvt.f32.bf16 fbh, bh;
+            max.f32 ml, fal, fbl;
+            max.f32 mh, fah, fbh;
+            cvt.rn.bf16x2.f32 $0, mh, ml;
+        }
+        """
+        if target_is_pre_hopper()
+        else "max.bf16x2 $0, $1, $2;"
+    )
     return Uint32(
         llvm.inline_asm(
             T.i32(),
             [Uint32(a).ir_value(loc=loc, ip=ip), Uint32(b).ir_value(loc=loc, ip=ip)],
-            "max.bf16x2 $0, $1, $2;",
+            ptx,
             "=r,r,r",
             has_side_effects=False,
             is_align_stack=False,

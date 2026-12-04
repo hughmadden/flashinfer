@@ -5,6 +5,7 @@ from dataclasses import replace
 import torch
 
 from b12x._lib.quant.csf_blocks import Nvfp4CompactBlockPlane
+from b12x._lib.quant.csf_blocks_tuning import sm89_csf_groups_per_task
 from b12x._lib.quant._csf_prepare import (
     expand_source_scales,
     prepare_csf_payload,
@@ -137,7 +138,12 @@ def prepare_csf_block_weights(plan, weights, *, allocate=None):
     rep = prepared._impl.representation
     native = None if rep is None else rep.value
     a16 = mode is ActivationMode.A16
-    destination = 1 if a16 else 0 if nvfp4 else 3 if n % 128 == 64 else 2
+    is_sm89 = (
+        device.type == "cuda"
+        and torch.cuda.is_available()
+        and tuple(torch.cuda.get_device_capability(device)) == (8, 9)
+    )
+    destination = 1 if a16 else 0 if nvfp4 else 3 if (n % 128 == 64 or is_sm89) else 2
     if (
         a16
         and not nvfp4
@@ -191,6 +197,7 @@ def prepare_csf_block_weights(plan, weights, *, allocate=None):
                 allocate=allocate,
             ),
             layout=int(a16),
+            groups_per_task=sm89_csf_groups_per_task() if is_sm89 else 8,
         )
         for index, (source, table, rot, group) in enumerate(
             zip(sources, tables, (rotation, 0), (n, h), strict=True)
