@@ -300,6 +300,25 @@ def route_topk(
         num_valid_tokens,
     )
     if _launcher is not None:
+        from b12x.moe._shared.kernels.route_topk_sm89 import (
+            Sm89RouteTopkLauncher,
+            launch_sm89_route_topk,
+        )
+
+        if isinstance(_launcher, Sm89RouteTopkLauncher):
+            launch_sm89_route_topk(
+                _launcher,
+                router_logits,
+                topk_logits,
+                topk_ids,
+                topk_weights,
+                correction_bias=correction_bias,
+                image_correction_bias=image_correction_bias,
+                image_mask=image_mask,
+                num_valid_tokens=num_valid_tokens,
+                routed_scaling_factor=routed_scaling_factor,
+            )
+            return
         # Compiled Triton launchers take the full positional source signature.
         _launcher[(num_tokens, 1, 1)](
             *args,
@@ -313,6 +332,54 @@ def route_topk(
             num_valid_tokens is not None,
         )
         return
+    if torch.cuda.get_device_capability(router_logits.device) == (8, 9):
+        from b12x.moe._shared.kernels.route_topk_sm89 import (
+            compile_sm89_route_topk,
+            launch_sm89_route_topk,
+            sm89_route_topk_supported,
+            sm89_route_topk_w12c_enabled,
+        )
+
+        logits_dtype_name = str(router_logits.dtype).removeprefix("torch.")
+        if sm89_route_topk_w12c_enabled() and sm89_route_topk_supported(
+            num_experts=num_experts,
+            top_k=top_k,
+            logits_dtype=logits_dtype_name,
+            score_func=score_func,
+            num_tokens=num_tokens,
+        ):
+            ordinal = (
+                router_logits.device.index
+                if router_logits.device.index is not None
+                else torch.cuda.current_device()
+            )
+            sm89_launcher = compile_sm89_route_topk(
+                ordinal=ordinal,
+                num_tokens=num_tokens,
+                num_experts=num_experts,
+                top_k=top_k,
+                logits_dtype=logits_dtype_name,
+                score_func=score_func,
+                renormalize=renormalize,
+                has_correction_bias=correction_bias is not None,
+                has_image_bias=(
+                    image_correction_bias is not None and image_mask is not None
+                ),
+                has_valid_tokens=num_valid_tokens is not None,
+            )
+            launch_sm89_route_topk(
+                sm89_launcher,
+                router_logits,
+                topk_logits,
+                topk_ids,
+                topk_weights,
+                correction_bias=correction_bias,
+                image_correction_bias=image_correction_bias,
+                image_mask=image_mask,
+                num_valid_tokens=num_valid_tokens,
+                routed_scaling_factor=routed_scaling_factor,
+            )
+            return
     _route_topk_kernel[(num_tokens,)](
         *args,
         BLOCK_E=block_e,
@@ -323,8 +390,35 @@ def route_topk(
         HAS_CORRECTION_BIAS=correction_bias is not None,
         HAS_IMAGE_BIAS=image_correction_bias is not None and image_mask is not None,
         HAS_VALID_TOKENS=num_valid_tokens is not None,
-        num_warps=4 if block_e <= 512 else 8,
+        num_warps=route_topk_num_warps(block_e, num_tokens),
     )
+
+
+def route_topk_num_warps(block_e: int, num_tokens: int) -> int:
+    """Choose Triton `num_warps` for `_route_topk_kernel`.
+
+    Measured on AD102 (SM89) under cold-L2 decode vs prefill:
+    - Small decode batches (``num_tokens <= 256`` and ``block_e <= 512``):
+      ``num_warps=4`` hides cold router-logit DRAM latency (2.78 us vs 5.69 us
+      for ``num_warps=1`` at M=6 on DS4.1 E=384).
+    - Large prefill batches (``num_tokens > 256`` and ``block_e <= 512``):
+      ``num_warps=1`` wins 1.26x via zero shared-memory barriers across TOP_K.
+    Env ``B12X_ROUTE_TOPK_NUM_WARPS`` accepts ``auto`` or an explicit
+    integer in ``{1, 2, 4, 8}`` for A/B benchmarking.
+    """
+    import os
+
+    raw = os.environ.get("B12X_ROUTE_TOPK_NUM_WARPS", "").strip().lower()
+    if raw in ("", "auto"):
+        if block_e <= 512:
+            return 4 if num_tokens <= 256 else 1
+        return 8
+    val = int(raw)
+    if val not in (1, 2, 4, 8):
+        raise ValueError(
+            f"B12X_ROUTE_TOPK_NUM_WARPS must be 'auto' or in (1, 2, 4, 8), got {raw!r}"
+        )
+    return val
 
 
 def _validate_score_options(

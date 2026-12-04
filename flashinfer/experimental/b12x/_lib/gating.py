@@ -25,10 +25,16 @@ def get_compute_capability(device=None) -> tuple[int, int] | None:
     return torch.cuda.get_device_capability(dev)
 
 
-def is_b12x(device=None) -> bool:
-    """True when the target device is consumer Blackwell (SM120/SM121)."""
+def is_sm89(device=None) -> bool:
+    """True when the target device is Ada Lovelace (SM89)."""
     cap = get_compute_capability(device)
-    return cap is not None and cap[0] == 12 and cap[1] in (0, 1)
+    return cap == (8, 9)
+
+
+def is_b12x(device=None) -> bool:
+    """True when the target device is supported by b12x (SM89, SM120, SM121)."""
+    cap = get_compute_capability(device)
+    return cap in ((8, 9), (12, 0), (12, 1))
 
 
 def _version_tuple(text: str) -> tuple[int, ...]:
@@ -98,6 +104,7 @@ def default_is_supported(device=None, *, requires: tuple[str, ...] = ()) -> bool
 __all__ = [
     "MIN_CUTLASS_DSL",
     "get_compute_capability",
+    "is_sm89",
     "is_b12x",
     "cutlass_dsl_version",
     "has_cutlass_dsl",

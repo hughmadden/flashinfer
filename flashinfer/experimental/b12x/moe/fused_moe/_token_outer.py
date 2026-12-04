@@ -447,8 +447,12 @@ def _validate_query(q, device):
         raise ValueError("MoE geometry must be positive")
     if q.hidden % 128 or q.intermediate % 128:
         raise ValueError("token-scaled NVFP4 dimensions must be multiples of 128")
-    if device is not None and device.compute_capability not in ((12, 0), (12, 1)):
-        raise ValueError("token-scaled NVFP4 MoE requires SM120 or SM121")
+    if device is not None and device.compute_capability not in (
+        (8, 9),
+        (12, 0),
+        (12, 1),
+    ):
+        raise ValueError("token-scaled NVFP4 MoE requires SM89, SM120, or SM121")
 
 
 def _validate_config(q, c, device):
