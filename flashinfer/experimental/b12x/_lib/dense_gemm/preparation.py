@@ -32,6 +32,7 @@ from typing import Callable
 from typing import Literal
 from typing import Optional
 from typing import Tuple
+from b12x._lib.sm80_pipeline import target_is_pre_hopper, target_smem_arch
 from b12x._lib.utils.device import cuda_stream_to_int
 import cutlass
 from dataclasses import dataclass
@@ -441,9 +442,16 @@ def _lower_dense_gemm(
         if not a_preexpanded:
             if mxfp6_fmt_a == "e4m3":
                 raise ValueError("e4m3 activations require a_preexpanded=True")
+    pre_hopper = target_is_pre_hopper()
+    if pre_hopper:
+        allow_bf16_atomic_reduction = False
+        _programmatic_serialization = False
+        _evict_first = False
     c_cutlass_dtype = get_cutlass_dtype(c_dtype)
     c_row_stride_bytes = n * c_cutlass_dtype.width // 8
-    output_requires_swapped_store = (m > 1 or l > 1) and c_row_stride_bytes % 16 != 0
+    output_requires_swapped_store = (
+        not pre_hopper and (m > 1 or l > 1) and c_row_stride_bytes % 16 != 0
+    )
     use_default_mma_tiler = mma_tiler_mn is None
     use_default_output_storage = mma_tiler_mn is None and swap_ab is None
     if mma_tiler_mn is None or load_path is None or swap_ab is None:
@@ -458,7 +466,8 @@ def _lower_dense_gemm(
             allow_fp4_swap=ab_dtype != "float4_e2m1fn" or sf_vec_size == 16,
             expected_m=expected_m,
             select_swapped_output_storage=(
-                use_default_output_storage
+                not pre_hopper
+                and use_default_output_storage
                 and l == 1
                 and (n < 64 or output_requires_swapped_store)
             ),
@@ -468,10 +477,15 @@ def _lower_dense_gemm(
         if load_path is None:
             load_path = default_plan.load_path
         if swap_ab is None:
-            if use_default_mma_tiler:
+            if pre_hopper and is_mxfp8:
+                swap_ab = False
+            elif use_default_mma_tiler:
                 swap_ab = default_plan.swap_ab
             else:
                 swap_ab = default_plan.swap_ab if mma_tiler_mn[1] < 64 else False
+    if pre_hopper and is_mxfp8:
+        swap_ab = False
+        tile_k = 64 if (k % 128 != 0 and k % 64 == 0) else 128
     assert load_path is not None
     assert swap_ab is not None
     if ab_dtype == "float4_e2m1fn" and _tile_k_override is None:
@@ -781,7 +795,7 @@ def _compile_dense_lowering(payload, device_ordinal):
         cluster_shape_mn=p.cluster_shape_mn,
         policy=p.policy,
         sm_count=p.sm_count,
-        sm_version="sm_120",
+        sm_version=target_smem_arch(),
         alpha_is_one=p.alpha_is_one,
     )
     with torch.cuda.device(device_ordinal):
@@ -827,14 +841,18 @@ def _compile_dense_lowering(payload, device_ordinal):
                 raise ValueError(
                     "non-atomic dense reduction requires two or four slices"
                 )
+            reduce_pdl = (
+                bool(p.programmatic_serialization)
+                and torch.cuda.get_device_capability(ordinal)[0] >= 9
+            )
             programs["reduce"] = reducer.warmup(
                 torch.float32,
                 torch.bfloat16,
                 p.m * p.n,
                 BLOCK=1024,
-                PDL=p.programmatic_serialization,
+                PDL=reduce_pdl,
                 grid=(triton.cdiv(p.m * p.n, 1024),),
-                launch_pdl=p.programmatic_serialization,
+                launch_pdl=reduce_pdl,
             )
         return programs
 

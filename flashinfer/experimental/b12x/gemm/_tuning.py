@@ -7,6 +7,7 @@ import b12x._lib.dense_gemm.compile as _module__lib_dense_gemm_compile
 import b12x._lib.dense_gemm.config as _module__lib_dense_gemm_config
 import b12x._lib.dense_gemm.kernel as _module__lib_dense_gemm_kernel
 import b12x._lib.dense_gemm.policy as _module__lib_dense_gemm_policy
+from b12x._lib.gating import is_sm89
 
 
 from dataclasses import asdict, dataclass, field, fields
@@ -323,20 +324,27 @@ def query_from_call(lhs, rhs, out=None, *, entry_point, options):
         or (not recipe.startswith("w6a8_") and a.dtype != value_dtype)
     ):
         raise ValueError("dense operand storage differs from the declared recipe")
+    sm89_mxfp8 = recipe == "mxfp8" and is_sm89(a.device)
     for rows, scales, weight in ((m, sfa, False), (n, sfb, True)):
+        if scales.dtype != getattr(torch, sf) or scales.device != a.device:
+            raise ValueError(
+                "dense scale storage differs from the measured grouped or block layout"
+            )
         if recipe == "block_fp8":
             shape = (rows // 128 if weight else rows, k // 128)
             strides = (shape[1], 1)
+            valid = tuple(scales.shape) == shape and scales.stride() == strides
         else:
             row_blocks, k_blocks = (rows + 127) // 128, (k // vec + 3) // 4
             shape = (32, 4, row_blocks, 4, k_blocks, batch)
             strides = (16, 4, k_blocks * 512, 1, 512, row_blocks * k_blocks * 512)
-        if (
-            tuple(scales.shape) != shape
-            or scales.stride() != strides
-            or scales.dtype != getattr(torch, sf)
-            or scales.device != a.device
-        ):
+            valid = tuple(scales.shape) == shape and scales.stride() == strides
+            if not valid and sm89_mxfp8:
+                valid = (
+                    tuple(scales.shape) == (batch, rows, k // vec)
+                    and scales.is_contiguous()
+                )
+        if not valid:
             raise ValueError(
                 "dense scale storage differs from the measured grouped or block layout"
             )
@@ -583,8 +591,13 @@ def validate_config(query, config, device):
             config.tile_m * config.tile_n * 2,
         )
         minimum_smem = 1024 + sum((size + 1023) // 1024 * 1024 for size in sizes)
-        capacity = _module__lib_dense_gemm_kernel.utils.get_smem_capacity_in_bytes(
+        smem_arch = (
             "sm_120"
+            if device is None or device.compute_capability[0] >= 12
+            else f"sm_{device.compute_capability[0]}{device.compute_capability[1]}"
+        )
+        capacity = _module__lib_dense_gemm_kernel.utils.get_smem_capacity_in_bytes(
+            smem_arch
         )
         if minimum_smem > capacity:
             raise ValueError(
@@ -692,25 +705,78 @@ def default_config(query, device):
                 swap_ab=p.swap_ab,
                 b_tile_major=p.b_tile_major,
             )
+    sm89_fp8 = (
+        device is not None
+        and device.compute_capability[0] < 9
+        and query.recipe in ("mxfp8", "tensor_fp8")
+    )
+    tile_m, tile_n = p.mma_tiler_mn
+    if sm89_fp8 and not query.overrides:
+        from b12x._lib.sm89_fp8 import (
+            select_sm89_w13d_tile,
+            sm89_dense_w13d_enabled,
+        )
+
+        sms = query.sm_count if query.sm_count is not None else device.sm_count
+        if sm89_dense_w13d_enabled():
+            tile_m, tile_n = select_sm89_w13d_tile(
+                query.max_rows,
+                query.out_features,
+                query.in_features,
+                query.batch,
+                sms,
+            )
+        else:
+            if tile_n < 64:
+                tile_n = 64
+            if tile_m >= 128 and tile_n >= 128:
+                if (
+                    query.in_features <= 2048
+                    or query.out_features >= 4096
+                    or (query.batch > 1 and query.out_features <= 1024)
+                    or query.out_features < 128
+                ):
+                    tile_m, tile_n = 64, 64
+                else:
+                    tile_m, tile_n = 64, 128
+            elif (
+                query.batch == 1
+                and 64 <= query.max_rows <= 256
+                and tile_m >= 64
+                and ((query.max_rows + 63) // 64) * ((query.out_features + 63) // 64)
+                < sms
+            ):
+                tile_m, tile_n = 32, 64
+    sm89_tile_k = (
+        64 if (query.in_features % 128 != 0 and query.in_features % 64 == 0) else 128
+    )
     return DenseGemmConfig(
         backend="cutedsl",
-        tile_m=p.mma_tiler_mn[0],
-        tile_n=p.mma_tiler_mn[1],
-        tile_k=p.tile_k,
+        tile_m=tile_m,
+        tile_n=tile_n,
+        tile_k=sm89_tile_k if sm89_fp8 else p.tile_k,
         load_path=p.load_path,
-        swap_ab=p.swap_ab,
+        swap_ab=False if sm89_fp8 else p.swap_ab,
         split_k_slices=p.policy.split_k_slices
         if query.recipe in ("mxfp8", "block_fp8")
         else None,
-        large_m_unroll=p.policy.large_m_unroll if fp8 and query.batch == 1 else None,
+        large_m_unroll=(
+            (False if sm89_fp8 else p.policy.large_m_unroll)
+            if fp8 and query.batch == 1
+            else None
+        ),
         target_occupancy=occupancy,
         programmatic_serialization=False,
         evict_first=(
-            p.sm_count <= 64
-            and not query.rhs_prefetch_ready
-            and query.max_rows <= p.mma_tiler_mn[0]
-            and p.load_path == "tma"
-            and not p.swap_ab
+            False
+            if sm89_fp8
+            else (
+                p.sm_count <= 64
+                and not query.rhs_prefetch_ready
+                and query.max_rows <= p.mma_tiler_mn[0]
+                and p.load_path == "tma"
+                and not p.swap_ab
+            )
         ),
     )
 
@@ -730,6 +796,28 @@ def _parameters(query, device):
             values["tile_m"], values["tile_n"] = (value[0],), (value[1],)
         else:
             values[mapping[name]] = (value,)
+    sm89_fp8 = (
+        device is not None
+        and device.compute_capability[0] < 9
+        and query.recipe in ("mxfp8", "tensor_fp8")
+    )
+    sm89_w13d = False
+    sm89_sms = 114
+    if sm89_fp8:
+        from b12x._lib.sm89_fp8 import sm89_dense_w13d_enabled
+
+        sm89_w13d = sm89_dense_w13d_enabled()
+        sm89_sms = query.sm_count if query.sm_count is not None else device.sm_count
+        values["tile_k"] = (
+            (64,)
+            if (query.in_features % 128 != 0 and query.in_features % 64 == 0)
+            else (128,)
+        )
+        values["swap_ab"] = (False,)
+        values["programmatic_serialization"] = (False,)
+        values["evict_first"] = (False,)
+        if query.batch == 1:
+            values["large_m_unroll"] = (False,)
 
     def short_unswapped_async(p):
         return (
@@ -765,6 +853,16 @@ def _parameters(query, device):
 
     def reuse_rows(p):
         row_tile = p["tile_n"] if p["swap_ab"] else p["tile_m"]
+        if (
+            sm89_w13d
+            and row_tile == 16
+            and query.max_rows <= 256
+            and ((query.max_rows + 31) // 32)
+            * ((query.out_features + 63) // 64)
+            * query.batch
+            < sm89_sms
+        ):
+            return True
         return query.recipe != "mxfp8" or query.max_rows <= 128 or row_tile >= 32
 
     def dependent_loads(p):
@@ -791,6 +889,21 @@ def _parameters(query, device):
             )
         )
 
+    def sm89_distinct_tiles(p):
+        # On SM89, Sm89Block32Gemm aliases (128,128) to (64,64)/(64,128) and has
+        # min bn=64; under W13D, (16,128) also maps to (16,64). Prune duplicate
+        # aliases so autotune races only distinct tiles:
+        # (16x64, 32x64, 32x128, 64x64, 64x128, 128x64).
+        if not sm89_fp8:
+            return True
+        if p["tile_n"] < 64:
+            return False
+        if p["tile_m"] == 128 and p["tile_n"] == 128:
+            return False
+        if sm89_w13d and p["tile_m"] == 16 and p["tile_n"] != 64:
+            return False
+        return True
+
     constrained = not query.overrides and query.batch == 1
     return ParameterSpace.create(
         TUNING.knobs,
@@ -799,9 +912,14 @@ def _parameters(query, device):
         predicates=(dependent_loads, short_unswapped_async, bounded_prefill_k_tile)
         if constrained
         else (dependent_loads,),
-        efficiency_predicates=(bounded_row_padding, narrow_output_swap, reuse_rows)
+        efficiency_predicates=(
+            bounded_row_padding,
+            narrow_output_swap,
+            reuse_rows,
+            sm89_distinct_tiles,
+        )
         if constrained
-        else (),
+        else ((sm89_distinct_tiles,) if (sm89_fp8 and not query.overrides) else ()),
     )
 
 

@@ -47,7 +47,11 @@ from b12x._lib.compile_plan import (
     program_keys,
     record_program,
 )
-from b12x._lib.intrinsics.packed import fp8x4_e4m3_to_bfloat2x2_native_sm120
+from b12x._lib.intrinsics.packed import (
+    fp8x4_e4m3_to_bfloat2x2_native_sm120,
+    fp8x4_e4m3_to_bfloat2x2_via_f16,
+)
+from b12x._lib.sm80_pipeline import target_arch_major_minor, target_is_pre_hopper
 from b12x._lib.intrinsics.memory import (
     ld_global_nc_v4_u32,
     shared_ptr_to_u32,
@@ -278,10 +282,16 @@ class _SelectedPositionPagedForwardKernel:
                     source, source_base + dimension_base.to(Int64)
                 )
             x0, x1, x2, x3 = ld_global_nc_v4_u32(address)
-        y00, y01 = fp8x4_e4m3_to_bfloat2x2_native_sm120(x0)
-        y10, y11 = fp8x4_e4m3_to_bfloat2x2_native_sm120(x1)
-        y20, y21 = fp8x4_e4m3_to_bfloat2x2_native_sm120(x2)
-        y30, y31 = fp8x4_e4m3_to_bfloat2x2_native_sm120(x3)
+        if const_expr(target_is_pre_hopper()):
+            y00, y01 = fp8x4_e4m3_to_bfloat2x2_via_f16(x0)
+            y10, y11 = fp8x4_e4m3_to_bfloat2x2_via_f16(x1)
+            y20, y21 = fp8x4_e4m3_to_bfloat2x2_via_f16(x2)
+            y30, y31 = fp8x4_e4m3_to_bfloat2x2_via_f16(x3)
+        else:
+            y00, y01 = fp8x4_e4m3_to_bfloat2x2_native_sm120(x0)
+            y10, y11 = fp8x4_e4m3_to_bfloat2x2_native_sm120(x1)
+            y20, y21 = fp8x4_e4m3_to_bfloat2x2_native_sm120(x2)
+            y30, y31 = fp8x4_e4m3_to_bfloat2x2_native_sm120(x3)
         destination0 = shared_ptr_to_u32(
             destination.iterator
             + cute.crd2idx((token, dimension_base), destination.layout)
@@ -372,38 +382,71 @@ class _SelectedPositionPagedForwardKernel:
         )
         tiled_mma_qk = self._tiled_mma_qk()
         tiled_mma_pv = self._tiled_mma_pv()
-        self.kernel(
-            query,
-            key_cache,
-            value_cache,
-            k_descale,
-            v_descale,
-            block_table,
-            request_ids,
-            selected_positions,
-            query_positions,
-            partial_output,
-            partial_lse,
-            output,
-            output_gate,
-            continuation,
-            num_cache_pages,
-            table_batch,
-            table_width,
-            softmax_scale,
-            splits,
-            query_layout,
-            key_layout,
-            value_layout,
-            probability_layout,
-            tiled_mma_qk,
-            tiled_mma_pv,
-        ).launch(
-            grid=(rows, self.kv_heads, splits),
-            block=(self.threads, 1, 1),
-            cluster=(1, 1, 1),
-            stream=stream,
-        )
+        if const_expr(target_is_pre_hopper()):
+            self.kernel(
+                query,
+                key_cache,
+                value_cache,
+                k_descale,
+                v_descale,
+                block_table,
+                request_ids,
+                selected_positions,
+                query_positions,
+                partial_output,
+                partial_lse,
+                output,
+                output_gate,
+                continuation,
+                num_cache_pages,
+                table_batch,
+                table_width,
+                softmax_scale,
+                splits,
+                query_layout,
+                key_layout,
+                value_layout,
+                probability_layout,
+                tiled_mma_qk,
+                tiled_mma_pv,
+            ).launch(
+                grid=(rows, self.kv_heads, splits),
+                block=(self.threads, 1, 1),
+                stream=stream,
+            )
+        else:
+            self.kernel(
+                query,
+                key_cache,
+                value_cache,
+                k_descale,
+                v_descale,
+                block_table,
+                request_ids,
+                selected_positions,
+                query_positions,
+                partial_output,
+                partial_lse,
+                output,
+                output_gate,
+                continuation,
+                num_cache_pages,
+                table_batch,
+                table_width,
+                softmax_scale,
+                splits,
+                query_layout,
+                key_layout,
+                value_layout,
+                probability_layout,
+                tiled_mma_qk,
+                tiled_mma_pv,
+            ).launch(
+                grid=(rows, self.kv_heads, splits),
+                block=(self.threads, 1, 1),
+                cluster=(1, 1, 1),
+                stream=stream,
+            )
 
     @cute.jit
     def _mma_selected_tile(
@@ -1043,10 +1086,11 @@ class _SelectedPositionPagedForwardKernel:
         score_scale = Float32(softmax_scale * Float32(_LOG2_E))
         if const_expr(self.kv_is_fp8):
             score_scale *= k_scale
+        arch_major, arch_minor = target_arch_major_minor()
         softmax = Softmax.create(
             score_scale,
             cute.size(score_mn_layout.shape[0]),
-            arch=120,
+            arch=arch_major * 10 + arch_minor,
         )
         softmax.reset()
 

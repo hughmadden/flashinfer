@@ -145,18 +145,19 @@ def _prefill_eligible(query):
 
 
 def default_config(query, device):
+    sm_count = getattr(device, "sm_count", None) if device is not None else None
     if (
-        device is not None
-        and device.sm_count >= 128
+        sm_count is not None
+        and sm_count >= 128
         and _tc_eligible(query)
         and query.max_rows <= 16
         and query.out_features <= 4096
     ):
         n_blocks = (query.out_features + 15) // 16
-        if n_blocks < device.sm_count // 2:
+        if n_blocks < sm_count // 2:
             tc_splits = _tc_split_k_candidates(query)
             if any(sk > 1 for sk in tc_splits):
-                target_ctas = min(96, device.sm_count // 2)
+                target_ctas = min(96, sm_count // 2)
                 best_sk = next(
                     (sk for sk in tc_splits if n_blocks * sk >= target_ctas),
                     tc_splits[-1],
@@ -189,9 +190,9 @@ def default_config(query, device):
         rows_per_tile == 8
         and query.max_rows <= 8
         and query.out_features >= 16384
-        and device is not None
-        and device.sm_count <= 64
-        and query.out_features // 8 >= device.sm_count
+        and sm_count is not None
+        and sm_count <= 64
+        and query.out_features // 8 >= sm_count
     ):
         block_threads = 256
     return GemvConfig(
@@ -204,9 +205,10 @@ def _tc_split_k_candidates(query, device=None):
 
     n_blocks = (query.out_features + 15) // 16
     chunks = query.in_features // tc_chunk_k(query.in_features)
+    sm_count = getattr(device, "sm_count", None) if device is not None else None
     max_ctas = (
-        max(96, 2 * int(device.sm_count))
-        if (device is not None and device.sm_count <= 64)
+        max(96, 2 * int(sm_count))
+        if (sm_count is not None and sm_count <= 64)
         else 1024
     )
     cands = []
@@ -323,11 +325,12 @@ def _parameters(query, device):
 
     n_blocks = (query.out_features + 15) // 16
     weight_bytes = query.in_features * query.out_features * 2
+    sm_count = getattr(device, "sm_count", None) if device is not None else None
     min_dram_ctas = (
         96
         if (
-            device is not None
-            and device.sm_count >= 128
+            sm_count is not None
+            and sm_count >= 128
             and weight_bytes >= (1 << 20)
             and any(n_blocks * sk >= 96 for sk in tc_splits)
         )

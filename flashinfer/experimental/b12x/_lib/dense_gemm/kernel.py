@@ -494,7 +494,9 @@ class DenseGemmKernel:
             self.num_mma_warps + 1  # 1 warp for DMA
         ) * self.num_threads_per_warp
 
-        self.smem_capacity = utils.get_smem_capacity_in_bytes("sm_120")
+        from b12x._lib.sm80_pipeline import target_smem_arch
+
+        self.smem_capacity = utils.get_smem_capacity_in_bytes(target_smem_arch())
 
         self.ab_stage = None
         self.epi_stage = None
