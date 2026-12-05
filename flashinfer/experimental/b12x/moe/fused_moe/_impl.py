@@ -4581,18 +4581,26 @@ def _plan_core_workspace(
             ),
         )
 
-    # SM89 W4A8 MXFP4 uses its own unpadded N32/K32 kernels and compact scratch
-    # arena; avoid allocating SM120 dynamic workspace buffers on top of it.
-    if (
+    # SM89 W4A8 MXFP4 and W8A8 MXFP8 use their own native kernels and compact
+    # scratch arena; avoid allocating SM120 dynamic workspace buffers on top.
+    sm89_w4a8_ok = (
         implementation == "dynamic"
         and quant_mode == "w4a8_mx"
         and source_format == "fp4_e8m0_k32"
         and _is_sm89_device(device)
         and k % 32 == 0
         and n % 32 == 0
-    ):
+    )
+    sm89_w8a8_ok = (
+        implementation == "dynamic"
+        and quant_mode == "w8a8_mx"
+        and source_format == "mxfp8_e8m0_k32"
+        and _is_sm89_device(device)
+        and k % 128 == 0
+        and n % 32 == 0
+    )
+    if sm89_w4a8_ok or sm89_w8a8_ok:
         from b12x._lib.utils.device import get_num_sm
-        from b12x.moe._shared.kernels.w4a8_sm89 import sm89_w4a8_scratch_nbytes
 
         max_tokens_cap = max(1, routed_rows // max(1, num_topk))
         sm_count = (
@@ -4600,23 +4608,41 @@ def _plan_core_workspace(
             if device is not None and device.type == "cuda"
             else None
         )
-        sm89_bytes = sm89_w4a8_scratch_nbytes(
-            max_tokens=max_tokens_cap,
-            num_topk=num_topk,
-            num_experts=weight_E,
-            hidden_size=k,
-            intermediate_size=n,
-            deterministic_output=bool(deterministic_output),
-            raw_routes=raw_routes,
-            prequantized_input=False,
-            sm_count=sm_count,
-        )
+        if sm89_w8a8_ok:
+            from b12x.moe._shared.kernels.w8a8_sm89 import sm89_w8a8_scratch_nbytes
+
+            sm89_bytes = sm89_w8a8_scratch_nbytes(
+                max_tokens=max_tokens_cap,
+                num_topk=num_topk,
+                num_experts=weight_E,
+                hidden_size=k,
+                intermediate_size=n,
+                deterministic_output=bool(deterministic_output),
+                raw_routes=raw_routes,
+                prequantized_input=False,
+                sm_count=sm_count,
+            )
+            tile_m_choice = int(dynamic_tile_m) if dynamic_tile_m is not None else 128
+        else:
+            from b12x.moe._shared.kernels.w4a8_sm89 import sm89_w4a8_scratch_nbytes
+
+            sm89_bytes = sm89_w4a8_scratch_nbytes(
+                max_tokens=max_tokens_cap,
+                num_topk=num_topk,
+                num_experts=weight_E,
+                hidden_size=k,
+                intermediate_size=n,
+                deterministic_output=bool(deterministic_output),
+                raw_routes=raw_routes,
+                prequantized_input=False,
+                sm_count=sm_count,
+            )
+            tile_m_choice = int(dynamic_tile_m) if dynamic_tile_m is not None else 32
         sm89_rows = max(
             1,
             (sm89_bytes + int(k) * int(dtype.itemsize) - 1)
             // (int(k) * int(dtype.itemsize)),
         )
-        tile_m_choice = int(dynamic_tile_m) if dynamic_tile_m is not None else 32
         return _TPCoreWorkspacePlan(
             implementation=implementation,
             quant_mode=quant_mode,
@@ -8376,17 +8402,24 @@ def plan_tp_moe_execution(
     dynamic_tile_n = None
     max_tokens_per_launch = num_tokens
     if implementation == "dynamic":
-        if (
-            _is_sm89_device(device)
-            and quant_mode == "w4a8_mx"
-            and source_format == "fp4_e8m0_k32"
-            and k % 32 == 0
-            and n % 32 == 0
+        if _is_sm89_device(device) and (
+            (
+                quant_mode == "w4a8_mx"
+                and source_format == "fp4_e8m0_k32"
+                and k % 32 == 0
+                and n % 32 == 0
+            )
+            or (
+                quant_mode == "w8a8_mx"
+                and source_format == "mxfp8_e8m0_k32"
+                and k % 128 == 0
+                and n % 32 == 0
+            )
         ):
             dynamic_tile_m = (
                 int(decode_config.dynamic_tile_m)
                 if decode_config.dynamic_tile_m is not None
-                else (64 if routed_rows > 128 else 32)
+                else (128 if quant_mode == "w8a8_mx" else (64 if routed_rows > 128 else 32))
             )
             dynamic_tile_n = 128
             dynamic_physical_tiles = 1
@@ -8685,7 +8718,9 @@ def _validate_workspace(
     if (
         isinstance(workspace, TPDynamicWorkspace)
         and plan.deterministic_output
-        and not (plan.quant_mode == "w4a8_mx" and _is_sm89_device(plan.device))
+        and not (
+            plan.quant_mode in ("w4a8_mx", "w8a8_mx") and _is_sm89_device(plan.device)
+        )
         and workspace.route_output.numel() < plan.routed_rows * plan.k
     ):
         raise ValueError(
@@ -15504,42 +15539,99 @@ def b12x_moe_fp4(*, binding: TPMoEFP4Binding) -> torch.Tensor:
         )
 
     sm89_launches = binding.sm89_launches
-    if sm89_launches is None and (
-        quant_mode == "w4a8_mx"
-        and source_format == "fp4_e8m0_k32"
-        and _is_sm89_device(device)
-        and k % 32 == 0
-        and n % 32 == 0
-    ):
-        from b12x.moe._shared.kernels.w4a8_sm89 import compile_sm89_w4a8_moe
+    if sm89_launches is None and _is_sm89_device(device):
+        if (
+            quant_mode == "w4a8_mx"
+            and source_format == "fp4_e8m0_k32"
+            and k % 32 == 0
+            and n % 32 == 0
+        ):
+            from b12x.moe._shared.kernels.w4a8_sm89 import compile_sm89_w4a8_moe
 
-        sm89_launches = compile_sm89_w4a8_moe(
-            ordinal=(
-                device.index if device.index is not None else torch.cuda.current_device()
-            ),
-            max_tokens=max(m, plan.max_tokens_per_launch),
-            num_topk=num_topk,
-            num_experts=weight_E,
-            hidden_size=k,
-            intermediate_size=n,
-            io_dtype=expected_output_dtype,
-            activation=activation,
-            swiglu_limit=swiglu_limit,
-            swiglu_clamp_after_silu=swiglu_clamp_after_silu,
-            fast_math=fast_math,
-            deterministic_output=plan.deterministic_output,
-            raw_routes=raw_routes,
-            prequantized_input=prequantized_input,
-            csf_inline_scales=inline_scales is not None,
-        )
+            sm89_launches = compile_sm89_w4a8_moe(
+                ordinal=(
+                    device.index
+                    if device.index is not None
+                    else torch.cuda.current_device()
+                ),
+                max_tokens=max(m, plan.max_tokens_per_launch),
+                num_topk=num_topk,
+                num_experts=weight_E,
+                hidden_size=k,
+                intermediate_size=n,
+                io_dtype=expected_output_dtype,
+                activation=activation,
+                swiglu_limit=swiglu_limit,
+                swiglu_clamp_after_silu=swiglu_clamp_after_silu,
+                fast_math=fast_math,
+                deterministic_output=plan.deterministic_output,
+                raw_routes=raw_routes,
+                prequantized_input=prequantized_input,
+                csf_inline_scales=inline_scales is not None,
+            )
+        elif (
+            quant_mode == "w8a8_mx"
+            and source_format == "mxfp8_e8m0_k32"
+            and k % 128 == 0
+            and n % 32 == 0
+        ):
+            from b12x.moe._shared.kernels.w8a8_sm89 import compile_sm89_w8a8_moe
+
+            sm89_launches = compile_sm89_w8a8_moe(
+                ordinal=(
+                    device.index
+                    if device.index is not None
+                    else torch.cuda.current_device()
+                ),
+                max_tokens=max(m, plan.max_tokens_per_launch),
+                num_topk=num_topk,
+                num_experts=weight_E,
+                hidden_size=k,
+                intermediate_size=n,
+                io_dtype=expected_output_dtype,
+                activation=activation,
+                swiglu_limit=swiglu_limit,
+                swiglu_clamp_after_silu=swiglu_clamp_after_silu,
+                fast_math=fast_math,
+                deterministic_output=plan.deterministic_output,
+                raw_routes=raw_routes,
+                prequantized_input=prequantized_input,
+            )
     if sm89_launches is not None:
-        from b12x.moe._shared.kernels.w4a8_sm89 import launch_sm89_w4a8_moe
-
         scratch_buf = (
             s.materialized_intermediate
             if isinstance(s, TPDynamicWorkspace)
             else s.micro_intermediate
         )
+        if quant_mode == "w8a8_mx":
+            from b12x.moe._shared.kernels.w8a8_sm89 import launch_sm89_w8a8_moe
+
+            return launch_sm89_w8a8_moe(
+                launches=sm89_launches,
+                scratch=scratch_buf,
+                a=a,
+                topk_ids=topk_ids,
+                topk_weights=topk_weights,
+                w13=wv.w1_storage,
+                w13_scales=wv.w1_scale_storage,
+                w13_gate_scales=wv.w13_gate_sf,
+                w2=wv.w2_storage,
+                w2_scales=wv.w2_scale_storage,
+                alpha1=wv.w1_alpha,
+                alpha2=wv.w2_alpha,
+                a1_gscale=input_gs,
+                a2_gscale=down_input_scale,
+                output=scatter_output,
+                num_experts=weight_E,
+                hidden_size=k,
+                intermediate_size=n,
+                route_expert_map=binding.route_expert_map,
+                prequant_a_values=binding.prequant_a_values,
+                prequant_a_scales=binding.prequant_a_scales,
+                a_scales=binding.a_scales,
+            )
+        from b12x.moe._shared.kernels.w4a8_sm89 import launch_sm89_w4a8_moe
+
         return launch_sm89_w4a8_moe(
             launches=sm89_launches,
             scratch=scratch_buf,
