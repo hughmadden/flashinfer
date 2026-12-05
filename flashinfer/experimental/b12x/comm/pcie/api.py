@@ -21,6 +21,7 @@ from .pcie_dcp_topk import (
     owner_stage_reference,
 )
 from .pcie_dma import (
+    Hier4x2DmaAllReduce,
     PCIeDmaAllReduce as DmaAllReduce,
 )
 from .pcie_oneshot import (
@@ -89,14 +90,19 @@ def allocate_shared_buffer(
 
 
 def is_supported(device=None) -> bool:
-    """True on SM120/SM121 with >= 2 visible CUDA devices.
+    """True on SM89/SM120/SM121 with >= 2 visible CUDA devices.
 
     Device programs are compiled and primed by PreparationSession before use;
     no repo-authored C++/CUDA extension or runtime nvcc build is involved.
     """
     import torch
 
-    return is_b12x(device) and torch.cuda.device_count() >= 2
+    if not torch.cuda.is_available() or torch.cuda.device_count() < 2:
+        return False
+    if is_b12x(device):
+        return True
+    target = torch.cuda.current_device() if device is None else device
+    return tuple(torch.cuda.get_device_capability(target)) == (8, 9)
 
 
 __all__ = [
@@ -111,6 +117,7 @@ __all__ = [
     "OneshotAllReduce",
     "OneshotAllReducePool",
     "DmaAllReduce",
+    "Hier4x2DmaAllReduce",
     "PCIeTwoShotBF16",
     "TwoShotReduceScatter",
     "DcpAllToAll",

@@ -8,6 +8,7 @@ Other specializations use per-CTA phase readiness over the same double banks.
 
 from __future__ import annotations
 
+from b12x._lib.sm80_pipeline import target_is_pre_hopper
 from b12x._lib.program_cache import program_cache
 from collections.abc import Callable, Sequence
 from typing import Tuple
@@ -718,7 +719,7 @@ class _IslandRSLaunch:
         ).launch(
             grid=(blocks, 1, 1),
             block=[self._threads, 1, 1],
-            cluster=(1, 1, 1),
+            cluster=None if target_is_pre_hopper() else (1, 1, 1),
             stream=stream,
         )
 
