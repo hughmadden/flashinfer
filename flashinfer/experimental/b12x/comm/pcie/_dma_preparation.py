@@ -19,6 +19,14 @@ from b12x.preparation import (
 
 from ._dma_kernels import DmaLaunchers, compile_launchers
 from ._tuning import PcieConfig, PcieQuery, TUNING
+from .pcie_dma import (
+    DEFAULT_HIER4X2_AG_MAX_BYTES,
+    DEFAULT_HIER4X2_AR_COMPRESSED_MAX_BYTES,
+    DEFAULT_HIER4X2_MAX_BYTES,
+    DEFAULT_HIER4X2_RS_MAX_BYTES,
+    FLAG_SLOTS,
+    FLAG_STRIDE,
+)
 
 _SURFACE = "DmaAllReduce.all_reduce"
 
@@ -40,7 +48,7 @@ def query_from_runtime(runtime, *, surface: str, call) -> PcieQuery:
         {
             "max_bytes": int(runtime.max_bytes),
             "wire_mode": str(runtime._fp8),
-            "pieces_override": int(runtime._pieces_override),
+            "pieces_override": int(getattr(runtime, "_pieces_override", 0)),
             "a2a_chunks_override": int(runtime._a2a_chunks_override),
             **dict(call),
         }
@@ -65,27 +73,71 @@ def query_from_runtime(runtime, *, surface: str, call) -> PcieQuery:
         counter_bytes = 0
     else:
         steps = 2 * (world - 1)
-        slab_nbytes = 256 * 128 + steps * int(runtime.shard_capacity)
+        slab_nbytes = int(
+            getattr(
+                runtime,
+                "_slab_nbytes",
+                FLAG_SLOTS * FLAG_STRIDE + steps * int(runtime.shard_capacity),
+            )
+        )
         local_accum_nbytes = 0
-        counter_bytes = 3 * 256 * 4
-    setup = FrozenMapping(
-        {
-            "shard_capacity": int(runtime.shard_capacity),
-            "flag_slots": 256,
-            "flag_stride": 128,
-            "steps": steps,
-            "slab_nbytes": slab_nbytes,
-            "local_accum_nbytes": local_accum_nbytes,
-            "counter_bytes": counter_bytes,
-            "stage_nbytes": 0
-            if runtime._fp8_stage is None
-            else int(runtime._fp8_stage.numel()),
-            "stage_stride": int(runtime._fp8_stage_stride),
-        }
-    )
+        counter_bytes = 3 * FLAG_SLOTS * 4
+    setup_dict: dict[str, object] = {
+        "shard_capacity": int(runtime.shard_capacity),
+        "flag_slots": FLAG_SLOTS,
+        "flag_stride": FLAG_STRIDE,
+        "steps": steps,
+        "slab_nbytes": slab_nbytes,
+        "local_accum_nbytes": local_accum_nbytes,
+        "counter_bytes": counter_bytes,
+        "stage_nbytes": 0
+        if runtime._fp8_stage is None
+        else int(runtime._fp8_stage.numel()),
+        "stage_stride": int(runtime._fp8_stage_stride),
+    }
+    ring_order = getattr(runtime, "_ring_order", None)
+    if ring_order is not None and tuple(ring_order) != tuple(range(world)):
+        setup_dict["ring_order"] = tuple(int(r) for r in ring_order)
+    schedule = getattr(runtime, "_schedule", "ring")
+    if schedule != "ring":
+        setup_dict["schedule"] = str(schedule)
+    if schedule == "auto":
+        setup_dict["hier4x2_max_bytes"] = int(
+            getattr(runtime, "_hier4x2_max_bytes", DEFAULT_HIER4X2_MAX_BYTES)
+        )
+        ar_comp_max = int(
+            getattr(
+                runtime,
+                "_hier4x2_ar_compressed_max_bytes",
+                DEFAULT_HIER4X2_AR_COMPRESSED_MAX_BYTES,
+            )
+        )
+        if ar_comp_max != DEFAULT_HIER4X2_AR_COMPRESSED_MAX_BYTES:
+            setup_dict["hier4x2_ar_compressed_max_bytes"] = ar_comp_max
+    if schedule in ("auto", "hier4x2") and getattr(runtime, "_hier4x2_staged", False):
+        setup_dict["hier4x2_staged"] = True
+    rs_ag_schedule = getattr(runtime, "_rs_ag_schedule", "ring")
+    if rs_ag_schedule != "ring":
+        setup_dict["rs_ag_schedule"] = str(rs_ag_schedule)
+    if rs_ag_schedule == "auto":
+        rs_max = int(
+            getattr(runtime, "_hier4x2_rs_max_bytes", DEFAULT_HIER4X2_RS_MAX_BYTES)
+        )
+        ag_max = int(
+            getattr(runtime, "_hier4x2_ag_max_bytes", DEFAULT_HIER4X2_AG_MAX_BYTES)
+        )
+        if rs_max != DEFAULT_HIER4X2_RS_MAX_BYTES:
+            setup_dict["hier4x2_rs_max_bytes"] = rs_max
+        if ag_max != DEFAULT_HIER4X2_AG_MAX_BYTES:
+            setup_dict["hier4x2_ag_max_bytes"] = ag_max
+    if getattr(runtime, "_min_wire_piece_bytes_explicit", False):
+        min_wire = getattr(runtime, "_min_wire_piece_bytes", None)
+        if min_wire is not None:
+            setup_dict["min_wire_piece_bytes"] = int(min_wire)
+    setup = FrozenMapping(setup_dict)
     return PcieQuery(
         surface=surface,
-        world_size=int(runtime.world_size),
+        world_size=world,
         rank=int(runtime.rank),
         topology="pcie_ipc",
         call=values,
@@ -104,7 +156,13 @@ def query_from_metadata(
     """Snapshot a concrete DMA invocation without allocating an activation."""
     if not shape or any(type(extent) is not int or extent <= 0 for extent in shape):
         raise ValueError("DMA metadata requires a positive shape")
-    if dtype not in (torch.float16, torch.bfloat16, torch.float32):
+    if dtype not in (
+        torch.float16,
+        torch.bfloat16,
+        torch.float32,
+        torch.uint8,
+        torch.float8_e4m3fn,
+    ):
         raise TypeError("DMA metadata dtype is unsupported")
     count = 1
     for extent in shape:
@@ -119,7 +177,10 @@ def query_from_metadata(
         strides = contiguous
     if tuple(strides) != contiguous or alignment < 16 or alignment & (alignment - 1):
         raise ValueError("DMA metadata requires contiguous aligned input")
-    if count % (int(runtime.world_size) * 8):
+    if dtype.itemsize == 1:
+        if (count * dtype.itemsize) % (int(runtime.world_size) * 16):
+            raise ValueError("DMA metadata does not satisfy native shard alignment")
+    elif count % (int(runtime.world_size) * 8):
         raise ValueError("DMA metadata does not satisfy native shard alignment")
     if count * dtype.itemsize > int(runtime.max_bytes):
         raise ValueError("DMA metadata exceeds existing runtime capacity")
@@ -181,11 +242,11 @@ class _DmaExecutionState:
     def prime(self, inp, *, out) -> None:
         """Prime the actual caller-owned collective transport after loading code."""
         if self.runtime._fp8 and (
-            inp.dtype is not torch.bfloat16
+            inp.dtype not in (torch.bfloat16, torch.float32)
             or inp.numel() // self.runtime.world_size % 128
         ):
             raise ValueError(
-                "compressed DMA preparation requires a BF16 priming input with "
+                "compressed DMA preparation requires a BF16 or FP32 priming input with "
                 "128-element shard alignment"
             )
         self.runtime._prime_prepared(self)

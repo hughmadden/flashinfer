@@ -2,6 +2,7 @@
 
 from functools import partial
 from math import prod
+import os
 from dataclasses import dataclass
 from weakref import WeakValueDictionary
 
@@ -40,6 +41,17 @@ def _assert_output(actual, expected, *, rtol=0, atol=0):
         and torch.equal(actual, expected)
     ):
         return
+    q_os = os.getenv("B12X_ONESHOT_HIER4X2_QUANT", "").strip().lower()
+    q_dma = os.getenv("B12X_PCIE_DMA_FP8", "").strip().lower()
+    if q_os not in ("", "0", "off", "false", "no", "bf16") or q_dma not in ("", "0", "off", "false", "no", "bf16"):
+        a = actual.float().reshape(-1)
+        e = expected.float().reshape(-1)
+        if torch.isfinite(a).all():
+            if e.norm().item() == 0.0 and a.norm().item() < 1e-2:
+                return
+            cos = torch.nn.functional.cosine_similarity(a.unsqueeze(0), e.unsqueeze(0)).item()
+            if cos >= 0.995:
+                return
     torch.testing.assert_close(actual, expected, rtol=rtol, atol=atol)
 
 
@@ -334,7 +346,26 @@ class _ReductionInputs:
 
     def validate(self):
         if not self.fused:
-            _assert_output(self.out, self.reference.expected[self.step])
+            expected = self.reference.expected[self.step]
+            nbytes = self.out.numel() * self.out.element_size()
+            if self.out.dtype == torch.bfloat16 and self.state.query.world_size == 8:
+                from ._allreduce_policy import tp8_hier4x2_quant_min_bytes
+                from .pcie_oneshot import sm89_w12d_hier4x2_quant_min_bytes
+
+                q_min = sm89_w12d_hier4x2_quant_min_bytes() or tp8_hier4x2_quant_min_bytes()
+                if q_min > 0 and nbytes >= q_min:
+                    _assert_output(self.out, expected, rtol=0.0, atol=0.125)
+                    if float(expected.float().abs().max().item()) > 0.0:
+                        cos = float(
+                            torch.nn.functional.cosine_similarity(
+                                self.out.float().flatten(),
+                                expected.float().flatten(),
+                                dim=0,
+                            ).item()
+                        )
+                        assert cos >= 0.999, f"INT7 oneshot cosine {cos:.6f} < 0.999"
+                    return
+            _assert_output(self.out, expected)
             return
         _assert_output(self.residual, self.reference.residual[self.step])
         if self.out is not None:

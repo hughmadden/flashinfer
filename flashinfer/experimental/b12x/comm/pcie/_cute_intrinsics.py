@@ -311,7 +311,27 @@ def add_f16x2(left: Uint32, right: Uint32, *, loc=None, ip=None) -> Uint32:
 @dsl_user_op
 def add_bf16x2(left: Uint32, right: Uint32, *, loc=None, ip=None) -> Uint32:
     """Add two packed BF16 lanes with round-to-nearest semantics."""
+    from b12x._lib.sm80_pipeline import target_is_pre_hopper
 
+    ptx = (
+        """
+        {
+            .reg .b16 al, ah, bl, bh;
+            .reg .f32 fal, fah, fbl, fbh, sl, sh;
+            mov.b32 {al, ah}, $1;
+            mov.b32 {bl, bh}, $2;
+            cvt.f32.bf16 fal, al;
+            cvt.f32.bf16 fah, ah;
+            cvt.f32.bf16 fbl, bl;
+            cvt.f32.bf16 fbh, bh;
+            add.rn.f32 sl, fal, fbl;
+            add.rn.f32 sh, fah, fbh;
+            cvt.rn.bf16x2.f32 $0, sh, sl;
+        }
+        """
+        if target_is_pre_hopper()
+        else "add.rn.bf16x2 $0, $1, $2;"
+    )
     return Uint32(
         llvm.inline_asm(
             T.i32(),
@@ -319,7 +339,7 @@ def add_bf16x2(left: Uint32, right: Uint32, *, loc=None, ip=None) -> Uint32:
                 Uint32(left).ir_value(loc=loc, ip=ip),
                 Uint32(right).ir_value(loc=loc, ip=ip),
             ],
-            "add.rn.bf16x2 $0, $1, $2;",
+            ptx,
             "=r,r,r",
             has_side_effects=False,
             is_align_stack=False,
@@ -592,6 +612,8 @@ def graph_epoch_arrive_serialized(
     the next launch.
     """
 
+    from b12x._lib.sm80_pipeline import target_is_pre_hopper
+
     llvm.inline_asm(
         None,
         [
@@ -607,8 +629,13 @@ def graph_epoch_arrive_serialized(
             atom.release.gpu.global.inc.u32 prior, [$1], last;
             setp.ne.u32 not_last, prior, last;
             @not_last bra serialized_epoch_arrive_done;
-            fence.acquire.gpu;
-            ld.relaxed.gpu.global.u32 generation, [$0];
+"""
+        + (
+            "            fence.acq_rel.gpu;\n"
+            if target_is_pre_hopper()
+            else "            fence.acquire.gpu;\n"
+        )
+        + """            ld.relaxed.gpu.global.u32 generation, [$0];
             add.u32 generation, generation, 1;
             st.relaxed.gpu.global.u32 [$0], generation;
         serialized_epoch_arrive_done:
@@ -645,6 +672,8 @@ def plain_graph_epoch_arrive(
     before returning.  Pull and fused collectives use separate counters.
     """
 
+    from b12x._lib.sm80_pipeline import target_is_pre_hopper
+
     llvm.inline_asm(
         None,
         [
@@ -660,8 +689,13 @@ def plain_graph_epoch_arrive(
             atom.release.gpu.global.inc.u32 prior, [$1], last;
             setp.ne.u32 not_last, prior, last;
             @not_last bra plain_epoch_arrive_done;
-            fence.acquire.gpu;
-            ld.relaxed.gpu.global.u32 generation, [$0];
+"""
+        + (
+            "            fence.acq_rel.gpu;\n"
+            if target_is_pre_hopper()
+            else "            fence.acquire.gpu;\n"
+        )
+        + """            ld.relaxed.gpu.global.u32 generation, [$0];
             setp.eq.u32 rollover, generation, 0xfffffffd;
             add.u32 next_generation, generation, 1;
             selp.u32 next_generation, 0, next_generation, rollover;
