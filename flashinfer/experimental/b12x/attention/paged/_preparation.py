@@ -215,7 +215,11 @@ def compile_paged(caps_payload, config_payload, invocation, ordinal, identity_pa
     caps = _restore_caps(caps_payload, config, ordinal)
     with paged_controls(invocation["controls"]):
         launchers = {
-            key: compile_paged_launchers(binding, controls=invocation["controls"])
+            key: compile_paged_launchers(
+                binding,
+                controls=invocation["controls"],
+                device_identity=device.identity,
+            )
             for key, binding in make_compile_bindings(
                 caps, config, invocation, device
             ).items()
