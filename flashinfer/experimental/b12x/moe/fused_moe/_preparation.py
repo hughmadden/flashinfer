@@ -39,6 +39,7 @@ from .execution import ExecutionCapacity, RoutingSpec
 
 def _sm89_env_cache_key() -> tuple[str, ...]:
     import os
+    from b12x.moe._shared.kernels.w8a8_sm89 import sm89_w8a8_env_cache_key
 
     return (
         os.environ.get("B12X_MOE_SM89_W12C", ""),
@@ -62,6 +63,7 @@ def _sm89_env_cache_key() -> tuple[str, ...]:
         os.environ.get("B12X_SM89_MOE_MMA", ""),
         os.environ.get("B12X_SM89_MOE_PREFILL_MMA", ""),
         os.environ.get("B12X_SM89_MOE_FC1_WARPS", ""),
+        *sm89_w8a8_env_cache_key(),
     )
 
 
@@ -1069,40 +1071,66 @@ def _compact_launches(plan, caps):
 def _sm89_launches(plan, caps):
     from . import _impl
 
-    if not (
-        _impl._is_sm89_device(plan.device)
-        and plan.quant_mode == "w4a8_mx"
-        and caps.weight_plan.source_format == "fp4_e8m0_k32"
-        and plan.k % 32 == 0
-        and plan.n % 32 == 0
-    ):
+    if not _impl._is_sm89_device(plan.device):
         return None
-    from b12x.moe._shared.kernels.w4a8_sm89 import compile_sm89_w4a8_moe
-
     ordinal = (
         plan.device.index
         if plan.device.index is not None
         else torch.cuda.current_device()
     )
-    return compile_sm89_w4a8_moe(
-        ordinal=ordinal,
-        max_tokens=int(caps.max_tokens),
-        num_topk=int(plan.num_topk),
-        num_experts=int(plan.weight_E),
-        hidden_size=int(plan.k),
-        intermediate_size=int(plan.n),
-        io_dtype=plan.dtype,
-        activation=plan.activation,
-        swiglu_limit=plan.swiglu_limit,
-        swiglu_clamp_after_silu=plan.swiglu_clamp_after_silu,
-        fast_math=caps.w4a16_fast_math,
-        deterministic_output=bool(plan.deterministic_output),
-        raw_routes=caps.output_layout == "routes",
-        prequantized_input=bool(caps.prequantized_input),
-        csf_inline_scales=bool(
-            caps.weight_plan.csf_inline_scales and plan.decode_config.csf_inline_scales
-        ),
-    )
+    if (
+        plan.quant_mode == "w4a8_mx"
+        and caps.weight_plan.source_format == "fp4_e8m0_k32"
+        and plan.k % 32 == 0
+        and plan.n % 32 == 0
+    ):
+        from b12x.moe._shared.kernels.w4a8_sm89 import compile_sm89_w4a8_moe
+
+        return compile_sm89_w4a8_moe(
+            ordinal=ordinal,
+            max_tokens=int(caps.max_tokens),
+            num_topk=int(plan.num_topk),
+            num_experts=int(plan.weight_E),
+            hidden_size=int(plan.k),
+            intermediate_size=int(plan.n),
+            io_dtype=plan.dtype,
+            activation=plan.activation,
+            swiglu_limit=plan.swiglu_limit,
+            swiglu_clamp_after_silu=plan.swiglu_clamp_after_silu,
+            fast_math=caps.w4a16_fast_math,
+            deterministic_output=bool(plan.deterministic_output),
+            raw_routes=caps.output_layout == "routes",
+            prequantized_input=bool(caps.prequantized_input),
+            csf_inline_scales=bool(
+                caps.weight_plan.csf_inline_scales
+                and plan.decode_config.csf_inline_scales
+            ),
+        )
+    if (
+        plan.quant_mode == "w8a8_mx"
+        and caps.weight_plan.source_format == "mxfp8_e8m0_k32"
+        and plan.k % 128 == 0
+        and plan.n % 32 == 0
+    ):
+        from b12x.moe._shared.kernels.w8a8_sm89 import compile_sm89_w8a8_moe
+
+        return compile_sm89_w8a8_moe(
+            ordinal=ordinal,
+            max_tokens=int(caps.max_tokens),
+            num_topk=int(plan.num_topk),
+            num_experts=int(plan.weight_E),
+            hidden_size=int(plan.k),
+            intermediate_size=int(plan.n),
+            io_dtype=plan.dtype,
+            activation=plan.activation,
+            swiglu_limit=plan.swiglu_limit,
+            swiglu_clamp_after_silu=plan.swiglu_clamp_after_silu,
+            fast_math=caps.w4a16_fast_math,
+            deterministic_output=bool(plan.deterministic_output),
+            raw_routes=caps.output_layout == "routes",
+            prequantized_input=bool(caps.prequantized_input),
+        )
+    return None
 
 
 def _program_carriers(
@@ -2063,10 +2091,15 @@ def _dynamic_route_plan_payloads(plan, caps):
 
     if plan.implementation != "dynamic":
         return ()
-    if (
-        _impl._is_sm89_device(plan.device)
-        and plan.quant_mode == "w4a8_mx"
-        and caps.weight_plan.source_format == "fp4_e8m0_k32"
+    if _impl._is_sm89_device(plan.device) and (
+        (
+            plan.quant_mode == "w4a8_mx"
+            and caps.weight_plan.source_format == "fp4_e8m0_k32"
+        )
+        or (
+            plan.quant_mode == "w8a8_mx"
+            and caps.weight_plan.source_format == "mxfp8_e8m0_k32"
+        )
     ):
         return ()
     dynamic = _dynamic_program_arguments(plan, caps)

@@ -684,7 +684,10 @@ def validate_moe_decode_config(
         )
         dynamic_ok = (
             config.backend == "dynamic"
-            and query.quant_mode == "w4a8_mx"
+            and (
+                query.quant_mode == "w4a8_mx"
+                or _is_sm89_w8a8_mx(query, _device)
+            )
             and config.dynamic_route_mode != "direct"
             and config.dynamic_tile_m in dynamic_tiles
         )
@@ -843,6 +846,30 @@ def _is_sm89_w4a8_mx(query: MoeDecodeQuery, device: DeviceIdentity | None) -> bo
     )
 
 
+def _is_sm89_w8a8_mx(query: MoeDecodeQuery, device: DeviceIdentity | None) -> bool:
+    return bool(
+        device is not None
+        and device.compute_capability == (8, 9)
+        and query.quant_mode == "w8a8_mx"
+        and query.source_format == "mxfp8_e8m0_k32"
+        and query.hidden_size % 128 == 0
+        and query.intermediate_size % 32 == 0
+    )
+
+
+def _sm89_w8a8_default_config(query: MoeDecodeQuery) -> MoeDecodeConfig:
+    del query
+    return MoeDecodeConfig(
+        backend="dynamic",
+        route_planner="internal",
+        max_active_clusters=None,
+        dynamic_tile_m=128,
+        dynamic_route_mode="grouped",
+        w4a16_route_mode=None,
+        csf_inline_scales=False,
+    )
+
+
 def _sm89_w4a8_default_config(query: MoeDecodeQuery) -> MoeDecodeConfig:
     from b12x.moe._shared.kernels.activations import is_gated_moe_activation
     from b12x.moe._shared.kernels.w4a8_sm89 import (
@@ -964,6 +991,8 @@ def _default_config(
         query = replace(query, quant_mode=non_a16[0])
     if _is_sm89_w4a8_mx(query, device):
         return _sm89_w4a8_default_config(query)
+    if _is_sm89_w8a8_mx(query, device):
+        return _sm89_w8a8_default_config(query)
     config = _heuristic_moe_decode_config(query, device)
     config = replace(
         config,
@@ -1171,6 +1200,21 @@ def _tuning_parameters(query, device):
                 "dynamic_mma_warps": (None,),
                 "dynamic_route_mode": (cfg.dynamic_route_mode,),
                 "csf_inline_scales": (cfg.csf_inline_scales,),
+            },
+            autotune_effort=query.autotune_effort,
+        )
+    if _is_sm89_w8a8_mx(query, device):
+        cfg = _sm89_w8a8_default_config(query)
+        return ParameterSpace.create(
+            TUNING.knobs,
+            values={
+                "backend": (cfg.backend,),
+                "route_planner": (cfg.route_planner,),
+                "max_active_clusters": (None,),
+                "dynamic_tile_m": (cfg.dynamic_tile_m,),
+                "dynamic_mma_warps": (None,),
+                "dynamic_route_mode": (cfg.dynamic_route_mode,),
+                "csf_inline_scales": (False,),
             },
             autotune_effort=query.autotune_effort,
         )
