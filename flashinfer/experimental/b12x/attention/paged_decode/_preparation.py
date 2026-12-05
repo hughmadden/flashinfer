@@ -20,6 +20,13 @@ from b12x._lib.utils.device import current_cuda_stream
 from b12x.preparation import FrozenMapping, MemoryRequirements, Plan
 
 from ._tuning import TUNING, PagedDecodeConfig, PagedDecodeQuery, _consumer_warps
+from ..paged._sm89_paged_decode import (
+    Sm89CubinProgram,
+    is_sm89_device,
+    load_sm89_functions,
+    prepare_sm89_program,
+    run_sm89_paged_decode,
+)
 
 _FORWARD_ID = "attention.paged_decode.forward"
 _MERGE_ID = "attention.paged_decode.merge"
@@ -200,30 +207,43 @@ def compile_paged_decode(query_payload, config_payload, ordinal):
     programs = {}
     with torch.cuda.device(ordinal):
         stream = current_cuda_stream()
-        fwd_args = [
-            _fake_operand(_operand_dtype(dt, query), _operand_rank(rank, query), align)
-            for _, rank, dt, align in _FORWARD_OPERANDS
-        ]
-        programs["forward"] = b12x_compile(
-            _forward_kernel(query, config),
-            *fwd_args,
-            Float32(1.0),
-            stream,
-            compile_spec=KernelCompileSpec.from_key(_FORWARD_ID, _COMPILE_VERSION, key),
-        )
-        if config.split_kv:
-            merge_args = [
-                _fake_operand(dt, _operand_rank(rank, query), align)
-                for _, rank, dt, align in _MERGE_OPERANDS
+        if is_sm89_device(ordinal):
+            programs["forward"] = prepare_sm89_program(
+                ordinal, name="paged_decode_sm89.forward"
+            )
+            if config.split_kv:
+                programs["merge"] = prepare_sm89_program(
+                    ordinal, name="paged_decode_sm89.merge"
+                )
+        else:
+            fwd_args = [
+                _fake_operand(
+                    _operand_dtype(dt, query), _operand_rank(rank, query), align
+                )
+                for _, rank, dt, align in _FORWARD_OPERANDS
             ]
-            programs["merge"] = b12x_compile(
-                _merge_kernel(query, config),
-                *merge_args,
+            programs["forward"] = b12x_compile(
+                _forward_kernel(query, config),
+                *fwd_args,
+                Float32(1.0),
                 stream,
                 compile_spec=KernelCompileSpec.from_key(
-                    _MERGE_ID, _COMPILE_VERSION, key
+                    _FORWARD_ID, _COMPILE_VERSION, key
                 ),
             )
+            if config.split_kv:
+                merge_args = [
+                    _fake_operand(dt, _operand_rank(rank, query), align)
+                    for _, rank, dt, align in _MERGE_OPERANDS
+                ]
+                programs["merge"] = b12x_compile(
+                    _merge_kernel(query, config),
+                    *merge_args,
+                    stream,
+                    compile_spec=KernelCompileSpec.from_key(
+                        _MERGE_ID, _COMPILE_VERSION, key
+                    ),
+                )
         write_args = [
             _fake_operand(_operand_dtype(dt, query), rank, align)
             for _, rank, dt, align in _KV_WRITE_OPERANDS
@@ -719,6 +739,10 @@ class PreparedPagedDecode:
             )
 
     def run(self, binding: Binding) -> torch.Tensor:
+        if isinstance(self.programs.get("forward"), Sm89CubinProgram):
+            return run_sm89_paged_decode(
+                self.query, self.config, binding, self.device
+            )
         query, cfg = self.query, self.config
         tensors = {
             "q": binding.q,
@@ -821,6 +845,11 @@ def make_plan(caps, *, invocation=None, override=None) -> Plan:
             compile_query, config.to_dict(), detected.ordinal
         )
         load_programs(programs)
+        if isinstance(programs.get("forward"), Sm89CubinProgram):
+            # Pre-load the SM89 cubin CUmodule outside CUDA graph capture so
+            # heliopause captures cuModuleLoadData and graph capture only sees
+            # cuLaunchKernel.
+            load_sm89_functions(dev)
         dummy_part = (
             None
             if query.caller_owned_placeholders
