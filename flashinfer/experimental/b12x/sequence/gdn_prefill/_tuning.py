@@ -33,6 +33,13 @@ from .._shared.delta_prefill.workspace import (
 SEGMENT_CHOICES = (128, 256, 512, 1024)
 
 
+def _is_pre_hopper_device(device) -> bool:
+    if device is None:
+        return False
+    capability = getattr(device, "compute_capability", None)
+    return capability is not None and tuple(capability) < (9, 0)
+
+
 @dataclass(frozen=True, kw_only=True)
 class GdnPrefillQuery:
     key_heads: int
@@ -125,7 +132,6 @@ def _default_config(query: GdnPrefillQuery, device) -> GdnPrefillConfig:
 
 
 def _validate_query(query: GdnPrefillQuery, device) -> None:
-    del device
     if not isinstance(query, GdnPrefillQuery):
         raise TypeError("query must be GdnPrefillQuery")
     validate_metadata_query(query)
@@ -148,9 +154,24 @@ def _validate_query(query: GdnPrefillQuery, device) -> None:
         )
     if query.intermediate_dtype not in ("bfloat16", "float32"):
         raise ValueError("GDN prefill intermediates require bfloat16 or float32")
+    if _is_pre_hopper_device(device) and query.intermediate_dtype != "float32":
+        raise ValueError(
+            "BF16 chunked GDN prefill requires SM90+ (cp.async.bulk/stmatrix); "
+            "pass intermediate_dtype=torch.float32 on pre-Hopper (SM89) devices"
+        )
 
 
 def _validate_config(query: GdnPrefillQuery, config: GdnPrefillConfig, device) -> None:
+    if _is_pre_hopper_device(device):
+        if config.algorithm == "chunk_parallel":
+            raise ValueError(
+                "chunk_parallel GDN prefill requires SM90+ and is unsupported on pre-Hopper devices"
+            )
+        if query.intermediate_dtype != "float32":
+            raise ValueError(
+                "BF16 chunked GDN prefill requires SM90+ (cp.async.bulk/stmatrix); "
+                "pass intermediate_dtype=torch.float32 on pre-Hopper (SM89) devices"
+            )
     if query.recurrence_policy == "sequential_k1" and (
         config.algorithm != "sequential" or config.k_split != 1
     ):
@@ -224,6 +245,11 @@ def _tuning_parameters(query: GdnPrefillQuery, device):
                 for name, value in _default_config(query, device).to_dict().items()
             },
             autotune_effort=query.autotune_effort,
+        )
+    if _is_pre_hopper_device(device):
+        raise ValueError(
+            "BF16 chunked GDN prefill requires SM90+ (cp.async.bulk/stmatrix); "
+            "pass intermediate_dtype=torch.float32 on pre-Hopper (SM89) devices"
         )
     del device
     capacity = tiles_capacity(query.max_tokens, query.max_seqs)

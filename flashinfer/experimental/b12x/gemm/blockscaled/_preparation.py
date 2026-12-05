@@ -34,6 +34,7 @@ from ._tuning import (
     effective_a16_config,
     functional_mxfp8_quantization,
     mxfp8_a16_dequant,
+    mxfp8_sm89_a16_dequant,
     quantized_expected_m,
     quantized_query,
 )
@@ -207,6 +208,40 @@ def compile_packed(
                         query.recipe,
                     )
                 }
+            if (
+                tuple(capability) == (8, 9)
+                and query.recipe == "mxfp8"
+                and config.a16_backend == "auto"
+            ):
+                from ._dequant import (
+                    DEQUANT_BLOCK_K,
+                    DEQUANT_BLOCK_R,
+                    _dequantize_mxfp8,
+                )
+
+                k = query.in_features
+                return {
+                    **activation_program,
+                    "dequant": _dequantize_mxfp8.warmup(
+                        torch.float8_e4m3fn,
+                        torch.uint8,
+                        torch.bfloat16,
+                        query.out_features,
+                        0,
+                        K=k,
+                        BLOCK_R=DEQUANT_BLOCK_R,
+                        BLOCK_K=DEQUANT_BLOCK_K,
+                        W_K=query.padded_in_features,
+                        grid=(
+                            triton.cdiv(query.out_features, DEQUANT_BLOCK_R),
+                            triton.cdiv(k, DEQUANT_BLOCK_K),
+                            1,
+                        ),
+                        num_warps=4,
+                        num_stages=1,
+                        enable_fp_fusion=False,
+                    ),
+                }
             bn, bk, slices = effective_a16_config(query, config)
             gemm = _module__lib_dense_gemm_compile._get_compiled_dense_gemm(
                 query.out_features,
@@ -229,7 +264,7 @@ def compile_packed(
                     True, True, False, slices, False, False
                 ),
                 sm_count,
-                f"sm_{capability[0]}{capability[1]}a",
+                f"sm_{capability[0]}{capability[1]}{'a' if capability[0] >= 9 else ''}",
                 "tma",
                 query.recipe in BLOCK_CODECS and config.tile_m == 8,
                 False,
@@ -260,6 +295,7 @@ def compile_packed(
                     torch.uint8,
                     torch.bfloat16,
                     query.out_features,
+                    0,
                     K=k,
                     BLOCK_R=DEQUANT_BLOCK_R,
                     BLOCK_K=DEQUANT_BLOCK_K,
@@ -396,11 +432,18 @@ def _projection_workspace_bytes(query, config, device):
         partials = (
             slices * query.num_tokens * query.out_features * 4 if slices > 1 else 0
         )
-        if mxfp8_a16_dequant(query, config):
+        if mxfp8_a16_dequant(query, config) or mxfp8_sm89_a16_dequant(
+            query, config, device
+        ):
             return max(partials, query.out_features * query.in_features * 2)
         return partials
+    pre_hopper = device is not None and device.compute_capability < (9, 0)
     if functional_mxfp8_quantization(query, config):
-        if not query.codegen["split_k_atomic"] or not query.allow_bf16_atomic_reduction:
+        if (
+            pre_hopper
+            or not query.codegen["split_k_atomic"]
+            or not query.allow_bf16_atomic_reduction
+        ):
             slices = _quantized_workspace_slices(query, config, device)
             if slices > 1:
                 return slices * query.num_tokens * query.out_features * 4
@@ -411,7 +454,12 @@ def _projection_workspace_bytes(query, config, device):
 def _quantized_workspace_slices(query, config, device):
     if config.dense_config is not None:
         return config.dense_config["split_k_slices"] or 1
-    if query.codegen["split_k_atomic"] and query.allow_bf16_atomic_reduction:
+    pre_hopper = device is not None and device.compute_capability < (9, 0)
+    if (
+        not pre_hopper
+        and query.codegen["split_k_atomic"]
+        and query.allow_bf16_atomic_reduction
+    ):
         return 1
     from b12x.gemm._preparation import _default_lowering
 
@@ -447,6 +495,7 @@ class _PackedExecutionState:
     short_dense: object | None = None
     iq2_lut: torch.Tensor | None = None
     tc_flags: torch.Tensor | None = None
+    device_capability: tuple[int, int] | None = None
 
     @property
     def owned_nbytes(self) -> int:
@@ -662,7 +711,10 @@ class _PackedExecutionState:
             if (
                 config.mode == "a16"
                 and "dequant" in self.programs
-                and m >= MXFP8_A16_DEQUANT_MIN_ROWS
+                and (
+                    m >= MXFP8_A16_DEQUANT_MIN_ROWS
+                    or self.device_capability == (8, 9)
+                )
             ):
                 from ._dequant import DEQUANT_BLOCK_K, DEQUANT_BLOCK_R
 
@@ -683,6 +735,7 @@ class _PackedExecutionState:
                     scale_bytes,
                     weight,
                     q.out_features,
+                    1 if scales.ndim == 3 else 0,
                     k,
                     DEQUANT_BLOCK_R,
                     DEQUANT_BLOCK_K,
@@ -717,6 +770,7 @@ class _PackedExecutionState:
                         workspace if (config.split_k > 1 and not uses_dsmem) else None,
                         None if uses_dsmem else self.tc_flags,
                         cuda_stream_to_int(stream),
+                        linear_scales=(scales.ndim == 3),
                     )
                 return out
             if config.mode == "a16":
@@ -799,7 +853,10 @@ class _PackedExecutionState:
             )
             core.run(
                 (packed_values.view(m, stored_k, 1), scale_view),
-                (values.view(q.out_features, stored_k, 1), scales),
+                (
+                    values.view(q.out_features, stored_k, 1),
+                    scales if nvfp4 else scales.view(torch.float8_e8m0fnu),
+                ),
                 out=out.view(m, q.out_features, 1),
                 alpha=alpha,
                 stream=stream,
@@ -1054,6 +1111,7 @@ def _plan_bf16(query: BlockscaledQuery, *, invocation=FrozenMapping(), override=
             short_core,
             lut,
             None,
+            device.identity.compute_capability,
         )
 
     return Plan(

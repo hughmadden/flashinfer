@@ -1724,10 +1724,18 @@ def _check_mxfp8_rows_storage(
         math.ceil(sf_k / MXFP8_SCALE_K_TILE),
         num_groups,
     )
+    linear_scale_mma = (num_groups, m, sf_k)
     if out.scale_mma.shape != expected_scale_mma:
-        raise ValueError(
-            f"out.scale_mma must have shape {expected_scale_mma}, got {tuple(out.scale_mma.shape)}"
-        )
+        from b12x._lib.gating import is_sm89
+
+        if not (
+            is_sm89(out.scale_mma.device)
+            and out.scale_mma.shape == linear_scale_mma
+            and out.scale_mma.is_contiguous()
+        ):
+            raise ValueError(
+                f"out.scale_mma must have shape {expected_scale_mma}, got {tuple(out.scale_mma.shape)}"
+            )
 
 
 def quantize_wo_a_input_mxfp8(
@@ -2395,6 +2403,12 @@ def materialize_mxfp8_scale_rows(rows: MXFP8Rows) -> torch.Tensor:
         raise ValueError("MXFP8 values must have two or three logical dimensions")
     m, k = rows.values.shape[:2]
     groups = 1 if rows.values.ndim == 2 else rows.values.shape[2]
+    if (
+        k % MXFP8_SCALE_VEC_SIZE == 0
+        and rows.scale_mma.shape == (groups, m, k // MXFP8_SCALE_VEC_SIZE)
+        and rows.scale_mma.is_contiguous()
+    ):
+        return rows.scale_mma
     if k % MXFP8_SCALE_VEC_SIZE or rows.scale_mma.shape != (
         32,
         4,

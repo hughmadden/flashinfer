@@ -22,6 +22,7 @@ from b12x._lib.compile_plan import attach_programs
 from b12x._lib.program_cache import register_program_cache
 from b12x._lib.intrinsics.reduction import warp_reduce
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
+from b12x._lib.sm80_pipeline import target_is_pre_hopper
 from b12x._lib.utils.device import current_cuda_stream
 from b12x._lib.utils.pointers import make_ptr
 
@@ -253,32 +254,59 @@ class _PackedRecurrentQwenKernel:
         scale: Float32,
         stream: cuda.CUstream,
     ):
-        self.kernel(
-            mixed_qkv,
-            a,
-            b,
-            A_log,
-            dt_bias,
-            recurrent_state,
-            query_start_loc,
-            num_accepted_tokens,
-            state_indices,
-            num_seqs,
-            output,
-            state_slot_stride,
-            mixed_token_stride,
-            a_token_stride,
-            b_token_stride,
-            output_token_stride,
-            state_index_request_stride,
-            state_index_column_stride,
-            scale,
-        ).launch(
-            grid=(self.work_ctas, 1, 1),
-            block=(_THREADS, 1, 1),
-            cluster=(1, 1, 1),
-            stream=stream,
-        )
+        if cutlass.const_expr(target_is_pre_hopper()):
+            self.kernel(
+                mixed_qkv,
+                a,
+                b,
+                A_log,
+                dt_bias,
+                recurrent_state,
+                query_start_loc,
+                num_accepted_tokens,
+                state_indices,
+                num_seqs,
+                output,
+                state_slot_stride,
+                mixed_token_stride,
+                a_token_stride,
+                b_token_stride,
+                output_token_stride,
+                state_index_request_stride,
+                state_index_column_stride,
+                scale,
+            ).launch(
+                grid=(self.work_ctas, 1, 1),
+                block=(_THREADS, 1, 1),
+                stream=stream,
+            )
+        else:
+            self.kernel(
+                mixed_qkv,
+                a,
+                b,
+                A_log,
+                dt_bias,
+                recurrent_state,
+                query_start_loc,
+                num_accepted_tokens,
+                state_indices,
+                num_seqs,
+                output,
+                state_slot_stride,
+                mixed_token_stride,
+                a_token_stride,
+                b_token_stride,
+                output_token_stride,
+                state_index_request_stride,
+                state_index_column_stride,
+                scale,
+            ).launch(
+                grid=(self.work_ctas, 1, 1),
+                block=(_THREADS, 1, 1),
+                cluster=(1, 1, 1),
+                stream=stream,
+            )
 
     @cute.jit
     def _zero_request(
