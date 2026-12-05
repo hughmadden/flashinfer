@@ -163,15 +163,53 @@ def _split_budget(query: PagedDecodeQuery, head_splits: int) -> int:
     )
 
 
+def _is_sm89_tc_query(query: PagedDecodeQuery, device=None) -> bool:
+    """Return True when ``device`` is pre-Hopper (< SM90) and eligible for the
+    SM89 5-warp (80-row) D=128 Tensor-Core split-KV path."""
+    if device is None:
+        return False
+    cc = getattr(device, "compute_capability", None)
+    if cc is None or int(cc[0]) >= 9:
+        return False
+    return bool(
+        query.kv_dtype in ("bfloat16", "float8_e4m3fn")
+        and query.head_dim_qk == 128
+        and query.head_dim_vo == 128
+        and not query.has_relative_bias
+        and query.tail_pages_per_request == 0
+        and query.max_q_per_req * query.group_size <= 80
+        and (query.page_size & (query.page_size - 1)) == 0
+    )
+
+
 def default_config(query: PagedDecodeQuery, device=None) -> PagedDecodeConfig:
-    """Measured defaults on SM120 (RTX PRO 6000, 188 SMs).
+    """Measured defaults on SM120 (RTX PRO 6000, 188 SMs), plus SM89 2-CTAs/SM
+    split-KV sizing for the native SM89 Tensor-Core path.
 
     Full-context layers split the KV range across CTAs.  Sliding-window layers
-    scan one window per request: no split, with the GQA group sliced across
-    CTAs instead.  Non-causal (speculative-drafter) layers pick by batch size.
+    scan one window per request: no split on SM120 (with the GQA group sliced
+    across CTAs instead), or split-KV on SM89 when ``window_left >= 256`` and
+    filling 2 CTAs/SM amortizes the merge.  Non-causal (speculative-drafter)
+    layers pick by batch size.
     """
     hs_choices = [hs for hs in _head_split_choices(query) if _rows_fit(query, hs)]
-    if not query.causal:
+    sm89_splits: int | None = None
+    if _is_sm89_tc_query(query, device):
+        base_ctas = max(1, query.max_batch * query.num_kv_heads)
+        target_splits = max(
+            1, min(MAX_SPLITS, (2 * query.sm_count) // base_ctas)
+        )
+        if query.window_left < 0:
+            sm89_splits = target_splits
+        elif query.window_left >= 256:
+            max_win_splits = max(
+                1, (query.window_left + query.max_q_per_req + 63) // 64
+            )
+            sm89_splits = max(1, min(target_splits, max_win_splits))
+        else:
+            sm89_splits = 1
+        split, hs = (sm89_splits > 1), 1
+    elif not query.causal:
         if query.max_batch <= 2:
             split, hs = True, 4
         elif query.max_batch <= 12:
@@ -194,7 +232,10 @@ def default_config(query: PagedDecodeQuery, device=None) -> PagedDecodeConfig:
     )
     while stages > 2 and _stage_bytes(query, 16, stages) + 2048 > SMEM_LIMIT:
         stages -= 1
-    splits = _split_budget(query, hs) if split else 1
+    if sm89_splits is not None:
+        splits = sm89_splits
+    else:
+        splits = _split_budget(query, hs) if split else 1
     return PagedDecodeConfig(
         split_kv=split,
         max_splits=splits,
