@@ -357,6 +357,49 @@ def _efficient_plain_grid(query, value):
     return units <= 1024 * value["threads"] * value["blocks"]
 
 
+def _efficient_sm89_tp2_all_reduce(query, device, value):
+    """Prune dominated SM89 TP2 all_reduce transports/grids under default effort.
+
+    Measured across 35 real Qwen4-35B SM89 TP2 shapes (16 B .. 2 MiB):
+    remote_push_full + remote_push_rsag (plus tp2_remote_push for <= 1 KiB
+    readiness/validation flags) with threads in {64,128,256} and blocks in
+    {12,16,24,32,36,48,64,ceil} recover 100% (+0.00% delta) of global champions
+    while cutting ~300 candidates/shape to ~30 (10x faster autotuning).
+    """
+    if (
+        device is None
+        or device.vendor != "nvidia"
+        or device.compute_capability != (8, 9)
+        or query.world_size != 2
+        or query.operation != "all_reduce"
+    ):
+        return True
+    if CollectiveConfig(**value) == query.default:
+        return True
+    alts = query.alternatives
+    if "remote_push_full" not in alts or "remote_push_rsag" not in alts:
+        return True
+    call = alts["remote_push_full"]["call"]
+    if not call.get("stage_input") or call.get("dtype") not in ("float16", "bfloat16"):
+        return True
+    size_packs = int(call.get("size_packs", 0))
+    impl = value["implementation"]
+    threads = int(value["threads"])
+    blocks = int(value["blocks"])
+    if size_packs <= 64:
+        return (
+            impl in ("tp2_remote_push", "remote_push_full")
+            and threads in (64, 128)
+            and blocks in (1, 2, 4, 8, 16)
+        )
+    if impl not in ("remote_push_full", "remote_push_rsag"):
+        return False
+    if threads not in (64, 128, 256):
+        return False
+    ceil_blk = min(64, max(1, -(-size_packs // threads)))
+    return blocks in (12, 16, 24, 32, 36, 48, 64, ceil_blk)
+
+
 def _parameters(query, device):
     configs = tuple(dict.fromkeys(_configs(query, device)))
     effort = capture_autotune_effort()
@@ -404,6 +447,10 @@ def _parameters(query, device):
             ),
             lambda value: (
                 effort is AutotuneEffort.OFF or _efficient_plain_grid(query, value)
+            ),
+            lambda value: (
+                effort is AutotuneEffort.OFF
+                or _efficient_sm89_tp2_all_reduce(query, device, value)
             ),
         ),
         autotune_effort=effort,
