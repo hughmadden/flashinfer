@@ -355,6 +355,17 @@ def _default_config(query, device):
     if query.activation_mode == "a16" or query.recipe in BLOCK_CODECS:
         if nvfp4_a16_tc_gemv_eligible(query, device):
             return _nvfp4_tc_gemv_default_config(query)
+        sm89_dequant_cfg = BlockscaledConfig(
+            mode="a16",
+            tile_m=16,
+            tile_n=64,
+            tile_k=64,
+            split_k=1,
+            mma_warps=4,
+            a16_backend="auto",
+        )
+        if mxfp8_sm89_a16_dequant(query, sm89_dequant_cfg, device):
+            return sm89_dequant_cfg
         return _a16_default_config(query, device)
     return BlockscaledConfig(mode="quantized")
 
@@ -459,6 +470,23 @@ def mxfp8_a16_dequant(query, config):
     )
 
 
+def mxfp8_sm89_a16_dequant(query, config, device):
+    """On SM89, TMA A16 is unavailable; MXFP8 A16 ``auto`` uses Triton dequant + BF16 GEMM."""
+    if device is None or device.compute_capability != (8, 9):
+        return False
+    limit = MXFP8_A16_DEQUANT_MAX_BYTES
+    if query.workspace_nbytes is not None:
+        limit = min(limit, query.workspace_nbytes)
+    return (
+        query.recipe == "mxfp8"
+        and config.mode == "a16"
+        and config.a16_backend == "auto"
+        and query.workspace_form == "provided"
+        and query.in_features % 32 == 0
+        and query.out_features * query.in_features * 2 <= limit
+    )
+
+
 def functional_mxfp8_quantization(query, config):
     return (
         query.recipe == "mxfp8"
@@ -481,7 +509,7 @@ def mxfp8_a16_tc_gemv_eligible(query, device):
 
     return (
         device is not None
-        and device.compute_capability in ((12, 0), (12, 1))
+        and device.compute_capability in ((8, 9), (12, 0), (12, 1))
         and query.recipe == "mxfp8"
         and query.num_tokens <= MXFP8_TC_GEMV_MAX_ROWS
         # The extended row capacity is qualified for contiguous activations.
@@ -739,7 +767,18 @@ def _validate_config(query, config, device):
         if query.padded_in_features % 32 or query.out_features % 8:
             raise ValueError("A16 requires stored K32 and N8")
         if device is None or device.compute_capability not in ((12, 0), (12, 1)):
-            raise ValueError("A16 requires SM120/SM121")
+            if not mxfp8_sm89_a16_dequant(query, config, device):
+                raise ValueError("A16 requires SM120/SM121")
+            if (
+                config.tile_m,
+                config.tile_n,
+                config.tile_k,
+                config.split_k,
+                config.mma_warps,
+            ) != (16, 64, 64, 1, 4):
+                raise ValueError(
+                    "SM89 MXFP8 A16 dequant uses canonical (16, 64, 64, 1, 4) geometry"
+                )
         if not query.source_contiguous or not query.source_aligned:
             raise ValueError("A16 requires contiguous 16-byte-aligned source storage")
         if query.workspace_nbytes is not None:
@@ -747,6 +786,10 @@ def _validate_config(query, config, device):
             needed = (
                 split * query.num_tokens * query.out_features * 4 if split > 1 else 0
             )
+            if mxfp8_a16_dequant(query, config) or mxfp8_sm89_a16_dequant(
+                query, config, device
+            ):
+                needed = max(needed, query.out_features * query.in_features * 2)
             if query.workspace_nbytes < needed:
                 raise ValueError("caller workspace is too small for A16 split-K")
     else:
@@ -755,7 +798,13 @@ def _validate_config(query, config, device):
             for value in (config.tile_m, config.tile_n, config.tile_k, config.split_k)
         ):
             raise ValueError("quantized execution has no A16 launch knobs")
-        if query.padded_in_features % (256 if query.recipe == "mxfp4" else 128):
+        sm89_mxfp8 = (
+            device is not None
+            and device.compute_capability == (8, 9)
+            and query.recipe == "mxfp8"
+        )
+        k_req = 256 if query.recipe == "mxfp4" else (64 if sm89_mxfp8 else 128)
+        if query.padded_in_features % k_req:
             raise ValueError(
                 "quantized execution requires K256 for MXFP4 or K128 otherwise"
             )
@@ -802,7 +851,11 @@ def _tuning_parameters(query, device):
 
     from ._mxfp8_tc_gemv import mxfp8_tc_gemv_active_k
 
-    expanded = mxfp8_a16_dequant(query, BlockscaledConfig(mode="a16"))
+    sm89 = device is not None and device.compute_capability == (8, 9)
+    sm89_dequant = mxfp8_sm89_a16_dequant(
+        query, BlockscaledConfig(mode="a16"), device
+    )
+    expanded = mxfp8_a16_dequant(query, BlockscaledConfig(mode="a16")) or sm89_dequant
     mxfp8_tc_gemv = mxfp8_a16_tc_gemv_eligible(query, device)
     nvfp4_tc_gemv = nvfp4_a16_tc_gemv_eligible(query, device)
     tc_gemv = mxfp8_tc_gemv or nvfp4_tc_gemv
@@ -969,6 +1022,8 @@ def _tuning_parameters(query, device):
             ):
                 return True
             if parameters["mode"] == "a16" and parameters["a16_backend"] == "auto":
+                if sm89:
+                    return sm89_dequant
                 return (
                     parameters["tile_m"] == 16
                     and parameters["tile_n"] in (32, 64, 128)
@@ -1000,11 +1055,16 @@ def _tuning_parameters(query, device):
             return parameters["mode"] != "a16" or parameters["a16_backend"] == "tc_gemv"
         return True
 
-    a16_backends = ("auto",)
-    if expanded:
-        a16_backends = (*a16_backends, "packed")
+    if sm89:
+        a16_backends = ("auto",) if sm89_dequant else ()
+    else:
+        a16_backends = ("auto",)
+        if expanded:
+            a16_backends = (*a16_backends, "packed")
     if tc_gemv:
         a16_backends = (*a16_backends, "tc_gemv")
+    if not a16_backends:
+        a16_backends = ("auto",)
 
     return ParameterSpace.create(
         TUNING.knobs,
@@ -1101,7 +1161,9 @@ def _equivalence(query, device, config):
                 active_k, config.split_k, config.mma_warps or 8
             ),
         }
-    if mxfp8_a16_dequant(query, config):
+    if mxfp8_a16_dequant(query, config) or mxfp8_sm89_a16_dequant(
+        query, config, device
+    ):
         return {"mode": "a16", "backend": "dequant"}
     n, k, split = effective_a16_config(query, config)
     return {

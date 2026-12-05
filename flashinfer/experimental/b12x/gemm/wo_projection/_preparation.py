@@ -175,12 +175,15 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
     invocation = FrozenMapping(invocation)
     query = _query(caps, invocation)
     # _lower_dense_gemm_fused_quant_a currently quantizes rows 0..7 per M-tile
-    # (row_local = lane // 4) and validates 1 <= M <= 8.
+    # (row_local = lane // 4), validates 1 <= M <= 8, and uses Hopper+ TMA.
     use_fused_b = caps.max_tokens <= 8 and not query.dynamic_tokens
     fused = {}
 
+    def _use_fused_b(device):
+        return use_fused_b and device.identity.compute_capability >= (9, 0)
+
     def fused_b(config, device):
-        if not use_fused_b:
+        if not _use_fused_b(device):
             return None
         key = (device.identity, config)
         if key not in fused:
@@ -298,7 +301,7 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
                 )
             a_lowering = _lower_query(a_query, device.identity, a_options)
             if (
-                not use_fused_b
+                not _use_fused_b(device)
                 and caps.dtype == torch.bfloat16
                 and caps.rank % 32 == 0
                 and (caps.rank * caps.groups) % 128 == 0
@@ -471,7 +474,7 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
                         CompileJob.DEVICE_ORDINAL,
                     ),
                 )
-                if use_fused_b
+                if _use_fused_b(device)
                 else ()
             ),
             CompileJob.create(
@@ -519,7 +522,7 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
                     fused_b(config, device),
                     torch.device("cuda", device.ordinal),
                 )
-                if use_fused_b
+                if _use_fused_b(device)
                 else None
             ),
             compile_wo_quantizers(_compile_query_payload(query), device.ordinal),
@@ -905,6 +908,7 @@ class _PreparedWO:
                 binding.x_q if self.a16_split_k > 1 else None,
                 flags,
                 stream_int,
+                linear_scales=(binding.weights.wo_a.scale_mma.ndim == 3),
             )
             self.a16_wo_b(
                 binding.tmp,
@@ -914,6 +918,7 @@ class _PreparedWO:
                 None,
                 None,
                 stream_int,
+                linear_scales=(binding.weights.wo_b.scale_mma.ndim == 3),
             )
             return binding.output if binding.return_3d else binding.output[:, :, 0]
         tokens = binding.source_tgd.shape[0]
@@ -1002,6 +1007,7 @@ class _PreparedWO:
                 binding.x_q if self.a16_split_k > 1 else None,
                 flags,
                 stream_int,
+                linear_scales=(binding.weights.wo_a.scale_mma.ndim == 3),
             )
             self.a16_wo_b(
                 binding.tmp,
@@ -1011,6 +1017,7 @@ class _PreparedWO:
                 None,
                 None,
                 stream_int,
+                linear_scales=(binding.weights.wo_b.scale_mma.ndim == 3),
             )
             return binding.output if binding.return_3d else binding.output[:, :, 0]
         tokens = binding.o.shape[0]

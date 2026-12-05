@@ -36,6 +36,7 @@ from cutlass._mlir.dialects import llvm
 
 from b12x._lib.compiler import KernelCompileSpec
 from b12x._lib.compiler import compile as b12x_compile
+from b12x._lib.gating import get_compute_capability
 from b12x._lib.intrinsics.arch import get_sm_version
 from b12x._lib.intrinsics.memory import (
     ld_global_nc_v4_u32,
@@ -44,6 +45,7 @@ from b12x._lib.intrinsics.memory import (
 )
 from b12x._lib.intrinsics.reduction import warp_reduce
 from b12x._lib.program_cache import program_cache
+from b12x._lib.sm80_pipeline import target_is_pre_hopper
 from b12x._lib.utils.device import current_cuda_stream, get_active_sm_count
 
 from ._cute_kernels import _add, _fake_pointer, _numeric_type, _pointer
@@ -134,6 +136,7 @@ class _FusedVerify:
         self.weight_type = weight_type
         self.norm_type = norm_type
         self.nq = self.spec + 1
+        self.use_cluster = not target_is_pre_hopper()
 
     @cute.jit
     def __call__(
@@ -174,47 +177,89 @@ class _FusedVerify:
         eps: Float32,
         stream: cuda.CUstream,
     ):
-        self.kernel(
-            x,
-            conv_weight,
-            conv_slots,
-            fresh,
-            accepted,
-            conv_state,
-            gate,
-            beta,
-            a_log,
-            bias,
-            state,
-            starts,
-            indices,
-            live_seqs,
-            live_tokens,
-            output,
-            z,
-            norm_weight,
-            corrections,
-            kg,
-            conv_slot_stride,
-            index_stride,
-            state_stride,
-            correction_stride,
-            kg_stride,
-            beta_row_stride,
-            beta_head_stride,
-            z_row_stride,
-            z_head_stride,
-            capacity,
-            token_capacity,
-            scale,
-            lower,
-            eps,
-        ).launch(
-            grid=(self.tiles, capacity * self.heads, 1),
-            block=(self.block_v * 8, 1, 1),
-            cluster=(self.tiles, 1, 1),
-            stream=stream,
-        )
+        if cutlass.const_expr(self.use_cluster):
+            self.kernel(
+                x,
+                conv_weight,
+                conv_slots,
+                fresh,
+                accepted,
+                conv_state,
+                gate,
+                beta,
+                a_log,
+                bias,
+                state,
+                starts,
+                indices,
+                live_seqs,
+                live_tokens,
+                output,
+                z,
+                norm_weight,
+                corrections,
+                kg,
+                conv_slot_stride,
+                index_stride,
+                state_stride,
+                correction_stride,
+                kg_stride,
+                beta_row_stride,
+                beta_head_stride,
+                z_row_stride,
+                z_head_stride,
+                capacity,
+                token_capacity,
+                scale,
+                lower,
+                eps,
+            ).launch(
+                grid=(self.tiles, capacity * self.heads, 1),
+                block=(self.block_v * 8, 1, 1),
+                cluster=(self.tiles, 1, 1),
+                stream=stream,
+            )
+        else:
+            self.kernel_single_cta(
+                x,
+                conv_weight,
+                conv_slots,
+                fresh,
+                accepted,
+                conv_state,
+                gate,
+                beta,
+                a_log,
+                bias,
+                state,
+                starts,
+                indices,
+                live_seqs,
+                live_tokens,
+                output,
+                z,
+                norm_weight,
+                corrections,
+                kg,
+                conv_slot_stride,
+                index_stride,
+                state_stride,
+                correction_stride,
+                kg_stride,
+                beta_row_stride,
+                beta_head_stride,
+                z_row_stride,
+                z_head_stride,
+                capacity,
+                token_capacity,
+                scale,
+                lower,
+                eps,
+            ).launch(
+                grid=(1, capacity * self.heads, 1),
+                block=(self.block_v * 8, 1, 1),
+                stream=stream,
+            )
 
     @cute.kernel
     def kernel(
@@ -585,6 +630,344 @@ class _FusedVerify:
                 )
                 output[off] = BFloat16(_mul(weighted, _sigmoid_triton(gate_input)))
 
+    @cute.kernel
+    def kernel_single_cta(
+        self,
+        x: cute.Pointer,
+        conv_weight: cute.Pointer,
+        conv_slots: cute.Pointer,
+        fresh: cute.Pointer,
+        accepted: cute.Pointer,
+        conv_state: cute.Pointer,
+        gate: cute.Pointer,
+        beta: cute.Pointer,
+        a_log: cute.Pointer,
+        bias: cute.Pointer,
+        state: cute.Pointer,
+        starts: cute.Pointer,
+        indices: cute.Pointer,
+        live_seqs: cute.Pointer,
+        live_tokens: cute.Pointer,
+        output: cute.Pointer,
+        z: cute.Pointer,
+        norm_weight: cute.Pointer,
+        corrections: cute.Pointer,
+        kg: cute.Pointer,
+        conv_slot_stride: Int64,
+        index_stride: Int64,
+        state_stride: Int64,
+        correction_stride: Int64,
+        kg_stride: Int64,
+        beta_row_stride: Int64,
+        beta_head_stride: Int64,
+        z_row_stride: Int64,
+        z_head_stride: Int64,
+        capacity: Int32,
+        token_capacity: Int32,
+        scale: Float32,
+        lower: Float32,
+        eps: Float32,
+    ):
+        """Pre-Hopper single-CTA fallback: identical arithmetic, local SMEM without clusters."""
+        _, request_head, _ = cute.arch.block_idx()
+        tid, _, _ = cute.arch.thread_idx()
+        request = Int32(request_head) // self.heads
+        head = Int32(request_head) % self.heads
+        tid = Int32(tid)
+        lane = tid % 32
+        warp = tid // 32
+        warps = self.block_v * 8 // 32
+        threads = self.block_v * 8
+        key_lane = tid % 8
+        local_row = tid // 8
+
+        smem = cutlass.utils.SmemAllocator()
+        conv_out = smem.allocate_tensor(
+            Float32,
+            cute.make_layout((128 * self.nq,)),
+            byte_alignment=16,
+        )
+        vectors = smem.allocate_tensor(
+            Float32,
+            cute.make_layout((3, self.window, 128), stride=(self.window * 128, 128, 1)),
+            byte_alignment=16,
+        )
+        decoded_all = smem.allocate_tensor(
+            Float32,
+            cute.make_layout((self.window, 128), stride=(128, 1)),
+            byte_alignment=16,
+        )
+        inverse_rms = smem.allocate_tensor(
+            Float32, cute.make_layout((self.window,)), byte_alignment=16
+        )
+        inv_beta = smem.allocate_tensor(
+            Float32, cute.make_layout((self.window,)), byte_alignment=16
+        )
+
+        bounded_tokens = cutlass.max(
+            Int32(0), cutlass.min(Int32(live_tokens[0]), token_capacity)
+        )
+        if request == 0:
+            for sub_tile in cutlass.range_constexpr(self.tiles):
+                token = bounded_tokens + tid // self.block_v
+                while token < token_capacity:
+                    off = (
+                        Int64(token) * self.strides[9]
+                        + head.to(Int64) * self.strides[10]
+                        + (Int32(sub_tile * self.block_v) + tid % self.block_v).to(Int64)
+                    )
+                    output[off] = BFloat16(0.0)
+                    token += threads // self.block_v
+
+        seqs = Int32(live_seqs[0])
+        if request < seqs and request < capacity:
+            start = Int32(starts[request])
+            end = Int32(starts[request + 1])
+            count = end - start
+            source = Int64(indices[request.to(Int64) * index_stride])
+            a = cute.math.exp(Float32(a_log[head]), fastmath=False)
+            if source != self.null:
+                if tid < self.window and tid < count:
+                    token = Int64(start + tid)
+                    bv = Float32(
+                        beta[
+                            token * beta_row_stride + head.to(Int64) * beta_head_stride
+                        ]
+                    )
+                    inv_beta[tid] = Float32(1.0) + cute.math.exp(-bv, fastmath=False)
+                for step in cutlass.range_constexpr(
+                    (self.window * 128 + threads - 1) // threads
+                ):
+                    index = tid + step * threads
+                    pos = index // 128
+                    column = index % 128
+                    if index < self.window * 128 and pos < count:
+                        token = Int64(start + pos)
+                        raw = Float32(
+                            gate[
+                                token * self.strides[1]
+                                + head.to(Int64) * self.strides[2]
+                                + column.to(Int64)
+                            ]
+                        )
+                        biased = raw + Float32(
+                            bias[head.to(Int64) * self.strides[5] + column.to(Int64)]
+                        )
+                        activated = lower / (
+                            1.0 + cute.math.exp(-a * biased, fastmath=False)
+                        )
+                        vectors[2, pos, column] = cute.math.exp(
+                            activated, fastmath=False
+                        )
+                        kg_base = (
+                            source * kg_stride
+                            + (head.to(Int64) * self.window + Int64(pos)) * 256
+                        )
+                        kg[kg_base + 128 + column.to(Int64)] = BFloat16(raw)
+
+            slot = Int64(conv_slots[request])
+            fresh_value = Int32(fresh[request])
+            rollback = cutlass.min(Int32(accepted[request]) - 1, Int32(self.spec))
+            for sub_tile in cutlass.range_constexpr(self.tiles):
+                if tid < 3 * self.block_v:
+                    part = tid // self.block_v
+                    column = Int32(sub_tile * self.block_v) + tid % self.block_v
+                    channel = part * self.width + head * 128 + column
+                    state_base = (
+                        slot * conv_slot_stride + Int64(channel) * self.channel_stride
+                    )
+                    history = cute.make_rmem_tensor((self.history,), Float32)
+                    for position in cutlass.range_constexpr(self.history):
+                        history[position] = Float32(0.0)
+                        source_position = Int32(position) + rollback
+                        if (
+                            slot >= 0
+                            and fresh_value == 0
+                            and source_position >= 0
+                            and source_position < self.capacity_positions
+                        ):
+                            history[position] = Float32(
+                                conv_state[
+                                    state_base
+                                    + Int64(source_position) * self.position_stride
+                                ]
+                            )
+                    query = cute.make_rmem_tensor((self.nq,), Float32)
+                    for relative in cutlass.range_constexpr(self.nq):
+                        query[relative] = Float32(0.0)
+                        if relative < count:
+                            query[relative] = Float32(
+                                x[Int64(start + relative) * self.x_stride + Int64(channel)]
+                            )
+                    weights = cute.make_rmem_tensor((self.kernel_size,), Float32)
+                    for tap in cutlass.range_constexpr(self.kernel_size):
+                        weights[tap] = Float32(
+                            conv_weight[Int64(channel) * self.kernel_size + tap]
+                        )
+                    for relative in cutlass.range_constexpr(self.nq):
+                        if relative < count:
+                            accumulator = Float32(0.0)
+                            for tap in cutlass.range_constexpr(self.kernel_size):
+                                lag = self.kernel_size - 1 - tap
+                                if cutlass.const_expr(relative >= lag):
+                                    accumulator = _fma(
+                                        query[relative - lag], weights[tap], accumulator
+                                    )
+                                elif cutlass.const_expr(self.history + relative >= lag):
+                                    accumulator = _fma(
+                                        history[self.history + relative - lag],
+                                        weights[tap],
+                                        accumulator,
+                                    )
+                            convolved = Float32(BFloat16(accumulator))
+                            activated = Float32(
+                                BFloat16(_mul(_sigmoid_triton(convolved), convolved))
+                            )
+                            if slot < 0:
+                                activated = Float32(0.0)
+                            if part == 2:
+                                conv_out[column * self.nq + relative] = activated
+                            else:
+                                if cutlass.const_expr(relative < self.window):
+                                    vectors[part, relative, column] = activated
+                    if slot >= 0 and count > 0:
+                        for position in cutlass.range_constexpr(self.history):
+                            value = Float32(0.0)
+                            if cutlass.const_expr(position + 1 < self.history):
+                                value = history[position + 1]
+                            else:
+                                value = query[position + 1 - self.history]
+                            conv_state[
+                                state_base + Int64(position) * self.position_stride
+                            ] = BFloat16(value)
+                        for candidate in cutlass.range_constexpr(self.spec):
+                            conv_state[
+                                state_base
+                                + Int64(self.history + candidate) * self.position_stride
+                            ] = BFloat16(query[candidate + 1])
+            cute.arch.sync_threads()
+
+            if source == self.null:
+                for sub_tile in cutlass.range_constexpr(self.tiles):
+                    row = Int32(sub_tile * self.block_v) + local_row
+                    for pos in cutlass.range_constexpr(self.window):
+                        if pos < count and key_lane == 0:
+                            decoded_all[pos, row] = Float32(0.0)
+            else:
+                for step in cutlass.range_constexpr((self.window + warps - 1) // warps):
+                    pos = warp + step * warps
+                    if pos < count:
+                        kg_base = (
+                            source * kg_stride
+                            + (head.to(Int64) * self.window + Int64(pos)) * 256
+                        )
+                        qsum = Float32(0.0)
+                        ksum = Float32(0.0)
+                        for j in cutlass.range_constexpr(4):
+                            k = lane + j * 32
+                            qv = Float32(vectors[0, pos, k])
+                            kv = Float32(vectors[1, pos, k])
+                            qsum += qv * qv
+                            ksum += kv * kv
+                            kg[kg_base + k.to(Int64)] = BFloat16(kv)
+                        qinv = cute.math.rsqrt(
+                            warp_reduce(qsum, _add) + 1.0e-6, fastmath=False
+                        )
+                        kinv = cute.math.rsqrt(
+                            warp_reduce(ksum, _add) + 1.0e-6, fastmath=False
+                        )
+                        for j in cutlass.range_constexpr(4):
+                            k = lane + j * 32
+                            vectors[0, pos, k] = (
+                                Float32(vectors[0, pos, k]) * qinv * scale
+                            )
+                            vectors[1, pos, k] = Float32(vectors[1, pos, k]) * kinv
+                cute.arch.sync_threads()
+                for sub_tile in cutlass.range_constexpr(self.tiles):
+                    row = Int32(sub_tile * self.block_v) + local_row
+                    s = cute.make_rmem_tensor((16,), Float32)
+                    base = (
+                        source * state_stride
+                        + head.to(Int64) * self.strides[7]
+                        + row.to(Int64) * self.strides[8]
+                    )
+                    for j in cutlass.range_constexpr(16):
+                        s[j] = Float32(state[base + Int64(key_lane + j * 8)])
+                    values = cute.make_rmem_tensor((self.window,), Float32)
+                    for pos in cutlass.range_constexpr(self.window):
+                        values[pos] = Float32(0.0)
+                        if pos < count:
+                            values[pos] = Float32(conv_out[row * self.nq + pos])
+                    for pos in cutlass.range_constexpr(self.window):
+                        if pos < count:
+                            denom = Float32(inv_beta[pos])
+                            dot = Float32(0.0)
+                            for j in cutlass.range_constexpr(16):
+                                k = key_lane + j * 8
+                                s[j] = s[j] * Float32(vectors[2, pos, k])
+                                dot += s[j] * Float32(vectors[1, pos, k])
+                            dot = warp_reduce(dot, _add, 8)
+                            delta = (values[pos] - dot) / denom
+                            decoded = Float32(0.0)
+                            for j in cutlass.range_constexpr(16):
+                                k = key_lane + j * 8
+                                s[j] = s[j] + delta * Float32(vectors[1, pos, k])
+                                decoded += s[j] * Float32(vectors[0, pos, k])
+                            decoded = warp_reduce(decoded, _add, 8)
+                            if key_lane == 0:
+                                rounded = Float32(BFloat16(decoded))
+                                decoded_all[pos, row] = rounded
+                                record = (
+                                    source * correction_stride
+                                    + (head.to(Int64) * self.window + Int64(pos)) * 128
+                                    + row.to(Int64)
+                                )
+                                corrections[record] = delta
+            cute.arch.sync_threads()
+
+            for step in cutlass.range_constexpr((self.window + warps - 1) // warps):
+                pos = warp + step * warps
+                if pos < count:
+                    sums = cute.make_rmem_tensor((4,), Float32)
+                    for w in cutlass.range_constexpr(4):
+                        value = Float32(decoded_all[pos, w * 32 + lane])
+                        square = _mul(value, value)
+                        for level in cutlass.range_constexpr(5):
+                            square = _addrn(
+                                square,
+                                cute.arch.shuffle_sync_bfly(square, offset=16 >> level),
+                            )
+                        sums[w] = square
+                    total = _addrn(_addrn(sums[0], sums[2]), _addrn(sums[1], sums[3]))
+                    if lane == 0:
+                        inverse_rms[pos] = _rsqrt_ftz(
+                            _addrn(eps, _div_full(total, Float32(128.0)))
+                        )
+            cute.arch.sync_threads()
+            norm_pos = key_lane
+            if norm_pos < count:
+                token = Int64(start + norm_pos)
+                for sub_tile in cutlass.range_constexpr(self.tiles):
+                    row = Int32(sub_tile * self.block_v) + local_row
+                    norm_value = Float32(norm_weight[row])
+                    gate_input = Float32(
+                        z[
+                            token * z_row_stride
+                            + head.to(Int64) * z_head_stride
+                            + row.to(Int64)
+                        ]
+                    )
+                    normalized = _mul(
+                        Float32(inverse_rms[norm_pos]), Float32(decoded_all[norm_pos, row])
+                    )
+                    weighted = _mul(normalized, norm_value)
+                    off = (
+                        token * self.strides[9]
+                        + head.to(Int64) * self.strides[10]
+                        + row.to(Int64)
+                    )
+                    output[off] = BFloat16(_mul(weighted, _sigmoid_triton(gate_input)))
+
 
 class _ScalarGdnFusedVerify:
     """One-launch scalar-GDN speculative verification: short conv + recovery + gated RMSNorm.
@@ -624,6 +1007,7 @@ class _ScalarGdnFusedVerify:
         self.weight_type = weight_type
         self.norm_type = norm_type
         self.nq = self.spec + 1
+        self.use_cluster = not target_is_pre_hopper()
         self.silu_gate = query.gate_activation == "silu"
         self.round_normalized = bool(round_normalized)
         self.bf16_norm_weight = norm_type is BFloat16
@@ -671,50 +1055,95 @@ class _ScalarGdnFusedVerify:
         eps: Float32,
         stream: cuda.CUstream,
     ):
-        self.kernel(
-            x,
-            conv_weight,
-            conv_slots,
-            fresh,
-            accepted,
-            conv_state,
-            a_in,
-            b_in,
-            a_log,
-            dt_bias,
-            state,
-            starts,
-            indices,
-            live_seqs,
-            live_tokens,
-            output,
-            z,
-            norm_weight,
-            delta_out,
-            keys_out,
-            decay_out,
-            conv_slot_stride,
-            index_stride,
-            state_stride,
-            delta_stride,
-            keys_stride,
-            decay_stride,
-            a_row_stride,
-            a_head_stride,
-            b_row_stride,
-            b_head_stride,
-            z_row_stride,
-            z_head_stride,
-            capacity,
-            token_capacity,
-            scale,
-            eps,
-        ).launch(
-            grid=(self.tiles, capacity * self.key_heads, 1),
-            block=(self.block_v * 8, 1, 1),
-            cluster=(self.tiles, 1, 1),
-            stream=stream,
-        )
+        if cutlass.const_expr(self.use_cluster):
+            self.kernel(
+                x,
+                conv_weight,
+                conv_slots,
+                fresh,
+                accepted,
+                conv_state,
+                a_in,
+                b_in,
+                a_log,
+                dt_bias,
+                state,
+                starts,
+                indices,
+                live_seqs,
+                live_tokens,
+                output,
+                z,
+                norm_weight,
+                delta_out,
+                keys_out,
+                decay_out,
+                conv_slot_stride,
+                index_stride,
+                state_stride,
+                delta_stride,
+                keys_stride,
+                decay_stride,
+                a_row_stride,
+                a_head_stride,
+                b_row_stride,
+                b_head_stride,
+                z_row_stride,
+                z_head_stride,
+                capacity,
+                token_capacity,
+                scale,
+                eps,
+            ).launch(
+                grid=(self.tiles, capacity * self.key_heads, 1),
+                block=(self.block_v * 8, 1, 1),
+                cluster=(self.tiles, 1, 1),
+                stream=stream,
+            )
+        else:
+            self.kernel_single_cta(
+                x,
+                conv_weight,
+                conv_slots,
+                fresh,
+                accepted,
+                conv_state,
+                a_in,
+                b_in,
+                a_log,
+                dt_bias,
+                state,
+                starts,
+                indices,
+                live_seqs,
+                live_tokens,
+                output,
+                z,
+                norm_weight,
+                delta_out,
+                keys_out,
+                decay_out,
+                conv_slot_stride,
+                index_stride,
+                state_stride,
+                delta_stride,
+                keys_stride,
+                decay_stride,
+                a_row_stride,
+                a_head_stride,
+                b_row_stride,
+                b_head_stride,
+                z_row_stride,
+                z_head_stride,
+                capacity,
+                token_capacity,
+                scale,
+                eps,
+            ).launch(
+                grid=(1, capacity * self.key_heads, 1),
+                block=(self.block_v * 8, 1, 1),
+                stream=stream,
+            )
 
     @cute.kernel
     def kernel(
@@ -1192,6 +1621,443 @@ class _ScalarGdnFusedVerify:
                 if cutlass.const_expr(g + 1 < self.group_size):
                     cute.arch.sync_threads()
                     cute.arch.cluster_arrive()
+
+    @cute.kernel
+    def kernel_single_cta(
+        self,
+        x: cute.Pointer,
+        conv_weight: cute.Pointer,
+        conv_slots: cute.Pointer,
+        fresh: cute.Pointer,
+        accepted: cute.Pointer,
+        conv_state: cute.Pointer,
+        a_in: cute.Pointer,
+        b_in: cute.Pointer,
+        a_log: cute.Pointer,
+        dt_bias: cute.Pointer,
+        state: cute.Pointer,
+        starts: cute.Pointer,
+        indices: cute.Pointer,
+        live_seqs: cute.Pointer,
+        live_tokens: cute.Pointer,
+        output: cute.Pointer,
+        z: cute.Pointer,
+        norm_weight: cute.Pointer,
+        delta_out: cute.Pointer,
+        keys_out: cute.Pointer,
+        decay_out: cute.Pointer,
+        conv_slot_stride: Int64,
+        index_stride: Int64,
+        state_stride: Int64,
+        delta_stride: Int64,
+        keys_stride: Int64,
+        decay_stride: Int64,
+        a_row_stride: Int64,
+        a_head_stride: Int64,
+        b_row_stride: Int64,
+        b_head_stride: Int64,
+        z_row_stride: Int64,
+        z_head_stride: Int64,
+        capacity: Int32,
+        token_capacity: Int32,
+        scale: Float32,
+        eps: Float32,
+    ):
+        """Pre-Hopper single-CTA fallback: identical arithmetic, local SMEM without clusters."""
+        _, request_key_head, _ = cute.arch.block_idx()
+        tid, _, _ = cute.arch.thread_idx()
+        request = Int32(request_key_head) // self.key_heads
+        key_head = Int32(request_key_head) % self.key_heads
+        tid = Int32(tid)
+        lane = tid % 32
+        warp = tid // 32
+        warps = self.block_v * 8 // 32
+        threads = self.block_v * 8
+        key_lane = tid % 8
+        local_row = tid // 8
+
+        smem = cutlass.utils.SmemAllocator()
+        conv_out = smem.allocate_tensor(
+            Float32,
+            cute.make_layout((128 * self.nq,)),
+            byte_alignment=16,
+        )
+        vectors = smem.allocate_tensor(
+            Float32,
+            cute.make_layout((2, self.window, 128), stride=(self.window * 128, 128, 1)),
+            byte_alignment=16,
+        )
+        decoded_all = smem.allocate_tensor(
+            Float32,
+            cute.make_layout((self.window, 128), stride=(128, 1)),
+            byte_alignment=16,
+        )
+        inverse_rms = smem.allocate_tensor(
+            Float32, cute.make_layout((self.window,)), byte_alignment=16
+        )
+        scalar_decay = smem.allocate_tensor(
+            Float32, cute.make_layout((self.window,)), byte_alignment=16
+        )
+        beta_val = smem.allocate_tensor(
+            Float32, cute.make_layout((self.window,)), byte_alignment=16
+        )
+
+        bounded_tokens = cutlass.max(
+            Int32(0), cutlass.min(Int32(live_tokens[0]), token_capacity)
+        )
+        if request == 0:
+            for g in cutlass.range_constexpr(self.group_size):
+                zero_head = key_head * self.group_size + Int32(g)
+                for sub_tile in cutlass.range_constexpr(self.tiles):
+                    token = bounded_tokens + tid // self.block_v
+                    while token < token_capacity:
+                        off = (
+                            Int64(token) * Int64(self.out_row_stride)
+                            + zero_head.to(Int64) * Int64(128)
+                            + (Int32(sub_tile * self.block_v) + tid % self.block_v).to(Int64)
+                        )
+                        output[off] = BFloat16(0.0)
+                        token += threads // self.block_v
+
+        seqs = Int32(live_seqs[0])
+        if request < seqs and request < capacity:
+            start = Int32(starts[request])
+            end = Int32(starts[request + 1])
+            count = end - start
+            source = Int64(indices[request.to(Int64) * index_stride])
+            slot = Int64(conv_slots[request])
+            fresh_value = Int32(fresh[request])
+            rollback = cutlass.min(Int32(accepted[request]) - 1, Int32(self.spec))
+
+            # ---- 1a. Q and K short convolution (once per key_head) ----
+            for sub_tile in cutlass.range_constexpr(self.tiles):
+                if tid < 2 * self.block_v:
+                    part = tid // self.block_v
+                    column = Int32(sub_tile * self.block_v) + tid % self.block_v
+                    channel = (part * self.key_heads + key_head) * 128 + column
+                    state_base = (
+                        slot * conv_slot_stride + Int64(channel) * self.channel_stride
+                    )
+                    history = cute.make_rmem_tensor((self.history,), Float32)
+                    for position in cutlass.range_constexpr(self.history):
+                        history[position] = Float32(0.0)
+                        source_position = Int32(position) + rollback
+                        if (
+                            slot >= 0
+                            and fresh_value == 0
+                            and source_position >= 0
+                            and source_position < self.capacity_positions
+                        ):
+                            history[position] = Float32(
+                                conv_state[
+                                    state_base
+                                    + Int64(source_position) * self.position_stride
+                                ]
+                            )
+                    query = cute.make_rmem_tensor((self.nq,), Float32)
+                    for relative in cutlass.range_constexpr(self.nq):
+                        query[relative] = Float32(0.0)
+                        if relative < count:
+                            query[relative] = Float32(
+                                x[Int64(start + relative) * self.x_stride + Int64(channel)]
+                            )
+                    weights = cute.make_rmem_tensor((self.kernel_size,), Float32)
+                    for tap in cutlass.range_constexpr(self.kernel_size):
+                        weights[tap] = Float32(
+                            conv_weight[Int64(channel) * self.kernel_size + tap]
+                        )
+                    for relative in cutlass.range_constexpr(self.nq):
+                        if relative < count:
+                            accumulator = Float32(0.0)
+                            for tap in cutlass.range_constexpr(self.kernel_size):
+                                lag = self.kernel_size - 1 - tap
+                                if cutlass.const_expr(relative >= lag):
+                                    accumulator = _fma(
+                                        query[relative - lag], weights[tap], accumulator
+                                    )
+                                elif cutlass.const_expr(self.history + relative >= lag):
+                                    accumulator = _fma(
+                                        history[self.history + relative - lag],
+                                        weights[tap],
+                                        accumulator,
+                                    )
+                            convolved = Float32(BFloat16(accumulator))
+                            activated = Float32(
+                                BFloat16(_mul(_sigmoid_triton(convolved), convolved))
+                            )
+                            if slot < 0:
+                                activated = Float32(0.0)
+                            if cutlass.const_expr(relative < self.window):
+                                vectors[part, relative, column] = activated
+                    if slot >= 0 and count > 0:
+                        for position in cutlass.range_constexpr(self.history):
+                            value = Float32(0.0)
+                            if cutlass.const_expr(position + 1 < self.history):
+                                value = history[position + 1]
+                            else:
+                                value = query[position + 1 - self.history]
+                            conv_state[
+                                state_base + Int64(position) * self.position_stride
+                            ] = BFloat16(value)
+                        for candidate in cutlass.range_constexpr(self.spec):
+                            conv_state[
+                                state_base
+                                + Int64(self.history + candidate) * self.position_stride
+                            ] = BFloat16(query[candidate + 1])
+
+            cute.arch.sync_threads()
+
+            # ---- 1b. Q and K L2 normalization + normalized key recording ----
+            if source != self.null:
+                for step in cutlass.range_constexpr((self.window + warps - 1) // warps):
+                    pos = warp + step * warps
+                    if pos < count:
+                        qsum = Float32(0.0)
+                        ksum = Float32(0.0)
+                        for j in cutlass.range_constexpr(4):
+                            k = lane + j * 32
+                            qv = Float32(vectors[0, pos, k])
+                            kv = Float32(vectors[1, pos, k])
+                            qsum += qv * qv
+                            ksum += kv * kv
+                        qinv = cute.math.rsqrt(
+                            warp_reduce(qsum, _add) + 1.0e-6, fastmath=False
+                        )
+                        kinv = cute.math.rsqrt(
+                            warp_reduce(ksum, _add) + 1.0e-6, fastmath=False
+                        )
+                        keys_base = (
+                            request.to(Int64) * keys_stride
+                            + (key_head.to(Int64) * self.record_width + Int64(pos))
+                            * 128
+                        )
+                        for j in cutlass.range_constexpr(4):
+                            k = lane + j * 32
+                            q_norm = Float32(vectors[0, pos, k]) * qinv * scale
+                            k_norm = Float32(vectors[1, pos, k]) * kinv
+                            vectors[0, pos, k] = q_norm
+                            vectors[1, pos, k] = k_norm
+                            keys_out[keys_base + k.to(Int64)] = k_norm
+            cute.arch.sync_threads()
+
+            # ---- 2. Per-value-head V conv, scalar-GDN recurrence, and gated RMSNorm ----
+            for g in cutlass.range_constexpr(self.group_size):
+                head = key_head * self.group_size + Int32(g)
+                for sub_tile in cutlass.range_constexpr(self.tiles):
+                    if tid < self.block_v:
+                        column = Int32(sub_tile * self.block_v) + tid
+                        channel = (2 * self.key_heads + head) * 128 + column
+                        state_base = (
+                            slot * conv_slot_stride + Int64(channel) * self.channel_stride
+                        )
+                        history = cute.make_rmem_tensor((self.history,), Float32)
+                        for position in cutlass.range_constexpr(self.history):
+                            history[position] = Float32(0.0)
+                            source_position = Int32(position) + rollback
+                            if (
+                                slot >= 0
+                                and fresh_value == 0
+                                and source_position >= 0
+                                and source_position < self.capacity_positions
+                            ):
+                                history[position] = Float32(
+                                    conv_state[
+                                        state_base
+                                        + Int64(source_position) * self.position_stride
+                                    ]
+                                )
+                        query = cute.make_rmem_tensor((self.nq,), Float32)
+                        for relative in cutlass.range_constexpr(self.nq):
+                            query[relative] = Float32(0.0)
+                            if relative < count:
+                                query[relative] = Float32(
+                                    x[
+                                        Int64(start + relative) * self.x_stride
+                                        + Int64(channel)
+                                    ]
+                                )
+                        weights = cute.make_rmem_tensor((self.kernel_size,), Float32)
+                        for tap in cutlass.range_constexpr(self.kernel_size):
+                            weights[tap] = Float32(
+                                conv_weight[Int64(channel) * self.kernel_size + tap]
+                            )
+                        for relative in cutlass.range_constexpr(self.nq):
+                            if relative < count:
+                                accumulator = Float32(0.0)
+                                for tap in cutlass.range_constexpr(self.kernel_size):
+                                    lag = self.kernel_size - 1 - tap
+                                    if cutlass.const_expr(relative >= lag):
+                                        accumulator = _fma(
+                                            query[relative - lag],
+                                            weights[tap],
+                                            accumulator,
+                                        )
+                                    elif cutlass.const_expr(self.history + relative >= lag):
+                                        accumulator = _fma(
+                                            history[self.history + relative - lag],
+                                            weights[tap],
+                                            accumulator,
+                                        )
+                                convolved = Float32(BFloat16(accumulator))
+                                activated = Float32(
+                                    BFloat16(_mul(_sigmoid_triton(convolved), convolved))
+                                )
+                                if slot < 0:
+                                    activated = Float32(0.0)
+                                conv_out[column * self.nq + relative] = activated
+                        if slot >= 0 and count > 0:
+                            for position in cutlass.range_constexpr(self.history):
+                                value = Float32(0.0)
+                                if cutlass.const_expr(position + 1 < self.history):
+                                    value = history[position + 1]
+                                else:
+                                    value = query[position + 1 - self.history]
+                                conv_state[
+                                    state_base + Int64(position) * self.position_stride
+                                ] = BFloat16(value)
+                            for candidate in cutlass.range_constexpr(self.spec):
+                                conv_state[
+                                    state_base
+                                    + Int64(self.history + candidate) * self.position_stride
+                                ] = BFloat16(query[candidate + 1])
+
+                if source != self.null:
+                    if tid < self.window and tid < count:
+                        token = Int64(start + tid)
+                        a_scale = cute.math.exp(Float32(a_log[head]), fastmath=False)
+                        a_val = Float32(
+                            a_in[token * a_row_stride + head.to(Int64) * a_head_stride]
+                        ) + Float32(dt_bias[head])
+                        softplus = a_val
+                        if a_val <= Float32(20.0):
+                            softplus = cute.math.log1p(
+                                cute.math.exp(a_val, fastmath=False), fastmath=False
+                            )
+                        dec = cute.math.exp(-a_scale * softplus, fastmath=False)
+                        scalar_decay[tid] = dec
+                        bv = Float32(
+                            b_in[token * b_row_stride + head.to(Int64) * b_head_stride]
+                        )
+                        beta_val[tid] = Float32(BFloat16(_sigmoid_triton(bv)))
+                        decay_off = (
+                            request.to(Int64) * decay_stride
+                            + head.to(Int64) * self.record_width
+                            + Int64(tid)
+                        )
+                        decay_out[decay_off] = dec
+                cute.arch.sync_threads()
+
+                if source == self.null:
+                    for sub_tile in cutlass.range_constexpr(self.tiles):
+                        row = Int32(sub_tile * self.block_v) + local_row
+                        for pos in cutlass.range_constexpr(self.window):
+                            if pos < count and key_lane == 0:
+                                decoded_all[pos, row] = Float32(0.0)
+                else:
+                    for sub_tile in cutlass.range_constexpr(self.tiles):
+                        row = Int32(sub_tile * self.block_v) + local_row
+                        s = cute.make_rmem_tensor((16,), Float32)
+                        base = (
+                            source * state_stride
+                            + head.to(Int64) * Int64(128 * 128)
+                            + row.to(Int64) * Int64(128)
+                        )
+                        for j in cutlass.range_constexpr(16):
+                            s[j] = Float32(state[base + Int64(key_lane + j * 8)])
+                        values = cute.make_rmem_tensor((self.window,), Float32)
+                        for pos in cutlass.range_constexpr(self.window):
+                            values[pos] = Float32(0.0)
+                            if pos < count:
+                                values[pos] = Float32(conv_out[row * self.nq + pos])
+                        for pos in cutlass.range_constexpr(self.window):
+                            if pos < count:
+                                dec = Float32(scalar_decay[pos])
+                                b_pos = Float32(beta_val[pos])
+                                dot = Float32(0.0)
+                                for j in cutlass.range_constexpr(16):
+                                    k = key_lane + j * 8
+                                    s[j] = s[j] * dec
+                                    dot += s[j] * Float32(vectors[1, pos, k])
+                                dot = warp_reduce(dot, _add, 8)
+                                delta = (values[pos] - dot) * b_pos
+                                decoded = Float32(0.0)
+                                for j in cutlass.range_constexpr(16):
+                                    k = key_lane + j * 8
+                                    s[j] = s[j] + delta * Float32(vectors[1, pos, k])
+                                    decoded += s[j] * Float32(vectors[0, pos, k])
+                                decoded = warp_reduce(decoded, _add, 8)
+                                if key_lane == 0:
+                                    rounded = Float32(BFloat16(decoded))
+                                    decoded_all[pos, row] = rounded
+                                    record = (
+                                        request.to(Int64) * delta_stride
+                                        + (head.to(Int64) * self.record_width + Int64(pos))
+                                        * 128
+                                        + row.to(Int64)
+                                    )
+                                    delta_out[record] = delta
+                cute.arch.sync_threads()
+
+                for step in cutlass.range_constexpr((self.window + warps - 1) // warps):
+                    pos = warp + step * warps
+                    if pos < count:
+                        sums = cute.make_rmem_tensor((4,), Float32)
+                        for w in cutlass.range_constexpr(4):
+                            value = Float32(decoded_all[pos, w * 32 + lane])
+                            square = _mul(value, value)
+                            for level in cutlass.range_constexpr(5):
+                                square = _addrn(
+                                    square,
+                                    cute.arch.shuffle_sync_bfly(
+                                        square, offset=16 >> level
+                                    ),
+                                )
+                            sums[w] = square
+                        total = _addrn(
+                            _addrn(sums[0], sums[2]), _addrn(sums[1], sums[3])
+                        )
+                        if lane == 0:
+                            inverse_rms[pos] = _rsqrt_ftz(
+                                _addrn(eps, _div_full(total, Float32(128.0)))
+                            )
+                cute.arch.sync_threads()
+                norm_pos = key_lane
+                if norm_pos < count:
+                    token = Int64(start + norm_pos)
+                    for sub_tile in cutlass.range_constexpr(self.tiles):
+                        row = Int32(sub_tile * self.block_v) + local_row
+                        norm_value = Float32(norm_weight[row])
+                        gate_input = Float32(
+                            z[
+                                token * z_row_stride
+                                + head.to(Int64) * z_head_stride
+                                + row.to(Int64)
+                            ]
+                        )
+                        normalized = _mul(
+                            Float32(inverse_rms[norm_pos]),
+                            Float32(decoded_all[norm_pos, row]),
+                        )
+                        if cutlass.const_expr(self.round_normalized):
+                            normalized = Float32(BFloat16(normalized))
+                            if cutlass.const_expr(self.bf16_norm_weight):
+                                weighted = Float32(BFloat16(_mul(normalized, norm_value)))
+                            else:
+                                weighted = _mul(normalized, norm_value)
+                        else:
+                            weighted = _mul(normalized, norm_value)
+                        gate_act = _sigmoid_triton(gate_input)
+                        if cutlass.const_expr(self.silu_gate):
+                            gate_act = _mul(gate_input, gate_act)
+                        off = (
+                            token * Int64(self.out_row_stride)
+                            + head.to(Int64) * Int64(128)
+                            + row.to(Int64)
+                        )
+                        output[off] = BFloat16(_mul(weighted, gate_act))
+
+                if cutlass.const_expr(g + 1 < self.group_size):
+                    cute.arch.sync_threads()
 
 
 class _ScalarGdnQkConvNormPdl:
@@ -1983,8 +2849,14 @@ def _use_parallel_scalar_gdn(query) -> bool:
     return int(query.value_heads) > int(query.key_heads)
 
 
-def _parallel_scalar_gdn_block_v(query, active_sms: int | None) -> int:
-    if int(query.max_seqs) <= 1 and (active_sms is None or active_sms >= 4):
+def _parallel_scalar_gdn_block_v(
+    query, active_sms: int | None, *, allow_cluster: bool = True
+) -> int:
+    if (
+        allow_cluster
+        and int(query.max_seqs) <= 1
+        and (active_sms is None or active_sms >= 4)
+    ):
         return 32
     return 128
 
@@ -2365,8 +3237,10 @@ def _compile_fused_verify(
         )
         if _use_parallel_scalar_gdn(query):
             active_sms = get_active_sm_count(int(device_ordinal))
-            eff_block_v = _parallel_scalar_gdn_block_v(query, active_sms)
             use_pdl = get_sm_version(int(device_ordinal)) >= 90
+            eff_block_v = _parallel_scalar_gdn_block_v(
+                query, active_sms, allow_cluster=use_pdl
+            )
             qk_types = (
                 BFloat16,
                 weight_type,
@@ -2814,21 +3688,26 @@ def _prepare_scalar_gdn(
 
     use_parallel = _use_parallel_scalar_gdn(query)
     active_sms = None
+    allow_cluster = True
     if (
         isinstance(binding.output, torch.Tensor)
         and binding.output.device.type == "cuda"
     ):
+        cap = get_compute_capability(binding.output.device)
+        allow_cluster = cap is None or cap >= (9, 0)
         active_sms = get_active_sm_count(binding.output.device)
     if use_parallel:
         eff_block_v = (
             launch.block_v
             if isinstance(launch, _ScalarGdnParallelLaunches)
-            else _parallel_scalar_gdn_block_v(query, active_sms)
+            else _parallel_scalar_gdn_block_v(
+                query, active_sms, allow_cluster=allow_cluster
+            )
         )
     else:
         eff_block_v = int(block_v)
     tiles = 128 // int(eff_block_v)
-    if active_sms is not None and active_sms < tiles:
+    if allow_cluster and active_sms is not None and active_sms < tiles:
         if not use_parallel and plan is None and int(block_v) == 16 and active_sms >= 4:
             block_v = 32
             eff_block_v = 32
@@ -3308,11 +4187,13 @@ def prepare(
         isinstance(binding.output, torch.Tensor)
         and binding.output.device.type == "cuda"
     ):
-        active_sms = get_active_sm_count(binding.output.device)
-        if active_sms < tiles:
-            raise ValueError(
-                f"fused KDA verify requires active SM count ({active_sms}) >= cluster size ({tiles})"
-            )
+        cap = get_compute_capability(binding.output.device)
+        if cap is None or cap >= (9, 0):
+            active_sms = get_active_sm_count(binding.output.device)
+            if active_sms < tiles:
+                raise ValueError(
+                    f"fused KDA verify requires active SM count ({active_sms}) >= cluster size ({tiles})"
+                )
     cq = require_prepared(conv.plan, "sequence.short_conv").query
     if not query.recover_speculative_state:
         raise ValueError("fused KDA verify requires recover_speculative_state")

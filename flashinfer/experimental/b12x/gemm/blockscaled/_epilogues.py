@@ -13,6 +13,7 @@ from b12x._lib.compile_plan import attach_programs, load_programs
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
 from b12x._lib.dense_gemm.buffers import _cached_alpha_one
+from b12x._lib.sm80_pipeline import target_smem_arch
 from b12x._lib.dense_gemm.compile import _get_compiled_dense_gemm
 from b12x._lib.dense_gemm.config import _dense_gemm_policy_for
 from b12x._lib.dense_gemm.policy import (
@@ -132,7 +133,7 @@ def _compile_dense_gemm_from_lowering(
             cluster_shape_mn=lowering.cluster_shape_mn,
             policy=lowering.policy,
             sm_count=lowering.sm_count,
-            sm_version="sm_120",
+            sm_version=target_smem_arch(),
             load_path=lowering.load_path,
             swap_ab=lowering.swap_ab,
             sfb_k_reuse=False if lowering.plain_fp8 else lowering.sfb_k_reuse,
@@ -645,7 +646,7 @@ def compile_swiglu_down(
             "cluster_shape_mn": (1, 1),
             "policy": policy,
             "sm_count": sm_count,
-            "sm_version": "sm_120",
+            "sm_version": target_smem_arch(),
             "load_path": default_plan.load_path,
             "swap_ab": default_plan.swap_ab,
             "sfb_k_reuse": False,
