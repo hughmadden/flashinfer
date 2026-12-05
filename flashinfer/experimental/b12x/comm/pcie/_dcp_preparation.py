@@ -112,8 +112,19 @@ def query_from_runtime(runtime, *, surface, call) -> PcieQuery:
                 {"capacity": output.shape[1], "bank_bytes": call["bank_bytes"]}
             ),
         )
+    from .pcie_oneshot import _is_sm89_cuda_device
+
     requested_threads = int(call.get("threads", 256))
-    requested_blocks = int(call.get("block_limit", 16))
+    default_blocks = (
+        1
+        if (
+            surface.endswith("all_gather_heads")
+            and runtime.world_size == 8
+            and _is_sm89_cuda_device(runtime.device)
+        )
+        else 16
+    )
+    requested_blocks = int(call.get("block_limit", default_blocks))
     effective_threads, effective_blocks = runtime._resolve_launch_config(
         threads=requested_threads,
         block_limit=requested_blocks,
