@@ -103,10 +103,10 @@ def dense_scale_storage(scale_mma: torch.Tensor) -> torch.Tensor:
 
 
 def dense_scale_view_from_storage(
-    scale_mma_base: torch.Tensor, rows: int, columns: int
+    scale_mma_base: torch.Tensor, rows: int, columns: int, *, k_alignment: int = 128
 ) -> torch.Tensor:
     """Build the canonical UE8M0 MMA view over a contiguous physical base."""
-    expected = dense_rows_storage_shapes(rows, columns)[2]
+    expected = dense_rows_storage_shapes(rows, columns, k_alignment=k_alignment)[2]
     if (
         scale_mma_base.shape != expected
         or scale_mma_base.dtype != torch.uint8
