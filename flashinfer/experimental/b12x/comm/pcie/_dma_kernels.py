@@ -51,10 +51,13 @@ from b12x._lib.utils.pointers import make_ptr
 _THREADS = 256
 _MAX_GRID = 64
 _SM89_MAX_GRID = 2048
-# Fused-wait kernels spin on peer flags posted by flag_stream; never fill all 114 SMs
-# with spinning CTAs or flag_stream's 1-CTA publish kernel can be starved (deadlock).
-# 64 CTAs leaves >= 50 SMs guaranteed free on RTX 4090 D while saturating GDDR6X BW.
-_SM89_WAIT_MAX_GRID = 64
+# Fused-wait kernels spin on peer flags posted by flag_stream inside CUDA Graphs.
+# On Ada Lovelace (SM89), CUDA Graph's hardware work distributor serializes sibling
+# compute nodes (like flag_stream's 1-CTA dma_set_flag) behind any concurrently
+# launched grid with grid_x >= sm_count // 2 (measured exact cliff on 114-SM
+# RTX 4090 D: 56 PASS, 57 DEADLOCK). Keep wait-kernel grids strictly below
+# sm_count // 2 (capped at 48 CTAs = 12,288 threads, still saturating GDDR6X BW).
+_SM89_WAIT_MAX_GRID = 48
 _QUANT_BLOCK = 128
 _WARPS_PER_CTA = _THREADS // 32
 _SM89_BLOCKS_PER_CTA = _WARPS_PER_CTA * 2
@@ -100,6 +103,28 @@ def _current_device_is_pre_hopper() -> bool:
     if not torch.cuda.is_available():
         return False
     return _device_ordinal_is_pre_hopper(torch.cuda.current_device())
+
+
+@functools.cache
+def _device_ordinal_sm_count(ordinal: int) -> int:
+    import torch
+
+    if not torch.cuda.is_available():
+        return 0
+    return int(torch.cuda.get_device_properties(int(ordinal)).multi_processor_count)
+
+
+def _wait_max_grid_cap(*, pre_hopper: bool) -> int:
+    if not pre_hopper:
+        return _MAX_GRID
+    import torch
+
+    if not torch.cuda.is_available():
+        return _SM89_WAIT_MAX_GRID
+    sm_count = _device_ordinal_sm_count(torch.cuda.current_device())
+    if sm_count <= 0:
+        return _SM89_WAIT_MAX_GRID
+    return max(1, min(_SM89_WAIT_MAX_GRID, (sm_count // 2) - 1))
 
 
 def _max_grid_cap(*, pre_hopper: bool) -> int:
@@ -3619,7 +3644,7 @@ def _grid_for_packs(
         else bool(pre_hopper)
     )
     if wait:
-        cap = min(_max_grid_cap(pre_hopper=use_pre), _SM89_WAIT_MAX_GRID if use_pre else _MAX_GRID)
+        cap = min(_max_grid_cap(pre_hopper=use_pre), _wait_max_grid_cap(pre_hopper=use_pre))
     else:
         cap = _max_grid_cap(pre_hopper=use_pre)
     return max(1, min(cap, (int(packs) + _THREADS - 1) // _THREADS))
@@ -3639,7 +3664,7 @@ def _grid_for_quant_blocks(
     )
     cap = _max_grid_cap(pre_hopper=use_pre)
     if wait:
-        cap = min(cap, _SM89_WAIT_MAX_GRID if use_pre else _MAX_GRID)
+        cap = min(cap, _wait_max_grid_cap(pre_hopper=use_pre))
     blocks_per_cta = (
         _SM89_BLOCKS_PER_CTA
         if (use_pre or codec in ("i6", "i4"))

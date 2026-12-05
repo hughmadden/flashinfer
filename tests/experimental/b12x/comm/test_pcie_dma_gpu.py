@@ -555,10 +555,10 @@ def test_fused_receive_reduce_replay_and_grid_changes(dtype, dtype_code):
     source = torch.randn_like(left)
     outputs = [torch.empty_like(left[:n]) for n in (8, 65536, 512)]
     producer = torch.cuda.Stream(device=device)
-    main = torch.cuda.current_stream(device)
     wait = flags.data_ptr(), waited.data_ptr(), done.data_ptr()
 
     def execute():
+        main = torch.cuda.current_stream(device)
         for output in outputs:
             producer.wait_stream(main)
             with torch.cuda.stream(producer):
@@ -578,12 +578,12 @@ def test_fused_receive_reduce_replay_and_grid_changes(dtype, dtype_code):
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         execute()
-    allocated = torch.cuda.memory_stats()["allocation.all.allocated"]
     for iteration in range(12):
         left.mul_(0.75)
         source.add_(0.125)
         for output in outputs:
             output.fill_(float("nan"))
+        allocated = torch.cuda.memory_stats()["allocation.all.allocated"]
         graph.replay()
         torch.cuda.synchronize()
         assert torch.cuda.memory_stats()["allocation.all.allocated"] == allocated
