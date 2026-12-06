@@ -3673,7 +3673,7 @@ def _prepare_scalar_gdn(
         and binding.output.device.type == "cuda"
     ):
         cap = get_compute_capability(binding.output.device)
-        allow_cluster = cap is None or cap >= (9, 0)
+        allow_cluster = cap is None or cap[0] >= 9
         if allow_cluster:
             active_sms = get_active_sm_count(binding.output.device)
     if use_parallel:
@@ -4168,7 +4168,7 @@ def prepare(
         and binding.output.device.type == "cuda"
     ):
         cap = get_compute_capability(binding.output.device)
-        if cap is None or cap >= (9, 0):
+        if cap is None or cap[0] >= 9:
             active_sms = get_active_sm_count(binding.output.device)
             if active_sms < tiles:
                 raise ValueError(

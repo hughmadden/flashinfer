@@ -37,7 +37,7 @@ def _is_pre_hopper_device(device) -> bool:
     if device is None:
         return False
     capability = getattr(device, "compute_capability", None)
-    return capability is not None and tuple(capability) < (9, 0)
+    return capability is not None and capability[0] < 9
 
 
 @dataclass(frozen=True, kw_only=True)

@@ -437,7 +437,7 @@ def _projection_workspace_bytes(query, config, device):
         ):
             return max(partials, query.out_features * query.in_features * 2)
         return partials
-    pre_hopper = device is not None and device.compute_capability < (9, 0)
+    pre_hopper = device is not None and device.compute_capability[0] < 9
     if functional_mxfp8_quantization(query, config):
         if (
             pre_hopper
@@ -454,7 +454,7 @@ def _projection_workspace_bytes(query, config, device):
 def _quantized_workspace_slices(query, config, device):
     if config.dense_config is not None:
         return config.dense_config["split_k_slices"] or 1
-    pre_hopper = device is not None and device.compute_capability < (9, 0)
+    pre_hopper = device is not None and device.compute_capability[0] < 9
     if (
         not pre_hopper
         and query.codegen["split_k_atomic"]

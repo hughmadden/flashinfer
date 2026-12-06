@@ -159,7 +159,7 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
     fused = {}
 
     def _use_fused_b(device):
-        return use_fused_b and device.identity.compute_capability >= (9, 0)
+        return use_fused_b and device.identity.compute_capability[0] >= 9
 
     def fused_b(config, device):
         if not _use_fused_b(device):

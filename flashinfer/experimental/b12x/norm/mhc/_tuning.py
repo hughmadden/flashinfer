@@ -200,7 +200,7 @@ def _projection_default_config(
     # On SM89 (100 KiB SMEM/SM, no TMA), 2 stages at tile_m=128/tile_k=64 use
     # 44 KiB SMEM -> 2 CTAs/SM instead of 1 CTA/SM at 3 stages (66 KiB).
     cap = _device_capability(device)
-    pre_hopper = cap is not None and cap < (9, 0)
+    pre_hopper = cap is not None and cap[0] < 9
     w10c = query.controls.get("B12X_MHC_SM89_W10C", "1") != "0"
     if tokens < _LONG_M_TOKENS:
         m_warps = 1 if tokens <= 64 else 2
@@ -245,7 +245,7 @@ def _default_config(query, device):
     fused_prefill_env = query.controls.get("B12X_MHC_SM89_FUSED_PREFILL")
     sm89_fused_prefill = (
         cap is not None
-        and cap < (9, 0)
+        and cap[0] < 9
         and query.operation in ("post_pre", "pre")
         and sm89_w10c
         and (
@@ -256,7 +256,7 @@ def _default_config(query, device):
     )
     sm89_fused_tile32 = (
         cap is not None
-        and cap < (9, 0)
+        and cap[0] < 9
         and query.operation in ("post_pre", "pre")
         and sm89_w10c
     )

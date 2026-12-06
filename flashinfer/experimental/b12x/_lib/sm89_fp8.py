@@ -3473,7 +3473,6 @@ class _Sm89SplitKReduceKernel:
 
 
 _SM89_SPLITK_SCRATCH_FLOATS = 2_097_152  # 8 MiB per stream slot (2 slots = 16 MiB/GPU)
-_SM89_SPLITK_SCRATCH_POOL: dict[tuple[int, int], torch.Tensor] = {}
 
 
 def _get_sm89_splitk_scratch(
@@ -3482,25 +3481,35 @@ def _get_sm89_splitk_scratch(
     """Return a pre-allocated per-(device, stream-slot) FP32 scratch buffer.
 
     Slot 0 serves the default stream (``stream_int in (None, 0)``) and slot 1
-    serves an overlap/aux stream. Never allocates during CUDA Graph capture or
-    FakeTensor tracing: if the pool is cold during capture, returns ``None`` so
-    the caller falls back cleanly to the single-slice kernel.
+    serves an overlap/aux stream. Registered through ``b12x._lib.device_constants``
+    so allocations honor ``persistent_constant_allocator`` (e.g. ``CoreStorage``)
+    and never pin transient pools. Never allocates during CUDA Graph capture or
+    FakeTensor tracing: if cold during capture, returns ``None`` so the caller
+    falls back cleanly to the single-slice kernel.
     """
     if device.type != "cuda":
         return None
-    dev_idx = int(device.index if device.index is not None else torch.cuda.current_device())
+    from b12x._lib.device_constants import get_device_constant, lookup_device_constant
+
     slot = 0 if (stream_int is None or int(stream_int) == 0) else 1
-    key = (dev_idx, slot)
-    buf = _SM89_SPLITK_SCRATCH_POOL.get(key)
+    buf = lookup_device_constant("sm89_fp8.splitk_scratch", device, key=(slot,))
     if buf is not None:
         return buf
-    if torch.cuda.is_current_stream_capturing():
+    if torch.cuda.is_initialized() and torch.cuda.is_current_stream_capturing():
         return None
-    buf = torch.empty((_SM89_SPLITK_SCRATCH_FLOATS,), dtype=torch.float32, device=device)
-    if getattr(buf, "fake_mode", None) is not None:
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    from torch.utils._python_dispatch import _get_current_dispatch_mode_stack
+
+    if any(isinstance(m, FakeTensorMode) for m in _get_current_dispatch_mode_stack()):
         return None
-    _SM89_SPLITK_SCRATCH_POOL[key] = buf
-    return buf
+    return get_device_constant(
+        "sm89_fp8.splitk_scratch",
+        device,
+        lambda dev, alloc: alloc(
+            (_SM89_SPLITK_SCRATCH_FLOATS,), dtype=torch.float32, device=dev
+        ),
+        key=(slot,),
+    )
 
 
 def _select_sm89_launch(
