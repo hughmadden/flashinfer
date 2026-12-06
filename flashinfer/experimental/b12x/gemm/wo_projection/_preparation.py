@@ -872,7 +872,11 @@ class _PreparedWO:
                 binding.x_q if self.a16_split_k > 1 else None,
                 flags,
                 stream_int,
-                linear_scales=(binding.weights.wo_a.scale_mma.ndim == 3),
+                **(
+                    {"linear_scales": True}
+                    if getattr(binding.weights.wo_a.scale_mma, "ndim", None) == 3
+                    else {}
+                ),
             )
             self.a16_wo_b(
                 binding.tmp,
@@ -882,7 +886,11 @@ class _PreparedWO:
                 None,
                 None,
                 stream_int,
-                linear_scales=(binding.weights.wo_b.scale_mma.ndim == 3),
+                **(
+                    {"linear_scales": True}
+                    if getattr(binding.weights.wo_b.scale_mma, "ndim", None) == 3
+                    else {}
+                ),
             )
             return binding.output if binding.return_3d else binding.output[:, :, 0]
         tokens = binding.source_tgd.shape[0]
@@ -967,7 +975,11 @@ class _PreparedWO:
                 binding.x_q if self.a16_split_k > 1 else None,
                 flags,
                 stream_int,
-                linear_scales=(binding.weights.wo_a.scale_mma.ndim == 3),
+                **(
+                    {"linear_scales": True}
+                    if getattr(binding.weights.wo_a.scale_mma, "ndim", None) == 3
+                    else {}
+                ),
             )
             self.a16_wo_b(
                 binding.tmp,
@@ -977,7 +989,11 @@ class _PreparedWO:
                 None,
                 None,
                 stream_int,
-                linear_scales=(binding.weights.wo_b.scale_mma.ndim == 3),
+                **(
+                    {"linear_scales": True}
+                    if getattr(binding.weights.wo_b.scale_mma, "ndim", None) == 3
+                    else {}
+                ),
             )
             return binding.output if binding.return_3d else binding.output[:, :, 0]
         tokens = binding.o.shape[0]
