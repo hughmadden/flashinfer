@@ -128,6 +128,10 @@ TUNING_COMPONENTS = (
         variant="default",
     ),
     KernelTuningRegistration(
+        op_qualname="norm.overlay_project",
+        contract_ref="b12x.norm._overlay_project_preparation:TUNING",
+    ),
+    KernelTuningRegistration(
         op_qualname="norm.torch_rmsnorm",
         contract_ref="b12x.norm._torch_rmsnorm_preparation:TUNING",
     ),
