@@ -692,10 +692,25 @@ def default_config(query, device):
                 swap_ab=p.swap_ab,
                 b_tile_major=p.b_tile_major,
             )
+    sm89_fp8 = (
+        device is not None
+        and device.compute_capability[0] < 9
+        and query.recipe in ("mxfp8", "tensor_fp8")
+    )
+    tile_m, tile_n = p.mma_tiler_mn
+    if sm89_fp8 and not query.overrides:
+        from b12x._lib.sm89_fp8 import select_sm89_w13d_tile, sm89_dense_w13d_enabled
+        sms = query.sm_count if query.sm_count is not None else device.sm_count
+        if sm89_dense_w13d_enabled():
+            tile_m, tile_n = select_sm89_w13d_tile(query.max_rows, query.out_features, query.in_features, query.batch, sms)
+        else:
+            tile_n = max(tile_n, 64)
+            if tile_m >= 128 and tile_n >= 128:
+                tile_m, tile_n = (64, 64) if (query.in_features <= 2048 or query.out_features >= 4096) else (64, 128)
     return DenseGemmConfig(
         backend="cutedsl",
-        tile_m=p.mma_tiler_mn[0],
-        tile_n=p.mma_tiler_mn[1],
+        tile_m=tile_m,
+        tile_n=tile_n,
         tile_k=p.tile_k,
         load_path=p.load_path,
         swap_ab=p.swap_ab,
@@ -706,7 +721,7 @@ def default_config(query, device):
         target_occupancy=occupancy,
         programmatic_serialization=False,
         evict_first=(
-            p.sm_count <= 64
+            not sm89_fp8 and p.sm_count <= 64
             and not query.rhs_prefetch_ready
             and query.max_rows <= p.mma_tiler_mn[0]
             and p.load_path == "tma"
@@ -730,6 +745,17 @@ def _parameters(query, device):
             values["tile_m"], values["tile_n"] = (value[0],), (value[1],)
         else:
             values[mapping[name]] = (value,)
+    sm89_fp8 = (
+        device is not None
+        and device.compute_capability[0] < 9
+        and query.recipe in ("mxfp8", "tensor_fp8")
+    )
+    if sm89_fp8 and not query.overrides:
+        values["swap_ab"] = (False,)
+        values["programmatic_serialization"] = (False,)
+        values["evict_first"] = (False,)
+        if query.batch == 1:
+            values["large_m_unroll"] = (False,)
 
     def short_unswapped_async(p):
         return (
@@ -791,6 +817,15 @@ def _parameters(query, device):
             )
         )
 
+    def sm89_distinct_tiles(p):
+        if not sm89_fp8:
+            return True
+        if p["tile_n"] < 64:
+            return False
+        if p["tile_m"] == 128 and p["tile_n"] == 128:
+            return False
+        return True
+
     constrained = not query.overrides and query.batch == 1
     return ParameterSpace.create(
         TUNING.knobs,
@@ -799,9 +834,9 @@ def _parameters(query, device):
         predicates=(dependent_loads, short_unswapped_async, bounded_prefill_k_tile)
         if constrained
         else (dependent_loads,),
-        efficiency_predicates=(bounded_row_padding, narrow_output_swap, reuse_rows)
+        efficiency_predicates=(bounded_row_padding, narrow_output_swap, reuse_rows, sm89_distinct_tiles)
         if constrained
-        else (),
+        else ((sm89_distinct_tiles,) if (sm89_fp8 and not query.overrides) else ()),
     )
 
 

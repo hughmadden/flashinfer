@@ -44,6 +44,7 @@ from .pcie_oneshot import (
     SUPPORTED_WORLD_SIZES as ONESHOT_WORLD_SIZES,
     TP2_PLAIN_REMOTE_PUSH_AUTO_MAX_BYTES,
     PCIeOneshotAllReducePool,
+    _is_sm89_cuda_device,
     _tp2_plain_remote_push_enabled,
     _broadcast_gather_object,
     _run_collective_preallocation_setup,
@@ -66,6 +67,22 @@ ISLAND_RS_MAX_BYTES = 160 * 1024
 # Partial islands use the leader path without the equal-quarter alternative.
 # Limit default dispatch to decode vectors of at most 32 KiB.
 PARTIAL_ISLAND_MAX_BYTES = 32 * 1024
+
+
+def _sm89_tp8_twoshot_allowed(device: object, world_size: int) -> bool:
+    """Disallow multi-CTA BF16 two-shot on SM89 TP8 unless explicitly forced.
+
+    On 2-socket 8x SM89 PCIe hosts, ``PCIeTwoShotBF16`` hits the multi-target
+    BAR1 write-combining cliff (10-14x slower than 1-CTA ``hier4x2_sentinel_rsag``).
+    """
+    if world_size != 8 or not _is_sm89_cuda_device(device):
+        return True
+    return os.getenv("B12X_PCIE_SM89_ALLOW_TWOSHOT", "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
 
 
 def _bf16_twoshot_supported(*, exchange_group, device, world_size) -> bool:
@@ -280,6 +297,7 @@ class PCIeAllReduce:
                 algorithm == "oneshot"
                 and single_channel
                 and max_size >= 16
+                and _sm89_tp8_twoshot_allowed(runtime.device, world_size)
                 and _bf16_twoshot_supported(
                     exchange_group=exchange_group,
                     device=runtime.device,
@@ -631,6 +649,7 @@ class PCIeAllReduce:
                 if (
                     operation == "all_reduce"
                     and twoshot is not None
+                    and _sm89_tp8_twoshot_allowed(target.device, self.world_size)
                     and twoshot.accepts(inp)
                     and (inplace or disjoint)
                 ):

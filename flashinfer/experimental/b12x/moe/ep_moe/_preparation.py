@@ -9,6 +9,10 @@ import torch
 
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
+from b12x._lib.utils.device import (
+    effective_cooperative_sms,
+    get_active_sm_count,
+)
 from b12x.preparation import FrozenMapping, MemoryRequirements, PersistentMemory, Plan
 from b12x.preparation.types import _CompositePlan
 from b12x.moe._shared.kernels.w4a16.host import select_route_block_size_m
@@ -99,7 +103,10 @@ def _compile_arguments(
         else (route_slots + block_size - 1) // block_size
     )
     with torch.cuda.device(torch.device("cuda", ordinal)):
+        device = torch.device("cuda", ordinal)
         props = torch.cuda.get_device_properties(ordinal)
+        sms = get_active_sm_count(device)
+        effective_cooperative_sms(device, query.reserve_sms, available_sms=sms)
         return compile_w4a16_fused_moe(
             size_m=query.num_tokens,
             hidden_size=query.hidden_size,
@@ -113,7 +120,7 @@ def _compile_arguments(
             max_m_blocks=max_m_blocks,
             element_dtype="bf16",
             fast_math=query.fast_math,
-            sms=int(props.multi_processor_count),
+            sms=sms,
             max_shared_mem=int(props.shared_memory_per_block_optin),
             swiglu_limit=query.swiglu_limit,
             swiglu_alpha=query.swiglu_alpha,
@@ -128,6 +135,7 @@ def _compile_arguments(
             direct_topk_routes=direct,
             use_expert_map=direct,
             force_tile_config=getattr(prepared, "tile_config", None),
+            reserve_sms=query.reserve_sms,
         )
 
 
@@ -248,6 +256,7 @@ def _query(
         swiglu_beta=float(caps.swiglu_beta),
         route_ids_dtype=route_dtype,
         fast_math=bool(invocation.get("fast_math", True)),
+        reserve_sms=caps.reserve_sms,
     )
 
 

@@ -23,6 +23,7 @@ class EpMoeQuery:
     swiglu_beta: float
     route_ids_dtype: str
     fast_math: bool
+    reserve_sms: int = 0
 
 
 EpMoeConfig = BackendConfig

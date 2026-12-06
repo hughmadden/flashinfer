@@ -356,6 +356,11 @@ def supports_prequant_mxfp8(plan, tokens: int) -> bool:
     tokens = int(tokens)
     variant = state.for_tokens(tokens) if hasattr(state, "for_tokens") else state
     if (
+        getattr(variant, "sm89_launches", None) is not None
+        and int(variant.scratch.caps.max_tokens) >= tokens
+    ):
+        return True
+    if (
         getattr(variant, "compact_launches", None) is not None
         and not getattr(variant.config, "compact_fuse_input_quantization", False)
         and int(variant.scratch.caps.max_tokens) == tokens

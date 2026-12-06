@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from b12x._lib.quant.block_codec import BLOCK_CODECS
+from b12x._lib.utils.device import get_active_sm_count
 from cutlass.cutlass_dsl import Int32
 from cutlass.cutlass_dsl import Int64
 from b12x.moe._shared.trellis_codebooks import LUT_E4M3
@@ -491,7 +492,7 @@ class W4A16GemmKernel:
         self.max_m_blocks = int(max_m_blocks)
         if torch.cuda.is_available():
             props = torch.cuda.get_device_properties(torch.cuda.current_device())
-            self.sms = int(props.multi_processor_count)
+            self.sms = get_active_sm_count(torch.cuda.current_device())
             max_shared_mem = int(
                 getattr(props, "shared_memory_per_block_optin", _DEFAULT_MAX_SHARED_MEM)
             )

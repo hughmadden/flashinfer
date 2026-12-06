@@ -27,7 +27,11 @@ from cutlass.cutlass_dsl import Int32, Int64
 from b12x._lib.compiler import KernelCompileSpec, compile as b12x_compile
 from b12x._lib.intrinsics.memory import get_ptr_as_int64, shared_ptr_to_u32
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
-from b12x._lib.utils.device import current_cuda_stream
+from b12x._lib.utils.device import (
+    current_cuda_stream,
+    effective_cooperative_sms,
+    get_active_sm_count,
+)
 from b12x._lib.utils.pointers import make_ptr
 
 from .host import (
@@ -47,7 +51,7 @@ from b12x.moe._shared.kernels.w4a16.kernel.sum_launch import compile_w4a16_topk_
 from b12x.moe._shared.kernels.w4a16.kernel.execution import pack_topk_routes_by_expert
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, kw_only=True)
 class MixedTrellisCompileResult:
     compiled: object
     topk_sum: object
@@ -76,9 +80,10 @@ class MixedTrellisCompileResult:
     route_ids_dtype: torch.dtype
     broadcast_suh: bool
     broadcast_svh: bool
+    reserve_sms: int = 0
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, kw_only=True)
 class MixedTrellis3CompileResult(MixedTrellisCompileResult):
     """Launch metadata for the K3/K4/K5 three-tier specialization."""
 
@@ -1744,7 +1749,9 @@ def compile_mixed_trellis(
     broadcast_suh: bool = False,
     broadcast_svh: bool = False,
     route_num_experts: int | None = None,
+    reserve_sms: int = 0,
 ) -> MixedTrellisCompileResult:
+    effective_cooperative_sms(None, reserve_sms, available_sms=int(sms))
     if route_ids_dtype not in (torch.int32, torch.int64):
         raise TypeError("mixed Trellis route IDs must be int32 or int64")
     if int(size_m) * int(top_k) > torch.iinfo(torch.int32).max:
@@ -1846,6 +1853,7 @@ def compile_mixed_trellis(
             sms=int(sms),
             broadcast_suh=bool(broadcast_suh),
             broadcast_svh=bool(broadcast_svh),
+            reserve_sms=int(reserve_sms),
         )
 
     compile_m = _fake_m_for_specialization(size_m)
@@ -1956,6 +1964,7 @@ def compile_mixed_trellis(
         route_ids_dtype=route_ids_dtype,
         broadcast_suh=bool(broadcast_suh),
         broadcast_svh=bool(broadcast_svh),
+        reserve_sms=int(reserve_sms),
     )
     _CACHE[cache_key] = result
     return result
@@ -1984,9 +1993,11 @@ def compile_mixed_trellis3(
     broadcast_suh: bool = False,
     broadcast_svh: bool = False,
     route_num_experts: int | None = None,
+    reserve_sms: int = 0,
 ) -> MixedTrellis3CompileResult:
     """Compile the dedicated three-bitrate cooperative Trellis grid."""
 
+    effective_cooperative_sms(None, reserve_sms, available_sms=int(sms))
     if route_ids_dtype not in (torch.int32, torch.int64):
         raise TypeError("mixed Trellis route IDs must be int32 or int64")
     if int(size_m) * int(top_k) > torch.iinfo(torch.int32).max:
@@ -2104,6 +2115,7 @@ def compile_mixed_trellis3(
             sms=int(sms),
             broadcast_suh=bool(broadcast_suh),
             broadcast_svh=bool(broadcast_svh),
+            reserve_sms=int(reserve_sms),
         )
 
     compile_m = _fake_m_for_specialization(size_m)
@@ -2217,6 +2229,7 @@ def compile_mixed_trellis3(
         route_ids_dtype=route_ids_dtype,
         broadcast_suh=bool(broadcast_suh),
         broadcast_svh=bool(broadcast_svh),
+        reserve_sms=int(reserve_sms),
     )
     _CACHE3[cache_key] = result
     return result
@@ -3023,7 +3036,19 @@ def run_bound_mixed_trellis(
         Int32(binding.fc2_counts[0]),
         Int32(binding.fc2_counts[1]),
         m,
-        max(int(launch.blocks_per_sm) * int(launch.sms), 1),
+        max(
+            int(launch.blocks_per_sm)
+            * effective_cooperative_sms(
+                binding.device,
+                int(launch.reserve_sms),
+                stream=stream,
+                available_sms=min(
+                    int(launch.sms),
+                    get_active_sm_count(binding.device, stream=stream),
+                ),
+            ),
+            1,
+        ),
         stream,
         tier0_gate_experts=Int32(binding.gate_counts[0]),
         tier1_gate_experts=Int32(binding.gate_counts[1]),
@@ -3379,7 +3404,19 @@ def run_bound_mixed_trellis3(
         Int32(binding.fc2_counts[1]),
         Int32(binding.fc2_counts[2]),
         m,
-        max(int(launch.blocks_per_sm) * int(launch.sms), 1),
+        max(
+            int(launch.blocks_per_sm)
+            * effective_cooperative_sms(
+                binding.device,
+                int(launch.reserve_sms),
+                stream=stream,
+                available_sms=min(
+                    int(launch.sms),
+                    get_active_sm_count(binding.device, stream=stream),
+                ),
+            ),
+            1,
+        ),
         stream,
         tier0_gate_experts=Int32(binding.gate_counts[0]),
         tier1_gate_experts=Int32(binding.gate_counts[1]),

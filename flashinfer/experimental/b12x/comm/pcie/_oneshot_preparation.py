@@ -31,8 +31,19 @@ from .pcie_oneshot import (
     IPC_SLAB_ALIGNMENT,
     _align_up,
     _eager_storage_shards,
+    _hier4x2_i7_sync_min_packs,
+    _hier4x2_sync_min_packs,
+    _is_sm89_cuda_device,
     _is_weak_contiguous,
     _validate_plain_io,
+    sm89_pcie_oneshot_w11b_enabled,
+    sm89_w13c_oneshot_enabled,
+)
+from ._allreduce_policy import (
+    TP8_HIER4X2_2STAGE_MAX_BYTES,
+    TP8_HIER4X2_QUANT_MIN_BYTES,
+    tp8_hier4x2_2stage_max_bytes,
+    tp8_hier4x2_quant_min_bytes,
 )
 from ._tuning import PcieConfig, PcieQuery, TUNING
 
@@ -351,10 +362,10 @@ def query_from_metadata(
         pack_elems = 16 // tensor.element_size()
         hidden_packs = int(tensor.shape[-1]) // pack_elems
         rows = tensor.numel() // int(tensor.shape[-1])
-        min_ctas = (hidden_packs + threads * 3 - 1) // (threads * 3)
-        override = int(os.getenv("B12X_PCIE_FUSED_CTAS_PER_ROW", "0"))
-        ctas = override if override > 0 else max(max(1, 3 // rows), min_ctas)
-        ctas = max(1, min(ctas, 36 // rows))
+        ctas = backend._fused_ctas_per_row(
+            native, tensor.device, mode, hidden_packs, rows, threads
+        )
+        blocks = backend._fused_blocks(native, tensor.device, mode, rows, ctas)
         launcher = {
             **_fused_semantics(
                 dtype,
@@ -379,7 +390,7 @@ def query_from_metadata(
             "hidden_packs": hidden_packs,
             "rows": rows,
             "ctas_per_row": ctas,
-            "blocks": min(rows * ctas, 36),
+            "blocks": blocks,
             "stage_input": stage_input,
         }
         registered = not stage_input
@@ -413,6 +424,29 @@ def query_from_metadata(
     payload_ready_max_blocks = int(getattr(runtime, "_payload_ready_max_blocks", 36))
     if payload_ready_max_blocks > 36:
         setup["payload_ready_max_blocks"] = payload_ready_max_blocks
+    if surface in _PLAIN_SURFACES and int(runtime.world_size) == 8 and stage_input:
+        two_stage_max_bytes = tp8_hier4x2_2stage_max_bytes()
+        if two_stage_max_bytes != TP8_HIER4X2_2STAGE_MAX_BYTES:
+            setup["hier4x2_2stage_max_packs"] = two_stage_max_bytes // 16
+        quant_min_bytes = tp8_hier4x2_quant_min_bytes()
+        if quant_min_bytes != TP8_HIER4X2_QUANT_MIN_BYTES:
+            setup["hier4x2_quant_min_packs"] = (
+                max(1, quant_min_bytes // 16) if quant_min_bytes > 0 else 0
+            )
+        if (
+            _is_sm89_cuda_device(runtime.device)
+            and sm89_pcie_oneshot_w11b_enabled()
+            and two_stage_max_bytes == 0
+        ):
+            setup["sm89_w11b"] = True
+            sync_min_packs = _hier4x2_sync_min_packs()
+            if sync_min_packs != 10240:
+                setup["hier4x2_sync_min_packs"] = sync_min_packs
+            if sm89_w13c_oneshot_enabled():
+                setup["sm89_w13c_oneshot"] = True
+            i7_sync_min_packs = _hier4x2_i7_sync_min_packs()
+            if i7_sync_min_packs != sync_min_packs:
+                setup["hier4x2_i7_sync_min_packs"] = i7_sync_min_packs
     return PcieQuery(
         surface=surface,
         world_size=int(runtime.world_size),
@@ -477,10 +511,10 @@ def query_from_runtime(runtime, *, surface, call) -> PcieQuery:
         pack_elems = 16 // inp.element_size()
         hidden_packs = int(inp.shape[-1]) // pack_elems
         rows = inp.numel() // int(inp.shape[-1])
-        min_ctas = (hidden_packs + threads * 3 - 1) // (threads * 3)
-        override = int(os.getenv("B12X_PCIE_FUSED_CTAS_PER_ROW", "0"))
-        ctas = override if override > 0 else max(max(1, 3 // rows), min_ctas)
-        ctas = max(1, min(ctas, 36 // rows))
+        ctas = backend._fused_ctas_per_row(
+            native, inp.device, mode, hidden_packs, rows, threads
+        )
+        blocks = backend._fused_blocks(native, inp.device, mode, rows, ctas)
         launcher = {
             **_fused_semantics(
                 inp.dtype,
@@ -505,7 +539,7 @@ def query_from_runtime(runtime, *, surface, call) -> PcieQuery:
             "hidden_packs": hidden_packs,
             "rows": rows,
             "ctas_per_row": ctas,
-            "blocks": min(rows * ctas, 36),
+            "blocks": blocks,
             "stage_input": stage_input,
         }
     rank_data_nbytes, slab_nbytes, owned_slab_count = _owned_resident_layout(
@@ -538,6 +572,29 @@ def query_from_runtime(runtime, *, surface, call) -> PcieQuery:
     payload_ready_max_blocks = int(getattr(runtime, "_payload_ready_max_blocks", 36))
     if payload_ready_max_blocks > 36:
         setup["payload_ready_max_blocks"] = payload_ready_max_blocks
+    if surface in _PLAIN_SURFACES and int(runtime.world_size) == 8 and stage_input:
+        two_stage_max_bytes = tp8_hier4x2_2stage_max_bytes()
+        if two_stage_max_bytes != TP8_HIER4X2_2STAGE_MAX_BYTES:
+            setup["hier4x2_2stage_max_packs"] = two_stage_max_bytes // 16
+        quant_min_bytes = tp8_hier4x2_quant_min_bytes()
+        if quant_min_bytes != TP8_HIER4X2_QUANT_MIN_BYTES:
+            setup["hier4x2_quant_min_packs"] = (
+                max(1, quant_min_bytes // 16) if quant_min_bytes > 0 else 0
+            )
+        if (
+            _is_sm89_cuda_device(runtime.device)
+            and sm89_pcie_oneshot_w11b_enabled()
+            and two_stage_max_bytes == 0
+        ):
+            setup["sm89_w11b"] = True
+            sync_min_packs = _hier4x2_sync_min_packs()
+            if sync_min_packs != 10240:
+                setup["hier4x2_sync_min_packs"] = sync_min_packs
+            if sm89_w13c_oneshot_enabled():
+                setup["sm89_w13c_oneshot"] = True
+            i7_sync_min_packs = _hier4x2_i7_sync_min_packs()
+            if i7_sync_min_packs != sync_min_packs:
+                setup["hier4x2_i7_sync_min_packs"] = i7_sync_min_packs
     return PcieQuery(
         surface=surface,
         world_size=int(runtime.world_size),
@@ -565,22 +622,72 @@ def compile_oneshot_surface(query_payload, ordinal):
     with torch.cuda.device(int(ordinal)):
         if query.surface in _PLAIN_SURFACES:
             from ._oneshot_cute import get_oneshot_launcher
+            from .pcie_oneshot import get_sm89_w11b_hier4x2_launcher
 
-            return {
-                variant: get_oneshot_launcher(
-                    call["dtype"],
-                    query.world_size,
-                    query.rank,
-                    call["stage_input"],
-                    variant[0],
-                    variant[1],
-                    call["transport"] if variant[0] else call["eager_transport"],
-                    call["threads"] if variant[0] else call["eager_threads"],
-                    call["device_index"],
-                    has_addend=bool(call.get("has_addend", False)),
+            hier4x2_kwargs = {}
+            if "hier4x2_2stage_max_packs" in setup:
+                hier4x2_kwargs["hier4x2_2stage_max_packs"] = int(
+                    setup["hier4x2_2stage_max_packs"]
                 )
-                for variant in variants
-            }
+            if "hier4x2_quant_min_packs" in setup:
+                hier4x2_kwargs["hier4x2_quant_min_packs"] = int(
+                    setup["hier4x2_quant_min_packs"]
+                )
+            use_sm89_w11b = (
+                bool(setup.get("sm89_w11b", False))
+                and query.world_size == 8
+                and call["dtype"] in ("bfloat16", "float32")
+                and bool(call["stage_input"])
+                and int(setup.get("hier4x2_2stage_max_packs", 0)) == 0
+            )
+            sync_min_packs = (
+                int(setup["hier4x2_sync_min_packs"])
+                if "hier4x2_sync_min_packs" in setup
+                else None
+            )
+            i7_sync_min_packs = (
+                int(setup["hier4x2_i7_sync_min_packs"])
+                if "hier4x2_i7_sync_min_packs" in setup
+                else None
+            )
+            use_sm89_w13c = bool(setup.get("sm89_w13c_oneshot", False))
+            compiled = {}
+            for variant in variants:
+                v_transport = (
+                    call["transport"] if variant[0] else call["eager_transport"]
+                )
+                v_threads = call["threads"] if variant[0] else call["eager_threads"]
+                if use_sm89_w11b and v_transport == "hier4x2_sentinel_rsag":
+                    compiled[variant] = get_sm89_w11b_hier4x2_launcher(
+                        query.rank,
+                        variant[0],
+                        variant[1],
+                        v_threads,
+                        call["device_index"],
+                        has_addend=bool(call.get("has_addend", False)),
+                        hier4x2_quant_min_packs=hier4x2_kwargs.get(
+                            "hier4x2_quant_min_packs"
+                        ),
+                        sync_min_packs=sync_min_packs,
+                        i7_sync_min_packs=i7_sync_min_packs,
+                        w13c=use_sm89_w13c,
+                        dtype_name=call["dtype"],
+                    )
+                else:
+                    compiled[variant] = get_oneshot_launcher(
+                        call["dtype"],
+                        query.world_size,
+                        query.rank,
+                        call["stage_input"],
+                        variant[0],
+                        variant[1],
+                        v_transport,
+                        v_threads,
+                        call["device_index"],
+                        has_addend=bool(call.get("has_addend", False)),
+                        **hier4x2_kwargs,
+                    )
+            return compiled
         if query.surface in _FUSED_SURFACES:
             from ._oneshot_cute import get_fused_oneshot_launcher
 

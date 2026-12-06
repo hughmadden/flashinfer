@@ -35,8 +35,8 @@ from b12x._lib.intrinsics.conversion import fp4_decode_4bytes
 from b12x._lib.intrinsics.dot import fp4_dot4_sum_f32acc
 from b12x._lib.intrinsics.dot import fp4_dot8_sum_f32acc
 from b12x._lib.intrinsics.packed import fp8x4_e4m3_to_half2x2
+from b12x._lib.utils.device import effective_cooperative_sms
 from b12x._lib.utils.device import get_max_active_clusters
-from b12x._lib.utils.device import get_num_sm
 from b12x._lib.intrinsics.memory import get_ptr_as_int64
 from b12x.moe._shared.kernels.activations import is_gated_moe_activation
 from b12x._lib.intrinsics.sync import ld_global_acquire_i32
@@ -203,7 +203,6 @@ class MoEMicroKernelBackend:
         self.trellis_scratch_u32 = 0
         self._cfg = None
         self.m_const = 0
-        self.m1_fc2_onepass = False
         self.m1_fc2_rows_per_cta = _K_PER_CTA * 2
         self.launch_block_dim = _BLOCK_DIM
         self.fc1_two_ctas = False
@@ -237,7 +236,6 @@ class MoEMicroKernelBackend:
             _W4A16_PACKED_E4M3_SCALE_CACHE_VERSION,
             self._cfg,
             self.m_const,
-            self.m1_fc2_onepass,
             self.m1_fc2_rows_per_cta,
             self.launch_block_dim,
             self.fc1_two_ctas,
@@ -646,7 +644,10 @@ class MoEMicroKernelBackend:
         else:
             fc2_tasks = (m * cfg.k_dim) // (_K_PER_CTA * 4)
         if max_active_ctas is None:
-            max_active_ctas = min(get_num_sm(device), get_max_active_clusters(1))
+            max_active_ctas = min(
+                effective_cooperative_sms(device, reserve_sms=0),
+                get_max_active_clusters(1),
+            )
         self.trellis_ksplit = 1
         self.trellis_scratch_u32 = 0
         if self.weight_layout_trellis256 and self.compile_time_phase != 2:
@@ -676,7 +677,6 @@ class MoEMicroKernelBackend:
             grid_x = max(1, min(int(max_active_ctas), fc2_tasks))
         else:
             grid_x = max(1, min(int(max_active_ctas), fc1_tasks, fc2_tasks))
-        m1_fc2_onepass = bool(m == 1 and grid_x >= fc2_tasks)
 
         if self.a8_mx_mode and self.compile_time_phase != 1 and cfg.i_chunk % 32 != 0:
             # The per-32 block scale reads the partner 16-block; the FC2
@@ -684,7 +684,6 @@ class MoEMicroKernelBackend:
             raise ValueError("a8_mx micro mode requires i_chunk % 32 == 0")
         self._cfg = cfg
         self.m_const = m if m in (1, 9) else 0
-        self.m1_fc2_onepass = m1_fc2_onepass
         self.m1_fc2_rows_per_cta = m1_fc2_rows
         self.launch_block_dim = _K_PER_CTA * 16 if half_cta_fc2 else _BLOCK_DIM
         self.grid_x = grid_x
@@ -5578,69 +5577,37 @@ class MoEMicroKernelBackend:
             (not self.weight_layout_trellis256) and self.m_const == 1
         ):
             fc2_chunks_m1 = Int32(cfg.k_dim // self.m1_fc2_rows_per_cta)
-            if cutlass.const_expr(self.m1_fc2_onepass):
-                fc2_task = Int32(bidx_x)
-                if fc2_task < fc2_chunks_m1:
-                    if cutlass.const_expr(cfg.fc2_n_chunks > 1):
-                        self._m1_fc2_rowpair_wide(
-                            fc2_task,
-                            warp_id,
-                            lane,
-                            w2_base_addr,
-                            w2s_base_addr,
-                            intermediate,
-                            w2_alphas,
-                            topk_ids,
-                            topk_weights,
-                            route_expert_limit,
-                            scatter_output,
-                        )
-                    else:
-                        self._m1_fc2_rowpair_narrow(
-                            fc2_task,
-                            warp_id,
-                            lane,
-                            w2_base_addr,
-                            w2s_base_addr,
-                            intermediate,
-                            w2_alphas,
-                            topk_ids,
-                            topk_weights,
-                            route_expert_limit,
-                            scatter_output,
-                        )
-            else:
-                fc2_task = Int32(bidx_x)
-                while fc2_task < fc2_chunks_m1:
-                    if cutlass.const_expr(cfg.fc2_n_chunks > 1):
-                        self._m1_fc2_rowpair_wide(
-                            fc2_task,
-                            warp_id,
-                            lane,
-                            w2_base_addr,
-                            w2s_base_addr,
-                            intermediate,
-                            w2_alphas,
-                            topk_ids,
-                            topk_weights,
-                            route_expert_limit,
-                            scatter_output,
-                        )
-                    else:
-                        self._m1_fc2_rowpair_narrow(
-                            fc2_task,
-                            warp_id,
-                            lane,
-                            w2_base_addr,
-                            w2s_base_addr,
-                            intermediate,
-                            w2_alphas,
-                            topk_ids,
-                            topk_weights,
-                            route_expert_limit,
-                            scatter_output,
-                        )
-                    fc2_task += Int32(gdim_x)
+            fc2_task = Int32(bidx_x)
+            while fc2_task < fc2_chunks_m1:
+                if cutlass.const_expr(cfg.fc2_n_chunks > 1):
+                    self._m1_fc2_rowpair_wide(
+                        fc2_task,
+                        warp_id,
+                        lane,
+                        w2_base_addr,
+                        w2s_base_addr,
+                        intermediate,
+                        w2_alphas,
+                        topk_ids,
+                        topk_weights,
+                        route_expert_limit,
+                        scatter_output,
+                    )
+                else:
+                    self._m1_fc2_rowpair_narrow(
+                        fc2_task,
+                        warp_id,
+                        lane,
+                        w2_base_addr,
+                        w2s_base_addr,
+                        intermediate,
+                        w2_alphas,
+                        topk_ids,
+                        topk_weights,
+                        route_expert_limit,
+                        scatter_output,
+                    )
+                fc2_task += Int32(gdim_x)
 
         # ---- m>=2 FC2 rowquad ----
         # (compiled out under the trellis layout)

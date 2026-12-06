@@ -7,7 +7,7 @@ from b12x._lib.compiler import KernelCompileSpec
 from b12x.moe._shared.kernels.activations import SWIGLUOAI_UNINTERLEAVE
 from b12x._lib.compiler import compile as b12x_compile
 import cuda.bindings.driver as cuda
-from b12x._lib.utils.device import current_cuda_stream
+from b12x._lib.utils.device import current_cuda_stream, effective_cooperative_sms
 import cutlass.cute as cute
 import cutlass
 from b12x._lib.utils.pointers import make_ptr
@@ -115,6 +115,7 @@ def _compile_w4a16_small_m_direct(
     swiglu_beta: float | None = None,
     w13_layout: str = "w13",
     compile_time_phase: int = 0,
+    reserve_sms: int = 0,
 ) -> _W4A16SmallMDirectLaunch:
     if topk_ids_dtype not in (torch.int32, torch.int64):
         raise TypeError("small-M W4A16 direct path requires int32/int64 topk_ids")
@@ -125,6 +126,7 @@ def _compile_w4a16_small_m_direct(
         swiglu_alpha,
         swiglu_beta,
     )
+    eff_sms = effective_cooperative_sms(device, reserve_sms)
     cache_key = (
         "w4a16_small_m_direct",
         None if device is None else int(device.index or 0),
@@ -143,6 +145,7 @@ def _compile_w4a16_small_m_direct(
         swiglu_beta,
         w13_layout,
         int(compile_time_phase),
+        int(eff_sms),
     )
     cached = _SMALL_M_DIRECT_CACHE.get(cache_key)
     if cached is not None:
@@ -168,6 +171,7 @@ def _compile_w4a16_small_m_direct(
         int(intermediate_size),
         int(topk),
         int(num_experts),
+        max_active_ctas=eff_sms,
         device=device,
     )
 

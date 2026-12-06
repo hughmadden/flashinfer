@@ -26,7 +26,7 @@ from b12x._lib.scratch import (
     scratch_buffer_spec,
     scratch_tensor,
 )
-from b12x._lib.utils.device import get_num_sm
+from b12x._lib.utils.device import effective_cooperative_sms, get_active_sm_count
 from b12x.moe._shared.execution import MoEWeightPreparationPlan
 from b12x.moe._shared.kernels.activations import (
     moe_activation_w1_rows,
@@ -166,8 +166,16 @@ class EPMoEScratchCaps:
     swiglu_limit: float | None = None
     swiglu_alpha: float | None = None
     swiglu_beta: float | None = None
+    reserve_sms: int = 0
 
     def __post_init__(self) -> None:
+        if (
+            isinstance(self.reserve_sms, bool)
+            or not isinstance(self.reserve_sms, int)
+            or self.reserve_sms < 0
+        ):
+            raise ValueError("reserve_sms must be a non-negative integer")
+        object.__setattr__(self, "reserve_sms", int(self.reserve_sms))
         object.__setattr__(self, "max_tokens", max(int(self.max_tokens), 1))
         object.__setattr__(self, "num_topk", max(int(self.num_topk), 1))
         object.__setattr__(self, "global_num_experts", int(self.global_num_experts))
@@ -382,7 +390,16 @@ def _materialize_layout(
         caps.weight_plan.activation,
         intermediate_size,
     )
-    sms = max(int(get_num_sm(caps.device)), 1)
+    sms = max(
+        int(
+            effective_cooperative_sms(
+                caps.device,
+                caps.reserve_sms,
+                available_sms=get_active_sm_count(caps.device),
+            )
+        ),
+        1,
+    )
     route_slots = 1
     route_blocks = 1
     fc1_tmp = 1

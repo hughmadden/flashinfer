@@ -91,7 +91,7 @@ from b12x._lib.intrinsics.packed import (
     nvfp4_pair_to_bf16x2_sm120,
     pack_f32x2_to_bfloat2,
 )
-from b12x._lib.utils.device import current_cuda_stream
+from b12x._lib.utils.device import current_cuda_stream, get_active_sm_count
 from b12x.attention._shared.cute.ops import LOG2_E
 
 from .decode_math import (
@@ -2423,6 +2423,10 @@ def plan_bitmask_union_splits(
         if split_mode == "dsmem":
             if s not in (2, 4, 8):
                 raise ValueError(f"dsmem requires num_splits in (2,4,8), got {s}")
+            if s > sm_count:
+                raise ValueError(
+                    f"dsmem requires num_splits ({s}) <= active SM count ({sm_count})"
+                )
             return s, True
         if split_mode == "workspace":
             return s, False
@@ -2431,7 +2435,7 @@ def plan_bitmask_union_splits(
         # auto
         if has_workspace:
             return s, False
-        return (s, True) if s in (2, 4, 8) else (s, False)
+        return (s, True) if (s in (2, 4, 8) and s <= sm_count) else (s, False)
 
     if split_mode == "direct":
         return 1, False
@@ -2678,7 +2682,7 @@ def bitmask_union_verify_mla(
     has_live_counts = live_counts is not None
     live_arg = live_counts if has_live_counts else swa_len_t
 
-    sm_count = int(torch.cuda.get_device_properties(device).multi_processor_count)
+    sm_count = get_active_sm_count(device, stream=current_cuda_stream())
     c_split, use_dsmem = plan_bitmask_union_splits(
         batch_size=b,
         num_heads=h,

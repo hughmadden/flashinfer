@@ -38,7 +38,7 @@ from b12x._lib.compiler import KernelCompileSpec
 from b12x._lib.compiler import compile as b12x_compile
 from b12x._lib.intrinsics.memory import set_block_rank
 from b12x._lib.intrinsics.reduction import warp_reduce
-from b12x._lib.utils.device import current_cuda_stream
+from b12x._lib.utils.device import current_cuda_stream, get_active_sm_count
 
 from ._cute_kernels import _add, _fake_pointer, _numeric_type, _pointer
 
@@ -1843,6 +1843,20 @@ def _prepare_scalar_gdn(
         record_width = int(binding.delta_cache.shape[2])
         launch = None
 
+    tiles = 128 // int(block_v)
+    if (
+        isinstance(binding.output, torch.Tensor)
+        and binding.output.device.type == "cuda"
+    ):
+        active_sms = get_active_sm_count(binding.output.device)
+        if active_sms < tiles:
+            if plan is None and int(block_v) == 16 and active_sms >= 4:
+                block_v = 32
+                tiles = 4
+            else:
+                raise ValueError(
+                    f"fused scalar-GDN verify requires active SM count ({active_sms}) >= cluster size ({tiles})"
+                )
     if (
         block_v not in (16, 32)
         or query.value_heads % query.key_heads != 0
@@ -2123,6 +2137,16 @@ def prepare(
     # Prefer 4-CTA clusters (block_v=32, 8 warps = 1 pass over window<=8) over
     # 8-CTA clusters (block_v=16, 2 waves in C4): bitwise identical, 1.31x faster in C4.
     block_v = 32 if layout.recurrent_block_v in (16, 32) else layout.recurrent_block_v
+    tiles = 128 // int(block_v)
+    if (
+        isinstance(binding.output, torch.Tensor)
+        and binding.output.device.type == "cuda"
+    ):
+        active_sms = get_active_sm_count(binding.output.device)
+        if active_sms < tiles:
+            raise ValueError(
+                f"fused KDA verify requires active SM count ({active_sms}) >= cluster size ({tiles})"
+            )
     cq = require_prepared(conv.plan, "sequence.short_conv").query
     if not query.recover_speculative_state:
         raise ValueError("fused KDA verify requires recover_speculative_state")

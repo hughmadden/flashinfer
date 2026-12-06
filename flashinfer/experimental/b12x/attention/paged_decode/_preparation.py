@@ -19,6 +19,8 @@ from b12x._lib.scratch import ScratchBufferSpec
 from b12x._lib.utils.device import current_cuda_stream
 from b12x.preparation import FrozenMapping, MemoryRequirements, Plan
 
+from b12x._lib.gating import is_sm89
+from ._sm89_paged_decode import compile_sm89_cubin, load_sm89_functions, run_sm89_paged_decode
 from ._tuning import TUNING, PagedDecodeConfig, PagedDecodeQuery, _consumer_warps
 
 _FORWARD_ID = "attention.paged_decode.forward"
@@ -200,30 +202,33 @@ def compile_paged_decode(query_payload, config_payload, ordinal):
     programs = {}
     with torch.cuda.device(ordinal):
         stream = current_cuda_stream()
-        fwd_args = [
-            _fake_operand(_operand_dtype(dt, query), _operand_rank(rank, query), align)
-            for _, rank, dt, align in _FORWARD_OPERANDS
-        ]
-        programs["forward"] = b12x_compile(
-            _forward_kernel(query, config),
-            *fwd_args,
-            Float32(1.0),
-            stream,
-            compile_spec=KernelCompileSpec.from_key(_FORWARD_ID, _COMPILE_VERSION, key),
-        )
-        if config.split_kv:
-            merge_args = [
-                _fake_operand(dt, _operand_rank(rank, query), align)
-                for _, rank, dt, align in _MERGE_OPERANDS
+        if is_sm89(ordinal):
+            compile_sm89_cubin((8, 9))
+        else:
+            fwd_args = [
+                _fake_operand(_operand_dtype(dt, query), _operand_rank(rank, query), align)
+                for _, rank, dt, align in _FORWARD_OPERANDS
             ]
-            programs["merge"] = b12x_compile(
-                _merge_kernel(query, config),
-                *merge_args,
+            programs["forward"] = b12x_compile(
+                _forward_kernel(query, config),
+                *fwd_args,
+                Float32(1.0),
                 stream,
-                compile_spec=KernelCompileSpec.from_key(
-                    _MERGE_ID, _COMPILE_VERSION, key
-                ),
+                compile_spec=KernelCompileSpec.from_key(_FORWARD_ID, _COMPILE_VERSION, key),
             )
+            if config.split_kv:
+                merge_args = [
+                    _fake_operand(dt, _operand_rank(rank, query), align)
+                    for _, rank, dt, align in _MERGE_OPERANDS
+                ]
+                programs["merge"] = b12x_compile(
+                    _merge_kernel(query, config),
+                    *merge_args,
+                    stream,
+                    compile_spec=KernelCompileSpec.from_key(
+                        _MERGE_ID, _COMPILE_VERSION, key
+                    ),
+                )
         write_args = [
             _fake_operand(_operand_dtype(dt, query), rank, align)
             for _, rank, dt, align in _KV_WRITE_OPERANDS
@@ -737,6 +742,8 @@ class PreparedPagedDecode:
             "tail_k_cache": binding.tail_k_cache,
             "tail_v_cache": binding.tail_v_cache,
         }
+        if is_sm89(self.device):
+            return run_sm89_paged_decode(query, cfg, binding, self.device)
         with torch.cuda.device(self.device):
             stream = current_cuda_stream()
             run_compiled(

@@ -26,6 +26,7 @@ from cutlass.cutlass_dsl import Int64, T, dsl_user_op
 from b12x.attention._shared.cute import copy as cute_copy
 from b12x._lib import pipeline as b12x_pipeline
 from b12x.attention._shared.cute import ops as attention_ops
+from b12x._lib.sm80_pipeline import target_is_pre_hopper
 from b12x._lib.intrinsics.memory import (
     get_ptr_as_int64,
     ld_global_b16,
@@ -3781,6 +3782,7 @@ class PagedForwardKernel:
             and not self.use_native_fp8_pv_mma
             and not self.use_kv_repack
             and not self.use_paged_v_tma
+            and not target_is_pre_hopper()
         )
         self.use_qwen_fp8_qk_quarter_repack = (
             paged_control("B12X_PAGED_EXTEND_QWEN_FP8_QK_QUARTER_REPACK", "1") != "0"

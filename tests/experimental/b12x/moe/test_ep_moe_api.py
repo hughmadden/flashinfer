@@ -96,7 +96,7 @@ def test_prepare_ep_expert_map_accepts_inference_tensor() -> None:
 def test_ep_scratch_sizes_global_route_state_separately_from_local_weights(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(ep_moe, "get_num_sm", lambda _device: 120)
+    monkeypatch.setattr(ep_moe, "get_active_sm_count", lambda _device: 120)
     plan = _materialize_layout(
         EPMoEScratchCaps(
             max_tokens=24,
@@ -117,7 +117,7 @@ def test_ep_scratch_sizes_global_route_state_separately_from_local_weights(
 def test_ep_scratch_reserves_route_pack_power_of_two_capacity(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(ep_moe, "get_num_sm", lambda _device: 120)
+    monkeypatch.setattr(ep_moe, "get_active_sm_count", lambda _device: 120)
     plan = _materialize_layout(
         EPMoEScratchCaps(
             max_tokens=3,

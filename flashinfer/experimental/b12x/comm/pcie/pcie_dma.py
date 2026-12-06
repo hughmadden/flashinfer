@@ -14,7 +14,7 @@ from __future__ import annotations
 import logging
 import os
 from contextlib import contextmanager, suppress
-from typing import Optional
+from typing import Optional, Sequence
 from weakref import finalize
 
 import cuda.bindings.driver as cuda
@@ -26,7 +26,11 @@ from b12x.preparation.types import Plan, require_prepared
 
 from ._dma_kernels import DmaKernels
 from ._cuda_ipc import CudaRTLibrary
-from .pcie_oneshot import PCIeOneshotAllReduce, _normalize_device
+from .pcie_oneshot import (
+    PCIeOneshotAllReduce,
+    _is_sm89_cuda_device,
+    _normalize_device,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -35,24 +39,251 @@ SUPPORTED_DTYPES = {
     torch.float16: 1,
     torch.float32: 2,
 }
+SUPPORTED_ALL_GATHER_DTYPES = {
+    torch.bfloat16: 0,
+    torch.float16: 1,
+    torch.float32: 2,
+    torch.uint8: 3,
+    torch.float8_e4m3fn: 4,
+}
 ALL_TO_ALL_DTYPES = frozenset((*SUPPORTED_DTYPES, torch.float8_e4m3fn, torch.uint8))
 ALL_TO_ALL_WORLD_SIZES = (2, 3, 4, 6, 8, 10)
 SUPPORTED_WORLD_SIZES = (2, 3, 4, 6, 8, 10, 16)
 FLAG_STRIDE = 128
-FLAG_SLOTS = 256
+FLAG_SLOTS = 320
 _CROSS_FLAG_BASE = 64
-_DONE_INTRA_SLOT = FLAG_SLOTS - 4
-_DONE_CROSS_SLOT = FLAG_SLOTS - 3
 MAX_PIECES = 8
 SCRATCH_ALIGN = 256
 FP8_QUANT_BLOCK = 128
-# Flag slots [0 .. 2 * (max_world - 1) * MAX_PIECES - 1] (= 0..143 for TP10)
-# belong to ring/FP8 data steps, and slots 254..255 belong to ring done and
-# priming. Reserve disjoint ranges in 144..253 for all_to_all data and shared
-# all-peer entry/exit barriers (used by both all_to_all and _all_reduce_fp8).
+# Disjoint flag-slot map within FLAG_SLOTS (320) across all SUPPORTED_WORLD_SIZES:
+# - 0..143:   1D ring / FP8 data (2 * (max_world - 1) * MAX_PIECES = 144 for TP10;
+#             for TP16 4x4, intra-4 uses 0..5 and cross-4 uses _CROSS_FLAG_BASE=64..69)
+# - 144..223: Copy-Engine all_to_all data (_A2A_DATA_FLAG_BASE=144; 144..215 active)
+# - 224..239: Shared all-peer entry-ready barrier (_A2A_READY_FLAG_BASE=224;
+#             used by both all_to_all and #170 _all_reduce_fp8)
+# - 240..255: Shared all-peer exit-done barrier (_A2A_DONE_FLAG_BASE=240;
+#             used by both all_to_all and #170 _all_reduce_fp8)
+# - 256..265: TP8-only 2-phase hier4x2 4-ring + twin ReduceScatter (6 S1 + 2 S2 + 2 sync)
+# - 266..275: TP8-only 2-phase hier4x2 4-ring + twin AllGather (2 S1 + 6 S2 + 2 sync)
+# - 276..289: TP8-only 2-socket hier4x2 Butterfly RS/AG/AR data (14 slots: +0..+13)
+# - 290..308: Reserved spare slots
+# - 309..310: TP8-only staged hier4x2 intra/cross done (FLAG_SLOTS - 11..-10)
+# - 311:      1D ring fused 1-peer done handshake (FLAG_SLOTS - 9)
+# - 312:      priming sync_peers3 / sync_peer1 probe (FLAG_SLOTS - 8)
+# - 313..315: hier4x2 3-peer end sync (FLAG_SLOTS - 7..-5)
+# - 316:      TP16 4x4 intra-island done (_DONE_INTRA_SLOT = FLAG_SLOTS - 4)
+# - 317:      TP16 4x4 cross-island done (_DONE_CROSS_SLOT = FLAG_SLOTS - 3)
+# - 318:      1D ring done (_RING_DONE_SLOT = FLAG_SLOTS - 2)
+# - 319:      priming slot (_PRIMING_SLOT = FLAG_SLOTS - 1)
 _A2A_DATA_FLAG_BASE = 144
 _A2A_READY_FLAG_BASE = 224
 _A2A_DONE_FLAG_BASE = 240
+_HIER4X2_RING_RS_FLAG_BASE = 256
+_HIER4X2_RING_AG_FLAG_BASE = 266
+HIER4X2_FLAG_BASE = 276
+_HIER4X2_STAGED_DONE_INTRA_SLOT = FLAG_SLOTS - 11
+_HIER4X2_STAGED_DONE_CROSS_SLOT = FLAG_SLOTS - 10
+_DONE_SYNC1_SLOT = FLAG_SLOTS - 9
+_PRIME_SYNC_PROBE_SLOT = FLAG_SLOTS - 8
+_HIER4X2_END_SYNC_SLOTS = (FLAG_SLOTS - 7, FLAG_SLOTS - 6, FLAG_SLOTS - 5)
+_DONE_INTRA_SLOT = FLAG_SLOTS - 4
+_DONE_CROSS_SLOT = FLAG_SLOTS - 3
+_RING_DONE_SLOT = FLAG_SLOTS - 2
+_PRIMING_SLOT = FLAG_SLOTS - 1
+# Default SM89 2-socket TP8 ring order avoids half-rate xGMI edges (GPU7->S0,
+# GPU5->GPU0/1) while keeping symmetric 2-hop cross-socket crossings (3->5, 4->0).
+SM89_TP8_DEFAULT_RING_ORDER = (0, 1, 2, 3, 5, 7, 6, 4)
+# Optimal 2-socket (4+4) twin pairing (0<->4, 1<->6, 2<->5, 3<->7) avoids
+# half-rate GPU5->GPU1 and GPU7->GPU0 xGMI links, matching _oneshot_cute.py.
+SM89_TP8_DEFAULT_TWIN_PAIRS = ((0, 4), (1, 6), (2, 5), (3, 7))
+SM89_TP8_DEFAULT_SOCKET_RINGS = ((0, 1, 2, 3), (4, 5, 6, 7))
+SM89_TP8_HIER4X2_SOCKETS = ((0, 1, 2, 3), (4, 6, 5, 7))
+# Measured SM89 dual-socket TP8 crossover thresholds under schedule='auto':
+# - <= cap: hier4x2 Butterfly (3-hop RS/AG, 5-hop Quarter Butterfly AR).
+# - > cap: pipelined 2-Phase Hier4x2 4-Ring + Twin (Stage 1 intra-socket 4-GPU ring
+#   + Stage 2 parallel 4-twin xGMI exchange, 7x fewer cross-socket bytes per link
+#   than 1D 8-GPU ring) when B12X_PCIE_DMA_HIER4X2 is 'auto' (default) or '1'.
+DEFAULT_HIER4X2_MAX_BYTES = 2 << 20
+DEFAULT_HIER4X2_RS_MAX_BYTES = 5 << 20
+DEFAULT_HIER4X2_AG_MAX_BYTES = 3 << 20
+DEFAULT_HIER4X2_AR_COMPRESSED_MAX_BYTES = 5 << 20
+# Measured on 8x RTX 4090 D dual-socket PCIe Gen4 (8k prefill profile + 8-GPU sweep):
+# Auto-routing shapes <= 5 MiB into Butterfly triggered 246 SyncPeers3Launch
+# calls (18.42 ms, avg 74.9 us, 122 us on main stream) and regressed 512x5120
+# (5 MiB) by 1.67-2.54x vs Ring1D. Keep Butterfly ONLY for <= 1.5 MiB RS
+# (128x5120 = 1.25 MiB: 73.7 us Butterfly vs 151.6 us Ring1D) and route all
+# larger prefill DMA shapes through pipelined Ring1D.
+DEFAULT_SM89_W12B_HIER4X2_MAX_BYTES = 0
+DEFAULT_SM89_W12B_HIER4X2_RS_MAX_BYTES = 1536 << 10
+# Measured on 8x RTX 4090 D dual-socket PCIe Gen4:
+# On the optimal 1D ring order (0,1,2,3,5,7,6,4), pipelined Ring1D with
+# pieces=2 strictly beats 2-Phase Hier4x2 across every prefill shape:
+#   - 1792x5120 i8 RS/AR: 441.3 / 868.4 us (ring_p2) vs 553.0 / 1124.4 us (2ph)
+#   - 2048x5120 i8 RS:    496.6 us (ring_p2) vs 630.8 us (2ph)
+#   - 4096x1280 i8 RS/AR: 273.4 / 522.2 us (ring_p2) vs 329.7 / 669.7 us (2ph)
+# Keep 2-Phase opt-in (max_wire=0 by default) and use a 256 KiB wire piece
+# floor so 4096x1280 (676 KiB wire) also pipelines pieces=2 (+6-9% vs W10A).
+DEFAULT_HIER4X2_2PHASE_RS_MAX_WIRE_BYTES = 0
+DEFAULT_HIER4X2_2PHASE_AR_MAX_WIRE_BYTES = 0
+DEFAULT_HIER4X2_2PHASE_AG_MAX_WIRE_BYTES = 0
+DEFAULT_SM89_TP8_MIN_WIRE_PIECE_BYTES = 256 << 10
+_LEGACY_W10A_SM89_TP8_MIN_WIRE_PIECE_BYTES = 2 << 20
+
+
+def _pcie_dma_w11c_enabled(w11c: Optional[bool] = None) -> bool:
+    """Resolve ``B12X_PCIE_DMA_W11C`` (default True; 0/off restores Wave 10A defaults)."""
+    if w11c is not None:
+        return bool(w11c)
+    raw = os.getenv("B12X_PCIE_DMA_W11C", "1").strip().lower()
+    if raw in ("", "1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(
+        f"B12X_PCIE_DMA_W11C must be a boolean (0/1/true/false), got {raw!r}"
+    )
+
+
+def _pcie_dma_w12b_enabled(
+    w12b: Optional[bool] = None, *, w11c_enabled: bool = True
+) -> bool:
+    """Resolve ``B12X_PCIE_DMA_W12B`` (default True when W11C is enabled; 0 restores W11 caps)."""
+    if w12b is not None:
+        return bool(w12b)
+    raw = os.getenv("B12X_PCIE_DMA_W12B", "").strip().lower()
+    if raw == "":
+        return bool(w11c_enabled)
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(
+        f"B12X_PCIE_DMA_W12B must be a boolean (0/1/true/false), got {raw!r}"
+    )
+
+
+def _pcie_dma_fused_wait_enabled(
+    fused_wait: Optional[bool] = None, *, device: object = None
+) -> bool:
+    """Resolve ``B12X_PCIE_DMA_FUSED_WAIT`` (opt-in; default False until RS hang is fixed)."""
+    del device
+    if fused_wait is not None:
+        return bool(fused_wait)
+    raw = os.getenv("B12X_PCIE_DMA_FUSED_WAIT", "").strip().lower()
+    if raw == "":
+        return False
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(
+        f"B12X_PCIE_DMA_FUSED_WAIT must be a boolean (0/1/true/false), got {raw!r}"
+    )
+
+
+def _parse_pieces_override(pieces: Optional[int | str] = None) -> int:
+    """Resolve ``B12X_PCIE_DMA_PIECES`` (0/auto = auto, 1..MAX_PIECES = forced)."""
+    if pieces is None:
+        raw = os.getenv("B12X_PCIE_DMA_PIECES", "").strip().lower()
+    else:
+        raw = str(pieces).strip().lower()
+    if raw in ("", "0", "auto"):
+        return 0
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise ValueError(
+            f"B12X_PCIE_DMA_PIECES must be 'auto', 0, or 1..{MAX_PIECES}, got {raw!r}"
+        ) from exc
+    if not 0 <= value <= MAX_PIECES:
+        raise ValueError(
+            f"B12X_PCIE_DMA_PIECES must be in 0..{MAX_PIECES}, got {value}"
+        )
+    return value
+
+
+def _parse_min_wire_piece_bytes(
+    min_wire_piece_bytes: Optional[int | str] = None,
+    *,
+    is_sm89_tp8: bool = False,
+    w11c_enabled: bool = True,
+) -> tuple[int | None, bool]:
+    """Resolve ``B12X_PCIE_DMA_MIN_WIRE_PIECE_BYTES`` into ``(bytes_or_none, explicit)``."""
+    sm89_default = (
+        DEFAULT_SM89_TP8_MIN_WIRE_PIECE_BYTES
+        if w11c_enabled
+        else _LEGACY_W10A_SM89_TP8_MIN_WIRE_PIECE_BYTES
+    )
+    if min_wire_piece_bytes is None:
+        raw = os.getenv("B12X_PCIE_DMA_MIN_WIRE_PIECE_BYTES", "").strip().lower()
+        if raw in ("", "auto"):
+            return (sm89_default if is_sm89_tp8 else None, False)
+        explicit = True
+    else:
+        raw = str(min_wire_piece_bytes).strip().lower()
+        if raw in ("", "auto"):
+            return (sm89_default if is_sm89_tp8 else None, False)
+        explicit = True
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise ValueError(
+            "B12X_PCIE_DMA_MIN_WIRE_PIECE_BYTES must be 'auto' or a non-negative int, "
+            f"got {raw!r}"
+        ) from exc
+    if value < 0:
+        raise ValueError(
+            f"B12X_PCIE_DMA_MIN_WIRE_PIECE_BYTES must be non-negative, got {value}"
+        )
+    return value, explicit
+
+
+def _fp32_compressed_enabled(device: object = None) -> bool:
+    """Enable compressed wire transport for FP32 tensors (default ON on SM89)."""
+    raw = os.getenv("B12X_PCIE_DMA_FP32_COMPRESSED", "").strip().lower()
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    return _is_sm89_cuda_device(device)
+
+
+def _wire_codec_for_mode(fp8_mode: str) -> str:
+    mode = str(fp8_mode)
+    if mode.startswith("i8"):
+        return "i8"
+    if mode.startswith("i6"):
+        return "i6"
+    if mode.startswith("i4"):
+        return "i4"
+    if mode.startswith("mx"):
+        return "mx"
+    return "e4m3"
+
+
+def _compressed_payload_bytes(elems: int, codec: str = "e4m3") -> int:
+    """Payload byte length for a 128-element aligned compressed slice."""
+    blocks = elems // FP8_QUANT_BLOCK
+    if codec == "i6":
+        return blocks * 96
+    if codec == "i4":
+        return blocks * 64
+    return elems
+
+
+def _compressed_scales_bytes(elems: int, codec: str = "e4m3") -> int:
+    """Scale table byte length for a 128-element aligned compressed slice."""
+    blocks = elems // FP8_QUANT_BLOCK
+    if codec in ("i6", "i4"):
+        return blocks * 8
+    return blocks * 4
+
+
+def _compressed_wire_bytes(elems: int, codec: str = "e4m3") -> int:
+    """Wire footprint of a 128-element block-quantized slice ([payload][scales])."""
+    return _compressed_payload_bytes(elems, codec) + _compressed_scales_bytes(
+        elems, codec
+    )
 
 
 def _create_high_priority_stream(device: torch.device) -> torch.cuda.ExternalStream:
@@ -173,6 +404,34 @@ def _normalize_fp8_mode(value: str | None) -> str:
     if raw in ("i8_a2a", "i8-a2a", "int8_a2a", "int8-a2a", "a2a_i8"):
         return "i8_a2a"
     if raw in (
+        "i6",
+        "int6",
+        "i6_ag",
+        "i6-ag",
+        "ag_i6",
+        "int6_ag",
+        "int6-ag",
+    ):
+        return "i6"
+    if raw in ("i6_ring", "i6-ring", "int6_ring", "int6-ring", "ring_i6"):
+        return "i6_ring"
+    if raw in ("i6_a2a", "i6-a2a", "int6_a2a", "int6-a2a", "a2a_i6"):
+        return "i6_a2a"
+    if raw in (
+        "i4",
+        "int4",
+        "i4_ag",
+        "i4-ag",
+        "ag_i4",
+        "int4_ag",
+        "int4-ag",
+    ):
+        return "i4"
+    if raw in ("i4_ring", "i4-ring", "int4_ring", "int4-ring", "ring_i4"):
+        return "i4_ring"
+    if raw in ("i4_a2a", "i4-a2a", "int4_a2a", "int4-a2a", "a2a_i4"):
+        return "i4_a2a"
+    if raw in (
         "mx",
         "mxfp8",
         "mx_ag",
@@ -213,6 +472,413 @@ def _align_up(value: int, alignment: int) -> int:
     return (value + alignment - 1) // alignment * alignment
 
 
+def _parse_ring_order(
+    ring_order: Optional[Sequence[int]],
+    world_size: int,
+    *,
+    device: object = None,
+) -> tuple[int, ...]:
+    """Parse and validate a ring permutation over ``range(world_size)``.
+
+    On dual-socket SM89 TP8 hosts with asymmetric cross-socket links (for example
+    2-socket EPYC 7A23), defaulting to ``(0, 1, 2, 3, 5, 7, 6, 4)`` routes
+    cross-socket edges through full-speed links (3->5, 4->0) and avoids
+    half-rate xGMI hops (GPU7->S0, GPU5->GPU0/1).
+    """
+    if ring_order is None:
+        raw = os.getenv("B12X_PCIE_DMA_RING_ORDER", "").strip()
+        if not raw:
+            if world_size == 8 and _is_sm89_cuda_device(device):
+                return SM89_TP8_DEFAULT_RING_ORDER
+            return tuple(range(world_size))
+        try:
+            parsed = tuple(int(tok.strip()) for tok in raw.split(",") if tok.strip())
+        except ValueError as exc:
+            raise ValueError(
+                f"B12X_PCIE_DMA_RING_ORDER must be comma-separated ints, got {raw!r}"
+            ) from exc
+    else:
+        parsed = tuple(int(r) for r in ring_order)
+    if len(parsed) != world_size or set(parsed) != set(range(world_size)):
+        raise ValueError(
+            f"PCIe DMA ring_order must be a permutation of 0..{world_size - 1}, "
+            f"got {parsed!r}"
+        )
+    return parsed
+
+
+def _normalize_schedule(
+    schedule: Optional[str],
+    world_size: int,
+    *,
+    device: object = None,
+) -> str:
+    if schedule is None:
+        env_raw = os.getenv("B12X_PCIE_DMA_SCHEDULE")
+        if env_raw is None or not env_raw.strip():
+            return (
+                "auto"
+                if (world_size == 8 and _is_sm89_cuda_device(device))
+                else "ring"
+            )
+        raw = env_raw
+    else:
+        raw = str(schedule)
+    normalized = raw.strip().lower()
+    if normalized in ("", "ring", "flat", "flat_ring"):
+        return "ring"
+    if normalized == "auto":
+        return "auto" if world_size == 8 else "ring"
+    if normalized in ("hier4x2", "hier", "4x2", "dual4"):
+        if world_size != 8:
+            raise ValueError(
+                f"PCIe DMA schedule='hier4x2' requires world_size=8, got {world_size}"
+            )
+        return "hier4x2"
+    raise ValueError(
+        f"unrecognized PCIe DMA schedule {raw!r}; expected 'auto', 'ring', or 'hier4x2'"
+    )
+
+
+def _hier4x2_max_bytes(default: int = DEFAULT_HIER4X2_MAX_BYTES) -> int:
+    raw = os.getenv("B12X_PCIE_DMA_HIER4X2_MAX_BYTES", "").strip()
+    if not raw:
+        return default
+    value = int(raw)
+    if value < 0:
+        raise ValueError(
+            f"B12X_PCIE_DMA_HIER4X2_MAX_BYTES must be non-negative, got {value}"
+        )
+    return value
+
+
+def _hier4x2_threshold_bytes(env_name: str, default: int) -> int:
+    raw = os.getenv(env_name, "").strip()
+    if not raw:
+        return default
+    value = int(raw)
+    if value < 0:
+        raise ValueError(f"{env_name} must be non-negative, got {value}")
+    return value
+
+
+def _hier4x2_staged(
+    staged: Optional[bool | str],
+    *,
+    world_size: int,
+    device: object = None,
+) -> bool:
+    """Whether hier4x2 Phase 2 stages cross-socket twins into two unidirectional waves.
+
+    On dual-socket SM89 TP8 hosts, 8 simultaneous bidirectional cross-socket CE
+    DMAs (0<->4, 1<->6, 2<->5, 3<->7) trigger xGMI credit thrash (~1.27 GB/s).
+    Staging into Socket 0 -> Socket 1 followed by Socket 1 -> Socket 0 avoids
+    bidirectional collision with zero extra flag slots.
+    """
+    if isinstance(staged, bool):
+        return staged
+    if staged is not None:
+        raw = str(staged).strip().lower()
+    else:
+        raw = os.getenv("B12X_PCIE_DMA_HIER4X2_STAGED", "").strip().lower()
+    if not raw:
+        # Measured on dual-socket SM89 TP8: bidirectional Phase 2 beats
+        # staged 2-wave by 13-16% across T=64..256 (169.6 vs 193.9 us, 200.4 vs
+        # 227.0 us, 308.9 vs 358.2 us) because xGMI links are full-duplex.
+        return False
+    if raw in ("1", "true", "yes", "on", "staged"):
+        return True
+    if raw in ("0", "false", "no", "off", "bidir", "checker", "checkerboard", "2wave"):
+        return False
+    raise ValueError(
+        "B12X_PCIE_DMA_HIER4X2_STAGED must be a boolean (0/1/true/false) or 'checker', "
+        f"got {raw!r}"
+    )
+
+
+def _hier4x2_twin_mode(staged: Optional[bool | str]) -> str:
+    """Resolve twin cross-socket schedule: ``'bidir'``, ``'staged'``, or ``'checker'``."""
+    if isinstance(staged, bool):
+        return "staged" if staged else "bidir"
+    if staged is not None:
+        raw = str(staged).strip().lower()
+    else:
+        raw = os.getenv("B12X_PCIE_DMA_HIER4X2_STAGED", "").strip().lower()
+    if not raw or raw in ("0", "false", "no", "off", "bidir"):
+        return "bidir"
+    if raw in ("1", "true", "yes", "on", "staged"):
+        return "staged"
+    if raw in ("checker", "checkerboard", "2wave"):
+        return "checker"
+    raise ValueError(
+        "B12X_PCIE_DMA_HIER4X2_STAGED must be a boolean (0/1/true/false) or 'checker', "
+        f"got {raw!r}"
+    )
+
+
+def _parse_twin_pairs(
+    twin_pairs: Optional[Sequence[tuple[int, int]] | str] = None,
+) -> tuple[tuple[tuple[int, int], ...], bool]:
+    """Parse and validate 4 cross-socket twin pairs covering ranks ``0..7``.
+
+    Accepts ``B12X_PCIE_DMA_TWIN_PAIRS="0:4,1:6,2:5,3:7"`` (or explicit sequence
+    of 4 ``(a, b)`` pairs). Returns ``(pairs, explicitly_configured)``.
+    """
+    explicit = False
+    if twin_pairs is None:
+        raw = os.getenv("B12X_PCIE_DMA_TWIN_PAIRS", "").strip()
+        if not raw:
+            return SM89_TP8_DEFAULT_TWIN_PAIRS, False
+        explicit = True
+        pairs_list: list[tuple[int, int]] = []
+        for token in raw.split(","):
+            tok = token.strip()
+            if not tok:
+                continue
+            sep = ":" if ":" in tok else "-" if "-" in tok else None
+            if sep is None:
+                raise ValueError(
+                    f"B12X_PCIE_DMA_TWIN_PAIRS entry {tok!r} must use 'a:b' format"
+                )
+            parts = [p.strip() for p in tok.split(sep)]
+            if len(parts) != 2:
+                raise ValueError(
+                    f"B12X_PCIE_DMA_TWIN_PAIRS entry {tok!r} must have two rank ints"
+                )
+            try:
+                pairs_list.append((int(parts[0]), int(parts[1])))
+            except ValueError as exc:
+                raise ValueError(
+                    f"B12X_PCIE_DMA_TWIN_PAIRS must contain integer ranks, got {raw!r}"
+                ) from exc
+        parsed = tuple(pairs_list)
+    elif isinstance(twin_pairs, str):
+        explicit = True
+        pairs_list = []
+        for token in twin_pairs.split(","):
+            tok = token.strip()
+            if not tok:
+                continue
+            sep = ":" if ":" in tok else "-" if "-" in tok else None
+            if sep is None:
+                raise ValueError(f"twin_pairs entry {tok!r} must use 'a:b' format")
+            parts = [p.strip() for p in tok.split(sep)]
+            if len(parts) != 2:
+                raise ValueError(f"twin_pairs entry {tok!r} must have two rank ints")
+            pairs_list.append((int(parts[0]), int(parts[1])))
+        parsed = tuple(pairs_list)
+    else:
+        explicit = True
+        parsed = tuple((int(a), int(b)) for a, b in twin_pairs)
+    flat = [r for pair in parsed for r in pair]
+    if len(parsed) != 4 or len(flat) != 8 or set(flat) != set(range(8)):
+        raise ValueError(
+            "PCIe DMA twin_pairs must contain 4 disjoint pairs covering 0..7, "
+            f"got {parsed!r}"
+        )
+    return parsed, explicit
+
+
+def _parse_hier4x2_topology(
+    twin_pairs: Optional[Sequence[tuple[int, int]] | str] = None,
+    socket_rings: Optional[Sequence[Sequence[int]] | str] = None,
+) -> tuple[
+    tuple[int, int, int, int],
+    tuple[int, int, int, int],
+    tuple[int, ...],
+    tuple[tuple[int, int, int, int], tuple[int, int, int, int]],
+    bool,
+]:
+    """Resolve dual-socket 4x2 rings, twin bijection, and Butterfly socket tables.
+
+    Returns ``(s0_ring, s1_ring, twin_map, butterfly_sockets, explicit)`` where:
+    - ``s0_ring`` and ``s1_ring`` are disjoint 4-rank intra-socket ring orders
+      (default ``(0, 1, 2, 3)`` and ``(4, 5, 6, 7)``).
+    - ``twin_map[r]`` is rank ``r``'s cross-socket twin (involution; default
+      ``(4, 6, 5, 7, 0, 2, 1, 3)`` for ``0:4,1:6,2:5,3:7``).
+    - ``butterfly_sockets`` aligns Socket 1's lane indices with ``s0_ring``'s
+      twins: ``(s0_ring, tuple(twin_map[r] for r in s0_ring))``.
+    """
+    pairs, explicit_pairs = _parse_twin_pairs(twin_pairs)
+    twin_list = [-1] * 8
+    for a, b in pairs:
+        twin_list[a] = b
+        twin_list[b] = a
+    twin_map = tuple(twin_list)
+
+    explicit_rings = False
+    if socket_rings is None:
+        raw_rings = os.getenv("B12X_PCIE_DMA_SOCKET_RINGS", "").strip()
+        if raw_rings:
+            explicit_rings = True
+            groups = [g.strip() for g in raw_rings.split(";") if g.strip()]
+            if len(groups) != 2:
+                raise ValueError(
+                    "B12X_PCIE_DMA_SOCKET_RINGS must be 'r0,r1,r2,r3;r4,r5,r6,r7', "
+                    f"got {raw_rings!r}"
+                )
+            try:
+                s0_ring = tuple(int(x.strip()) for x in groups[0].split(",") if x.strip())
+                s1_ring = tuple(int(x.strip()) for x in groups[1].split(",") if x.strip())
+            except ValueError as exc:
+                raise ValueError(
+                    f"B12X_PCIE_DMA_SOCKET_RINGS must contain ints, got {raw_rings!r}"
+                ) from exc
+        else:
+            s0_ring = tuple(a for a, _ in pairs)
+            s1_set = {b for _, b in pairs}
+            s1_ring = (
+                SM89_TP8_DEFAULT_SOCKET_RINGS[1]
+                if s1_set == set(SM89_TP8_DEFAULT_SOCKET_RINGS[1])
+                else tuple(sorted(s1_set))
+            )
+    elif isinstance(socket_rings, str):
+        explicit_rings = True
+        groups = [g.strip() for g in socket_rings.split(";") if g.strip()]
+        if len(groups) != 2:
+            raise ValueError(
+                f"socket_rings must be 'r0,r1,r2,r3;r4,r5,r6,r7', got {socket_rings!r}"
+            )
+        s0_ring = tuple(int(x.strip()) for x in groups[0].split(",") if x.strip())
+        s1_ring = tuple(int(x.strip()) for x in groups[1].split(",") if x.strip())
+    else:
+        explicit_rings = True
+        if len(socket_rings) != 2:
+            raise ValueError(f"socket_rings must have 2 sockets, got {socket_rings!r}")
+        s0_ring = tuple(int(x) for x in socket_rings[0])
+        s1_ring = tuple(int(x) for x in socket_rings[1])
+
+    s0_set, s1_set = set(s0_ring), set(s1_ring)
+    if (
+        len(s0_ring) != 4
+        or len(s1_ring) != 4
+        or len(s0_set) != 4
+        or len(s1_set) != 4
+        or (s0_set | s1_set) != set(range(8))
+    ):
+        raise ValueError(
+            "PCIe DMA socket_rings must partition 0..7 into two 4-rank rings, "
+            f"got {s0_ring!r} and {s1_ring!r}"
+        )
+    for a, b in pairs:
+        if not ((a in s0_set and b in s1_set) or (a in s1_set and b in s0_set)):
+            raise ValueError(
+                f"twin pair ({a}, {b}) must connect Socket 0 {s0_ring} "
+                f"and Socket 1 {s1_ring}"
+            )
+    butterfly_sockets = (
+        s0_ring,
+        tuple(twin_map[r] for r in s0_ring),
+    )
+    return (
+        s0_ring,  # type: ignore[return-value]
+        s1_ring,  # type: ignore[return-value]
+        twin_map,
+        butterfly_sockets,  # type: ignore[return-value]
+        explicit_pairs or explicit_rings,
+    )
+
+
+def _normalize_hier4x2_mode(
+    mode: Optional[str],
+    world_size: int,
+    *,
+    device: object = None,
+    twin_pairs_configured: bool = False,
+) -> tuple[str, bool]:
+    """Resolve ``B12X_PCIE_DMA_HIER4X2`` into ``(mode, explicit)``.
+
+    Modes:
+    - ``"off"``: disable Hier4x2 (when ``explicit=True``, forces 1D 8-GPU ring).
+    - ``"2phase"``: force 2-Phase Hier4x2 4-Ring + Twin for all TP8 sizes.
+    - ``"butterfly"``: force Wave 6A Butterfly Hier4x2 for all TP8 sizes.
+    - ``"auto"``: Butterfly <= size cap, 2-Phase 4-Ring + Twin > size cap.
+    """
+    if mode is None:
+        env_raw = os.getenv("B12X_PCIE_DMA_HIER4X2")
+        if env_raw is None or not env_raw.strip():
+            active = world_size == 8 and (
+                _is_sm89_cuda_device(device) or twin_pairs_configured
+            )
+            return ("auto" if active else "off"), False
+        raw = env_raw
+        explicit = True
+    else:
+        raw = str(mode)
+        explicit = True
+    normalized = raw.strip().lower()
+    if normalized in ("", "auto"):
+        active = world_size == 8 and (
+            _is_sm89_cuda_device(device) or twin_pairs_configured
+        )
+        return ("auto" if active else "off"), False
+    if normalized in ("0", "off", "false", "no", "ring1d", "flat"):
+        return "off", explicit
+    if normalized in ("1", "on", "true", "yes", "2phase", "ring", "ring4x2", "hier4x2"):
+        if world_size != 8:
+            raise ValueError(
+                f"B12X_PCIE_DMA_HIER4X2={raw!r} requires world_size=8, got {world_size}"
+            )
+        return "2phase", explicit
+    if normalized in ("butterfly", "bfly"):
+        if world_size != 8:
+            raise ValueError(
+                f"B12X_PCIE_DMA_HIER4X2={raw!r} requires world_size=8, got {world_size}"
+            )
+        return "butterfly", explicit
+    raise ValueError(
+        "B12X_PCIE_DMA_HIER4X2 must be auto, 1/on/2phase, butterfly, or 0/off; "
+        f"got {raw!r}"
+    )
+
+
+def _normalize_rs_ag_schedule(
+    schedule: str,
+    rs_ag_schedule: Optional[str],
+    world_size: int,
+    *,
+    device: object = None,
+) -> str:
+    """Resolve the schedule ('auto', 'hier4x2', or 'ring') for reduce_scatter and all_gather."""
+    if rs_ag_schedule is None:
+        env_raw = os.getenv("B12X_PCIE_DMA_RS_AG_SCHEDULE")
+        if env_raw is None or not env_raw.strip():
+            if schedule == "hier4x2":
+                return "hier4x2"
+            if schedule == "ring":
+                return "ring"
+            return (
+                "auto"
+                if (world_size == 8 and _is_sm89_cuda_device(device))
+                else "ring"
+            )
+        raw = env_raw
+    else:
+        raw = str(rs_ag_schedule)
+    normalized = raw.strip().lower()
+    if normalized in ("", "auto"):
+        if schedule == "hier4x2":
+            return "hier4x2"
+        if schedule == "ring":
+            return "ring"
+        return (
+            "auto"
+            if (world_size == 8 and _is_sm89_cuda_device(device))
+            else "ring"
+        )
+    if normalized in ("ring", "flat", "flat_ring"):
+        return "ring"
+    if normalized in ("hier4x2", "hier", "4x2", "dual4", "butterfly"):
+        if world_size != 8:
+            raise ValueError(
+                f"PCIe DMA rs_ag_schedule='hier4x2' requires world_size=8, got {world_size}"
+            )
+        return "hier4x2"
+    raise ValueError(
+        f"unrecognized PCIe DMA RS/AG schedule {raw!r}; expected 'auto', 'ring', or 'hier4x2'"
+    )
+
+
 class PCIeDmaAllReduce:
     """Single-channel ring allreduce over IPC scratch buffers.
 
@@ -230,6 +896,18 @@ class PCIeDmaAllReduce:
         ext_module=None,
         fp8: Optional[str] = None,
         ipc=None,
+        ring_order: Optional[Sequence[int]] = None,
+        schedule: Optional[str] = None,
+        hier4x2_staged: Optional[bool] = None,
+        rs_ag_schedule: Optional[str] = None,
+        hier4x2: Optional[str] = None,
+        twin_pairs: Optional[Sequence[tuple[int, int]] | str] = None,
+        socket_rings: Optional[Sequence[Sequence[int]] | str] = None,
+        pieces: Optional[int | str] = None,
+        min_wire_piece_bytes: Optional[int | str] = None,
+        w11c: Optional[bool] = None,
+        w12b: Optional[bool] = None,
+        fused_wait: Optional[bool] = None,
     ) -> None:
         # Kept only as a source-compatible keyword for callers that used to
         # inject the removed C++ extension.  Device work is always CuTe DSL.
@@ -245,6 +923,104 @@ class PCIeDmaAllReduce:
             )
         if self.device.type != "cuda":
             raise ValueError("PCIe ring allreduce requires a CUDA device")
+        self._is_sm89_tp8 = (
+            self.world_size == 8 and _is_sm89_cuda_device(self.device)
+        )
+        self._w11c_enabled = _pcie_dma_w11c_enabled(w11c)
+        self._w12b_enabled = _pcie_dma_w12b_enabled(
+            w12b, w11c_enabled=self._w11c_enabled
+        )
+        self._fused_wait = _pcie_dma_fused_wait_enabled(
+            fused_wait, device=self.device
+        )
+        self._ring_order = _parse_ring_order(
+            ring_order, self.world_size, device=self.device
+        )
+        self._ring_pos = self._ring_order.index(self.rank)
+        self._ring_next = self._ring_order[(self._ring_pos + 1) % self.world_size]
+        self._ring_prev = self._ring_order[(self._ring_pos - 1) % self.world_size]
+        (
+            self._hier4x2_s0_ring,
+            self._hier4x2_s1_ring,
+            self._hier4x2_twin_map,
+            self._hier4x2_sockets,
+            twin_explicit,
+        ) = _parse_hier4x2_topology(twin_pairs, socket_rings)
+        self._hier4x2_mode, self._hier4x2_explicit = _normalize_hier4x2_mode(
+            hier4x2,
+            self.world_size,
+            device=self.device,
+            twin_pairs_configured=twin_explicit,
+        )
+        self._schedule = _normalize_schedule(
+            schedule, self.world_size, device=self.device
+        )
+        sm89_w12b = self._is_sm89_tp8 and self._w12b_enabled
+        self._hier4x2_max_bytes = _hier4x2_max_bytes(
+            DEFAULT_SM89_W12B_HIER4X2_MAX_BYTES
+            if sm89_w12b
+            else DEFAULT_HIER4X2_MAX_BYTES
+        )
+        self._hier4x2_rs_max_bytes = _hier4x2_threshold_bytes(
+            "B12X_PCIE_DMA_HIER4X2_RS_MAX_BYTES",
+            DEFAULT_SM89_W12B_HIER4X2_RS_MAX_BYTES
+            if sm89_w12b
+            else DEFAULT_HIER4X2_RS_MAX_BYTES,
+        )
+        self._hier4x2_ag_max_bytes = _hier4x2_threshold_bytes(
+            "B12X_PCIE_DMA_HIER4X2_AG_MAX_BYTES",
+            DEFAULT_SM89_W12B_HIER4X2_MAX_BYTES
+            if sm89_w12b
+            else DEFAULT_HIER4X2_AG_MAX_BYTES,
+        )
+        self._hier4x2_ar_compressed_max_bytes = _hier4x2_threshold_bytes(
+            "B12X_PCIE_DMA_HIER4X2_AR_MAX_BYTES",
+            DEFAULT_SM89_W12B_HIER4X2_MAX_BYTES
+            if sm89_w12b
+            else DEFAULT_HIER4X2_AR_COMPRESSED_MAX_BYTES,
+        )
+        self._hier4x2_2phase_rs_max_wire_bytes = _hier4x2_threshold_bytes(
+            "B12X_PCIE_DMA_HIER4X2_2PHASE_RS_MAX_WIRE_BYTES",
+            DEFAULT_HIER4X2_2PHASE_RS_MAX_WIRE_BYTES,
+        )
+        self._hier4x2_2phase_ar_max_wire_bytes = _hier4x2_threshold_bytes(
+            "B12X_PCIE_DMA_HIER4X2_2PHASE_AR_MAX_WIRE_BYTES",
+            DEFAULT_HIER4X2_2PHASE_AR_MAX_WIRE_BYTES,
+        )
+        self._hier4x2_2phase_ag_max_wire_bytes = _hier4x2_threshold_bytes(
+            "B12X_PCIE_DMA_HIER4X2_2PHASE_AG_MAX_WIRE_BYTES",
+            DEFAULT_HIER4X2_2PHASE_AG_MAX_WIRE_BYTES,
+        )
+        self._hier4x2_staged = _hier4x2_staged(
+            hier4x2_staged, world_size=self.world_size, device=self.device
+        )
+        self._hier4x2_twin_mode = _hier4x2_twin_mode(hier4x2_staged)
+        self._rs_ag_schedule = _normalize_rs_ag_schedule(
+            self._schedule, rs_ag_schedule, self.world_size, device=self.device
+        )
+        if self._hier4x2_mode == "off" and self._hier4x2_explicit:
+            self._schedule = "ring"
+            self._rs_ag_schedule = "ring"
+        elif self._hier4x2_mode in ("2phase", "butterfly") and self.world_size == 8:
+            if schedule is None and not os.getenv("B12X_PCIE_DMA_SCHEDULE", "").strip():
+                self._schedule = "hier4x2"
+            if (
+                rs_ag_schedule is None
+                and not os.getenv("B12X_PCIE_DMA_RS_AG_SCHEDULE", "").strip()
+            ):
+                self._rs_ag_schedule = "hier4x2"
+        elif (
+            self._hier4x2_mode == "auto"
+            and twin_explicit
+            and self.world_size == 8
+        ):
+            if schedule is None and not os.getenv("B12X_PCIE_DMA_SCHEDULE", "").strip():
+                self._schedule = "auto"
+            if (
+                rs_ag_schedule is None
+                and not os.getenv("B12X_PCIE_DMA_RS_AG_SCHEDULE", "").strip()
+            ):
+                self._rs_ag_schedule = "auto"
         self.max_bytes = int(max_bytes)
         # Callers may supply the shared-memory allocator, e.g. VMM storage
         # that an exporter retains at recorded addresses.
@@ -383,21 +1159,38 @@ class PCIeDmaAllReduce:
         self._fp8_stage_stride = 0
         if self._fp8:
             max_shard_elems = self.max_bytes // 2 // self.world_size
-            stride = _align_up(
-                max_shard_elems + max_shard_elems // FP8_QUANT_BLOCK * 4,
+            codec = _wire_codec_for_mode(self._fp8)
+            stride = max(
                 SCRATCH_ALIGN,
+                _align_up(
+                    _compressed_wire_bytes(max_shard_elems, codec), SCRATCH_ALIGN
+                ),
             )
             self._fp8_stage = torch.empty(
                 self.world_size * stride, dtype=torch.uint8, device=self.device
             )
             self._fp8_stage_stride = stride
-        self._pieces_override = int(os.getenv("B12X_PCIE_DMA_PIECES", "0"))
+        self._pieces_override = _parse_pieces_override(pieces)
+        (
+            self._min_wire_piece_bytes,
+            self._min_wire_piece_bytes_explicit,
+        ) = _parse_min_wire_piece_bytes(
+            min_wire_piece_bytes,
+            is_sm89_tp8=self._is_sm89_tp8,
+            w11c_enabled=self._w11c_enabled,
+        )
         self._a2a_chunks_override = int(os.getenv("B12X_PCIE_DMA_A2A_CHUNKS", "0"))
         self.min_bytes = 0
         wire_modes = {
             "i8": "int8-ag",
             "i8_ring": "int8-ring",
             "i8_a2a": "int8-a2a",
+            "i6": "int6-ag",
+            "i6_ring": "int6-ring",
+            "i6_a2a": "int6-a2a",
+            "i4": "int4-ag",
+            "i4_ring": "int4-ring",
+            "i4_a2a": "int4-a2a",
             "mx": "mxfp8-ag",
             "mx_ring": "mxfp8-ring",
             "mx_a2a": "mxfp8-a2a",
@@ -425,14 +1218,69 @@ class PCIeDmaAllReduce:
     def _scratch_ptr(self, rank: int, step: int) -> int:
         return self._scratch_base[rank] + step * self.shard_capacity
 
-    def _pick_pieces(self, shard_elems: int, shard_bytes: int) -> int:
-        override = self._pieces_override
-        # pieces=2 measured best at every size (deeper chunking pays an
-        # extra wait+add launch chain per piece on the main stream).
-        candidates = (override,) if 1 <= override <= MAX_PIECES else (2,)
-        for pieces in candidates:
-            if shard_elems % (pieces * 8) == 0 and shard_bytes // pieces >= 512 << 10:
-                return pieces
+    def _wait_tuple(self, slot: int) -> tuple[int, int, int]:
+        return (
+            self._flag_ptr(self.rank, slot),
+            self._wait_counter_ptr(slot),
+            self._wait_done_ptr(slot),
+        )
+
+    def _ring_done_handshake(self, prv: int, fused_wait: bool) -> None:
+        """Neighbor end handshake so the next call/replay cannot clobber scratch."""
+        if fused_wait:
+            done_sync1 = _DONE_SYNC1_SLOT
+            self._kernels.dma_sync_peer1(
+                self._flag_ptr(prv, done_sync1),
+                self._flag_ptr(self.rank, done_sync1),
+                self._send_counter_ptr(done_sync1),
+            )
+        else:
+            done = _RING_DONE_SLOT
+            self._kernels.dma_set_flag(
+                self._flag_ptr(prv, done), self._send_counter_ptr(done)
+            )
+            self._kernels.dma_wait_flag(
+                self._flag_ptr(self.rank, done),
+                self._wait_counter_ptr(done),
+            )
+
+    def _pick_pieces(
+        self,
+        shard_elems: int,
+        shard_bytes: int,
+        *,
+        min_piece_bytes: Optional[int] = None,
+        elem_align: int = 8,
+    ) -> int:
+        override = getattr(self, "_pieces_override", 0)
+        if 1 <= override <= MAX_PIECES:
+            if shard_elems % (override * elem_align) == 0:
+                return override
+            return 1
+        configured = getattr(self, "_min_wire_piece_bytes", None)
+        explicit_floor = getattr(self, "_min_wire_piece_bytes_explicit", False)
+        if explicit_floor and configured is not None:
+            threshold = int(configured)
+        elif min_piece_bytes is not None:
+            threshold = int(min_piece_bytes)
+        elif configured is not None:
+            threshold = int(configured)
+        elif getattr(self, "_is_sm89_tp8", False):
+            threshold = (
+                DEFAULT_SM89_TP8_MIN_WIRE_PIECE_BYTES
+                if getattr(self, "_w11c_enabled", True)
+                else _LEGACY_W10A_SM89_TP8_MIN_WIRE_PIECE_BYTES
+            )
+        else:
+            threshold = 512 << 10
+        # pieces=2 overlaps CE transfers with flag/reduction latency once each
+        # wire piece clears the floor (deeper chunking pays an extra
+        # wait+add/quant launch chain per piece on the main stream).
+        if (
+            shard_elems % (2 * elem_align) == 0
+            and shard_bytes // 2 >= threshold
+        ):
+            return 2
         return 1
 
     def should_allreduce(self, inp: torch.Tensor) -> bool:
@@ -451,12 +1299,17 @@ class PCIeDmaAllReduce:
     def should_all_gather(self, inp: torch.Tensor) -> bool:
         if self._closed or inp.device != self.device:
             return False
-        if inp.dtype not in SUPPORTED_DTYPES:
+        if inp.dtype not in SUPPORTED_ALL_GATHER_DTYPES:
             return False
         numel = inp.numel()
-        if numel <= 0 or numel % 8 != 0:
+        if numel <= 0:
             return False
         size_bytes = numel * inp.element_size()
+        if inp.element_size() == 1:
+            if size_bytes % 16 != 0:
+                return False
+        elif numel % 8 != 0:
+            return False
         return inp.is_contiguous() and size_bytes <= self.shard_capacity
 
     def should_reduce_scatter(self, inp: torch.Tensor) -> bool:
@@ -473,11 +1326,24 @@ class PCIeDmaAllReduce:
         return inp.is_contiguous() and size_bytes <= self.max_bytes
 
     def _pick_a2a_pieces(self, slice_bytes: int) -> int:
-        override = self._pieces_override
-        candidates = (override,) if 1 <= override <= MAX_PIECES else (2,)
-        for pieces in candidates:
-            if slice_bytes % (pieces * 16) == 0 and slice_bytes // pieces >= 512 << 10:
-                return pieces
+        override = getattr(self, "_pieces_override", 0)
+        if 1 <= override <= MAX_PIECES:
+            if slice_bytes % (override * 16) == 0:
+                return override
+            return 1
+        configured = getattr(self, "_min_wire_piece_bytes", None)
+        if configured is not None:
+            threshold = int(configured)
+        elif getattr(self, "_is_sm89_tp8", False):
+            threshold = (
+                DEFAULT_SM89_TP8_MIN_WIRE_PIECE_BYTES
+                if getattr(self, "_w11c_enabled", True)
+                else _LEGACY_W10A_SM89_TP8_MIN_WIRE_PIECE_BYTES
+            )
+        else:
+            threshold = 512 << 10
+        if slice_bytes % 32 == 0 and slice_bytes // 2 >= threshold:
+            return 2
         return 1
 
     def should_all_to_all(self, inp: torch.Tensor) -> bool:
@@ -648,8 +1514,10 @@ class PCIeDmaAllReduce:
             - ``out`` must have shape ``(inp.shape[0] // world_size, *inp.shape[1:])``
               and storage strictly disjoint from ``inp`` (in-place or aliased
               outputs are rejected).
-            - Executes lossless ``dma_add`` ring reductions regardless of any
-              compressed ``all_reduce`` wire mode configured on the channel.
+            - Uses compressed ring hops (``ring``, ``i8_ring``, ``mx_ring``)
+              when configured on the channel for BF16 inputs with 128-element
+              shard alignment; otherwise executes lossless ``dma_add`` ring
+              reductions.
             - Channel submissions must be serialized across invocations and graphs.
         """
 
@@ -781,8 +1649,9 @@ class PCIeDmaAllReduce:
         kernels = self._kernels
         world = self.world_size
         rank = self.rank
-        nxt = (rank + 1) % world
-        prv = (rank - 1) % world
+        pos = self._ring_pos
+        nxt = self._ring_next
+        prv = self._ring_prev
         dtype_code = SUPPORTED_DTYPES[inp.dtype]
         elem = inp.element_size()
         shard_elems = inp.numel() // world
@@ -790,54 +1659,105 @@ class PCIeDmaAllReduce:
 
         compressed_eligible = (
             bool(self._fp8)
-            and inp.dtype == torch.bfloat16
+            and (
+                inp.dtype == torch.bfloat16
+                or (
+                    inp.dtype == torch.float32
+                    and _fp32_compressed_enabled(self.device)
+                )
+            )
             and shard_elems % FP8_QUANT_BLOCK == 0
         )
-        int8_wire = compressed_eligible and self._fp8.startswith("i8")
-        mxfp8_wire = compressed_eligible and self._fp8.startswith("mx")
-        wire_codec = "i8" if int8_wire else "mx" if mxfp8_wire else "e4m3"
-        if compressed_eligible and self._fp8 in ("a2a", "i8_a2a", "mx_a2a"):
-            return self._all_reduce_fp8(inp, out, shard_elems, wire_codec=wire_codec)
+        wire_codec = _wire_codec_for_mode(self._fp8) if compressed_eligible else "e4m3"
         compressed_ring = compressed_eligible and self._fp8 in (
             "ring",
             "i8_ring",
+            "i6_ring",
+            "i4_ring",
             "mx_ring",
+        )
+        total_bytes = inp.numel() * elem
+        a2a_wire = (
+            compressed_eligible
+            and inp.dtype == torch.bfloat16
+            and self._fp8
+            in (
+                "a2a",
+                "i8_a2a",
+                "i6_a2a",
+                "i4_a2a",
+                "mx_a2a",
+            )
         )
         compressed_ag = compressed_eligible and self._fp8 in (
             "ag",
             "ring",
             "i8",
             "i8_ring",
+            "i6",
+            "i6_ring",
+            "i4",
+            "i4_ring",
             "mx",
             "mx_ring",
         )
-        if wire_codec == "i8":
-            quantize = kernels.dma_quant_i8
-            dequantize_store = kernels.dma_dequant_store_i8
-            dequantize_add_quant = kernels.dma_dequant_add_quant_i8
-        elif wire_codec == "mx":
-            quantize = kernels.dma_quant_mx
-            dequantize_store = kernels.dma_dequant_store_mx
-            dequantize_add_quant = kernels.dma_dequant_add_quant_mx
-        else:
-            quantize = kernels.dma_quant
-            dequantize_store = kernels.dma_dequant_store
-            dequantize_add_quant = kernels.dma_dequant_add_quant
+        wire_shard_bytes = (
+            _compressed_wire_bytes(shard_elems, wire_codec)
+            if compressed_ag
+            else shard_bytes
+        )
+        hier_variant = self._resolve_hier4x2_variant(
+            "ar",
+            total_bytes,
+            compressed=compressed_ring,
+            a2a_wire=a2a_wire,
+            wire_shard_bytes=wire_shard_bytes,
+        )
+        if hier_variant == "2phase":
+            return self._run_prepared_hier4x2_ring_all_reduce(
+                inp,
+                out,
+                dtype_code=dtype_code,
+                compressed_ring=compressed_ring,
+                compressed_ag=compressed_ag,
+                wire_codec=wire_codec,
+            )
+        if hier_variant == "butterfly":
+            # Compressed Butterfly AR (6-hop) wins 1.67x-2.12x <= 5 MiB; lossless
+            # Quarter Butterfly AR (5-hop) wins <= 2 MiB; > threshold routes to
+            # pipelined 2-phase Hier4x2 4-Ring + Twin under auto/1 or 1D ring under 0.
+            return self._run_prepared_hier4x2(
+                inp,
+                out,
+                dtype_code=dtype_code,
+                compressed_ring=compressed_ring,
+                wire_codec=wire_codec,
+            )
+        if a2a_wire:
+            return self._all_reduce_fp8(inp, out, shard_elems, wire_codec=wire_codec)
+        io_dtype = "fp32" if inp.dtype == torch.float32 else "bf16"
+        quantize, dequantize_store, _, dequantize_add_quant = kernels.compressed_ops(
+            wire_codec, io_dtype=io_dtype
+        )
 
         base = out.data_ptr()
 
         # Sub-chunking with a dedicated copy stream keeps the copy engine
         # busy: the CE never waits for a flag round trip or an add because
-        # sub-chunk c+1's copy overlaps sub-chunk c's wait+reduce. Deeper
-        # chunking amortizes the flag round trip further as long as each
-        # piece's copy time dominates the ~5us sub-step overhead.
-        pieces = self._pick_pieces(shard_elems, shard_bytes)
-        if compressed_ag and (shard_elems // pieces) % FP8_QUANT_BLOCK != 0:
-            pieces = 1
+        # sub-chunk c+1's copy overlaps sub-chunk c's wait+reduce. Decide
+        # piece count from ACTUAL WIRE BYTES per shard (not uncompressed BF16
+        # shard_bytes) so compressed modes on SM89 TP8 pipeline pieces=2 once
+        # each wire piece clears the floor.
+        pieces = self._pick_pieces(
+            shard_elems,
+            wire_shard_bytes,
+            elem_align=FP8_QUANT_BLOCK if compressed_ag else 8,
+        )
         piece_elems = shard_elems // pieces
         piece_bytes = piece_elems * elem
         # Compressed slices are piece-contiguous: [payload][scales] per piece.
-        piece_slice_bytes = piece_elems + piece_elems // FP8_QUANT_BLOCK * 4
+        piece_payload_bytes = _compressed_payload_bytes(piece_elems, wire_codec)
+        piece_slice_bytes = _compressed_wire_bytes(piece_elems, wire_codec)
         steps = 2 * (world - 1)
 
         main = torch.cuda.current_stream(self.device)
@@ -882,14 +1802,15 @@ class PCIeDmaAllReduce:
         def fp8_stage_piece(chunk: int, piece: int) -> int:
             return stage + chunk * self._fp8_stage_stride + piece * piece_slice_bytes
 
+        fused_wait = bool(getattr(self, "_fused_wait", False))
         for k in range(steps):
             reduce_phase = k < world - 1
             if reduce_phase:
-                send_chunk = (rank - k) % world
-                recv_chunk = (rank - k - 1) % world
+                send_chunk = (pos - k) % world
+                recv_chunk = (pos - k - 1) % world
             else:
-                send_chunk = (rank + 1 - (k - (world - 1))) % world
-                recv_chunk = (rank - (k - (world - 1))) % world
+                send_chunk = (pos + 1 - (k - (world - 1))) % world
+                recv_chunk = (pos - (k - (world - 1))) % world
             compressed_reduce = compressed_ring and reduce_phase
             compressed_step = compressed_reduce or (compressed_ag and not reduce_phase)
             if compressed_step and k == world - 1:
@@ -903,7 +1824,7 @@ class PCIeDmaAllReduce:
                         quantize(
                             piece_ptr(send_chunk, p),
                             ag_stage,
-                            ag_stage + piece_elems,
+                            ag_stage + piece_payload_bytes,
                             piece_elems,
                         )
                 # Publish the payload before the local materialization so the
@@ -920,26 +1841,32 @@ class PCIeDmaAllReduce:
                     dequantize_store(
                         piece_ptr(send_chunk, p),
                         owner_stage,
-                        owner_stage + piece_elems,
+                        owner_stage + piece_payload_bytes,
                         piece_elems,
                     )
+            if compressed_reduce and k == 0:
+                # Quantize all hop-0 pieces up front so copy_stream pipelines
+                # piece 1 behind piece 0 without waiting for peer piece 0.
+                for p in range(pieces):
+                    send_src = fp8_stage_piece(send_chunk, p)
+                    quantize(
+                        in_piece_ptr(send_chunk, p),
+                        send_src,
+                        send_src + piece_payload_bytes,
+                        piece_elems,
+                    )
+                    self._a2a_qdone[p].record(main)
             for p in range(pieces):
                 if compressed_reduce:
                     send_src = fp8_stage_piece(send_chunk, p)
-                    if k == 0:
-                        quantize(
-                            in_piece_ptr(send_chunk, p),
-                            send_src,
-                            send_src + piece_elems,
-                            piece_elems,
-                        )
-                        self._a2a_qdone[p].record(main)
                     send_bytes = piece_slice_bytes
                     send_dst = fp8_scratch_piece(nxt, k, p)
                 elif not compressed_step:
                     send_src = (
                         in_piece_ptr(send_chunk, p)
                         if k == 0
+                        else scratch_piece(rank, k - 1, p)
+                        if not reduce_phase and k > world - 1
                         else piece_ptr(send_chunk, p)
                     )
                     send_bytes = piece_bytes
@@ -969,73 +1896,1907 @@ class PCIeDmaAllReduce:
                         self._flag_ptr(nxt, slot(k, p)),
                         self._counter_ptr(self._send_counters, slot(k, p)),
                     )
-                wait = (
-                    self._flag_ptr(rank, slot(k, p)),
-                    self._counter_ptr(self._wait_counters, slot(k, p)),
-                    self._counter_ptr(self._wait_done, slot(k, p)),
-                )
-                # Always wait in a 1-CTA flag kernel before launching the multi-CTA
-                # reduction kernel so overlapping compute on another stream is not
-                # starved by 64 spin-waiting CTAs.
-                kernels.dma_wait_flag(*wait[:2])
+                wait = self._wait_tuple(slot(k, p))
                 if reduce_phase:
+                    if not fused_wait:
+                        kernels.dma_wait_flag(*wait[:2])
                     if compressed_reduce:
                         payload = fp8_scratch_piece(rank, k, p)
                         reduced = fp8_stage_piece(recv_chunk, p)
-                        dequantize_add_quant(
-                            piece_ptr(recv_chunk, p),
-                            in_piece_ptr(recv_chunk, p),
-                            payload,
-                            payload + piece_elems,
-                            reduced,
-                            reduced + piece_elems,
-                            piece_elems,
-                            k == world - 2,
-                        )
+                        # Always skip BF16 store here: on k == world - 2, the
+                        # owner shard is materialized from ``reduced`` via
+                        # dequantize_store at the start of k == world - 1 so
+                        # all ranks receive bit-identical BF16 output.
+                        if fused_wait:
+                            dequantize_add_quant(
+                                piece_ptr(recv_chunk, p),
+                                in_piece_ptr(recv_chunk, p),
+                                payload,
+                                payload + piece_payload_bytes,
+                                reduced,
+                                reduced + piece_payload_bytes,
+                                piece_elems,
+                                False,
+                                wait=wait,
+                            )
+                        else:
+                            dequantize_add_quant(
+                                piece_ptr(recv_chunk, p),
+                                in_piece_ptr(recv_chunk, p),
+                                payload,
+                                payload + piece_payload_bytes,
+                                reduced,
+                                reduced + piece_payload_bytes,
+                                piece_elems,
+                                False,
+                            )
                     else:
-                        kernels.dma_add(
-                            piece_ptr(recv_chunk, p),
-                            in_piece_ptr(recv_chunk, p),
-                            scratch_piece(rank, k, p),
-                            piece_elems,
-                            dtype_code,
-                        )
+                        if fused_wait:
+                            kernels.dma_add(
+                                piece_ptr(recv_chunk, p),
+                                in_piece_ptr(recv_chunk, p),
+                                scratch_piece(rank, k, p),
+                                piece_elems,
+                                dtype_code,
+                                wait=wait,
+                            )
+                        else:
+                            kernels.dma_add(
+                                piece_ptr(recv_chunk, p),
+                                in_piece_ptr(recv_chunk, p),
+                                scratch_piece(rank, k, p),
+                                piece_elems,
+                                dtype_code,
+                            )
+                    add_done[p].record(main)
                 elif compressed_step:
                     payload = fp8_scratch_piece(rank, k, p)
-                    # Forwarding reads the received FP8 payload verbatim, so
-                    # it only depends on the receive flag, not on the local
-                    # BF16 materialization below.  Publish readiness before
-                    # dequantization to overlap the next hop's CE copy with
-                    # this rank's read-only dequant/store.
-                    add_done[p].record(main)
-                    dequantize_store(
-                        piece_ptr(recv_chunk, p),
-                        payload,
-                        payload + piece_elems,
-                        piece_elems,
-                    )
+                    if fused_wait:
+                        dequantize_store(
+                            piece_ptr(recv_chunk, p),
+                            payload,
+                            payload + piece_payload_bytes,
+                            piece_elems,
+                            wait=wait,
+                        )
+                        if k < steps - 1:
+                            add_done[p].record(main)
+                    else:
+                        kernels.dma_wait_flag(*wait[:2])
+                        # Forwarding reads the received FP8 payload verbatim, so
+                        # it only depends on the receive flag, not on the local
+                        # BF16 materialization below.  Publish readiness before
+                        # dequantization to overlap the next hop's CE copy with
+                        # this rank's read-only dequant/store.
+                        add_done[p].record(main)
+                        dequantize_store(
+                            piece_ptr(recv_chunk, p),
+                            payload,
+                            payload + piece_payload_bytes,
+                            piece_elems,
+                        )
                 else:
-                    kernels.dma_copy(
-                        piece_ptr(recv_chunk, p),
-                        scratch_piece(rank, k, p),
-                        piece_bytes,
-                    )
-                if reduce_phase or not compressed_step:
-                    add_done[p].record(main)
+                    dst_p = piece_ptr(recv_chunk, p)
+                    src_p = scratch_piece(rank, k, p)
+                    if (
+                        fused_wait
+                        and piece_bytes % 16 == 0
+                        and ((dst_p | src_p) & 15) == 0
+                    ):
+                        kernels.dma_wait_copy(dst_p, src_p, piece_bytes, wait=wait)
+                        if k < steps - 1:
+                            add_done[p].record(main)
+                    else:
+                        kernels.dma_wait_flag(*wait[:2])
+                        # Pure forwarding in lossless AG reads directly from this
+                        # step's scratch slot on hop k+1, so publish readiness
+                        # before the local D2D copy into output[recv_chunk].
+                        if k < steps - 1:
+                            add_done[p].record(main)
+                        kernels.dma_copy(dst_p, src_p, piece_bytes)
 
         # Neighbor handshake so the next call (or graph replay) cannot
         # overwrite scratch a lagging neighbor still reads. The main stream
         # must also drain the copy and flag streams before the op is done.
-        # Use a fixed slot below FLAG_SLOTS - 1 (reserved for priming) so
-        # calls with different piece counts never alias done with data slots.
         main.wait_stream(copy_stream)
         main.wait_stream(flag_stream)
-        done = FLAG_SLOTS - 2
+        self._ring_done_handshake(prv, fused_wait)
+        return out
+
+    def _resolve_hier4x2_variant(
+        self,
+        op: str,
+        nbytes: int,
+        *,
+        compressed: bool = False,
+        a2a_wire: bool = False,
+        wire_shard_bytes: int = 0,
+    ) -> str:
+        """Select ``"ring1d"``, ``"butterfly"``, or ``"2phase"`` for TP8 DMA ops."""
+        if self.world_size != 8:
+            return "ring1d"
+        hmode = getattr(self, "_hier4x2_mode", "off")
+        hexplicit = getattr(self, "_hier4x2_explicit", False)
+        if hmode == "off" and hexplicit:
+            return "ring1d"
+        if hmode == "2phase":
+            return "2phase"
+        if hmode == "butterfly":
+            return "butterfly"
+        sched = (
+            getattr(self, "_schedule", "ring")
+            if op == "ar"
+            else getattr(self, "_rs_ag_schedule", "ring")
+        )
+        if sched == "ring":
+            return "ring1d"
+        if op == "rs":
+            cap = getattr(self, "_hier4x2_rs_max_bytes", DEFAULT_HIER4X2_RS_MAX_BYTES)
+        elif op == "ag":
+            cap = getattr(self, "_hier4x2_ag_max_bytes", DEFAULT_HIER4X2_AG_MAX_BYTES)
+        else:
+            cap = (
+                getattr(
+                    self,
+                    "_hier4x2_ar_compressed_max_bytes",
+                    DEFAULT_HIER4X2_AR_COMPRESSED_MAX_BYTES,
+                )
+                if compressed
+                else getattr(self, "_hier4x2_max_bytes", DEFAULT_HIER4X2_MAX_BYTES)
+            )
+        if nbytes <= cap:
+            return "butterfly"
+        # Measured on 8x RTX 4090 D dual-socket PCIe Gen4:
+        # 2-Phase Hier4x2 beats 1D Ring below the 4-twin xGMI bridge burst ceiling
+        # (RS <= 1.5 MiB wire/shard: 1792x5120 i8 = 416.8 us / 38.52 GB/s,
+        # 2048x5120 i8 = 473.1 us / 38.79 GB/s; AR/AG <= 1.25 MiB wire/shard:
+        # 1792x5120 i8 AR = 849.9 us / 37.78 GB/s), while larger wire shards
+        # (2048x5120 AR, 4096x5120 RS/AR, 20-40 MiB BF16) saturate the shared
+        # ~24 GB/s/dir xGMI bridge and route to pipelined Ring1D (37.7-39.2 GB/s).
+        if (
+            not a2a_wire
+            and getattr(self, "_w11c_enabled", False)
+            and hmode == "auto"
+            and sched != "ring"
+        ):
+            wire_shard = wire_shard_bytes if wire_shard_bytes > 0 else (nbytes // 8)
+            if op == "rs":
+                max_wire = getattr(
+                    self, "_hier4x2_2phase_rs_max_wire_bytes", 1536 << 10
+                )
+            elif op == "ag":
+                max_wire = getattr(
+                    self, "_hier4x2_2phase_ag_max_wire_bytes", 1280 << 10
+                )
+            else:
+                max_wire = getattr(
+                    self, "_hier4x2_2phase_ar_max_wire_bytes", 1280 << 10
+                )
+            if wire_shard <= max_wire:
+                return "2phase"
+        return "ring1d"
+
+    def _hier4x2_topology(self):
+        sockets = getattr(self, "_hier4x2_sockets", SM89_TP8_HIER4X2_SOCKETS)
+        sock_id = 0 if self.rank in sockets[0] else 1
+        my_ring = sockets[sock_id]
+        other_ring = sockets[1 - sock_id]
+        lr = my_ring.index(self.rank)
+        return (
+            sock_id,
+            lr,
+            other_ring[lr],
+            my_ring[lr ^ 1],
+            my_ring[lr ^ 2],
+            my_ring[lr ^ 3],
+            other_ring[lr ^ 1],
+            other_ring[lr ^ 2],
+            other_ring[lr ^ 3],
+            my_ring,
+            other_ring,
+        )
+
+    def _hier4x2_ring_topology(self):
+        s0_ring = getattr(self, "_hier4x2_s0_ring", SM89_TP8_DEFAULT_SOCKET_RINGS[0])
+        s1_ring = getattr(self, "_hier4x2_s1_ring", SM89_TP8_DEFAULT_SOCKET_RINGS[1])
+        twin_map = getattr(self, "_hier4x2_twin_map", (4, 6, 5, 7, 0, 2, 1, 3))
+        sock_id = 0 if self.rank in s0_ring else 1
+        my_ring = s0_ring if sock_id == 0 else s1_ring
+        lr = my_ring.index(self.rank)
+        intra_nxt = my_ring[(lr + 1) & 3]
+        intra_prv = my_ring[(lr - 1) & 3]
+        partner = twin_map[self.rank]
+        return sock_id, lr, partner, intra_nxt, intra_prv, my_ring, twin_map
+
+    def _hier4x2_ring_sync2(
+        self, intra_prv: int, partner: int, d_intra: int, d_twin: int
+    ) -> None:
+        """Single-launch 2-peer asymmetric handshake (intra-ring predecessor + twin).
+
+        Publishes done to ``intra_prv`` (on ``d_intra``) and ``partner`` (on
+        ``d_twin``), then waits for ``intra_nxt`` (on our ``d_intra``) and
+        ``partner`` (on our ``d_twin``) using the existing 1-CTA ``sync_peers3``
+        kernel with ``peer2 == peer1`` (idempotent write of the same epoch).
+        """
+        self._kernels.dma_sync_peers3(
+            self._flag_ptr(intra_prv, d_intra),
+            self._flag_ptr(partner, d_twin),
+            self._flag_ptr(partner, d_twin),
+            self._flag_ptr(self.rank, d_intra),
+            self._flag_ptr(self.rank, d_twin),
+            self._flag_ptr(self.rank, d_twin),
+            self._counter_ptr(self._send_counters, d_intra),
+        )
+
+    def _hier4x2_sync3(self, partner: int, p1: int, p2: int) -> None:
+        d0, d1, d2 = _HIER4X2_END_SYNC_SLOTS
+        self._kernels.dma_sync_peers3(
+            self._flag_ptr(partner, d0),
+            self._flag_ptr(p1, d1),
+            self._flag_ptr(p2, d2),
+            self._flag_ptr(self.rank, d0),
+            self._flag_ptr(self.rank, d1),
+            self._flag_ptr(self.rank, d2),
+            self._send_counter_ptr(d0),
+        )
+
+    def _run_prepared_hier4x2_ring_reduce_scatter(
+        self,
+        inp: torch.Tensor,
+        out: torch.Tensor,
+        *,
+        dtype_code: int,
+        compressed_ring: bool,
+        wire_codec: str,
+        out_base_override: int = 0,
+        canonical_stage: bool = False,
+        defer_owner_dequant: bool = False,
+    ) -> torch.Tensor:
+        """Pipelined 2-Phase Dual-Socket Hier4x2 (4-Ring + 4-Twin) CE DMA ReduceScatter.
+
+        Eliminates the 1D 8-GPU ring's 2-link cross-socket bottleneck (3->5, 4->0):
+        - Stage 1 (3-hop Intra-Socket 4-GPU Pipelined Ring on s0_ring & s1_ring):
+          Each ring position q owns the twin-pair {twin(my_ring[q]), my_ring[q]}
+          (2 shards = S/4). Piece p=0 is twin(my_ring[q]) and p=1 is my_ring[q],
+          pipelining back-to-back CE transfers (0.75 S intra-socket, 0 xGMI bytes).
+          After 3 hops, rank r holds the 4-GPU socket sum for both twin(r) and r.
+        - Stage 2 (1-hop Parallel 4-Twin Cross-Socket Exchange + Final Add):
+          Each rank r sends ONLY slice(twin(r)) (S/8 bytes, 7x less data per xGMI
+          link than 1D ring) across all 4 parallel twin pairs (0<->4, 1<->6, 2<->5,
+          3<->7) while overlapping its own Stage 1 k=2 p=1 socket reduction, then
+          writes local_own_4sum + peer_own_4sum directly into ``out``.
+
+        Works for arbitrary bijective twin_pairs and independent socket rings,
+        reuses existing scratch slots 0..12 (zero extra VRAM), uses dedicated
+        flag slots 256..265 (disjoint from 1D ring, a2a, and Butterfly),
+        and is 100% CUDA-Graph capture and in-place (for AR) safe.
+        """
+        kernels = self._kernels
+        rank = self.rank
+        (
+            sock_id,
+            lr,
+            partner,
+            intra_nxt,
+            intra_prv,
+            my_ring,
+            twin_map,
+        ) = self._hier4x2_ring_topology()
+        twin_mode = getattr(
+            self,
+            "_hier4x2_twin_mode",
+            "staged" if getattr(self, "_hier4x2_staged", False) else "bidir",
+        )
+        staged = twin_mode != "bidir"
+        if twin_mode == "checker":
+            s0_ring = getattr(
+                self, "_hier4x2_s0_ring", SM89_TP8_DEFAULT_SOCKET_RINGS[0]
+            )
+            s0_rank = rank if sock_id == 0 else partner
+            send_first = sock_id == (s0_ring.index(s0_rank) & 1)
+        else:
+            send_first = sock_id == 0
+        elem = inp.element_size()
+        shard_elems = inp.numel() // 8
+        shard_bytes = shard_elems * elem
+        in_base = inp.data_ptr()
+        out_base = out_base_override if out_base_override else out.data_ptr()
+        main = torch.cuda.current_stream(self.device)
+        copy_stream = self._copy_stream
+        flag_stream = self._flag_stream
+
+        if compressed_ring:
+            io_dtype = "fp32" if inp.dtype == torch.float32 else "bf16"
+            quantize, dequantize_store, _, dequantize_add_quant = (
+                kernels.compressed_ops(wire_codec, io_dtype=io_dtype)
+            )
+            payload_bytes = _compressed_payload_bytes(shard_elems, wire_codec)
+            scales_bytes = _compressed_scales_bytes(shard_elems, wire_codec)
+            slice_bytes = payload_bytes + scales_bytes
+            stage_base = self._fp8_stage.data_ptr()
+            stage_stride = self._fp8_stage_stride
+
+            def stage_slot(shard: int) -> int:
+                return stage_base + shard * stage_stride
+        else:
+            payload_bytes = shard_elems
+            slice_bytes = shard_bytes
+
+        def in_shard(shard: int) -> int:
+            return in_base + shard * shard_bytes
+
+        def recv_s1(owner: int, hop: int, piece: int) -> int:
+            # Stage 1 receive slots: 0..5 (3 hops x 2 shards).
+            return self._scratch_ptr(owner, hop * 2 + piece)
+
+        def recv_s2(owner: int) -> int:
+            # Stage 2 cross-socket twin receive slot: 6.
+            return self._scratch_ptr(owner, 6)
+
+        def accum_s1(hop: int, piece: int) -> int:
+            # Local Stage 1 accumulation slots on rank: 7..12 (never peer-written).
+            return self._scratch_ptr(rank, 7 + hop * 2 + piece)
+
+        dummy_out = self._scratch_ptr(rank, 13)
+
+        def f_s1(hop: int, piece: int) -> int:
+            return _HIER4X2_RING_RS_FLAG_BASE + hop * 2 + piece
+
+        f_s2 = _HIER4X2_RING_RS_FLAG_BASE + 6
+        d_intra = _HIER4X2_RING_RS_FLAG_BASE + 8
+        d_twin = _HIER4X2_RING_RS_FLAG_BASE + 9
+
+        ev_q = (self._a2a_qdone[0], self._a2a_qdone[1])
+        add_done = (self._piece_events[0], self._piece_events[1])
+        ev_twin_ready = self._piece_events[2]
+        copied = self._copied_events
+
+        self._input_ready.record(main)
+        copy_stream.wait_event(self._input_ready)
+        flag_stream.wait_event(self._input_ready)
+
+        # Stage 1: 3-hop pipelined intra-socket 4-GPU ring reduce-scatter.
+        for k in range(3):
+            send_q = (lr - 1 - k) & 3
+            recv_q = (lr - 2 - k) & 3
+            send_shards = (twin_map[my_ring[send_q]], my_ring[send_q])
+            recv_shards = (twin_map[my_ring[recv_q]], my_ring[recv_q])
+            for p in (0, 1):
+                if compressed_ring:
+                    if k == 0:
+                        st = stage_slot(send_shards[p])
+                        quantize(
+                            in_shard(send_shards[p]),
+                            st,
+                            st + payload_bytes,
+                            shard_elems,
+                        )
+                        ev_q[p].record(main)
+                    send_src = stage_slot(send_shards[p])
+                else:
+                    send_src = (
+                        in_shard(send_shards[p])
+                        if k == 0
+                        else accum_s1(k - 1, p)
+                    )
+                ev_idx = k * 2 + p
+                with torch.cuda.stream(copy_stream):
+                    if compressed_ring and k == 0:
+                        copy_stream.wait_event(ev_q[p])
+                    elif k > 0:
+                        copy_stream.wait_event(add_done[p])
+                    kernels.dma_copy(recv_s1(intra_nxt, k, p), send_src, slice_bytes)
+                    copied[ev_idx].record(copy_stream)
+                with torch.cuda.stream(flag_stream):
+                    flag_stream.wait_event(copied[ev_idx])
+                    kernels.dma_set_flag(
+                        self._flag_ptr(intra_nxt, f_s1(k, p)),
+                        self._counter_ptr(self._send_counters, f_s1(k, p)),
+                    )
+            for p in (0, 1):
+                kernels.dma_wait_flag(
+                    self._flag_ptr(rank, f_s1(k, p)),
+                    self._counter_ptr(self._wait_counters, f_s1(k, p)),
+                )
+                rs = recv_shards[p]
+                if compressed_ring:
+                    payload = recv_s1(rank, k, p)
+                    st = stage_slot(rs)
+                    if k == 2 and p == 1:
+                        # Retain full BF16 precision for own 4-GPU socket sum
+                        # before the final Stage 2 cross-socket add.
+                        dequantize_add_quant(
+                            accum_s1(2, 1),
+                            in_shard(rs),
+                            payload,
+                            payload + payload_bytes,
+                            st,
+                            st + payload_bytes,
+                            shard_elems,
+                            True,
+                        )
+                    else:
+                        dequantize_add_quant(
+                            dummy_out,
+                            in_shard(rs),
+                            payload,
+                            payload + payload_bytes,
+                            st,
+                            st + payload_bytes,
+                            shard_elems,
+                            False,
+                        )
+                else:
+                    kernels.dma_add(
+                        accum_s1(k, p),
+                        in_shard(rs),
+                        recv_s1(rank, k, p),
+                        shard_elems,
+                        dtype_code,
+                    )
+                if k < 2:
+                    add_done[p].record(main)
+                elif p == 0:
+                    # k=2, p=0 just completed partner's 4-GPU socket sum!
+                    # Enqueue Stage 2 cross-socket copy behind k=2, p=1 on
+                    # copy_stream so it overlaps k=2, p=1's local reduction.
+                    ev_twin_ready.record(main)
+                    if not staged:
+                        src_s2 = (
+                            stage_slot(partner) if compressed_ring else accum_s1(2, 0)
+                        )
+                        with torch.cuda.stream(copy_stream):
+                            copy_stream.wait_event(ev_twin_ready)
+                            kernels.dma_copy(recv_s2(partner), src_s2, slice_bytes)
+                            copied[6].record(copy_stream)
+                        with torch.cuda.stream(flag_stream):
+                            flag_stream.wait_event(copied[6])
+                            kernels.dma_set_flag(
+                                self._flag_ptr(partner, f_s2),
+                                self._counter_ptr(self._send_counters, f_s2),
+                            )
+
+        # Stage 2: 1-hop parallel 4-twin cross-socket exchange (S/8 bytes/link).
+        if staged:
+            src_s2 = stage_slot(partner) if compressed_ring else accum_s1(2, 0)
+            if send_first:
+                with torch.cuda.stream(copy_stream):
+                    copy_stream.wait_event(ev_twin_ready)
+                    kernels.dma_copy(recv_s2(partner), src_s2, slice_bytes)
+                    copied[6].record(copy_stream)
+                with torch.cuda.stream(flag_stream):
+                    flag_stream.wait_event(copied[6])
+                    kernels.dma_set_flag(
+                        self._flag_ptr(partner, f_s2),
+                        self._counter_ptr(self._send_counters, f_s2),
+                    )
+                kernels.dma_wait_flag(
+                    self._flag_ptr(rank, f_s2),
+                    self._counter_ptr(self._wait_counters, f_s2),
+                )
+            else:
+                kernels.dma_wait_flag(
+                    self._flag_ptr(rank, f_s2),
+                    self._counter_ptr(self._wait_counters, f_s2),
+                )
+                self._ag_ready.record(main)
+                with torch.cuda.stream(copy_stream):
+                    copy_stream.wait_event(self._ag_ready)
+                    kernels.dma_copy(recv_s2(partner), src_s2, slice_bytes)
+                    copied[6].record(copy_stream)
+                with torch.cuda.stream(flag_stream):
+                    flag_stream.wait_event(copied[6])
+                    kernels.dma_set_flag(
+                        self._flag_ptr(partner, f_s2),
+                        self._counter_ptr(self._send_counters, f_s2),
+                    )
+        else:
+            kernels.dma_wait_flag(
+                self._flag_ptr(rank, f_s2),
+                self._counter_ptr(self._wait_counters, f_s2),
+            )
+
+        # Final add: own 4-GPU socket sum (slot 12) + partner's 4-GPU sum (slot 6) -> out.
+        if compressed_ring:
+            payload = recv_s2(rank)
+            st = stage_slot(rank)
+            if canonical_stage:
+                dequantize_add_quant(
+                    out_base,
+                    accum_s1(2, 1),
+                    payload,
+                    payload + payload_bytes,
+                    st,
+                    st + payload_bytes,
+                    shard_elems,
+                    False,
+                )
+                if not defer_owner_dequant:
+                    dequantize_store(out_base, st, st + payload_bytes, shard_elems)
+            else:
+                dequantize_add_quant(
+                    out_base,
+                    accum_s1(2, 1),
+                    payload,
+                    payload + payload_bytes,
+                    st,
+                    st + payload_bytes,
+                    shard_elems,
+                    True,
+                )
+        else:
+            kernels.dma_add(
+                out_base,
+                accum_s1(2, 1),
+                recv_s2(rank),
+                shard_elems,
+                dtype_code,
+            )
+
+        main.wait_stream(copy_stream)
+        main.wait_stream(flag_stream)
+        self._hier4x2_ring_sync2(intra_prv, partner, d_intra, d_twin)
+        return out
+
+    def _run_prepared_hier4x2_ring_all_gather(
+        self,
+        inp: torch.Tensor,
+        out: torch.Tensor,
+        *,
+        compressed_codec: str = "",
+        in_base_override: int = 0,
+        shard_elems_override: int = 0,
+        skip_self_copy: bool = False,
+        dequant_self_from_in: bool = False,
+    ) -> torch.Tensor:
+        """Pipelined 2-Phase Dual-Socket Hier4x2 (4-Twin + 4-Ring) CE DMA AllGather.
+
+        - Stage 1 (1-hop Parallel 4-Twin Cross-Socket Exchange):
+          Each rank r exchanges its S/8 slice with twin(r) across 4 parallel xGMI
+          links (7x less data per link than 1D ring). Now r holds {twin(r), r}.
+        - Stage 2 (3-hop Pipelined Intra-Socket 4-GPU Ring on s0_ring & s1_ring):
+          Each rank circulates 2-slice pairs around its local 4-GPU ring
+          (0.75 S intra-socket, 0 xGMI bytes), forwarding directly from scratch
+          so local output copies/dequantizations overlap P2P transit.
+
+        Supports all lossless dtypes (BF16/FP16/FP32/uint8/float8_e4m3fn) and
+        compressed AR broadcast (i8/i6/i4/mx/e4m3), reuses scratch slots 0..6, uses
+        disjoint flag slots 266..275, and is 100% CUDA-Graph capture safe.
+        """
+        kernels = self._kernels
+        rank = self.rank
+        (
+            sock_id,
+            lr,
+            partner,
+            intra_nxt,
+            intra_prv,
+            my_ring,
+            twin_map,
+        ) = self._hier4x2_ring_topology()
+        twin_mode = getattr(
+            self,
+            "_hier4x2_twin_mode",
+            "staged" if getattr(self, "_hier4x2_staged", False) else "bidir",
+        )
+        staged = twin_mode != "bidir"
+        if twin_mode == "checker":
+            s0_ring = getattr(
+                self, "_hier4x2_s0_ring", SM89_TP8_DEFAULT_SOCKET_RINGS[0]
+            )
+            s0_rank = rank if sock_id == 0 else partner
+            send_first = sock_id == (s0_ring.index(s0_rank) & 1)
+        else:
+            send_first = sock_id == 0
+        elem = inp.element_size()
+        shard_elems = shard_elems_override if shard_elems_override else inp.numel()
+        shard_bytes = shard_elems * elem
+        compressed = bool(compressed_codec)
+        if compressed:
+            io_dtype = "fp32" if out.dtype == torch.float32 else "bf16"
+            _, dequantize_store, _, _ = kernels.compressed_ops(
+                compressed_codec, io_dtype=io_dtype
+            )
+            payload_bytes = _compressed_payload_bytes(shard_elems, compressed_codec)
+            scales_bytes = _compressed_scales_bytes(shard_elems, compressed_codec)
+            wire_bytes = payload_bytes + scales_bytes
+        else:
+            payload_bytes = shard_elems
+            wire_bytes = shard_bytes
+
+        in_base = in_base_override if in_base_override else inp.data_ptr()
+        out_base = out.data_ptr()
+        main = torch.cuda.current_stream(self.device)
+        copy_stream = self._copy_stream
+        flag_stream = self._flag_stream
+
+        def out_shard(shard: int) -> int:
+            return out_base + shard * shard_bytes
+
+        def recv_s1(owner: int) -> int:
+            return self._scratch_ptr(owner, 0)
+
+        def recv_s2(owner: int, hop: int, piece: int) -> int:
+            return self._scratch_ptr(owner, 1 + hop * 2 + piece)
+
+        def place_shard(dst_shard: int, slot_idx: int) -> None:
+            src_ptr = self._scratch_ptr(rank, slot_idx)
+            if compressed:
+                dequantize_store(
+                    out_shard(dst_shard), src_ptr, src_ptr + payload_bytes, shard_elems
+                )
+            else:
+                kernels.dma_copy(out_shard(dst_shard), src_ptr, shard_bytes)
+
+        f_twin = _HIER4X2_RING_AG_FLAG_BASE + 0
+
+        def f_s2(hop: int, piece: int) -> int:
+            return _HIER4X2_RING_AG_FLAG_BASE + 2 + hop * 2 + piece
+
+        d_intra = _HIER4X2_RING_AG_FLAG_BASE + 8
+        d_twin = _HIER4X2_RING_AG_FLAG_BASE + 9
+
+        ev_twin_recv = self._piece_events[0]
+        add_done = (self._piece_events[1], self._piece_events[2])
+        copied = self._copied_events
+
+        self._input_ready.record(main)
+        copy_stream.wait_event(self._input_ready)
+        flag_stream.wait_event(self._input_ready)
+
+        if not compressed and not skip_self_copy:
+            kernels.dma_copy(out_shard(rank), in_base, shard_bytes)
+
+        # Stage 1: 1-hop parallel 4-twin cross-socket exchange (S/8 bytes/link).
+        if staged:
+            if send_first:
+                with torch.cuda.stream(copy_stream):
+                    kernels.dma_copy(recv_s1(partner), in_base, wire_bytes)
+                    copied[0].record(copy_stream)
+                with torch.cuda.stream(flag_stream):
+                    flag_stream.wait_event(copied[0])
+                    kernels.dma_set_flag(
+                        self._flag_ptr(partner, f_twin),
+                        self._counter_ptr(self._send_counters, f_twin),
+                    )
+                if compressed and dequant_self_from_in:
+                    dequantize_store(
+                        out_shard(rank), in_base, in_base + payload_bytes, shard_elems
+                    )
+                kernels.dma_wait_flag(
+                    self._flag_ptr(rank, f_twin),
+                    self._counter_ptr(self._wait_counters, f_twin),
+                )
+            else:
+                if compressed and dequant_self_from_in:
+                    dequantize_store(
+                        out_shard(rank), in_base, in_base + payload_bytes, shard_elems
+                    )
+                kernels.dma_wait_flag(
+                    self._flag_ptr(rank, f_twin),
+                    self._counter_ptr(self._wait_counters, f_twin),
+                )
+                self._ag_ready.record(main)
+                with torch.cuda.stream(copy_stream):
+                    copy_stream.wait_event(self._ag_ready)
+                    kernels.dma_copy(recv_s1(partner), in_base, wire_bytes)
+                    copied[0].record(copy_stream)
+                with torch.cuda.stream(flag_stream):
+                    flag_stream.wait_event(copied[0])
+                    kernels.dma_set_flag(
+                        self._flag_ptr(partner, f_twin),
+                        self._counter_ptr(self._send_counters, f_twin),
+                    )
+        else:
+            with torch.cuda.stream(copy_stream):
+                kernels.dma_copy(recv_s1(partner), in_base, wire_bytes)
+                copied[0].record(copy_stream)
+            with torch.cuda.stream(flag_stream):
+                flag_stream.wait_event(copied[0])
+                kernels.dma_set_flag(
+                    self._flag_ptr(partner, f_twin),
+                    self._counter_ptr(self._send_counters, f_twin),
+                )
+            # Overlap owner shard BF16 materialization behind Stage 1 xGMI DMA.
+            if compressed and dequant_self_from_in:
+                dequantize_store(
+                    out_shard(rank), in_base, in_base + payload_bytes, shard_elems
+                )
+            kernels.dma_wait_flag(
+                self._flag_ptr(rank, f_twin),
+                self._counter_ptr(self._wait_counters, f_twin),
+            )
+
+        ev_twin_recv.record(main)
+        place_shard(partner, 0)
+
+        # Stage 2: 3-hop pipelined intra-socket 4-GPU ring all-gather.
+        for k in range(3):
+            recv_q = (lr - k - 1) & 3
+            recv_shards = (twin_map[my_ring[recv_q]], my_ring[recv_q])
+            for p in (0, 1):
+                if k == 0:
+                    send_src = recv_s1(rank) if p == 0 else in_base
+                else:
+                    send_src = recv_s2(rank, k - 1, p)
+                ev_idx = 1 + k * 2 + p
+                with torch.cuda.stream(copy_stream):
+                    if k == 0:
+                        if p == 0:
+                            copy_stream.wait_event(ev_twin_recv)
+                    else:
+                        copy_stream.wait_event(add_done[p])
+                    kernels.dma_copy(recv_s2(intra_nxt, k, p), send_src, wire_bytes)
+                    copied[ev_idx].record(copy_stream)
+                with torch.cuda.stream(flag_stream):
+                    flag_stream.wait_event(copied[ev_idx])
+                    kernels.dma_set_flag(
+                        self._flag_ptr(intra_nxt, f_s2(k, p)),
+                        self._counter_ptr(self._send_counters, f_s2(k, p)),
+                    )
+            for p in (0, 1):
+                kernels.dma_wait_flag(
+                    self._flag_ptr(rank, f_s2(k, p)),
+                    self._counter_ptr(self._wait_counters, f_s2(k, p)),
+                )
+                if k < 2:
+                    add_done[p].record(main)
+                place_shard(recv_shards[p], 1 + k * 2 + p)
+
+        main.wait_stream(copy_stream)
+        main.wait_stream(flag_stream)
+        self._hier4x2_ring_sync2(intra_prv, partner, d_intra, d_twin)
+        return out
+
+    def _run_prepared_hier4x2_ring_all_reduce(
+        self,
+        inp: torch.Tensor,
+        out: torch.Tensor,
+        *,
+        dtype_code: int,
+        compressed_ring: bool,
+        compressed_ag: bool,
+        wire_codec: str,
+    ) -> torch.Tensor:
+        """2-Phase Dual-Socket Hier4x2 AllReduce composed as Hier4x2-Ring RS + AG.
+
+        Guarantees rank-identical outputs across all 8 GPUs (both lossless and
+        compressed) and full in-place (``out is inp``) safety with zero extra VRAM.
+        """
+        elem = inp.element_size()
+        shard_elems = inp.numel() // 8
+        shard_bytes = shard_elems * elem
+        owner_out_ptr = out.data_ptr() + self.rank * shard_bytes
+        overlap_owner = bool(getattr(self, "_w11c_enabled", True))
+        self._run_prepared_hier4x2_ring_reduce_scatter(
+            inp,
+            out,
+            dtype_code=dtype_code,
+            compressed_ring=compressed_ring,
+            wire_codec=wire_codec,
+            out_base_override=owner_out_ptr,
+            canonical_stage=compressed_ring,
+            defer_owner_dequant=compressed_ring and overlap_owner,
+        )
+        if compressed_ring:
+            stage_ptr = (
+                self._fp8_stage.data_ptr() + self.rank * self._fp8_stage_stride
+            )
+            return self._run_prepared_hier4x2_ring_all_gather(
+                inp,
+                out,
+                compressed_codec=wire_codec,
+                in_base_override=stage_ptr,
+                shard_elems_override=shard_elems,
+                skip_self_copy=True,
+                dequant_self_from_in=overlap_owner,
+            )
+        if compressed_ag:
+            kernels = self._kernels
+            io_dtype = "fp32" if inp.dtype == torch.float32 else "bf16"
+            quantize, dequantize_store, _, _ = kernels.compressed_ops(
+                wire_codec, io_dtype=io_dtype
+            )
+            payload_bytes = _compressed_payload_bytes(shard_elems, wire_codec)
+            stage_ptr = (
+                self._fp8_stage.data_ptr() + self.rank * self._fp8_stage_stride
+            )
+            quantize(owner_out_ptr, stage_ptr, stage_ptr + payload_bytes, shard_elems)
+            if not overlap_owner:
+                dequantize_store(
+                    owner_out_ptr, stage_ptr, stage_ptr + payload_bytes, shard_elems
+                )
+            return self._run_prepared_hier4x2_ring_all_gather(
+                inp,
+                out,
+                compressed_codec=wire_codec,
+                in_base_override=stage_ptr,
+                shard_elems_override=shard_elems,
+                skip_self_copy=True,
+                dequant_self_from_in=overlap_owner,
+            )
+        return self._run_prepared_hier4x2_ring_all_gather(
+            inp,
+            out,
+            compressed_codec="",
+            in_base_override=owner_out_ptr,
+            shard_elems_override=shard_elems,
+            skip_self_copy=True,
+        )
+
+    def _run_prepared_hier4x2_reduce_scatter(
+        self,
+        inp: torch.Tensor,
+        out: torch.Tensor,
+        *,
+        dtype_code: int,
+        compressed_ring: bool,
+        wire_codec: str,
+        out_base_override: int = 0,
+        canonical_stage: bool = False,
+    ) -> torch.Tensor:
+        """3-hop 2-socket (4+4) hierarchical Butterfly CE DMA reduce-scatter for TP8.
+
+        Hop 0 (intra-socket full-duplex pair p1 = lr^1): exchange 4 shards (N/2)
+              in two sub-waves (0A = p1's p2 lane, 0B = p1's own lane).
+        Hop 1 (intra-socket full-duplex pair p2 = lr^2): exchange 2 shards (N/4)
+              in two sub-waves (1A = twin(p2), 1B = p2), hiding Hop-0 reductions.
+        Hop 2 (cross-socket 4-twin full-duplex 0<->4, 1<->6, 2<->5, 3<->7):
+              exchange only 1 shard (N/8) per link (7x fewer cross-socket bytes
+              per link than 1D ring), then reduce directly into ``out``.
+
+        Strictly 1 outbound peer per GPU at every instant (no multi-target P2P
+        cliff) and zero extra VRAM beyond the existing 14-shard IPC slab.
+        """
+        kernels = self._kernels
+        rank = self.rank
+        _, _, partner, p1, p2, p3, tp1, tp2, tp3, _, _ = self._hier4x2_topology()
+        elem = inp.element_size()
+        shard_elems = inp.numel() // 8
+        shard_bytes = shard_elems * elem
+        in_base = inp.data_ptr()
+        out_base = out_base_override if out_base_override else out.data_ptr()
+        main = torch.cuda.current_stream(self.device)
+        copy_stream = self._copy_stream
+        flag_stream = self._flag_stream
+
+        if compressed_ring:
+            io_dtype = "fp32" if inp.dtype == torch.float32 else "bf16"
+            quantize, dequantize_store, _, dequantize_add_quant = (
+                kernels.compressed_ops(wire_codec, io_dtype=io_dtype)
+            )
+            payload_bytes = _compressed_payload_bytes(shard_elems, wire_codec)
+            slice_bytes = _compressed_wire_bytes(shard_elems, wire_codec)
+            stage_base = self._fp8_stage.data_ptr()
+            stage_stride = self._fp8_stage_stride
+
+            def stage_slot(shard: int) -> int:
+                return stage_base + shard * stage_stride
+        else:
+            payload_bytes = shard_elems
+            slice_bytes = shard_bytes
+
+        def in_shard(shard: int) -> int:
+            return in_base + shard * shard_bytes
+
+        def recv_slot(owner: int, idx: int) -> int:
+            return self._scratch_ptr(owner, idx)
+
+        f_0a = HIER4X2_FLAG_BASE + 0
+        f_0b = HIER4X2_FLAG_BASE + 1
+        f_1a = HIER4X2_FLAG_BASE + 2
+        f_1b = HIER4X2_FLAG_BASE + 3
+        f_2 = HIER4X2_FLAG_BASE + 4
+        ev_q0a, ev_q0b = self._a2a_qdone[0], self._a2a_qdone[1]
+        ev_hop1_ready, ev_hop2_ready = self._piece_events[0], self._piece_events[1]
+        c0a, c0b, c1a, c1b, c2 = self._copied_events[:5]
+
+        self._input_ready.record(main)
+        copy_stream.wait_event(self._input_ready)
+        flag_stream.wait_event(self._input_ready)
+
+        if compressed_ring:
+            for s in (tp3, p3):
+                st = stage_slot(s)
+                quantize(in_shard(s), st, st + payload_bytes, shard_elems)
+            ev_q0a.record(main)
+            for s in (tp1, p1):
+                st = stage_slot(s)
+                quantize(in_shard(s), st, st + payload_bytes, shard_elems)
+            ev_q0b.record(main)
+
+        # Hop 0 (intra-socket p1): sub-wave 0A (p1's p2 lane), then 0B (p1's own lane).
+        with torch.cuda.stream(copy_stream):
+            if compressed_ring:
+                copy_stream.wait_event(ev_q0a)
+                src_0a0, src_0a1 = stage_slot(tp3), stage_slot(p3)
+            else:
+                src_0a0, src_0a1 = in_shard(tp3), in_shard(p3)
+            kernels.dma_copy(recv_slot(p1, 0), src_0a0, slice_bytes)
+            kernels.dma_copy(recv_slot(p1, 1), src_0a1, slice_bytes)
+            c0a.record(copy_stream)
+            if compressed_ring:
+                copy_stream.wait_event(ev_q0b)
+                src_0b0, src_0b1 = stage_slot(tp1), stage_slot(p1)
+            else:
+                src_0b0, src_0b1 = in_shard(tp1), in_shard(p1)
+            kernels.dma_copy(recv_slot(p1, 2), src_0b0, slice_bytes)
+            kernels.dma_copy(recv_slot(p1, 3), src_0b1, slice_bytes)
+            c0b.record(copy_stream)
+        with torch.cuda.stream(flag_stream):
+            flag_stream.wait_event(c0a)
+            kernels.dma_set_flag(
+                self._flag_ptr(p1, f_0a),
+                self._counter_ptr(self._send_counters, f_0a),
+            )
+            flag_stream.wait_event(c0b)
+            kernels.dma_set_flag(
+                self._flag_ptr(p1, f_0b),
+                self._counter_ptr(self._send_counters, f_0b),
+            )
+
+        fused_wait = bool(getattr(self, "_fused_wait", False))
+        # Wait 0A and reduce shards (tp2, p2) needed for Hop 1 while 0B copies.
+        w_0a = self._wait_tuple(f_0a)
+        if not fused_wait:
+            kernels.dma_wait_flag(*w_0a[:2])
+        if compressed_ring:
+            for recv_idx, s in ((0, tp2), (1, p2)):
+                payload = recv_slot(rank, recv_idx)
+                st = stage_slot(s)
+                if fused_wait and recv_idx == 0:
+                    dequantize_add_quant(
+                        out_base,
+                        in_shard(s),
+                        payload,
+                        payload + payload_bytes,
+                        st,
+                        st + payload_bytes,
+                        shard_elems,
+                        False,
+                        wait=w_0a,
+                    )
+                else:
+                    dequantize_add_quant(
+                        out_base,
+                        in_shard(s),
+                        payload,
+                        payload + payload_bytes,
+                        st,
+                        st + payload_bytes,
+                        shard_elems,
+                        False,
+                    )
+        else:
+            if fused_wait:
+                kernels.dma_add(
+                    recv_slot(rank, 10),
+                    in_shard(tp2),
+                    recv_slot(rank, 0),
+                    shard_elems,
+                    dtype_code,
+                    wait=w_0a,
+                )
+            else:
+                kernels.dma_add(
+                    recv_slot(rank, 10),
+                    in_shard(tp2),
+                    recv_slot(rank, 0),
+                    shard_elems,
+                    dtype_code,
+                )
+            kernels.dma_add(
+                recv_slot(rank, 11),
+                in_shard(p2),
+                recv_slot(rank, 1),
+                shard_elems,
+                dtype_code,
+            )
+        ev_hop1_ready.record(main)
+
+        # Hop 1 (intra-socket p2): 1A = tp2 (p2's partner shard), 1B = p2 (p2's own).
+        with torch.cuda.stream(copy_stream):
+            copy_stream.wait_event(ev_hop1_ready)
+            if compressed_ring:
+                src_1a, src_1b = stage_slot(tp2), stage_slot(p2)
+            else:
+                src_1a, src_1b = recv_slot(rank, 10), recv_slot(rank, 11)
+            kernels.dma_copy(recv_slot(p2, 4), src_1a, slice_bytes)
+            c1a.record(copy_stream)
+            kernels.dma_copy(recv_slot(p2, 5), src_1b, slice_bytes)
+            c1b.record(copy_stream)
+        with torch.cuda.stream(flag_stream):
+            flag_stream.wait_event(c1a)
+            kernels.dma_set_flag(
+                self._flag_ptr(p2, f_1a),
+                self._counter_ptr(self._send_counters, f_1a),
+            )
+            flag_stream.wait_event(c1b)
+            kernels.dma_set_flag(
+                self._flag_ptr(p2, f_1b),
+                self._counter_ptr(self._send_counters, f_1b),
+            )
+
+        # Wait 0B and reduce local lane shards (partner, rank) into local slots 7, 8.
+        w_0b = self._wait_tuple(f_0b)
+        if not fused_wait:
+            kernels.dma_wait_flag(*w_0b[:2])
+        if compressed_ring:
+            for recv_idx, local_idx, s in ((2, 7, partner), (3, 8, rank)):
+                payload = recv_slot(rank, recv_idx)
+                st = stage_slot(s)
+                if fused_wait and recv_idx == 2:
+                    dequantize_add_quant(
+                        recv_slot(rank, local_idx),
+                        in_shard(s),
+                        payload,
+                        payload + payload_bytes,
+                        st,
+                        st + payload_bytes,
+                        shard_elems,
+                        True,
+                        wait=w_0b,
+                    )
+                else:
+                    dequantize_add_quant(
+                        recv_slot(rank, local_idx),
+                        in_shard(s),
+                        payload,
+                        payload + payload_bytes,
+                        st,
+                        st + payload_bytes,
+                        shard_elems,
+                        True,
+                    )
+        else:
+            if fused_wait:
+                kernels.dma_add(
+                    recv_slot(rank, 7),
+                    in_shard(partner),
+                    recv_slot(rank, 2),
+                    shard_elems,
+                    dtype_code,
+                    wait=w_0b,
+                )
+            else:
+                kernels.dma_add(
+                    recv_slot(rank, 7),
+                    in_shard(partner),
+                    recv_slot(rank, 2),
+                    shard_elems,
+                    dtype_code,
+                )
+            kernels.dma_add(
+                recv_slot(rank, 8),
+                in_shard(rank),
+                recv_slot(rank, 3),
+                shard_elems,
+                dtype_code,
+            )
+
+        # Wait 1A (shard partner from p2) and produce 4-GPU socket sum for Hop 2.
+        w_1a = self._wait_tuple(f_1a)
+        if not fused_wait:
+            kernels.dma_wait_flag(*w_1a[:2])
+        if compressed_ring:
+            payload = recv_slot(rank, 4)
+            st = stage_slot(partner)
+            if fused_wait:
+                dequantize_add_quant(
+                    out_base,
+                    recv_slot(rank, 7),
+                    payload,
+                    payload + payload_bytes,
+                    st,
+                    st + payload_bytes,
+                    shard_elems,
+                    False,
+                    wait=w_1a,
+                )
+            else:
+                dequantize_add_quant(
+                    out_base,
+                    recv_slot(rank, 7),
+                    payload,
+                    payload + payload_bytes,
+                    st,
+                    st + payload_bytes,
+                    shard_elems,
+                    False,
+                )
+        else:
+            if fused_wait:
+                kernels.dma_add(
+                    recv_slot(rank, 12),
+                    recv_slot(rank, 7),
+                    recv_slot(rank, 4),
+                    shard_elems,
+                    dtype_code,
+                    wait=w_1a,
+                )
+            else:
+                kernels.dma_add(
+                    recv_slot(rank, 12),
+                    recv_slot(rank, 7),
+                    recv_slot(rank, 4),
+                    shard_elems,
+                    dtype_code,
+                )
+        ev_hop2_ready.record(main)
+
+        # Hop 2 (cross-socket 4-twin full-duplex): only 1/8 tensor per link!
+        with torch.cuda.stream(copy_stream):
+            copy_stream.wait_event(ev_hop2_ready)
+            src_2 = stage_slot(partner) if compressed_ring else recv_slot(rank, 12)
+            kernels.dma_copy(recv_slot(partner, 6), src_2, slice_bytes)
+            c2.record(copy_stream)
+        with torch.cuda.stream(flag_stream):
+            flag_stream.wait_event(c2)
+            kernels.dma_set_flag(
+                self._flag_ptr(partner, f_2),
+                self._counter_ptr(self._send_counters, f_2),
+            )
+
+        # Overlap own 4-GPU socket sum (1B) behind Hop 2 cross-socket DMA.
+        w_1b = self._wait_tuple(f_1b)
+        if not fused_wait:
+            kernels.dma_wait_flag(*w_1b[:2])
+        if compressed_ring:
+            payload = recv_slot(rank, 5)
+            st = stage_slot(rank)
+            if fused_wait:
+                dequantize_add_quant(
+                    recv_slot(rank, 9),
+                    recv_slot(rank, 8),
+                    payload,
+                    payload + payload_bytes,
+                    st,
+                    st + payload_bytes,
+                    shard_elems,
+                    True,
+                    wait=w_1b,
+                )
+            else:
+                dequantize_add_quant(
+                    recv_slot(rank, 9),
+                    recv_slot(rank, 8),
+                    payload,
+                    payload + payload_bytes,
+                    st,
+                    st + payload_bytes,
+                    shard_elems,
+                    True,
+                )
+        else:
+            if fused_wait:
+                kernels.dma_add(
+                    recv_slot(rank, 9),
+                    recv_slot(rank, 8),
+                    recv_slot(rank, 5),
+                    shard_elems,
+                    dtype_code,
+                    wait=w_1b,
+                )
+            else:
+                kernels.dma_add(
+                    recv_slot(rank, 9),
+                    recv_slot(rank, 8),
+                    recv_slot(rank, 5),
+                    shard_elems,
+                    dtype_code,
+                )
+
+        # Wait Hop 2 from cross-socket twin and write final 8-rank sum into out.
+        w_2 = self._wait_tuple(f_2)
+        if not fused_wait:
+            kernels.dma_wait_flag(*w_2[:2])
+        if compressed_ring:
+            payload = recv_slot(rank, 6)
+            st = stage_slot(rank)
+            if canonical_stage:
+                if fused_wait:
+                    dequantize_add_quant(
+                        out_base,
+                        recv_slot(rank, 9),
+                        payload,
+                        payload + payload_bytes,
+                        st,
+                        st + payload_bytes,
+                        shard_elems,
+                        False,
+                        wait=w_2,
+                    )
+                else:
+                    dequantize_add_quant(
+                        out_base,
+                        recv_slot(rank, 9),
+                        payload,
+                        payload + payload_bytes,
+                        st,
+                        st + payload_bytes,
+                        shard_elems,
+                        False,
+                    )
+                dequantize_store(out_base, st, st + payload_bytes, shard_elems)
+            else:
+                if fused_wait:
+                    dequantize_add_quant(
+                        out_base,
+                        recv_slot(rank, 9),
+                        payload,
+                        payload + payload_bytes,
+                        st,
+                        st + payload_bytes,
+                        shard_elems,
+                        True,
+                        wait=w_2,
+                    )
+                else:
+                    dequantize_add_quant(
+                        out_base,
+                        recv_slot(rank, 9),
+                        payload,
+                        payload + payload_bytes,
+                        st,
+                        st + payload_bytes,
+                        shard_elems,
+                        True,
+                    )
+        else:
+            if fused_wait:
+                kernels.dma_add(
+                    out_base,
+                    recv_slot(rank, 9),
+                    recv_slot(rank, 6),
+                    shard_elems,
+                    dtype_code,
+                    wait=w_2,
+                )
+            else:
+                kernels.dma_add(
+                    out_base,
+                    recv_slot(rank, 9),
+                    recv_slot(rank, 6),
+                    shard_elems,
+                    dtype_code,
+                )
+
+        main.wait_stream(copy_stream)
+        main.wait_stream(flag_stream)
+        self._hier4x2_sync3(partner, p1, p2)
+        return out
+
+    def _run_prepared_hier4x2_all_gather(
+        self,
+        inp: torch.Tensor,
+        out: torch.Tensor,
+        *,
+        compressed_codec: str = "",
+        in_base_override: int = 0,
+        shard_elems_override: int = 0,
+    ) -> torch.Tensor:
+        """3-hop 2-socket (4+4) hierarchical Butterfly CE DMA all-gather for TP8.
+
+        Hop 0 (cross-socket 4-twin full-duplex 0<->4, 1<->6, 2<->5, 3<->7):
+              exchange 1 shard (N/8) per link (7x fewer cross-socket bytes than 1D ring).
+        Hop 1 (intra-socket full-duplex pair p1 = lr^1): exchange 2 shards (N/4),
+              starting own shard immediately after Hop 0 TX to hide xGMI skew.
+        Hop 2 (intra-socket full-duplex pair p2 = lr^2): exchange 4 shards (N/2),
+              starting own+partner shards immediately after Hop 1 TX.
+
+        Supports lossless BF16/FP16/FP32/uint8/float8_e4m3fn AND compressed AR
+        broadcast (i8/mx/e4m3), with only 7 kernel launches total vs 30 in 1D ring.
+        """
+        kernels = self._kernels
+        rank = self.rank
+        _, _, partner, p1, p2, p3, tp1, tp2, tp3, _, _ = self._hier4x2_topology()
+        elem = inp.element_size()
+        shard_elems = shard_elems_override if shard_elems_override else inp.numel()
+        shard_bytes = shard_elems * elem
+        compressed = bool(compressed_codec)
+        if compressed:
+            io_dtype = "fp32" if out.dtype == torch.float32 else "bf16"
+            _, dequantize_store, _, _ = kernels.compressed_ops(
+                compressed_codec, io_dtype=io_dtype
+            )
+            payload_bytes = _compressed_payload_bytes(shard_elems, compressed_codec)
+            wire_bytes = _compressed_wire_bytes(shard_elems, compressed_codec)
+        else:
+            payload_bytes = shard_elems
+            wire_bytes = shard_bytes
+
+        in_base = in_base_override if in_base_override else inp.data_ptr()
+        out_base = out.data_ptr()
+        main = torch.cuda.current_stream(self.device)
+        copy_stream = self._copy_stream
+        flag_stream = self._flag_stream
+
+        def out_shard(shard: int) -> int:
+            return out_base + shard * shard_bytes
+
+        def recv_slot(owner: int, idx: int) -> int:
+            return self._scratch_ptr(owner, idx)
+
+        fused_wait = bool(getattr(self, "_fused_wait", False))
+
+        def place_shard(dst_shard: int, slot_idx: int, *, wait=None) -> None:
+            src_ptr = recv_slot(rank, slot_idx)
+            dst_ptr = out_shard(dst_shard)
+            if compressed:
+                if wait is not None:
+                    dequantize_store(
+                        dst_ptr,
+                        src_ptr,
+                        src_ptr + payload_bytes,
+                        shard_elems,
+                        wait=wait,
+                    )
+                else:
+                    dequantize_store(
+                        dst_ptr, src_ptr, src_ptr + payload_bytes, shard_elems
+                    )
+            elif (
+                wait is not None
+                and shard_bytes % 16 == 0
+                and ((dst_ptr | src_ptr) & 15) == 0
+            ):
+                kernels.dma_wait_copy(dst_ptr, src_ptr, shard_bytes, wait=wait)
+            else:
+                if wait is not None:
+                    kernels.dma_wait_flag(*wait[:2])
+                kernels.dma_copy(dst_ptr, src_ptr, shard_bytes)
+
+        f_0 = HIER4X2_FLAG_BASE + 5
+        f_1 = HIER4X2_FLAG_BASE + 6
+        f_2 = HIER4X2_FLAG_BASE + 7
+        ev_h0_recv, ev_h1_recv = self._piece_events[0], self._piece_events[1]
+        c0, c1, c2 = self._copied_events[:3]
+
+        self._input_ready.record(main)
+        copy_stream.wait_event(self._input_ready)
+        flag_stream.wait_event(self._input_ready)
+
+        # In lossless AG, place own shard locally while Hop 0 P2P runs on copy_stream.
+        # In compressed AR, RS already materialized out[rank] via dequantize_store.
+        if not compressed:
+            kernels.dma_copy(out_shard(rank), in_base, shard_bytes)
+
+        # Hop 0 (cross-socket 4-twin ONLY): 1/8 tensor per link.
+        # Keep Hop 1 strictly gated on ev_h0_recv and Hop 2 strictly gated on
+        # ev_h1_recv so intra-socket P2P never overlaps cross-socket xGMI or
+        # causes 2-to-1 PCIe RX incast on dual-socket EPYC I/O dies.
+        with torch.cuda.stream(copy_stream):
+            kernels.dma_copy(recv_slot(partner, 0), in_base, wire_bytes)
+            c0.record(copy_stream)
+        with torch.cuda.stream(flag_stream):
+            flag_stream.wait_event(c0)
+            kernels.dma_set_flag(
+                self._flag_ptr(partner, f_0),
+                self._counter_ptr(self._send_counters, f_0),
+            )
+
+        # Receive Hop 0 (partner shard) -> unlock Hop 1, then place out[partner].
+        if fused_wait:
+            place_shard(partner, 0, wait=self._wait_tuple(f_0))
+            ev_h0_recv.record(main)
+        else:
+            kernels.dma_wait_flag(
+                self._flag_ptr(rank, f_0),
+                self._counter_ptr(self._wait_counters, f_0),
+            )
+            ev_h0_recv.record(main)
+            place_shard(partner, 0)
+
+        # Hop 1 (intra-socket p1 ONLY): send {own, partner} back-to-back.
+        with torch.cuda.stream(copy_stream):
+            copy_stream.wait_event(ev_h0_recv)
+            kernels.dma_copy(recv_slot(p1, 1), in_base, wire_bytes)
+            kernels.dma_copy(recv_slot(p1, 2), recv_slot(rank, 0), wire_bytes)
+            c1.record(copy_stream)
+        with torch.cuda.stream(flag_stream):
+            flag_stream.wait_event(c1)
+            kernels.dma_set_flag(
+                self._flag_ptr(p1, f_1),
+                self._counter_ptr(self._send_counters, f_1),
+            )
+
+        # Receive Hop 1 (p1, tp1 shards) -> unlock Hop 2, then place out[p1, tp1].
+        if fused_wait:
+            place_shard(p1, 1, wait=self._wait_tuple(f_1))
+            ev_h1_recv.record(main)
+            place_shard(tp1, 2)
+        else:
+            kernels.dma_wait_flag(
+                self._flag_ptr(rank, f_1),
+                self._counter_ptr(self._wait_counters, f_1),
+            )
+            ev_h1_recv.record(main)
+            place_shard(p1, 1)
+            place_shard(tp1, 2)
+
+        # Hop 2 (intra-socket p2 ONLY): send {own, partner, p1, tp1} back-to-back.
+        with torch.cuda.stream(copy_stream):
+            copy_stream.wait_event(ev_h1_recv)
+            kernels.dma_copy(recv_slot(p2, 3), in_base, wire_bytes)
+            kernels.dma_copy(recv_slot(p2, 4), recv_slot(rank, 0), wire_bytes)
+            kernels.dma_copy(recv_slot(p2, 5), recv_slot(rank, 1), wire_bytes)
+            kernels.dma_copy(recv_slot(p2, 6), recv_slot(rank, 2), wire_bytes)
+            c2.record(copy_stream)
+        with torch.cuda.stream(flag_stream):
+            flag_stream.wait_event(c2)
+            kernels.dma_set_flag(
+                self._flag_ptr(p2, f_2),
+                self._counter_ptr(self._send_counters, f_2),
+            )
+
+        # Receive Hop 2 (p2, tp2, p3, tp3 shards) and place into out.
+        if fused_wait:
+            place_shard(p2, 3, wait=self._wait_tuple(f_2))
+        else:
+            kernels.dma_wait_flag(
+                self._flag_ptr(rank, f_2),
+                self._counter_ptr(self._wait_counters, f_2),
+            )
+            place_shard(p2, 3)
+        place_shard(tp2, 4)
+        place_shard(p3, 5)
+        place_shard(tp3, 6)
+
+        main.wait_stream(copy_stream)
+        main.wait_stream(flag_stream)
+        self._hier4x2_sync3(partner, p1, p2)
+        return out
+
+    def _run_prepared_hier4x2(
+        self,
+        inp: torch.Tensor,
+        out: torch.Tensor,
+        *,
+        dtype_code: int,
+        compressed_ring: bool = False,
+        wire_codec: str = "i8",
+    ) -> torch.Tensor:
+        """2-socket (4+4) hierarchical CE DMA all-reduce for TP8.
+
+        - Compressed (i8/mx/e4m3): 3-hop Butterfly RS (canonical quantized owner
+          shard) + 3-hop Butterfly compressed AG (rank-identical across all 8 GPUs).
+        - Lossless bidirectional (default): 5-hop Quarter Butterfly AR
+          (p1 N/2 -> p2 N/4 -> partner N/4 -> p2 N/4 -> p1 N/2) with 1-kernel
+          3-peer end sync.
+        - Lossless staged (hier4x2_staged=True): 7-step 4-ring + 2-wave twin + 4-ring.
+
+        Reuses the existing 14-shard IPC slab with zero additional VRAM allocation
+        and full CUDA-graph capture/replay safety.
+        """
+        if compressed_ring:
+            elem = inp.element_size()
+            shard_elems = inp.numel() // 8
+            shard_bytes = shard_elems * elem
+            self._run_prepared_hier4x2_reduce_scatter(
+                inp,
+                out,
+                dtype_code=dtype_code,
+                compressed_ring=True,
+                wire_codec=wire_codec,
+                out_base_override=out.data_ptr() + self.rank * shard_bytes,
+                canonical_stage=True,
+            )
+            stage_ptr = (
+                self._fp8_stage.data_ptr() + self.rank * self._fp8_stage_stride
+            )
+            return self._run_prepared_hier4x2_all_gather(
+                inp,
+                out,
+                compressed_codec=wire_codec,
+                in_base_override=stage_ptr,
+                shard_elems_override=shard_elems,
+            )
+
+        if not getattr(self, "_hier4x2_staged", False):
+            # 5-hop Quarter Butterfly AR: strictly 1 outbound peer per GPU at all
+            # times, 5 hops instead of 7 (or 14 in 1D ring), exact IEEE FP32
+            # commutativity across twin pairs -> bit-identical on all 8 ranks.
+            kernels = self._kernels
+            rank = self.rank
+            _, lr, partner, p1, p2, _, _, _, _, _, _ = self._hier4x2_topology()
+            elem = inp.element_size()
+            quarter_elems = inp.numel() // 4
+            quarter_bytes = quarter_elems * elem
+            in_base = inp.data_ptr()
+            out_base = out.data_ptr()
+            main = torch.cuda.current_stream(self.device)
+            copy_stream = self._copy_stream
+            flag_stream = self._flag_stream
+
+            def in_q(q: int) -> int:
+                return in_base + q * quarter_bytes
+
+            def out_q(q: int) -> int:
+                return out_base + q * quarter_bytes
+
+            def scratch_q(owner: int, sq: int) -> int:
+                return self._scratch_ptr(owner, sq * 2)
+
+            f_0a = HIER4X2_FLAG_BASE + 8
+            f_0b = HIER4X2_FLAG_BASE + 9
+            f_1 = HIER4X2_FLAG_BASE + 10
+            f_2 = HIER4X2_FLAG_BASE + 11
+            f_3 = HIER4X2_FLAG_BASE + 12
+            f_4 = HIER4X2_FLAG_BASE + 13
+            ev_h1, ev_h2, ev_ag1, ev_ag2 = self._piece_events[:4]
+            c0a, c0b, c1, c2, c3, c4 = self._copied_events[:6]
+
+            self._input_ready.record(main)
+            copy_stream.wait_event(self._input_ready)
+            flag_stream.wait_event(self._input_ready)
+
+            # Hop 0 (intra-socket p1): send p1's p2 quarter (lr^3) then own (lr^1).
+            with torch.cuda.stream(copy_stream):
+                kernels.dma_copy(scratch_q(p1, 0), in_q(lr ^ 3), quarter_bytes)
+                c0a.record(copy_stream)
+                kernels.dma_copy(scratch_q(p1, 1), in_q(lr ^ 1), quarter_bytes)
+                c0b.record(copy_stream)
+            with torch.cuda.stream(flag_stream):
+                flag_stream.wait_event(c0a)
+                kernels.dma_set_flag(
+                    self._flag_ptr(p1, f_0a),
+                    self._counter_ptr(self._send_counters, f_0a),
+                )
+                flag_stream.wait_event(c0b)
+                kernels.dma_set_flag(
+                    self._flag_ptr(p1, f_0b),
+                    self._counter_ptr(self._send_counters, f_0b),
+                )
+
+            # Receive 0A (quarter lr^2) and reduce for Hop 1 while 0B copies.
+            kernels.dma_wait_flag(
+                self._flag_ptr(rank, f_0a),
+                self._counter_ptr(self._wait_counters, f_0a),
+            )
+            kernels.dma_add(
+                out_q(lr ^ 2),
+                in_q(lr ^ 2),
+                scratch_q(rank, 0),
+                quarter_elems,
+                dtype_code,
+            )
+            ev_h1.record(main)
+
+            # Hop 1 (intra-socket p2): send quarter lr^2 to p2.
+            with torch.cuda.stream(copy_stream):
+                copy_stream.wait_event(ev_h1)
+                kernels.dma_copy(scratch_q(p2, 2), out_q(lr ^ 2), quarter_bytes)
+                c1.record(copy_stream)
+            with torch.cuda.stream(flag_stream):
+                flag_stream.wait_event(c1)
+                kernels.dma_set_flag(
+                    self._flag_ptr(p2, f_1),
+                    self._counter_ptr(self._send_counters, f_1),
+                )
+
+            # Receive 0B (own quarter lr), then receive Hop 1 -> 4-GPU socket sum.
+            kernels.dma_wait_flag(
+                self._flag_ptr(rank, f_0b),
+                self._counter_ptr(self._wait_counters, f_0b),
+            )
+            kernels.dma_add(
+                out_q(lr), in_q(lr), scratch_q(rank, 1), quarter_elems, dtype_code
+            )
+            kernels.dma_wait_flag(
+                self._flag_ptr(rank, f_1),
+                self._counter_ptr(self._wait_counters, f_1),
+            )
+            kernels.dma_add(
+                out_q(lr), out_q(lr), scratch_q(rank, 2), quarter_elems, dtype_code
+            )
+            ev_h2.record(main)
+
+            # Hop 2 (cross-socket twin): exchange 4-GPU socket sum of quarter lr.
+            with torch.cuda.stream(copy_stream):
+                copy_stream.wait_event(ev_h2)
+                kernels.dma_copy(scratch_q(partner, 3), out_q(lr), quarter_bytes)
+                c2.record(copy_stream)
+            with torch.cuda.stream(flag_stream):
+                flag_stream.wait_event(c2)
+                kernels.dma_set_flag(
+                    self._flag_ptr(partner, f_2),
+                    self._counter_ptr(self._send_counters, f_2),
+                )
+            kernels.dma_wait_flag(
+                self._flag_ptr(rank, f_2),
+                self._counter_ptr(self._wait_counters, f_2),
+            )
+            main.wait_event(c2)
+            kernels.dma_add(
+                out_q(lr), out_q(lr), scratch_q(rank, 3), quarter_elems, dtype_code
+            )
+            ev_ag1.record(main)
+
+            # Hop 3 (AG p2 ONLY): strictly phase-isolated from Hop 4 to avoid 2-to-1 RX incast.
+            with torch.cuda.stream(copy_stream):
+                copy_stream.wait_event(ev_ag1)
+                kernels.dma_copy(scratch_q(p2, 4), out_q(lr), quarter_bytes)
+                c3.record(copy_stream)
+            with torch.cuda.stream(flag_stream):
+                flag_stream.wait_event(c3)
+                kernels.dma_set_flag(
+                    self._flag_ptr(p2, f_3),
+                    self._counter_ptr(self._send_counters, f_3),
+                )
+
+            # Receive Hop 3 (quarter lr^2) -> unlock Hop 4, then copy to out.
+            kernels.dma_wait_flag(
+                self._flag_ptr(rank, f_3),
+                self._counter_ptr(self._wait_counters, f_3),
+            )
+            ev_ag2.record(main)
+            kernels.dma_copy(out_q(lr ^ 2), scratch_q(rank, 4), quarter_bytes)
+
+            # Hop 4 (AG p1 ONLY): send {lr, lr^2} back-to-back after Hop 3 completes.
+            with torch.cuda.stream(copy_stream):
+                copy_stream.wait_event(ev_ag2)
+                kernels.dma_copy(scratch_q(p1, 5), out_q(lr), quarter_bytes)
+                kernels.dma_copy(scratch_q(p1, 6), scratch_q(rank, 4), quarter_bytes)
+                c4.record(copy_stream)
+            with torch.cuda.stream(flag_stream):
+                flag_stream.wait_event(c4)
+                kernels.dma_set_flag(
+                    self._flag_ptr(p1, f_4),
+                    self._counter_ptr(self._send_counters, f_4),
+                )
+
+            # Receive Hop 4 (quarters lr^1 and lr^3) and place into out.
+            kernels.dma_wait_flag(
+                self._flag_ptr(rank, f_4),
+                self._counter_ptr(self._wait_counters, f_4),
+            )
+            kernels.dma_copy(out_q(lr ^ 1), scratch_q(rank, 5), quarter_bytes)
+            kernels.dma_copy(out_q(lr ^ 3), scratch_q(rank, 6), quarter_bytes)
+
+            main.wait_stream(copy_stream)
+            main.wait_stream(flag_stream)
+            self._hier4x2_sync3(partner, p1, p2)
+            return out
+
+        kernels = self._kernels
+        rank = self.rank
+        sock_rings = getattr(self, "_hier4x2_sockets", SM89_TP8_HIER4X2_SOCKETS)
+        sock_id = 0 if rank in sock_rings[0] else 1
+        my_ring = sock_rings[sock_id]
+        other_ring = sock_rings[1 - sock_id]
+        lr = my_ring.index(rank)
+        nxt_in = my_ring[(lr + 1) & 3]
+        prv_in = my_ring[(lr - 1) & 3]
+        partner = other_ring[lr]
+        elem = inp.element_size()
+        quarter_elems = inp.numel() // 4
+        quarter_bytes = quarter_elems * elem
+        # Require >= 2 MiB per quarter piece (total >= 16 MiB) before splitting
+        # into pieces=2 so T=512..1024 avoid doubling FlagLaunch count.
+        pieces = self._pick_pieces(
+            quarter_elems, quarter_bytes, min_piece_bytes=2 << 20
+        )
+        piece_elems = quarter_elems // pieces
+        piece_bytes = piece_elems * elem
+
+        in_base = inp.data_ptr()
+        out_base = out.data_ptr()
+        main = torch.cuda.current_stream(self.device)
+        copy_stream = self._copy_stream
+        flag_stream = self._flag_stream
+        add_done = self._piece_events
+        copied = self._copied_events
+
+        def in_q_piece(q: int, p: int) -> int:
+            return in_base + q * quarter_bytes + p * piece_bytes
+
+        def out_q_piece(q: int, p: int) -> int:
+            return out_base + q * quarter_bytes + p * piece_bytes
+
+        def scratch_q_piece(owner: int, step_q: int, p: int) -> int:
+            # Each quarter slot spans 2 consecutive shard_capacity slots.
+            return self._scratch_ptr(owner, step_q * 2) + p * piece_bytes
+
+        def slot(step_q: int, p: int) -> int:
+            return step_q * pieces + p
+
+        self._input_ready.record(main)
+        copy_stream.wait_event(self._input_ready)
+        flag_stream.wait_event(self._input_ready)
+
+        # Phase 1: 3-step intra-socket 4-GPU CE ring reduce-scatter.
+        for k in range(3):
+            send_q = (lr - k) & 3
+            recv_q = (lr - k - 1) & 3
+            for p in range(pieces):
+                send_src = (
+                    in_q_piece(send_q, p) if k == 0 else out_q_piece(send_q, p)
+                )
+                send_dst = scratch_q_piece(nxt_in, k, p)
+                with torch.cuda.stream(copy_stream):
+                    if k > 0:
+                        copy_stream.wait_event(add_done[p])
+                    kernels.dma_copy(send_dst, send_src, piece_bytes)
+                    copied[slot(k, p)].record(copy_stream)
+                with torch.cuda.stream(flag_stream):
+                    flag_stream.wait_event(copied[slot(k, p)])
+                    kernels.dma_set_flag(
+                        self._flag_ptr(nxt_in, slot(k, p)),
+                        self._counter_ptr(self._send_counters, slot(k, p)),
+                    )
+                kernels.dma_wait_flag(
+                    self._flag_ptr(rank, slot(k, p)),
+                    self._counter_ptr(self._wait_counters, slot(k, p)),
+                )
+                kernels.dma_add(
+                    out_q_piece(recv_q, p),
+                    in_q_piece(recv_q, p),
+                    scratch_q_piece(rank, k, p),
+                    piece_elems,
+                    dtype_code,
+                )
+                add_done[p].record(main)
+
+        # Phase 2: paired cross-socket exchange (0<->4, 1<->6, 2<->5, 3<->7).
+        own_q = (lr + 1) & 3
+        if getattr(self, "_hier4x2_staged", False):
+            # Two unidirectional 4-way waves (S0->S1 then S1->S0) avoid the
+            # 8-way bidirectional xGMI credit thrash observed on dual-socket SM89.
+            if sock_id == 0:
+                for p in range(pieces):
+                    with torch.cuda.stream(copy_stream):
+                        copy_stream.wait_event(add_done[p])
+                        kernels.dma_copy(
+                            scratch_q_piece(partner, 3, p),
+                            out_q_piece(own_q, p),
+                            piece_bytes,
+                        )
+                        copied[slot(3, p)].record(copy_stream)
+                    with torch.cuda.stream(flag_stream):
+                        flag_stream.wait_event(copied[slot(3, p)])
+                        kernels.dma_set_flag(
+                            self._flag_ptr(partner, slot(3, p)),
+                            self._counter_ptr(self._send_counters, slot(3, p)),
+                        )
+                for p in range(pieces):
+                    kernels.dma_wait_flag(
+                        self._flag_ptr(rank, slot(3, p)),
+                        self._counter_ptr(self._wait_counters, slot(3, p)),
+                    )
+                    main.wait_event(copied[slot(3, p)])
+                    kernels.dma_add(
+                        out_q_piece(own_q, p),
+                        out_q_piece(own_q, p),
+                        scratch_q_piece(rank, 3, p),
+                        piece_elems,
+                        dtype_code,
+                    )
+                    add_done[p].record(main)
+            else:
+                for p in range(pieces):
+                    kernels.dma_wait_flag(
+                        self._flag_ptr(rank, slot(3, p)),
+                        self._counter_ptr(self._wait_counters, slot(3, p)),
+                    )
+                self._ag_ready.record(main)
+                for p in range(pieces):
+                    with torch.cuda.stream(copy_stream):
+                        if p == 0:
+                            copy_stream.wait_event(self._ag_ready)
+                        kernels.dma_copy(
+                            scratch_q_piece(partner, 3, p),
+                            out_q_piece(own_q, p),
+                            piece_bytes,
+                        )
+                        copied[slot(3, p)].record(copy_stream)
+                    with torch.cuda.stream(flag_stream):
+                        flag_stream.wait_event(copied[slot(3, p)])
+                        kernels.dma_set_flag(
+                            self._flag_ptr(partner, slot(3, p)),
+                            self._counter_ptr(self._send_counters, slot(3, p)),
+                        )
+                for p in range(pieces):
+                    main.wait_event(copied[slot(3, p)])
+                    kernels.dma_add(
+                        out_q_piece(own_q, p),
+                        out_q_piece(own_q, p),
+                        scratch_q_piece(rank, 3, p),
+                        piece_elems,
+                        dtype_code,
+                    )
+                    add_done[p].record(main)
+        else:
+            for p in range(pieces):
+                with torch.cuda.stream(copy_stream):
+                    copy_stream.wait_event(add_done[p])
+                    kernels.dma_copy(
+                        scratch_q_piece(partner, 3, p),
+                        out_q_piece(own_q, p),
+                        piece_bytes,
+                    )
+                    copied[slot(3, p)].record(copy_stream)
+                with torch.cuda.stream(flag_stream):
+                    flag_stream.wait_event(copied[slot(3, p)])
+                    kernels.dma_set_flag(
+                        self._flag_ptr(partner, slot(3, p)),
+                        self._counter_ptr(self._send_counters, slot(3, p)),
+                    )
+                kernels.dma_wait_flag(
+                    self._flag_ptr(rank, slot(3, p)),
+                    self._counter_ptr(self._wait_counters, slot(3, p)),
+                )
+                # Ensure outbound CE read of out_q_piece(own_q, p) completes before
+                # updating out_q_piece(own_q, p) in place.
+                main.wait_event(copied[slot(3, p)])
+                kernels.dma_add(
+                    out_q_piece(own_q, p),
+                    out_q_piece(own_q, p),
+                    scratch_q_piece(rank, 3, p),
+                    piece_elems,
+                    dtype_code,
+                )
+                add_done[p].record(main)
+
+        # Phase 3: 3-step intra-socket 4-GPU CE ring all-gather.
+        for ag_s in range(3):
+            k = 4 + ag_s
+            send_q = (lr + 1 - ag_s) & 3
+            recv_q = (lr - ag_s) & 3
+            for p in range(pieces):
+                send_src = (
+                    out_q_piece(send_q, p)
+                    if ag_s == 0
+                    else scratch_q_piece(rank, k - 1, p)
+                )
+                with torch.cuda.stream(copy_stream):
+                    copy_stream.wait_event(add_done[p])
+                    kernels.dma_copy(
+                        scratch_q_piece(nxt_in, k, p),
+                        send_src,
+                        piece_bytes,
+                    )
+                    copied[slot(k, p)].record(copy_stream)
+                with torch.cuda.stream(flag_stream):
+                    flag_stream.wait_event(copied[slot(k, p)])
+                    kernels.dma_set_flag(
+                        self._flag_ptr(nxt_in, slot(k, p)),
+                        self._counter_ptr(self._send_counters, slot(k, p)),
+                    )
+                kernels.dma_wait_flag(
+                    self._flag_ptr(rank, slot(k, p)),
+                    self._counter_ptr(self._wait_counters, slot(k, p)),
+                )
+                # Publish readiness before local D2D copy so hop ag_s+1 reads
+                # scratch_q_piece(rank, k, p) in parallel with the local copy.
+                if ag_s < 2:
+                    add_done[p].record(main)
+                kernels.dma_copy(
+                    out_q_piece(recv_q, p),
+                    scratch_q_piece(rank, k, p),
+                    piece_bytes,
+                )
+
+        # Drain auxiliary streams and synchronize both intra-socket predecessor
+        # and cross-socket partner before the next graph replay can reuse scratch.
+        main.wait_stream(copy_stream)
+        main.wait_stream(flag_stream)
+        done_intra = _HIER4X2_STAGED_DONE_INTRA_SLOT
+        done_cross = _HIER4X2_STAGED_DONE_CROSS_SLOT
         kernels.dma_set_flag(
-            self._flag_ptr(prv, done), self._counter_ptr(self._send_counters, done)
+            self._flag_ptr(prv_in, done_intra),
+            self._send_counter_ptr(done_intra),
+        )
+        kernels.dma_set_flag(
+            self._flag_ptr(partner, done_cross),
+            self._send_counter_ptr(done_cross),
         )
         kernels.dma_wait_flag(
-            self._flag_ptr(rank, done), self._counter_ptr(self._wait_counters, done)
+            self._flag_ptr(rank, done_intra),
+            self._wait_counter_ptr(done_intra),
+        )
+        kernels.dma_wait_flag(
+            self._flag_ptr(rank, done_cross),
+            self._wait_counter_ptr(done_cross),
         )
         return out
 
@@ -1072,13 +3833,28 @@ class PCIeDmaAllReduce:
             return self._run_prepared_all_gather_4x4(inp, out=out)
         kernels = self._kernels
         world = self.world_size
+        ag_total_bytes = in_bytes * world
+        hier_variant = self._resolve_hier4x2_variant(
+            "ag", ag_total_bytes, wire_shard_bytes=in_bytes
+        )
+        if hier_variant == "2phase":
+            return self._run_prepared_hier4x2_ring_all_gather(inp, out)
+        if hier_variant == "butterfly":
+            return self._run_prepared_hier4x2_all_gather(inp, out)
         rank = self.rank
-        nxt = (rank + 1) % world
-        prv = (rank - 1) % world
+        pos = self._ring_pos
+        order = self._ring_order
+        nxt = self._ring_next
+        prv = self._ring_prev
         elem = inp.element_size()
         shard_elems = inp.numel()
         shard_bytes = shard_elems * elem
-        pieces = self._pick_pieces(shard_elems, shard_bytes)
+        # Decide piece count from actual wire bytes (shard_bytes): SM89 TP8
+        # defaults to 256 KiB min wire piece (W11C) or 2 MiB (W10A);
+        # SM120 retains 512 KiB.
+        pieces = self._pick_pieces(
+            shard_elems, shard_bytes, elem_align=16 if elem == 1 else 8
+        )
         piece_elems = shard_elems // pieces
         piece_bytes = piece_elems * elem
         steps = world - 1
@@ -1108,14 +3884,19 @@ class PCIeDmaAllReduce:
         copy_stream.wait_event(self._input_ready)
         flag_stream.wait_event(self._input_ready)
         local_stream.wait_event(self._input_ready)
+        fused_wait = bool(getattr(self, "_fused_wait", False))
         # Copy local shard into output[rank] on local_stream while hop 0 P2P runs on CE.
         with torch.cuda.stream(local_stream):
             kernels.dma_copy(base + rank * shard_bytes, in_base, shard_bytes)
 
         for k in range(steps):
-            recv_chunk = (rank - k - 1) % world
+            recv_chunk = order[(pos - k - 1) % world]
             for p in range(pieces):
-                send_src = in_piece_ptr(p) if k == 0 else scratch_piece(rank, k - 1, p)
+                # Pure forwarding: hop k+1 reads verbatim from step k's scratch
+                # slot, overlapping the next P2P send with decoupled local D2D copies.
+                send_src = (
+                    in_piece_ptr(p) if k == 0 else scratch_piece(rank, k - 1, p)
+                )
                 send_dst = scratch_piece(nxt, k, p)
                 with torch.cuda.stream(copy_stream):
                     if k > 0:
@@ -1126,33 +3907,39 @@ class PCIeDmaAllReduce:
                     flag_stream.wait_event(copied[slot(k, p)])
                     kernels.dma_set_flag(
                         self._flag_ptr(nxt, slot(k, p)),
-                        self._counter_ptr(self._send_counters, slot(k, p)),
+                        self._send_counter_ptr(slot(k, p)),
                     )
-                kernels.dma_wait_flag(
-                    self._flag_ptr(rank, slot(k, p)),
-                    self._counter_ptr(self._wait_counters, slot(k, p)),
-                )
-                # Forwarding reads the received scratch piece verbatim, so hop k + 1
-                # depends only on the receive flag, not on local D2D output placement.
-                add_done[p].record(main)
-                with torch.cuda.stream(local_stream):
-                    local_stream.wait_event(add_done[p])
-                    kernels.dma_copy(
-                        piece_ptr(recv_chunk, p),
-                        scratch_piece(rank, k, p),
+                dst_p = piece_ptr(recv_chunk, p)
+                src_p = scratch_piece(rank, k, p)
+                if (
+                    fused_wait
+                    and piece_bytes % 16 == 0
+                    and ((dst_p | src_p) & 15) == 0
+                ):
+                    kernels.dma_wait_copy(
+                        dst_p,
+                        src_p,
                         piece_bytes,
+                        wait=self._wait_tuple(slot(k, p)),
                     )
+                    if k < steps - 1:
+                        add_done[p].record(main)
+                else:
+                    kernels.dma_wait_flag(
+                        self._flag_ptr(rank, slot(k, p)),
+                        self._wait_counter_ptr(slot(k, p)),
+                    )
+                    # Forwarding reads the received scratch piece verbatim, so hop k + 1
+                    # depends only on the receive flag, not on local D2D output placement.
+                    add_done[p].record(main)
+                    with torch.cuda.stream(local_stream):
+                        local_stream.wait_event(add_done[p])
+                        kernels.dma_copy(dst_p, src_p, piece_bytes)
 
         main.wait_stream(copy_stream)
         main.wait_stream(flag_stream)
         main.wait_stream(local_stream)
-        done = FLAG_SLOTS - 2
-        kernels.dma_set_flag(
-            self._flag_ptr(prv, done), self._counter_ptr(self._send_counters, done)
-        )
-        kernels.dma_wait_flag(
-            self._flag_ptr(rank, done), self._counter_ptr(self._wait_counters, done)
-        )
+        self._ring_done_handshake(prv, fused_wait)
         return out
 
     def _run_prepared_reduce_scatter(
@@ -1189,16 +3976,80 @@ class PCIeDmaAllReduce:
         kernels = self._kernels
         world = self.world_size
         rank = self.rank
-        nxt = (rank + 1) % world
-        prv = (rank - 1) % world
+        pos = self._ring_pos
+        order = self._ring_order
+        nxt = self._ring_next
+        prv = self._ring_prev
         dtype_code = SUPPORTED_DTYPES[inp.dtype]
         elem = inp.element_size()
         shard_elems = inp.numel() // world
         shard_bytes = shard_elems * elem
-        pieces = self._pick_pieces(shard_elems, shard_bytes)
+        fp8_mode = getattr(self, "_fp8", "")
+        fp8_stage = getattr(self, "_fp8_stage", None)
+        compressed_ring = (
+            fp8_mode in ("ring", "i8_ring", "i6_ring", "i4_ring", "mx_ring")
+            and fp8_stage is not None
+            and (
+                inp.dtype == torch.bfloat16
+                or (
+                    inp.dtype == torch.float32
+                    and _fp32_compressed_enabled(self.device)
+                )
+            )
+            and shard_elems % FP8_QUANT_BLOCK == 0
+        )
+        wire_codec = _wire_codec_for_mode(fp8_mode) if compressed_ring else "e4m3"
+        wire_shard_bytes = (
+            _compressed_wire_bytes(shard_elems, wire_codec)
+            if compressed_ring
+            else shard_bytes
+        )
+        hier_variant = self._resolve_hier4x2_variant(
+            "rs", in_bytes, compressed=compressed_ring, wire_shard_bytes=wire_shard_bytes
+        )
+        if hier_variant in ("2phase", "butterfly"):
+            if hier_variant == "2phase":
+                return self._run_prepared_hier4x2_ring_reduce_scatter(
+                    inp,
+                    out,
+                    dtype_code=dtype_code,
+                    compressed_ring=compressed_ring,
+                    wire_codec=wire_codec,
+                )
+            return self._run_prepared_hier4x2_reduce_scatter(
+                inp,
+                out,
+                dtype_code=dtype_code,
+                compressed_ring=compressed_ring,
+                wire_codec=wire_codec,
+            )
+        pieces = self._pick_pieces(
+            shard_elems,
+            wire_shard_bytes,
+            elem_align=FP8_QUANT_BLOCK if compressed_ring else 8,
+        )
         piece_elems = shard_elems // pieces
         piece_bytes = piece_elems * elem
+        piece_payload_bytes = _compressed_payload_bytes(piece_elems, wire_codec)
+        piece_slice_bytes = _compressed_wire_bytes(piece_elems, wire_codec)
         steps = world - 1
+
+        if compressed_ring:
+            io_dtype = "fp32" if inp.dtype == torch.float32 else "bf16"
+            quantize, _, dequantize_add_store, dequantize_add_quant = (
+                kernels.compressed_ops(wire_codec, io_dtype=io_dtype)
+            )
+            stage_base = fp8_stage.data_ptr()
+
+            def fp8_recv_scratch_piece(owner: int, step: int, piece: int) -> int:
+                return self._scratch_ptr(owner, step) + piece * piece_slice_bytes
+
+            def fp8_stage_piece(chunk: int, piece: int) -> int:
+                return (
+                    stage_base
+                    + chunk * self._fp8_stage_stride
+                    + piece * piece_slice_bytes
+                )
 
         in_base = in_ptr
         out_base = out_ptr
@@ -1229,22 +4080,45 @@ class PCIeDmaAllReduce:
         copy_stream.wait_event(self._input_ready)
         flag_stream.wait_event(self._input_ready)
 
+        fused_wait = bool(getattr(self, "_fused_wait", False))
         for k in range(steps):
             # Offset starting chunk by -1 so the final hop (k = world - 2) reduces chunk rank.
-            send_chunk = (rank - 1 - k) % world
-            recv_chunk = (rank - 2 - k) % world
+            send_chunk = order[(pos - 1 - k) % world]
+            recv_chunk = order[(pos - 2 - k) % world]
             final_step = k == steps - 1
+            if compressed_ring and k == 0:
+                # Quantize all hop-0 pieces up front so copy_stream pipelines
+                # piece 1 behind piece 0 without waiting for peer piece 0.
+                for p in range(pieces):
+                    stage_send = fp8_stage_piece(send_chunk, p)
+                    quantize(
+                        in_piece_ptr(send_chunk, p),
+                        stage_send,
+                        stage_send + piece_payload_bytes,
+                        piece_elems,
+                    )
+                    self._a2a_qdone[p].record(main)
             for p in range(pieces):
-                send_src = (
-                    in_piece_ptr(send_chunk, p)
-                    if k == 0
-                    else accum_scratch_piece(rank, k - 1, p)
-                )
-                send_dst = recv_scratch_piece(nxt, k, p)
+                if compressed_ring:
+                    send_src = fp8_stage_piece(send_chunk, p)
+                    send_bytes = piece_slice_bytes
+                    send_dst = fp8_recv_scratch_piece(nxt, k, p)
+                else:
+                    send_src = (
+                        in_piece_ptr(send_chunk, p)
+                        if k == 0
+                        else accum_scratch_piece(rank, k - 1, p)
+                    )
+                    send_bytes = piece_bytes
+                    send_dst = recv_scratch_piece(nxt, k, p)
                 with torch.cuda.stream(copy_stream):
-                    if k > 0:
+                    if compressed_ring:
+                        copy_stream.wait_event(
+                            self._a2a_qdone[p] if k == 0 else add_done[p]
+                        )
+                    elif k > 0:
                         copy_stream.wait_event(add_done[p])
-                    kernels.dma_copy(send_dst, send_src, piece_bytes)
+                    kernels.dma_copy(send_dst, send_src, send_bytes)
                     copied[slot(k, p)].record(copy_stream)
                 with torch.cuda.stream(flag_stream):
                     flag_stream.wait_event(copied[slot(k, p)])
@@ -1252,31 +4126,81 @@ class PCIeDmaAllReduce:
                         self._flag_ptr(nxt, slot(k, p)),
                         self._counter_ptr(self._send_counters, slot(k, p)),
                     )
-                kernels.dma_wait_flag(
-                    self._flag_ptr(rank, slot(k, p)),
-                    self._counter_ptr(self._wait_counters, slot(k, p)),
-                )
-                dst_ptr = (
-                    out_piece_ptr(p) if final_step else accum_scratch_piece(rank, k, p)
-                )
-                kernels.dma_add(
-                    dst_ptr,
-                    in_piece_ptr(recv_chunk, p),
-                    recv_scratch_piece(rank, k, p),
-                    piece_elems,
-                    dtype_code,
-                )
-                add_done[p].record(main)
+                wait = self._wait_tuple(slot(k, p))
+                if not fused_wait:
+                    kernels.dma_wait_flag(*wait[:2])
+                if compressed_ring:
+                    payload = fp8_recv_scratch_piece(rank, k, p)
+                    if final_step and dequantize_add_store is not None:
+                        if fused_wait:
+                            dequantize_add_store(
+                                out_piece_ptr(p),
+                                in_piece_ptr(recv_chunk, p),
+                                payload,
+                                payload + piece_payload_bytes,
+                                piece_elems,
+                                wait=wait,
+                            )
+                        else:
+                            dequantize_add_store(
+                                out_piece_ptr(p),
+                                in_piece_ptr(recv_chunk, p),
+                                payload,
+                                payload + piece_payload_bytes,
+                                piece_elems,
+                            )
+                    else:
+                        reduced = fp8_stage_piece(recv_chunk, p)
+                        if fused_wait:
+                            dequantize_add_quant(
+                                out_piece_ptr(p),
+                                in_piece_ptr(recv_chunk, p),
+                                payload,
+                                payload + piece_payload_bytes,
+                                reduced,
+                                reduced + piece_payload_bytes,
+                                piece_elems,
+                                final_step,
+                                wait=wait,
+                            )
+                        else:
+                            dequantize_add_quant(
+                                out_piece_ptr(p),
+                                in_piece_ptr(recv_chunk, p),
+                                payload,
+                                payload + piece_payload_bytes,
+                                reduced,
+                                reduced + piece_payload_bytes,
+                                piece_elems,
+                                final_step,
+                            )
+                else:
+                    dst_ptr = (
+                        out_piece_ptr(p) if final_step else accum_scratch_piece(rank, k, p)
+                    )
+                    if fused_wait:
+                        kernels.dma_add(
+                            dst_ptr,
+                            in_piece_ptr(recv_chunk, p),
+                            recv_scratch_piece(rank, k, p),
+                            piece_elems,
+                            dtype_code,
+                            wait=wait,
+                        )
+                    else:
+                        kernels.dma_add(
+                            dst_ptr,
+                            in_piece_ptr(recv_chunk, p),
+                            recv_scratch_piece(rank, k, p),
+                            piece_elems,
+                            dtype_code,
+                        )
+                if not final_step:
+                    add_done[p].record(main)
 
         main.wait_stream(copy_stream)
         main.wait_stream(flag_stream)
-        done = FLAG_SLOTS - 2
-        kernels.dma_set_flag(
-            self._flag_ptr(prv, done), self._counter_ptr(self._send_counters, done)
-        )
-        kernels.dma_wait_flag(
-            self._flag_ptr(rank, done), self._counter_ptr(self._wait_counters, done)
-        )
+        self._ring_done_handshake(prv, fused_wait)
         return out
 
     def _run_prepared_all_to_all(
@@ -1353,6 +4277,9 @@ class PCIeDmaAllReduce:
         copy_stream.wait_event(self._input_ready)
         flag_stream.wait_event(self._input_ready)
 
+        # Sequential per-step Latin-square schedule on a single copy_stream:
+        # strictly 1 outbound peer per GPU at every instant (no multi-target
+        # P2P cliff on dual-socket EPYC) and 1 sender per receiver per step.
         for p in range(pieces):
             for step in range(steps):
                 dst_peer = (rank + 1 + step) % world
@@ -1760,13 +4687,20 @@ class PCIeDmaAllReduce:
         self._kernels.install(state.launchers)
         with torch.cuda.device(self.device):
             # Local probes must not overwrite an arriving peer flag or payload.
-            # The final slot is beyond both transport layouts for supported worlds.
-            slot = FLAG_SLOTS - 1
+            # The final slot is beyond all transport layouts for supported worlds.
+            slot = _PRIMING_SLOT
             flag = self._flag_ptr(self.rank, slot)
             self._kernels.dma_set_flag(flag, self._send_counter_ptr(slot))
             self._kernels.dma_wait_flag(flag, self._wait_counter_ptr(slot))
             scratch = flag + 16
             self._kernels.dma_copy(scratch, scratch, 16)
+            prime_wait = (
+                flag,
+                self._wait_counter_ptr(slot),
+                self._wait_done_ptr(slot),
+            )
+            self._kernels.dma_set_flag(flag, self._send_counter_ptr(slot))
+            self._kernels.dma_wait_copy(scratch, scratch, 16, wait=prime_wait)
             for dtype_code, elems in ((0, 8), (1, 8), (2, 4)):
                 self._kernels.dma_add(scratch, scratch, scratch, elems, dtype_code)
                 self._kernels.dma_set_flag(flag, self._send_counter_ptr(slot))
@@ -1776,53 +4710,125 @@ class PCIeDmaAllReduce:
                     scratch,
                     elems,
                     dtype_code,
-                    wait=(
-                        flag,
-                        self._wait_counter_ptr(slot),
-                        self._wait_done_ptr(slot),
-                    ),
+                    wait=prime_wait,
                 )
+            sync_slot = _PRIME_SYNC_PROBE_SLOT
+            sync_flag = self._flag_ptr(self.rank, sync_slot)
+            self._kernels.dma_sync_peers3(
+                sync_flag,
+                sync_flag,
+                sync_flag,
+                sync_flag,
+                sync_flag,
+                sync_flag,
+                self._send_counter_ptr(sync_slot),
+            )
+            self._kernels.dma_sync_peer1(
+                sync_flag,
+                sync_flag,
+                self._send_counter_ptr(sync_slot),
+            )
             if self._fp8:
                 if self._fp8_stage is None or self._fp8_stage.numel() < 512:
                     raise RuntimeError(
                         "compressed DMA stage buffer is too small to prime"
                     )
-                codec = (
-                    "i8"
-                    if self._fp8.startswith("i8")
-                    else "mx"
-                    if self._fp8.startswith("mx")
-                    else "e4m3"
-                )
+                codec = _wire_codec_for_mode(self._fp8)
                 stage = self._fp8_stage.data_ptr()
-                source, payload, scales = stage, stage + 256, stage + 384
-                self._kernels._quant(codec, source, payload, scales, FP8_QUANT_BLOCK)
-                self._kernels._dequant_store(
-                    codec, source, payload, scales, FP8_QUANT_BLOCK
-                )
-                self._kernels._dequant_add_quant(
-                    codec,
-                    source,
-                    source,
-                    payload,
-                    scales,
-                    payload,
-                    scales,
-                    FP8_QUANT_BLOCK,
-                    False,
-                )
-                self._kernels._dequant_add_quant(
-                    codec,
-                    source,
-                    source,
-                    payload,
-                    scales,
-                    payload,
-                    scales,
-                    FP8_QUANT_BLOCK,
-                    True,
-                )
+                prime_dtypes = [("bf16", stage, stage + 256, stage + 384)]
+                if self._fp8_stage.numel() >= 768:
+                    prime_dtypes.append(("fp32", stage, stage + 512, stage + 640))
+                for io_dtype, source, payload, scales in prime_dtypes:
+                    self._kernels._quant(
+                        codec, source, payload, scales, FP8_QUANT_BLOCK, io_dtype=io_dtype
+                    )
+                    self._kernels._dequant_store(
+                        codec, source, payload, scales, FP8_QUANT_BLOCK, io_dtype=io_dtype
+                    )
+                    self._kernels.dma_set_flag(flag, self._send_counter_ptr(slot))
+                    self._kernels._dequant_store(
+                        codec,
+                        source,
+                        payload,
+                        scales,
+                        FP8_QUANT_BLOCK,
+                        wait=prime_wait,
+                        io_dtype=io_dtype,
+                    )
+                    self._kernels._dequant_add_store(
+                        codec,
+                        source,
+                        source,
+                        payload,
+                        scales,
+                        FP8_QUANT_BLOCK,
+                        io_dtype=io_dtype,
+                    )
+                    self._kernels.dma_set_flag(flag, self._send_counter_ptr(slot))
+                    self._kernels._dequant_add_store(
+                        codec,
+                        source,
+                        source,
+                        payload,
+                        scales,
+                        FP8_QUANT_BLOCK,
+                        wait=prime_wait,
+                        io_dtype=io_dtype,
+                    )
+                    self._kernels._dequant_add_quant(
+                        codec,
+                        source,
+                        source,
+                        payload,
+                        scales,
+                        payload,
+                        scales,
+                        FP8_QUANT_BLOCK,
+                        False,
+                        io_dtype=io_dtype,
+                    )
+                    self._kernels.dma_set_flag(flag, self._send_counter_ptr(slot))
+                    self._kernels._dequant_add_quant(
+                        codec,
+                        source,
+                        source,
+                        payload,
+                        scales,
+                        payload,
+                        scales,
+                        FP8_QUANT_BLOCK,
+                        False,
+                        wait=prime_wait,
+                        io_dtype=io_dtype,
+                    )
+                    self._kernels._dequant_add_quant(
+                        codec,
+                        source,
+                        source,
+                        payload,
+                        scales,
+                        payload,
+                        scales,
+                        FP8_QUANT_BLOCK,
+                        True,
+                        io_dtype=io_dtype,
+                    )
+                    self._kernels.dma_set_flag(flag, self._send_counter_ptr(slot))
+                    self._kernels._dequant_add_quant(
+                        codec,
+                        source,
+                        source,
+                        payload,
+                        scales,
+                        payload,
+                        scales,
+                        FP8_QUANT_BLOCK,
+                        True,
+                        wait=prime_wait,
+                        io_dtype=io_dtype,
+                    )
                 if self._fp8 == "a2a" or self._fp8.endswith("a2a"):
+                    source, payload, scales = stage, stage + 256, stage + 384
                     sources = [payload] * (self.world_size - 1)
                     self._kernels._dequant_accum(
                         codec,
@@ -1872,6 +4878,14 @@ class PCIeDmaAllReduce:
             quantize = kernels.dma_quant_i8
             dequantize_accum = kernels.dma_dequant_accum_i8
             dequantize_store = kernels.dma_dequant_store_i8
+        elif wire_codec == "i6":
+            quantize = kernels.dma_quant_i6
+            dequantize_accum = kernels.dma_dequant_accum_i6
+            dequantize_store = kernels.dma_dequant_store_i6
+        elif wire_codec == "i4":
+            quantize = kernels.dma_quant_i4
+            dequantize_accum = kernels.dma_dequant_accum_i4
+            dequantize_store = kernels.dma_dequant_store_i4
         elif wire_codec == "mx":
             quantize = kernels.dma_quant_mx
             dequantize_accum = kernels.dma_dequant_accum_mx
@@ -1886,8 +4900,8 @@ class PCIeDmaAllReduce:
         chunks = self._pick_a2a_chunks(shard_elems)
         chunk_elems = shard_elems // chunks
         chunk_bytes = chunk_elems * 2
-        chunk_payload = chunk_elems
-        chunk_slice = chunk_payload + chunk_elems // FP8_QUANT_BLOCK * 4
+        chunk_payload = _compressed_payload_bytes(chunk_elems, wire_codec)
+        chunk_slice = _compressed_wire_bytes(chunk_elems, wire_codec)
         in_base = inp.data_ptr()
         out_base = out.data_ptr()
         stage_base = self._fp8_stage.data_ptr()
@@ -1931,7 +4945,7 @@ class PCIeDmaAllReduce:
             slot = _A2A_READY_FLAG_BASE + step
             kernels.dma_set_flag(
                 self._flag_ptr(src_peer, slot),
-                self._counter_ptr(self._send_counters, slot),
+                self._send_counter_ptr(slot),
             )
         # Quantize chunk 0 into local _fp8_stage while ready flags propagate;
         # later chunks remain pipelined behind chunk 0's scatter.
@@ -1946,7 +4960,7 @@ class PCIeDmaAllReduce:
             slot = _A2A_READY_FLAG_BASE + step
             kernels.dma_wait_flag(
                 self._flag_ptr(rank, slot),
-                self._counter_ptr(self._wait_counters, slot),
+                self._wait_counter_ptr(slot),
             )
         self._a2a_qdone[0].record(main)
         for c in range(1, chunks):
@@ -2054,13 +5068,13 @@ class PCIeDmaAllReduce:
             slot = _A2A_DONE_FLAG_BASE + step
             kernels.dma_set_flag(
                 self._flag_ptr(src_peer, slot),
-                self._counter_ptr(self._send_counters, slot),
+                self._send_counter_ptr(slot),
             )
         for step in range(steps):
             slot = _A2A_DONE_FLAG_BASE + step
             kernels.dma_wait_flag(
                 self._flag_ptr(rank, slot),
-                self._counter_ptr(self._wait_counters, slot),
+                self._wait_counter_ptr(slot),
             )
         return out
 
@@ -2074,10 +5088,11 @@ class PCIeDmaAllReduce:
         # peer allocation.  Every importer must unmap before its owner frees
         # the exported slab.
         torch.cuda.synchronize(self.device)
-        for stream in self._owned_streams:
+        for stream in getattr(self, "_owned_streams", ()):
             with suppress(Exception):
                 stream._b12x_release()
-        self._owned_streams.clear()
+        if hasattr(self, "_owned_streams"):
+            self._owned_streams.clear()
         self._eager_replays.clear()
         dist.barrier(group=self.group)
         for ptr in self._slab.remote_ptrs:
@@ -2100,4 +5115,11 @@ class PCIeDmaAllReduce:
         return None
 
 
-__all__ = ["PCIeDmaAllReduce"]
+class Hier4x2DmaAllReduce(PCIeDmaAllReduce):
+    """TP8 2-socket (4+4) hierarchical CE DMA all-reduce convenience wrapper."""
+
+    def __init__(self, *, schedule: str = "hier4x2", **kwargs) -> None:
+        super().__init__(schedule=schedule, **kwargs)
+
+
+__all__ = ["PCIeDmaAllReduce", "Hier4x2DmaAllReduce"]

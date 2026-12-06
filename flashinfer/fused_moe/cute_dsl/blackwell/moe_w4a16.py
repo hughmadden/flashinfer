@@ -208,6 +208,57 @@ def _get_compiled_kernel(
     return compiled
 
 
+def _active_sm_count(device: torch.device, stream) -> int:
+    """Return active SM count for ``stream`` / ``device``, respecting Green Contexts."""
+    try:
+        import cuda.bindings.driver as cuda
+
+        raw_stream = int(stream) if stream is not None else 0
+        if (
+            raw_stream != 0
+            and hasattr(cuda, "cuStreamGetGreenCtx")
+            and hasattr(cuda, "cuGreenCtxGetDevResource")
+        ):
+            err, green_ctx = cuda.cuStreamGetGreenCtx(cuda.CUstream(raw_stream))
+            if (
+                err == cuda.CUresult.CUDA_SUCCESS
+                and green_ctx is not None
+                and int(green_ctx) != 0
+            ):
+                err, res = cuda.cuGreenCtxGetDevResource(
+                    green_ctx,
+                    cuda.CUdevResourceType.CU_DEV_RESOURCE_TYPE_SM,
+                )
+                if err == cuda.CUresult.CUDA_SUCCESS and int(res.sm.smCount) > 0:
+                    return int(res.sm.smCount)
+        if (
+            hasattr(cuda, "cuCtxGetCurrent")
+            and hasattr(cuda, "cuCtxGetDevice")
+            and hasattr(cuda, "cuCtxGetDevResource")
+        ):
+            err, ctx = cuda.cuCtxGetCurrent()
+            if err == cuda.CUresult.CUDA_SUCCESS and ctx is not None and int(ctx) != 0:
+                idx = (
+                    device.index
+                    if device.index is not None
+                    else torch.cuda.current_device()
+                )
+                dev_err, cu_dev = cuda.cuCtxGetDevice()
+                if dev_err == cuda.CUresult.CUDA_SUCCESS and int(cu_dev) == int(idx):
+                    res_err, res = cuda.cuCtxGetDevResource(
+                        ctx,
+                        cuda.CUdevResourceType.CU_DEV_RESOURCE_TYPE_SM,
+                    )
+                    if (
+                        res_err == cuda.CUresult.CUDA_SUCCESS
+                        and int(res.sm.smCount) > 0
+                    ):
+                        return int(res.sm.smCount)
+    except Exception:
+        pass
+    return int(torch.cuda.get_device_properties(device).multi_processor_count)
+
+
 def _run_grouped_gemm(
     weight: torch.Tensor,
     weight_sf: torch.Tensor,
@@ -232,7 +283,16 @@ def _run_grouped_gemm(
     swap_ab: bool,
     gather_input: bool = False,
     gather_top_k: int = 1,
+    reserve_sms: int = 0,
 ) -> None:
+    if (
+        isinstance(reserve_sms, bool)
+        or not isinstance(reserve_sms, int)
+        or reserve_sms < 0
+    ):
+        raise ValueError(
+            f"reserve_sms must be a non-negative integer, got {reserve_sms!r}"
+        )
     from flashinfer.fused_moe.prepare import _cute_dsl_gated_weight_group_size
 
     gated_weight_group_size = _cute_dsl_gated_weight_group_size(weight.device, swap_ab)
@@ -242,8 +302,13 @@ def _run_grouped_gemm(
     stream = current_cuda_stream()
     mma_tiler_mnk, cluster_shape_mn, raster_along_m = tactic
     mma_tiler_m, route_tile, _ = mma_tiler_mnk
-    max_active_clusters = get_max_active_clusters(
-        cluster_shape_mn[0] * cluster_shape_mn[1]
+    cluster_size = int(cluster_shape_mn[0]) * int(cluster_shape_mn[1])
+    active_sms = _active_sm_count(weight.device, stream)
+    if reserve_sms >= active_sms:
+        raise ValueError(f"reserve_sms must be in [0, {active_sms}), got {reserve_sms}")
+    max_active_clusters = min(
+        get_max_active_clusters(cluster_size),
+        max(1, (active_sms - reserve_sms) // cluster_size),
     )
     cta_group_size = 2 if mma_tiler_m == 256 else 1
     cta_tile_m = mma_tiler_m // cta_group_size
@@ -413,8 +478,17 @@ def launch_w4a16_moe(
     tactic: Optional[W4A16MoeTactic] = None,
     swap_ab: bool = False,
     workspace: Optional[_W4A16Workspace] = None,
+    reserve_sms: int = 0,
 ) -> torch.Tensor:
     """Run BF16 activations against online-decoded NVFP4 expert weights."""
+    if (
+        isinstance(reserve_sms, bool)
+        or not isinstance(reserve_sms, int)
+        or reserve_sms < 0
+    ):
+        raise ValueError(
+            f"reserve_sms must be a non-negative integer, got {reserve_sms!r}"
+        )
     top_k = int(token_selected_experts.size(1))
     intermediate_size = int(w2_weight.size(2)) * 2
     activation_type, gated = normalize_cute_dsl_moe_activation_type(
@@ -487,6 +561,7 @@ def launch_w4a16_moe(
         swap_ab=swap_ab,
         gather_input=True,
         gather_top_k=top_k,
+        reserve_sms=reserve_sms,
     )
     gemm2_output = moe_output if use_fused_finalize else hidden_workspace
     if use_fused_finalize:
@@ -517,6 +592,7 @@ def launch_w4a16_moe(
         swap_ab=swap_ab,
         gather_input=False,
         gather_top_k=1,
+        reserve_sms=reserve_sms,
     )
     if not use_fused_finalize:
         moe_unpermute(

@@ -148,33 +148,9 @@ def _stream_green_ctx_sm_count(
     """Return the active green-context SM count for ``stream`` if bound to one, else None."""
     if _driver_prohibited():
         return None
-    try:
-        import cuda.bindings.driver as cuda
+    from b12x._lib.utils.device import _active_green_ctx_sm_count
 
-        if not (
-            hasattr(cuda, "cuStreamGetGreenCtx")
-            and hasattr(cuda, "cuGreenCtxGetDevResource")
-        ):
-            return None
-        cu_stream = _resolve_cu_stream(ordinal, stream)
-        if cu_stream is None or int(cu_stream) == 0:
-            return None
-        status, green_ctx = cuda.cuStreamGetGreenCtx(cu_stream)
-        if (
-            status != cuda.CUresult.CUDA_SUCCESS
-            or green_ctx is None
-            or not int(green_ctx)
-        ):
-            return None
-        status, resource = cuda.cuGreenCtxGetDevResource(
-            green_ctx,
-            cuda.CUdevResourceType.CU_DEV_RESOURCE_TYPE_SM,
-        )
-        if status != cuda.CUresult.CUDA_SUCCESS:
-            return 0
-        return max(0, int(resource.sm.smCount))
-    except Exception:
-        return None
+    return _active_green_ctx_sm_count(ordinal, stream=stream)
 
 
 def get_active_sm_count(
@@ -371,9 +347,7 @@ def sm120_dsmem_auto_requires_single_wave(
         return True
     active_sms = get_active_sm_count(ordinal, stream=stream)
     try:
-        total_sms = int(
-            torch.cuda.get_device_properties(ordinal).multi_processor_count
-        )
+        total_sms = int(torch.cuda.get_device_properties(ordinal).multi_processor_count)
     except Exception:
         return True
     return total_sms <= 0 or active_sms < total_sms

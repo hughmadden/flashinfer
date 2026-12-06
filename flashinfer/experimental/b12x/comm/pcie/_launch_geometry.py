@@ -39,11 +39,29 @@ def require_diagnostic_geometry(
     )
 
 
-def validate_cluster_residency(launcher, blocks, threads, cluster_size):
+def validate_cluster_residency(
+    launcher,
+    blocks,
+    threads,
+    cluster_size,
+    *,
+    device=None,
+    stream=None,
+):
     """Reject unsupported compiled cluster geometry without changing the captured grid."""
     import cuda.bindings.driver as cuda
+    from b12x._lib.utils.device import (
+        cuda_stream_from_int_or_current,
+        cuda_stream_to_int,
+        get_active_sm_count,
+    )
     from b12x.preparation.types import CandidateResourceIneligibleError
 
+    active_sms = get_active_sm_count(device, stream=stream)
+    if active_sms < int(cluster_size):
+        raise CandidateResourceIneligibleError(
+            "collective cluster size exceeds active SM partition capacity"
+        )
     (raw,) = launcher.__b12x_dependencies__
     executable = raw._executable
     if len(executable.kernel_info) != 1:
@@ -66,6 +84,11 @@ def validate_cluster_residency(launcher, blocks, threads, cluster_size):
     config.blockDimX, config.blockDimY, config.blockDimZ = threads, 1, 1
     config.sharedMemBytes = 0
     config.attrs, config.numAttrs = [attribute], 1
+    stream_int = cuda_stream_to_int(stream)
+    try:
+        config.hStream = cuda_stream_from_int_or_current(stream_int)
+    except Exception:
+        pass
     status, potential = cuda.cuOccupancyMaxPotentialClusterSize(function, config)
     if status != cuda.CUresult.CUDA_SUCCESS:
         raise CandidateResourceIneligibleError(
@@ -80,3 +103,14 @@ def validate_cluster_residency(launcher, blocks, threads, cluster_size):
         raise CandidateResourceIneligibleError(
             "collective cluster grid exceeds compiled kernel residency"
         )
+    occ_status, blocks_per_sm = cuda.cuOccupancyMaxActiveBlocksPerMultiprocessor(
+        function, int(threads), 0
+    )
+    if occ_status == cuda.CUresult.CUDA_SUCCESS and blocks_per_sm > 0:
+        max_partition_clusters = (int(active_sms) // int(cluster_size)) * int(
+            blocks_per_sm
+        )
+        if max_partition_clusters * int(cluster_size) < int(blocks):
+            raise CandidateResourceIneligibleError(
+                "collective cluster grid exceeds active SM partition residency"
+            )

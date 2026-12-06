@@ -48,9 +48,12 @@ from b12x._lib.intrinsics.mma import tf32_mma_m16n8k8_f32
 from b12x._lib.intrinsics.packed import f32_to_raw_bits, f32_to_tf32_bits
 from b12x._lib.program_cache import program_cache
 from b12x._lib.utils.device import (
+    _active_green_ctx_sm_count,
     cuda_stream_from_int_or_current,
     cuda_stream_to_int,
     current_cuda_stream,
+    get_active_sm_count,
+    record_min_compute_sms,
 )
 from b12x._lib.utils.pointers import make_ptr
 from b12x.comm.pcie._cute_intrinsics import (
@@ -130,54 +133,26 @@ def _stream_green_ctx_sm_count(
     device_or_ordinal: torch.device | int | None,
     stream: object | None = None,
 ) -> int | None:
-    """Return the SM count of the active CUDA Green Context for ``stream``, if any.
-
-    Queries ``cuStreamGetGreenCtx`` + ``cuGreenCtxGetDevResource`` for
-    ``CU_DEV_RESOURCE_TYPE_SM``. Returns ``None`` when the stream is not bound to
-    a green context or when the CUDA driver API is unavailable.
-    """
-    try:
-        from b12x._lib import compiler
-
-        if compiler._OFFLINE_COMPILE_DEVICE_ORDINAL is not None:
-            return None
-    except Exception:
-        pass
-    if not hasattr(cuda, "cuStreamGetGreenCtx") or not hasattr(
-        cuda, "cuGreenCtxGetDevResource"
-    ):
+    """Return the SM count of the active CUDA Green Context for ``stream`` or context, if any."""
+    if device_or_ordinal is None:
         return None
-    raw_stream = cuda_stream_to_int(stream)
-    if raw_stream is None:
-        if device_or_ordinal is None or (
-            isinstance(device_or_ordinal, torch.device)
-            and device_or_ordinal.type != "cuda"
-        ):
+    if isinstance(device_or_ordinal, torch.device):
+        if device_or_ordinal.type != "cuda":
             return None
-        try:
-            raw_stream = int(torch.cuda.current_stream(device_or_ordinal).cuda_stream)
-        except Exception:
-            return None
-    if int(raw_stream) == 0:
-        return None
-    try:
-        err, green_ctx = cuda.cuStreamGetGreenCtx(cuda.CUstream(int(raw_stream)))
-        if (
-            err != cuda.CUresult.CUDA_SUCCESS
-            or green_ctx is None
-            or int(green_ctx) == 0
-        ):
-            return None
-        err, res = cuda.cuGreenCtxGetDevResource(
-            green_ctx,
-            cuda.CUdevResourceType.CU_DEV_RESOURCE_TYPE_SM,
+        ordinal = (
+            int(device_or_ordinal.index)
+            if device_or_ordinal.index is not None
+            else (
+                int(torch.cuda.current_device()) if torch.cuda.is_available() else None
+            )
         )
-        if err != cuda.CUresult.CUDA_SUCCESS:
-            return None
-        sm_count = int(res.sm.smCount)
-    except Exception:
+    elif isinstance(device_or_ordinal, int) and not isinstance(device_or_ordinal, bool):
+        ordinal = int(device_or_ordinal) if device_or_ordinal >= 0 else None
+    else:
         return None
-    return sm_count if sm_count > 0 else None
+    if ordinal is None:
+        return None
+    return _active_green_ctx_sm_count(ordinal, stream=stream)
 
 
 def _available_sm_count(
@@ -189,11 +164,15 @@ def _available_sm_count(
     """Return the runtime SM count available to launches on ``device_or_ordinal``.
 
     Prefers an explicit ``available_sms`` bound, then the CUDA Green Context SM
-    resource attached to ``stream`` (or the current stream on ``device_or_ordinal``),
+    resource attached to ``stream`` (or the active context on ``device_or_ordinal``),
     falling back to the physical device SM count.
     """
     if available_sms is not None:
         return int(available_sms)
+    if device_or_ordinal is None or (
+        isinstance(device_or_ordinal, torch.device) and device_or_ordinal.type != "cuda"
+    ):
+        return None
     green_sms = _stream_green_ctx_sm_count(device_or_ordinal, stream=stream)
     if green_sms is not None:
         return green_sms
@@ -1681,7 +1660,9 @@ def compile_readonly_fn_sinkhorn(
 
     sm_count = None
     if m8_grid_ctas is None or wide_grid_ctas is None:
-        sm_count = int(torch.cuda.get_device_properties(ordinal).multi_processor_count)
+        sm_count = _available_sm_count(ordinal)
+        if sm_count is None:
+            sm_count = int(get_active_sm_count(ordinal))
     m8_num_partials = (
         readonly_fn_m8_grid_ctas(hidden, sm_count)
         if m8_grid_ctas is None
@@ -2760,6 +2741,7 @@ def compile_cluster_allreduce_post_y_norm(
         cs = _safe_cluster_allreduce_size(
             tokens, requested_cs, eff_sm_count, hidden=hidden
         )
+        record_min_compute_sms(int(tokens) * int(cs))
         resolved_t = (
             cluster_allreduce_transport(tokens, world_size)
             if transport == "auto"

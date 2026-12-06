@@ -8,7 +8,7 @@ from b12x.moe._shared.kernels.w4a16.route_pack import (
     pack_topk_routes_by_expert as _pack_topk_routes_by_expert,
 )
 import cuda.bindings.driver as cuda
-from b12x._lib.utils.device import current_cuda_stream
+from b12x._lib.utils.device import current_cuda_stream, get_active_sm_count
 import cutlass.cute as cute
 import cutlass
 from b12x._lib.utils.pointers import make_ptr
@@ -892,9 +892,9 @@ def run_w4a16_moe(
         raise ValueError(f"unsupported W4A16 moe_block_size={block_size_m}")
 
     props = torch.cuda.get_device_properties(a_input.device)
-    sms = int(props.multi_processor_count)
     current_stream = current_cuda_stream()
     stream = current_stream if stream is None else stream
+    sms = get_active_sm_count(a_input.device, stream=stream)
     if (
         route_mode != "packed"
         and (not collect_activation_amax)

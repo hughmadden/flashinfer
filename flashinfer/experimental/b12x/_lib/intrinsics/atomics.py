@@ -21,6 +21,7 @@ from cutlass.cutlass_dsl import T
 from typing import Tuple
 from cutlass import Uint32
 from cutlass.cutlass_dsl import dsl_user_op
+from b12x._lib.sm80_pipeline import target_is_pre_hopper
 from cutlass._mlir.dialects import llvm
 
 
@@ -138,6 +139,28 @@ def red_add_global_v4_f32(
     ip=None,
 ):
     """Reduce-add four FP32 elements at a 16-byte-aligned address."""
+    if target_is_pre_hopper():
+        llvm.inline_asm(
+            None,
+            [
+                Int64(addr).ir_value(loc=loc, ip=ip),
+                Float32(val0).ir_value(loc=loc, ip=ip),
+                Float32(val1).ir_value(loc=loc, ip=ip),
+                Float32(val2).ir_value(loc=loc, ip=ip),
+                Float32(val3).ir_value(loc=loc, ip=ip),
+            ],
+            "red.relaxed.gpu.global.add.f32 [$0], $1;\n"
+            "red.relaxed.gpu.global.add.f32 [$0+4], $2;\n"
+            "red.relaxed.gpu.global.add.f32 [$0+8], $3;\n"
+            "red.relaxed.gpu.global.add.f32 [$0+12], $4;",
+            "l,f,f,f,f",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+        return
     llvm.inline_asm(
         None,
         [

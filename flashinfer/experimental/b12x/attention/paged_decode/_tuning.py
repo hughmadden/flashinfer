@@ -194,7 +194,35 @@ def default_config(query: PagedDecodeQuery, device=None) -> PagedDecodeConfig:
     )
     while stages > 2 and _stage_bytes(query, 16, stages) + 2048 > SMEM_LIMIT:
         stages -= 1
-    splits = _split_budget(query, hs) if split else 1
+    # SM89 TC paged_decode v2: 2 CTAs/SM split-KV budget inside Helios scratch_specs
+    if (
+        query.sm_count <= 128
+        and query.kv_dtype in ("float8_e4m3fn", "bfloat16")
+        and query.head_dim_qk == 128
+        and query.head_dim_vo == 128
+        and query.causal
+        and not query.has_relative_bias
+        and query.tail_pages_per_request >= 0
+        and query.max_q_per_req * query.group_size <= 80
+    ):
+        base_ctas = max(1, query.max_batch * query.num_kv_heads)
+        target_splits = max(1, min(MAX_SPLITS, (2 * query.sm_count) // base_ctas))
+        if query.window_left < 0:
+            splits = target_splits
+            split, hs = (splits > 1), 1
+        elif query.window_left >= 1024:
+            max_win_splits = max(1, (query.window_left + query.max_q_per_req + 31) // 32)
+            splits = max(1, min(target_splits, max_win_splits))
+            split, hs = (splits > 1), 1
+        elif query.window_left >= 256 and base_ctas <= 16:
+            eff_kv_tiles = max(1, (query.window_left + query.max_q_per_req + 31) // 32)
+            max_swa_splits = min(8, max(2, eff_kv_tiles // 2))
+            splits = max(1, min(target_splits, max_swa_splits))
+            split, hs = (splits > 1), 1
+        else:
+            split, hs, splits = False, 1, 1
+    else:
+        splits = _split_budget(query, hs) if split else 1
     return PagedDecodeConfig(
         split_kv=split,
         max_splits=splits,
@@ -268,7 +296,7 @@ TUNING = TuningContract(
     validate_config=validate_config,
     default_config=default_config,
     knobs=(Knob(name="head_splits", values=None, binding=ParameterBinding.COMPILE),),
-    candidate_contract_version=7,
+    candidate_contract_version=9,
     parameters=_parameters,
     materialize=_materialize,
 )

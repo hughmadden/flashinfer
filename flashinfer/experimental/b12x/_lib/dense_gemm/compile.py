@@ -40,6 +40,7 @@ from b12x._lib.compile_plan import attach_programs
 from b12x._lib.compiler import compile as b12x_compile
 from b12x._lib.quant.block_codec import block_codec
 import cuda.bindings.driver as cuda
+from b12x._lib.sm80_pipeline import target_is_pre_hopper, target_smem_arch
 from b12x._lib.utils.device import cuda_stream_from_int_or_current
 from b12x._lib.utils.device import cuda_stream_to_int
 from b12x._lib.utils.device import current_cuda_stream
@@ -1718,6 +1719,38 @@ def _get_compiled_dense_gemm(
     rope_inverse: bool = False,
     device_ordinal: Optional[int] = None,
 ) -> Callable:
+    if (
+        target_is_pre_hopper()
+        and ab_dtype == cutlass.Float8E4M3FN
+        and sf_vec_size == 32
+        and not block_fp8
+        and weight_only is None
+    ):
+        from b12x._lib.sm89_fp8 import compile_sm89_mxfp8_dense
+
+        return compile_sm89_mxfp8_dense(
+            n=n,
+            k=k,
+            l=l,
+            c_l=c_l,
+            ab_dtype=ab_dtype,
+            sf_dtype=sf_dtype,
+            c_dtype=c_dtype,
+            alpha_dtype=alpha_dtype,
+            mma_tiler_mn=mma_tiler_mn,
+            split_k_slices=policy.split_k_slices,
+            sm_count=sm_count,
+            alpha_is_one=alpha_is_one,
+            plain_fp8=plain_fp8,
+            cached_alpha_one_fn=_cached_alpha_one,
+            quantize_c=quantize_c,
+            has_residual=has_residual,
+            rope_head_dim=rope_head_dim,
+            rope_dim=rope_dim,
+            rope_split=rope_split,
+            rope_inverse=rope_inverse,
+        )
+
     def _make_runtime_pointers(
         input_tensors: Optional[List[torch.Tensor]],
         quant_c_tensors: Optional[List[torch.Tensor]] = None,

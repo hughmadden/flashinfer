@@ -14,11 +14,85 @@
 
 """CUDA device capabilities and launch geometry."""
 
+from contextlib import contextmanager
 import cuda.bindings.driver as cuda
 import cutlass
 import functools
+import os
+import sys
+import threading
 import torch
 from b12x._lib.utils.dtypes import _hardware_info_cache, _num_sm_cache
+
+
+_CAPTURE_MIN_COMPUTE_SMS_LOCAL = threading.local()
+
+
+@contextmanager
+def track_capture_min_compute_sms():
+    """Track the maximum non-clamped co-resident SM count launched during capture.
+
+    Kernels whose protocols require full-grid SM co-residency without
+    cooperative grid clamping (such as Lamport all-reduce/mHC kernels) call
+    :func:`record_min_compute_sms` during CUDA graph capture.  Callers read the
+    returned box ``box["min_compute_sms"]`` after exiting the scope to record
+    the graph's ``min_compute_sms`` floor in the execution manifest.
+    """
+    stack = getattr(_CAPTURE_MIN_COMPUTE_SMS_LOCAL, "stack", None)
+    if stack is None:
+        stack = []
+        _CAPTURE_MIN_COMPUTE_SMS_LOCAL.stack = stack
+    entry = {"min_compute_sms": 0}
+    stack.append(entry)
+    try:
+        yield entry
+    finally:
+        stack.pop()
+        if stack and entry["min_compute_sms"] > stack[-1]["min_compute_sms"]:
+            stack[-1]["min_compute_sms"] = entry["min_compute_sms"]
+
+
+def record_min_compute_sms(min_sms: int) -> None:
+    """Record a minimum compute-partition SM count on any active capture tracker."""
+    stack = getattr(_CAPTURE_MIN_COMPUTE_SMS_LOCAL, "stack", None)
+    if not stack:
+        return
+    value = int(min_sms)
+    if value > stack[-1]["min_compute_sms"]:
+        stack[-1]["min_compute_sms"] = value
+
+
+def _offline_compile_active() -> bool:
+    if os.environ.get("B12X_OFFLINE_COMPILE_DEVICE_ORDINAL"):
+        return True
+    compiler = sys.modules.get("b12x._lib.compiler")
+    return bool(
+        compiler is not None
+        and getattr(compiler, "_OFFLINE_COMPILE_DEVICE_ORDINAL", None) is not None
+    )
+
+
+def _normalize_cuda_device(
+    device: torch.device | int | str | None,
+) -> tuple[torch.device | None, int | None]:
+    if device is None:
+        if not torch.cuda.is_available():
+            return None, None
+        idx = int(torch.cuda.current_device())
+        return torch.device("cuda", idx), idx
+    if isinstance(device, int) and not isinstance(device, bool):
+        if device < 0:
+            return None, None
+        return torch.device("cuda", device), int(device)
+    dev = torch.device(device)
+    if dev.type != "cuda":
+        return dev, None
+    idx = dev.index
+    if idx is None:
+        if not torch.cuda.is_available():
+            return dev, None
+        idx = int(torch.cuda.current_device())
+    return torch.device("cuda", idx), int(idx)
 
 
 def get_num_sm(device: torch.device) -> int:
@@ -33,6 +107,126 @@ def get_num_sm(device: torch.device) -> int:
         sm_count = torch.cuda.get_device_properties(index).multi_processor_count
         _num_sm_cache[index] = sm_count
     return sm_count
+
+
+@torch._dynamo.disable
+def _active_green_ctx_sm_count(
+    ordinal: int,
+    *,
+    stream: object | None = None,
+) -> int | None:
+    """Return the SM count of the active CUDA Green Context for ``stream`` or current context."""
+    if _offline_compile_active():
+        return None
+    raw_stream = cuda_stream_to_int(stream)
+    if raw_stream is None:
+        try:
+            if torch.cuda.is_initialized():
+                raw_stream = int(torch.cuda.current_stream(ordinal).cuda_stream)
+        except Exception:
+            raw_stream = None
+    if (
+        raw_stream is not None
+        and int(raw_stream) != 0
+        and hasattr(cuda, "cuStreamGetGreenCtx")
+        and hasattr(cuda, "cuGreenCtxGetDevResource")
+    ):
+        try:
+            err, green_ctx = cuda.cuStreamGetGreenCtx(cuda.CUstream(int(raw_stream)))
+            if (
+                err == cuda.CUresult.CUDA_SUCCESS
+                and green_ctx is not None
+                and int(green_ctx) != 0
+            ):
+                err, res = cuda.cuGreenCtxGetDevResource(
+                    green_ctx,
+                    cuda.CUdevResourceType.CU_DEV_RESOURCE_TYPE_SM,
+                )
+                if err == cuda.CUresult.CUDA_SUCCESS and int(res.sm.smCount) > 0:
+                    return int(res.sm.smCount)
+        except Exception:
+            pass
+    if (
+        hasattr(cuda, "cuCtxGetCurrent")
+        and hasattr(cuda, "cuCtxGetDevice")
+        and hasattr(cuda, "cuCtxGetDevResource")
+    ):
+        try:
+            err, ctx = cuda.cuCtxGetCurrent()
+            if err == cuda.CUresult.CUDA_SUCCESS and ctx is not None and int(ctx) != 0:
+                dev_err, cu_dev = cuda.cuCtxGetDevice()
+                if dev_err == cuda.CUresult.CUDA_SUCCESS and int(cu_dev) == int(
+                    ordinal
+                ):
+                    res_err, res = cuda.cuCtxGetDevResource(
+                        ctx,
+                        cuda.CUdevResourceType.CU_DEV_RESOURCE_TYPE_SM,
+                    )
+                    if (
+                        res_err == cuda.CUresult.CUDA_SUCCESS
+                        and int(res.sm.smCount) > 0
+                    ):
+                        return int(res.sm.smCount)
+        except Exception:
+            pass
+    return None
+
+
+@torch._dynamo.disable
+def get_active_sm_count(
+    device: torch.device | int | str | None = None,
+    *,
+    stream: object | None = None,
+    available_sms: int | None = None,
+) -> int:
+    """Return active SM count, respecting CUDA Green Context SM partitions when present."""
+    if available_sms is not None:
+        if (
+            isinstance(available_sms, bool)
+            or not isinstance(available_sms, int)
+            or available_sms <= 0
+        ):
+            raise ValueError(
+                f"available_sms must be a positive integer, got {available_sms!r}"
+            )
+        return int(available_sms)
+    dev, ordinal = _normalize_cuda_device(device)
+    if dev is None or ordinal is None:
+        return 1
+    green_sms = _active_green_ctx_sm_count(ordinal, stream=stream)
+    if green_sms is not None:
+        return int(green_sms)
+    return int(get_num_sm(dev))
+
+
+def effective_cooperative_sms(
+    device: torch.device | int | str | None,
+    reserve_sms: int = 0,
+    stream: object | None = None,
+    *,
+    available_sms: int | None = None,
+) -> int:
+    """Return usable SM count for a cooperative kernel after active-context partitioning and ``reserve_sms``."""
+    if (
+        isinstance(reserve_sms, bool)
+        or not isinstance(reserve_sms, int)
+        or reserve_sms < 0
+    ):
+        raise ValueError(
+            f"reserve_sms must be a non-negative integer, got {reserve_sms!r}"
+        )
+    if available_sms is None:
+        dev, ordinal = _normalize_cuda_device(device)
+        if dev is None or ordinal is None:
+            return 1
+    active_sms = get_active_sm_count(
+        device,
+        stream=stream,
+        available_sms=available_sms,
+    )
+    if reserve_sms >= active_sms:
+        raise ValueError(f"reserve_sms must be in [0, {active_sms}), got {reserve_sms}")
+    return active_sms - reserve_sms
 
 
 @torch._dynamo.disable

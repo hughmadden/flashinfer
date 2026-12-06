@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from b12x._lib.sm80_pipeline import target_is_pre_hopper
 from b12x._lib.program_cache import program_cache
 from collections.abc import Callable, Sequence
 
@@ -237,7 +238,7 @@ class _HierarchicalLaunch:
             ).launch(
                 grid=(1, 1, 1),
                 block=(32, 1, 1),
-                cluster=(1, 1, 1),
+                cluster=None if target_is_pre_hopper() else (1, 1, 1),
                 stream=stream,
             )
         self.kernel(
@@ -269,7 +270,7 @@ class _HierarchicalLaunch:
         ).launch(
             grid=(blocks, 1, 1),
             block=[self._threads, 1, 1],
-            cluster=(1, 1, 1),
+            cluster=None if target_is_pre_hopper() else (1, 1, 1),
             stream=stream,
         )
 

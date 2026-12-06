@@ -217,7 +217,9 @@ def plan(query, *, runtime, invocation, override):
         if c["gather_transport"] in ("selected_phased_barrier", "selected_phased_push"):
             from ._launch_geometry import validate_cluster_residency
 
-            validate_cluster_residency(launcher, c["block_limit"], c["threads"], 8)
+            validate_cluster_residency(
+                launcher, c["block_limit"], c["threads"], 8, device=runtime.device
+            )
         value = selected_gather_profile(
             c["gather_transport"], c["block_limit"], c["submode"], c["active_blocks"]
         )

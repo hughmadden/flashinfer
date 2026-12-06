@@ -49,6 +49,35 @@ def _env_flag(name: str, *, default: bool = False) -> bool:
     return raw.strip().lower() not in {"", "0", "false", "no", "off"}
 
 
+def _bound_self_pack_method(func: Any, owner: Any) -> MethodType | None:
+    """Return ``owner``'s bound ``_get_invoke_packed_args`` method if ``func`` holds it."""
+    if func is None:
+        return None
+    expected = getattr(type(owner), "_get_invoke_packed_args", None)
+
+    def _matches(obj: Any) -> bool:
+        return (
+            isinstance(obj, MethodType)
+            and obj.__self__ is owner
+            and (expected is None or obj.__func__ is expected)
+        )
+
+    try:
+        candidate = inspect.unwrap(func)
+    except ValueError:
+        candidate = func
+    if _matches(candidate):
+        return candidate
+    for cell in getattr(candidate, "__closure__", None) or ():
+        try:
+            value = cell.cell_contents
+        except ValueError:
+            continue
+        if _matches(value):
+            return value
+    return None
+
+
 def _apply_executor_lifetime_patch() -> None:
     global _EXECUTOR_LIFETIME_PATCHED
     if _EXECUTOR_LIFETIME_PATCHED:
@@ -64,8 +93,15 @@ def _apply_executor_lifetime_patch() -> None:
     @wraps(original_init)
     def initialize(self, *args, **kwargs):
         original_init(self, *args, **kwargs)
+        bound = _bound_self_pack_method(
+            getattr(self, "_get_invoke_packed_args_func", None), self
+        )
+        if bound is None:
+            # CUTLASS DSL >= 4.9.0 stores an unbound function invoked as
+            # _get_invoke_packed_args_func(self, exe_args) and has no self-cycle.
+            return
         # The cached bound method must not keep its owning executor alive.
-        pack = MethodType(type(self)._get_invoke_packed_args, weakref.proxy(self))
+        pack = MethodType(bound.__func__, weakref.proxy(self))
         self._get_invoke_packed_args_func = (
             self.profiler(pack) if self.profiler is not None else pack
         )

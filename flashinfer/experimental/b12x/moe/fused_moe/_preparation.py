@@ -15,6 +15,7 @@ from b12x._lib.compile_plan import attach_programs, load_programs
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
 from b12x._lib.scratch import scratch_buffer_spec
+from b12x._lib.utils.device import effective_cooperative_sms, get_active_sm_count
 from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 from b12x.preparation._efficiency import capture_autotune_effort
 from b12x.preparation.types import (
@@ -36,8 +37,39 @@ from .weights import PreparedExperts
 from .execution import ExecutionCapacity, RoutingSpec
 
 
+def _sm89_env_cache_key() -> tuple[str, ...]:
+    import os
+
+    return (
+        os.environ.get("B12X_MOE_SM89_W12C", ""),
+        os.environ.get("B12X_SM89_MOE_FC1_KSPLIT", ""),
+        os.environ.get("B12X_SM89_MOE_PREFILL_THRESHOLD", ""),
+        os.environ.get("B12X_SM89_MOE_DECODE_ONE_TILE", ""),
+        os.environ.get("B12X_SM89_MOE_DECODE_FC2_BN", ""),
+        os.environ.get("B12X_SM89_MOE_DECODE_STREAMK", ""),
+        os.environ.get("B12X_SM89_MOE_DECODE_STREAMK_CTAS_PER_SM", ""),
+        os.environ.get("B12X_SM89_MOE_DECODE_FUSED_REDUCE", ""),
+        os.environ.get("B12X_SM89_MOE_DECODE_PREFETCH2", ""),
+        os.environ.get("B12X_SM89_MOE_PREFILL_V2", ""),
+        os.environ.get("B12X_SM89_MOE_PREFILL_V3", ""),
+        os.environ.get("B12X_SM89_MOE_PREFILL_V4", ""),
+        os.environ.get("B12X_SM89_MOE_PREFILL_STAGES", ""),
+        os.environ.get("B12X_SM89_MOE_PREFILL_FUSED_CAST", ""),
+        os.environ.get("B12X_SM89_MOE_PREFILL_RESERVE_SMS", ""),
+        os.environ.get("B12X_SM89_MOE_CSF_INLINE", ""),
+        os.environ.get("B12X_SM89_MOE_WEIGHT_EVICT_FIRST", ""),
+        os.environ.get("B12X_SM89_MOE_ROUTE_GROUP_WIDE", ""),
+        os.environ.get("B12X_SM89_MOE_MMA", ""),
+        os.environ.get("B12X_SM89_MOE_PREFILL_MMA", ""),
+        os.environ.get("B12X_SM89_MOE_FC1_WARPS", ""),
+    )
+
+
 @lru_cache(maxsize=2048)
-def _scratch_memory(caps: TPMoEScratchCaps) -> MemoryRequirements:
+def _scratch_memory_cached(
+    caps: TPMoEScratchCaps,
+    _sm89_env_key: tuple[str, ...],
+) -> MemoryRequirements:
     return MemoryRequirements(
         scratch=(
             scratch_buffer_spec(
@@ -47,6 +79,10 @@ def _scratch_memory(caps: TPMoEScratchCaps) -> MemoryRequirements:
             ),
         )
     )
+
+
+def _scratch_memory(caps: TPMoEScratchCaps) -> MemoryRequirements:
+    return _scratch_memory_cached(caps, _sm89_env_cache_key())
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -601,6 +637,12 @@ def _w4a16_primary_launches(scratch, caps) -> _W4A16PrimaryLaunches:
     )
     with torch.cuda.device(core.device):
         props = torch.cuda.get_device_properties(core.device)
+        active_sms = get_active_sm_count(core.device)
+        effective_sms = effective_cooperative_sms(
+            core.device,
+            caps.reserve_sms,
+            available_sms=active_sms,
+        )
         native_direct = None
         native_tokens = int(caps.max_tokens)
         native_args = dict(
@@ -636,6 +678,7 @@ def _w4a16_primary_launches(scratch, caps) -> _W4A16PrimaryLaunches:
                     topk_ids_dtype=ids_dtype,
                     device=core.device,
                     compile_time_phase=1 if split else 0,
+                    reserve_sms=caps.reserve_sms,
                 )
                 for m in range(1, native_tokens + 1)
                 for ids_dtype in (torch.int32, torch.int64)
@@ -649,6 +692,7 @@ def _w4a16_primary_launches(scratch, caps) -> _W4A16PrimaryLaunches:
                         topk_ids_dtype=ids_dtype,
                         device=core.device,
                         compile_time_phase=3,
+                        reserve_sms=caps.reserve_sms,
                     )
                     for m in range(1, native_tokens + 1)
                     for ids_dtype in (torch.int32, torch.int64)
@@ -688,7 +732,7 @@ def _w4a16_primary_launches(scratch, caps) -> _W4A16PrimaryLaunches:
             moe_block_size=int(route_block),
             element_dtype=element_dtype,
             fast_math=caps.w4a16_fast_math,
-            sms=int(props.multi_processor_count),
+            sms=active_sms,
             max_shared_mem=int(
                 getattr(props, "shared_memory_per_block_optin", _DEFAULT_MAX_SHARED_MEM)
             ),
@@ -824,7 +868,7 @@ def _w4a16_primary_launches(scratch, caps) -> _W4A16PrimaryLaunches:
                 hidden_size=core.k,
                 intermediate_size=core.n,
                 num_experts=core.weight_E,
-                sms=max(1, int(props.multi_processor_count) - int(caps.reserve_sms)),
+                sms=effective_sms,
                 ordinal=core.device.index,
                 fast_math=bool(caps.w4a16_fast_math),
                 terms=caps.w4a16_a4_prefill_terms,
@@ -971,14 +1015,13 @@ def _compact_launches(plan, caps):
         _get_compiled_mxfp8_rows_quant,
         mxfp8_rows_quant_launch_options,
     )
-    from b12x._lib.utils.device import get_num_sm
     from b12x.moe._shared.kernels.w4a8_compact_micro import (
         _compiled_direct_w4a8_compact,
     )
 
     m = plan.max_rows // plan.num_topk
     ordinal = plan.device.index
-    sms = get_num_sm(plan.device)
+    sms = get_active_sm_count(plan.device)
     subgroup, threads = mxfp8_rows_quant_launch_options(m, "linear")
     quantize = _get_compiled_mxfp8_rows_quant(
         plan.k,
@@ -1023,12 +1066,52 @@ def _compact_launches(plan, caps):
     )
 
 
+def _sm89_launches(plan, caps):
+    from . import _impl
+
+    if not (
+        _impl._is_sm89_device(plan.device)
+        and plan.quant_mode == "w4a8_mx"
+        and caps.weight_plan.source_format == "fp4_e8m0_k32"
+        and plan.k % 32 == 0
+        and plan.n % 32 == 0
+    ):
+        return None
+    from b12x.moe._shared.kernels.w4a8_sm89 import compile_sm89_w4a8_moe
+
+    ordinal = (
+        plan.device.index
+        if plan.device.index is not None
+        else torch.cuda.current_device()
+    )
+    return compile_sm89_w4a8_moe(
+        ordinal=ordinal,
+        max_tokens=int(caps.max_tokens),
+        num_topk=int(plan.num_topk),
+        num_experts=int(plan.weight_E),
+        hidden_size=int(plan.k),
+        intermediate_size=int(plan.n),
+        io_dtype=plan.dtype,
+        activation=plan.activation,
+        swiglu_limit=plan.swiglu_limit,
+        swiglu_clamp_after_silu=plan.swiglu_clamp_after_silu,
+        fast_math=caps.w4a16_fast_math,
+        deterministic_output=bool(plan.deterministic_output),
+        raw_routes=caps.output_layout == "routes",
+        prequantized_input=bool(caps.prequantized_input),
+        csf_inline_scales=bool(
+            caps.weight_plan.csf_inline_scales and plan.decode_config.csf_inline_scales
+        ),
+    )
+
+
 def _program_carriers(
     scratch,
     caps,
     w4a16_launches: _W4A16PrimaryLaunches | None = None,
     *,
     compact_launches=None,
+    sm89_launches=None,
     input_scale_count: int,
     intermediate_scale_count: int,
 ):
@@ -1042,6 +1125,9 @@ def _program_carriers(
         launches.extend(scratch._exl3_roofline_launches.carriers())
     if scratch._prewarmed_route_pack_launches is not None:
         launches.extend(scratch._prewarmed_route_pack_launches.carriers())
+    if sm89_launches is not None:
+        launches.append(sm89_launches)
+        return tuple(launches)
     plan = scratch.launch_plan
     if plan.implementation == "w4a16" and not scratch.full_rotation:
         launches.extend(
@@ -1117,6 +1203,7 @@ def _program_carriers(
                         weight_layout=weight_layout,
                         trellis_bits=caps.weight_plan.trellis_bits or 0,
                         trellis_intermediate_hadamard=caps.weight_plan.intermediate_hadamard,
+                        reserve_sms=caps.reserve_sms,
                     )
                     launches.append(launch)
     elif plan.implementation == "dynamic":
@@ -1204,6 +1291,7 @@ class _FusedMoePrograms:
     w4a16: _W4A16PrimaryLaunches | None
     compact: object | None
     launchers: tuple
+    sm89: object | None = None
 
 
 @program_cache(scope="preparation")
@@ -1244,7 +1332,10 @@ def _fused_moe_pdl_key(
     query_payload, config_payload, weight_payload, scale_counts, ordinal
 ):
     del query_payload, config_payload, weight_payload, scale_counts
-    return sm120_consumer_pdl_enabled(ordinal, env_var="B12X_W4A8_COMPACT_PDL")
+    return (
+        sm120_consumer_pdl_enabled(ordinal, env_var="B12X_W4A8_COMPACT_PDL"),
+        _sm89_env_cache_key(),
+    )
 
 
 @program_cache(scope="preparation", context_key=_fused_moe_pdl_key)
@@ -1267,11 +1358,13 @@ def compile_fused_moe(
         else None
     )
     compact = _compact_launches(scratch.launch_plan, caps)
+    sm89 = _sm89_launches(scratch.launch_plan, caps)
     launchers = _program_carriers(
         scratch,
         caps,
         w4a16,
         compact_launches=compact,
+        sm89_launches=sm89,
         input_scale_count=int(scale_counts[0]),
         intermediate_scale_count=int(scale_counts[1]),
     )
@@ -1285,9 +1378,11 @@ def compile_fused_moe(
             w4a16,
             compact,
             launchers,
+            sm89,
         ),
         *launchers,
         compact,
+        sm89,
     )
 
 
@@ -1303,6 +1398,7 @@ class _FusedMoeState:
     compact_launches: _CompactLaunches | None = None
     execution_experts: object | None = None
     a4_prefill: bool | None = None
+    sm89_launches: object | None = None
 
     def _precision_choice(self, requested):
         if self.a4_prefill is None:
@@ -1433,6 +1529,7 @@ class _FusedMoeState:
         binding = replace(
             self.scratch.bind(**kwargs),
             compact_launches=self.compact_launches,
+            sm89_launches=self.sm89_launches,
             output_layout=self.scratch.caps.output_layout,
             weight_views_cache=weight_views_cache,
             prequant_a_values=prequant_a_values,
@@ -1913,6 +2010,7 @@ def plan(
                 if scale_decoder is not None
                 else experts._impl,
                 a4_prefill=query.a4_prefill,
+                sm89_launches=programs.sm89,
             )
 
         return Plan(
@@ -1964,6 +2062,12 @@ def _dynamic_route_plan_payloads(plan, caps):
     from . import _impl
 
     if plan.implementation != "dynamic":
+        return ()
+    if (
+        _impl._is_sm89_device(plan.device)
+        and plan.quant_mode == "w4a8_mx"
+        and caps.weight_plan.source_format == "fp4_e8m0_k32"
+    ):
         return ()
     dynamic = _dynamic_program_arguments(plan, caps)
     if not dynamic["external_route_plan"]:
@@ -2116,14 +2220,44 @@ def compile_dynamic_route_plan(payload, ordinal):
 
 
 @program_cache(scope="preparation")
-def compile_route_topk(query_payload, ordinal):
-    """Compile the exact Triton route program from immutable ABI metadata."""
+def _compile_route_topk_cached(
+    query_payload, ordinal, w12c_enabled: bool, num_warps_env: str
+):
+    """Compile the exact SM89 CuTe-DSL or Triton route program from immutable ABI metadata."""
     import triton
-    from b12x.moe._shared.routing import _route_topk_kernel
+    from b12x.moe._shared.kernels.route_topk_sm89 import (
+        compile_sm89_route_topk,
+        sm89_route_topk_supported,
+    )
+    from b12x.moe._shared.routing import _route_topk_kernel, route_topk_num_warps
     from ._tuning import MoeRouteQuery
 
+    del num_warps_env
     query = MoeRouteQuery(**dict(query_payload))
     ROUTE_TUNING.validate_query(query, None)
+    if (
+        w12c_enabled
+        and torch.cuda.get_device_capability(ordinal) == (8, 9)
+        and sm89_route_topk_supported(
+            num_experts=query.num_experts,
+            top_k=query.top_k,
+            score_func=query.score_func,
+            logits_dtype=query.logits_dtype,
+            num_tokens=query.num_tokens,
+        )
+    ):
+        return compile_sm89_route_topk(
+            ordinal=ordinal,
+            num_tokens=query.num_tokens,
+            num_experts=query.num_experts,
+            top_k=query.top_k,
+            logits_dtype=query.logits_dtype,
+            score_func=query.score_func,
+            renormalize=query.renormalize,
+            has_correction_bias=query.has_correction_bias,
+            has_image_bias=query.has_image_correction_bias,
+            has_valid_tokens=query.has_valid_tokens,
+        )
     block_e = triton.next_power_of_2(query.num_experts)
     topk_block = triton.next_power_of_2(query.top_k)
     with torch.cuda.device(ordinal):
@@ -2153,9 +2287,22 @@ def compile_route_topk(query_payload, ordinal):
             HAS_CORRECTION_BIAS=query.has_correction_bias,
             HAS_IMAGE_BIAS=query.has_image_correction_bias,
             HAS_VALID_TOKENS=query.has_valid_tokens,
-            num_warps=4 if block_e <= 512 else 8,
+            num_warps=route_topk_num_warps(block_e, query.num_tokens),
             grid=(query.num_tokens,),
         )
+
+
+def compile_route_topk(query_payload, ordinal):
+    """Compile the exact route_topk program from immutable ABI metadata."""
+    import os
+    from b12x.moe._shared.kernels.route_topk_sm89 import sm89_route_topk_w12c_enabled
+
+    return _compile_route_topk_cached(
+        query_payload,
+        ordinal,
+        sm89_route_topk_w12c_enabled(),
+        os.environ.get("B12X_ROUTE_TOPK_NUM_WARPS", ""),
+    )
 
 
 @dataclass(frozen=True)

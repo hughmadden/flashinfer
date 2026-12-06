@@ -12,7 +12,10 @@ from cutlass.base_dsl.compiler import OptLevel
 from b12x._lib.compile_plan import attach_programs
 from b12x._lib.compiler import compile as b12x_compile
 import cuda.bindings.driver as cuda
-from b12x._lib.utils.device import current_cuda_stream
+from b12x._lib.utils.device import (
+    current_cuda_stream,
+    effective_cooperative_sms,
+)
 import cutlass.cute as cute
 import cutlass
 from b12x._lib.quant.iq2_xs import iq2_xs_execution_lut
@@ -107,15 +110,7 @@ def compile_w4a16_fused_moe(
     split_projections: bool = False,
     reserve_sms: int = 0,
 ) -> W4A16FusedMoeCompileResult:
-    if (
-        isinstance(reserve_sms, bool)
-        or not isinstance(reserve_sms, int)
-        or reserve_sms < 0
-        or reserve_sms >= int(sms)
-    ):
-        raise ValueError(
-            f"reserve_sms must be an integer in [0, {sms}), got {reserve_sms!r}"
-        )
+    effective_cooperative_sms(None, reserve_sms, available_sms=int(sms))
     if small_m_occupancy is None:
         small_m_occupancy = _w4a16_small_m_occupancy()
     scale_format = _normalize_scale_format(scale_format)
@@ -585,6 +580,7 @@ def compile_w4a16_fused_moe(
                 swiglu_beta=swiglu_beta,
                 w13_layout=w13_layout,
                 device=torch.device("cuda", device) if device is not None else None,
+                reserve_sms=reserve_sms,
             )
             small_m_direct_launches.append(direct)
 
@@ -1172,9 +1168,8 @@ def _w4a16_fused_persistent_grid_x(
     where the host cannot know route_blocks ahead of the launch.
     """
     reserve_sms = int(getattr(fused, "reserve_sms", 0))
-    if reserve_sms < 0 or reserve_sms >= int(sms):
-        raise ValueError(f"reserve_sms must be in [0, {sms}), got {reserve_sms}")
-    cap = (int(sms) - reserve_sms) * int(fused.blocks_per_sm)
+    eff_sms = effective_cooperative_sms(None, reserve_sms, available_sms=int(sms))
+    cap = eff_sms * int(fused.blocks_per_sm)
     if (
         fused.weight_layout in BLOCK_CODECS and fused.moe_block_size == 8
     ) or _w4a16_small_m_splitk_enabled():

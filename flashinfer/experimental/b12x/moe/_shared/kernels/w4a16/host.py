@@ -9,6 +9,7 @@ import torch
 
 from b12x._lib.env import env_flag
 from b12x._lib.quant.block_codec import BLOCK_CODECS
+from b12x._lib.utils.device import get_active_sm_count
 from b12x.moe._shared.kernels.activations import (
     SUPPORTED_MOE_ACTIVATIONS,
     is_gated_moe_activation,
@@ -444,7 +445,7 @@ def make_w4a16_packed_buffers(
         if route_num_experts is None
         else int(route_num_experts)
     )
-    sms = int(torch.cuda.get_device_properties(device).multi_processor_count)
+    sms = get_active_sm_count(device)
     plan = plan_w4a16_buffers(
         prepared,
         m=m,
