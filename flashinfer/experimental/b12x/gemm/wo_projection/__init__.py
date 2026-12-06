@@ -32,6 +32,7 @@ META = OpMeta(
         "bind_inv_rope",
         "run",
         "run_out",
+        "run_with_lora_out",
         "run_inv_rope",
         "run_inv_rope_out",
         "pack_weights",
@@ -76,6 +77,7 @@ if TYPE_CHECKING:  # static analysis only; runtime resolution is lazy
         quantize_input_inv_rope,
         run,
         run_out,
+        run_with_lora_out,
         run_inv_rope,
         run_inv_rope_out,
     )

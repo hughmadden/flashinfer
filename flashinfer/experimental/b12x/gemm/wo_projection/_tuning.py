@@ -37,6 +37,7 @@ class WoProjectionQuery:
     sfb_k_replicated: bool = False
     wo_a_tiled: bool = False
     wo_b_tiled: bool = False
+    split_lora: bool = False
     autotune_effort: str = field(default_factory=capture_autotune_effort)
 
     def __post_init__(self) -> None:
@@ -121,6 +122,8 @@ def _validate_query(query, device):
         for value in (query.sfb_k_replicated, query.wo_a_tiled, query.wo_b_tiled)
     ):
         raise TypeError("WO packed-weight contracts must be boolean")
+    if type(query.split_lora) is not bool:
+        raise TypeError("WO split_lora must be a boolean")
     if query.wo_a_tiled and (query.groups, query.rank, query.group_width) != (
         4,
         1024,
@@ -269,7 +272,7 @@ def _parameters(query, device):
 
 TUNING = TuningContract(
     component_id="gemm.wo_projection",
-    query_schema_version=23,
+    query_schema_version=24,
     config_schema_version=23,
     query_fields=frozenset(WoProjectionQuery.__dataclass_fields__),
     config_fields=frozenset(WoProjectionConfig.__dataclass_fields__),

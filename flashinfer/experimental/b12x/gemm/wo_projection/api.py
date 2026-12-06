@@ -95,6 +95,145 @@ def run_out(source, weights: Weights, *, out, scratch, plan: Plan):
 
 
 @torch.library.custom_op(
+    "b12x::wo_projection_with_lora_out", mutates_args=("out", "z_out", "scratch")
+)
+def _run_with_lora_out(
+    source: torch.Tensor,
+    wo_a_delta: torch.Tensor,
+    weights: list[torch.Tensor],
+    scale_rows_a: torch.Tensor | None,
+    scale_rows_b: torch.Tensor | None,
+    tiled_a: torch.Tensor | None,
+    tiled_b: torch.Tensor | None,
+    out: torch.Tensor,
+    z_out: torch.Tensor,
+    scratch: torch.Tensor,
+    handle: int,
+) -> None:
+    require_disjoint(
+        out,
+        (
+            source,
+            wo_a_delta,
+            z_out,
+            scratch,
+            *weights,
+            scale_rows_a,
+            scale_rows_b,
+            tiled_a,
+            tiled_b,
+        ),
+        owner="WO output",
+    )
+    require_disjoint(
+        z_out,
+        (
+            source,
+            wo_a_delta,
+            out,
+            scratch,
+            *weights,
+            scale_rows_a,
+            scale_rows_b,
+            tiled_a,
+            tiled_b,
+        ),
+        owner="WO LoRA intermediate output",
+    )
+    plan = plan_from_handle(handle)
+    state = require_prepared(plan, "gemm.wo_projection", source.device)
+    q = plan.query
+
+    def matrix(parts, scale_rows, tiled):
+        return MXFP8Rows(
+            parts[0],
+            None if scale_rows is None else scale_rows.view(torch.float8_e8m0fnu),
+            parts[1].view(torch.float8_e8m0fnu),
+            tiled,
+        )
+
+    packed = Weights(
+        matrix(weights[:2], scale_rows_a, tiled_a),
+        matrix(weights[2:], scale_rows_b, tiled_b),
+        q.groups,
+        q.group_width,
+        q.rank,
+        q.hidden,
+        q.sfb_k_replicated,
+    )
+    binding = state.bind(
+        source_tgd=source,
+        weights=packed,
+        out=out,
+        scratch=scratch,
+        return_3d=q.return_3d,
+    )
+    state.run_with_lora(binding, wo_a_delta, z_out)
+
+
+@_run_with_lora_out.register_fake
+def _run_with_lora_out_fake(
+    source: torch.Tensor,
+    wo_a_delta: torch.Tensor,
+    weights: list[torch.Tensor],
+    scale_rows_a: torch.Tensor | None,
+    scale_rows_b: torch.Tensor | None,
+    tiled_a: torch.Tensor | None,
+    tiled_b: torch.Tensor | None,
+    out: torch.Tensor,
+    z_out: torch.Tensor,
+    scratch: torch.Tensor,
+    handle: int,
+) -> None:
+    pass
+
+
+def run_with_lora_out(
+    source,
+    wo_a_delta,
+    weights: Weights,
+    *,
+    out,
+    z_out,
+    scratch,
+    plan: Plan,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Write a prepared split-LoRA WO projection into ``out`` and intermediate ``z_out``."""
+    operands = [
+        tensor
+        for packed in (weights.wo_a, weights.wo_b)
+        for tensor in (
+            packed.values,
+            packed.scale_mma.view(torch.uint8),
+        )
+    ]
+    scale_rows_a = (
+        None
+        if weights.wo_a.scale_rows is None
+        else weights.wo_a.scale_rows.view(torch.uint8)
+    )
+    scale_rows_b = (
+        None
+        if weights.wo_b.scale_rows is None
+        else weights.wo_b.scale_rows.view(torch.uint8)
+    )
+    _run_with_lora_out(
+        source,
+        wo_a_delta,
+        operands,
+        scale_rows_a,
+        scale_rows_b,
+        weights.wo_a.values_tiled,
+        weights.wo_b.values_tiled,
+        out,
+        z_out,
+        scratch,
+        plan.handle,
+    )
+    return out, z_out
+
+
+@torch.library.custom_op(
     "b12x::wo_projection_inv_rope_out", mutates_args=("out", "scratch")
 )
 def _run_inv_rope_out(
@@ -311,6 +450,7 @@ __all__ = [
     "bind_inv_rope",
     "run",
     "run_out",
+    "run_with_lora_out",
     "run_inv_rope",
     "run_inv_rope_out",
     "pack_weights",

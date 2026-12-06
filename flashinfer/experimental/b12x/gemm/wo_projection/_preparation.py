@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-import os
+from contextlib import nullcontext
 from dataclasses import dataclass
+import os
 
 import torch
 
@@ -15,6 +16,16 @@ from .._shared.wo_mxfp8 import (
     _materialize_wo_projection_scratch,
 )
 from ._tuning import TUNING, WoProjectionQuery
+
+
+def _optional_cuda_stream(stream, is_cuda: bool):
+    if stream is None or not is_cuda:
+        return nullcontext()
+    if isinstance(stream, torch.cuda.Stream):
+        return torch.cuda.stream(stream)
+    from b12x._lib.utils.device import cuda_stream_to_int
+
+    return torch.cuda.stream(torch.cuda.ExternalStream(cuda_stream_to_int(stream)))
 
 
 def _fused_tile_override():
@@ -48,9 +59,13 @@ def _query(
         "sfb_k_replicated",
         "wo_a_tiled",
         "wo_b_tiled",
+        "split_lora",
     }
     if set(invocation) - allowed:
         raise ValueError("unknown WO invocation field")
+    split_lora = invocation.get("split_lora", False)
+    if type(split_lora) is not bool:
+        raise TypeError("WO split_lora must be a boolean")
     dtype_names = {"bfloat16", "float16"}
     if str(caps.dtype).removeprefix("torch.") not in dtype_names:
         raise ValueError("WO projection supports bfloat16 or float16 inputs")
@@ -83,6 +98,7 @@ def _query(
         sfb_k_replicated=invocation.get("sfb_k_replicated", False),
         wo_a_tiled=invocation.get("wo_a_tiled", False),
         wo_b_tiled=invocation.get("wo_b_tiled", False),
+        split_lora=split_lora,
         codegen=FrozenMapping(
             {
                 "quant_chunks_per_program": _WO_QUANT_CHUNKS_PER_PROGRAM,
@@ -264,7 +280,8 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
                 )
             a_lowering = _lower_query(a_query, device.identity, a_options)
             if (
-                not _use_fused_b(device)
+                not query.split_lora
+                and not _use_fused_b(device)
                 and caps.dtype == torch.bfloat16
                 and caps.rank % 32 == 0
                 and (caps.rank * caps.groups) % 128 == 0
@@ -945,6 +962,154 @@ class _PreparedWO:
         else:
             if quantized_c is None:
                 self.quantizers.quantize_b(binding.tmp, binding.tmp_q)
+            self.ordinary_b.run(
+                (binding.tmp_q.values.unsqueeze(-1), binding.tmp_q.scale_mma),
+                (
+                    binding.weights.wo_b.values.unsqueeze(-1),
+                    binding.weights.wo_b.scale_mma,
+                ),
+                out=binding.output,
+                alpha=None,
+                stream=stream,
+            )
+        return binding.output if binding.return_3d else binding.output[:, :, 0]
+
+    def run_with_lora(self, binding, wo_a_delta_tgr, z_out, *, stream=None):
+        """Run WO-A + split-LoRA intermediate delta + WO-B, exporting post-delta z_out."""
+        if not self.query.split_lora:
+            raise ValueError(
+                "WO split_lora execution requires a plan declared with invocation={'split_lora': True}"
+            )
+        tokens = int(binding.source_tgd.shape[0])
+        groups = int(self.query.groups)
+        rank = int(self.query.rank)
+        width = groups * rank
+        device = binding.output.device
+        if not isinstance(wo_a_delta_tgr, torch.Tensor):
+            raise TypeError("wo_a_delta_tgr must be a torch.Tensor")
+        if (
+            wo_a_delta_tgr.dtype != torch.bfloat16
+            or wo_a_delta_tgr.device != device
+            or tuple(wo_a_delta_tgr.shape) != (tokens, groups, rank)
+        ):
+            raise ValueError(
+                "wo_a_delta_tgr must be a bfloat16 tensor on the binding device with shape "
+                f"{(tokens, groups, rank)}, got dtype={wo_a_delta_tgr.dtype}, "
+                f"device={wo_a_delta_tgr.device}, shape={tuple(wo_a_delta_tgr.shape)}"
+            )
+        if not isinstance(z_out, torch.Tensor):
+            raise TypeError("z_out must be a torch.Tensor")
+        if (
+            z_out.dtype != torch.bfloat16
+            or z_out.device != device
+            or not z_out.is_contiguous()
+            or tuple(z_out.shape) != (tokens, width)
+        ):
+            raise ValueError(
+                "z_out must be a contiguous bfloat16 tensor on the binding device with shape "
+                f"{(tokens, width)}, got dtype={z_out.dtype}, device={z_out.device}, "
+                f"contiguous={z_out.is_contiguous()}, shape={tuple(z_out.shape)}"
+            )
+        if self.a16_wo_a is not None:
+            from b12x._lib.utils.device import cuda_stream_to_int, zero_u32_async
+
+            stream_int = cuda_stream_to_int(stream)
+            flags = binding.tmp_q if self.a16_split_k > 1 else None
+            if flags is not None:
+                zero_u32_async(flags, stream_int)
+            self.a16_wo_a(
+                binding.source_tgd,
+                None,
+                None,
+                binding.weights.wo_a.values,
+                binding.weights.wo_a.scale_mma,
+                binding.tmp,
+                binding.x_q if self.a16_split_k > 1 else None,
+                flags,
+                stream_int,
+                **(
+                    {"linear_scales": True}
+                    if getattr(binding.weights.wo_a.scale_mma, "ndim", None) == 3
+                    else {}
+                ),
+            )
+            if tuple(binding.tmp.shape) != (tokens, width):
+                raise RuntimeError(
+                    f"WO A16 intermediate tmp expected shape {(tokens, width)}, got {tuple(binding.tmp.shape)}"
+                )
+            with _optional_cuda_stream(stream, device.type == "cuda"):
+                if binding.tmp.is_contiguous():
+                    binding.tmp.view(tokens, groups, rank).add_(wo_a_delta_tgr)
+                else:
+                    binding.tmp.add_(wo_a_delta_tgr.reshape(tokens, width))
+                z_out.copy_(binding.tmp)
+            self.a16_wo_b(
+                binding.tmp,
+                binding.weights.wo_b.values,
+                binding.weights.wo_b.scale_mma,
+                binding.output[:, :, 0],
+                None,
+                None,
+                stream_int,
+                **(
+                    {"linear_scales": True}
+                    if getattr(binding.weights.wo_b.scale_mma, "ndim", None) == 3
+                    else {}
+                ),
+            )
+            return binding.output if binding.return_3d else binding.output[:, :, 0]
+        if getattr(getattr(self.ordinary_a, "lowering", None), "quantize_c", False):
+            raise RuntimeError(
+                "WO split_lora requires ordinary_a lowering with quantize_c=False"
+            )
+        self.quantizers.quantize_a(binding.source_tgd, binding.x_q)
+        a_values = binding.weights.wo_a.values
+        if a_values.ndim == 2:
+            a_values = a_values.unsqueeze(-1)
+        self.ordinary_a.run(
+            (
+                binding.x_q.values.view(tokens, self.query.group_width, groups),
+                binding.x_q.scale_mma,
+            ),
+            (a_values, binding.weights.wo_a.scale_mma),
+            out=binding.tmp,
+            alpha=None,
+            stream=stream,
+            rhs_values_tiled=(
+                binding.weights.wo_a.values_tiled
+                if getattr(
+                    getattr(self.ordinary_a, "lowering", None), "b_tile_major", False
+                )
+                else None
+            ),
+            quantized_c=None,
+        )
+        if tuple(binding.tmp.shape) != (tokens, rank, groups):
+            raise RuntimeError(
+                f"WO ordinary intermediate tmp expected shape {(tokens, rank, groups)}, got {tuple(binding.tmp.shape)}"
+            )
+        with _optional_cuda_stream(stream, device.type == "cuda"):
+            binding.tmp.add_(wo_a_delta_tgr.permute(0, 2, 1))
+            z_out.view(tokens, groups, rank).copy_(binding.tmp.permute(0, 2, 1))
+        if self.fused_b is not None:
+            source = binding.tmp
+            if binding.weights.groups == 1:
+                source = source.as_strided(
+                    (tokens, binding.weights.rank),
+                    (binding.weights.rank, 1),
+                )
+            self.fused_b.run(
+                source,
+                binding.weights.wo_b.values.reshape(binding.weights.hidden, -1, 1),
+                binding.weights.wo_b.scale_mma,
+                out=binding.output,
+                stream=stream,
+                rhs_values_tiled=(
+                    binding.weights.wo_b.values_tiled if self.query.wo_b_tiled else None
+                ),
+            )
+        else:
+            self.quantizers.quantize_b(binding.tmp, binding.tmp_q)
             self.ordinary_b.run(
                 (binding.tmp_q.values.unsqueeze(-1), binding.tmp_q.scale_mma),
                 (
