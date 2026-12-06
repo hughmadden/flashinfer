@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from functools import lru_cache
+import os
 
 import cuda.bindings.driver as cuda
 import cutlass
@@ -16,7 +17,9 @@ from cutlass.cute.runtime import from_dlpack
 from b12x._lib.intrinsics.memory import (
     get_ptr_as_int64,
     ld_global_v4_u32,
+    ld_shared_v4_u32,
     shared_ptr_to_u32,
+    st_shared_v4_u32,
 )
 from b12x._lib.intrinsics.atomics import ld_shared_f32, st_shared_f32, store_v4_bf16x2
 
@@ -32,12 +35,23 @@ from b12x._lib.compiler import (
 from b12x._lib.utils.device import current_cuda_stream
 from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 
-from .decode_math import _exp2_approx_ftz_f32, _u32_to_f32
+from .decode_math import _exp2_approx_ftz_f32, _f32_to_bits, _u32_to_f32
 from .reference import _MLA_GROUP_SIZE, _MLA_NOPE_DIM
+from ._sm89 import store_v4_bf16x2_sm89, target_is_pre_hopper
 
 
 _MLA_SCALE_GROUPS = _MLA_NOPE_DIM // _MLA_GROUP_SIZE
 _MLA_WARP_THREADS = 32
+_SM89_MLA_DECODE_W11D_ENV = "B12X_SM89_MLA_DECODE_W11D"
+
+
+def _sm89_mla_decode_w11d_enabled() -> bool:
+    if not target_is_pre_hopper():
+        return False
+    raw = os.environ.get(_SM89_MLA_DECODE_W11D_ENV)
+    if raw is None or raw == "":
+        return True
+    return raw.strip().lower() not in ("0", "false", "off", "no")
 
 
 def _raise_binding_extras(api_name: str, extras: list[str]) -> None:
@@ -295,6 +309,7 @@ def _merge_accumulate_pass(
     *,
     slots_per_lane: cutlass.Constexpr,
     vector_partials: cutlass.Constexpr,
+    sm89_w11d: cutlass.Constexpr = False,
 ):
     """Accumulate this thread's slots ``slot_base + slot_lane + 8k`` into ``acc``.
 
@@ -302,7 +317,42 @@ def _merge_accumulate_pass(
     partial; their weight is zero and the zero-weight guard keeps a poisoned
     partial of an empty split out of the sum.
     """
-    if cutlass.const_expr(vector_partials):
+    if cutlass.const_expr(vector_partials and sm89_w11d and target_is_pre_hopper()):
+        # SM89 W11D: check smem weights first so empty splits (lse == -inf) and
+        # out-of-range slots skip global 16B loads completely while keeping all
+        # live loads hoisted in parallel.
+        weights = []
+        for k in cutlass.range_constexpr(slots_per_lane):
+            weights.append(
+                ld_shared_f32(
+                    weights_addr
+                    + (slot_base + slot_lane + Int32(k * _MERGE_SLOT_LANES)) * Int32(4)
+                )
+            )
+        loaded = []
+        for k in cutlass.range_constexpr(slots_per_lane):
+            x0 = Uint32(0)
+            x1 = Uint32(0)
+            x2 = Uint32(0)
+            x3 = Uint32(0)
+            if weights[k] != Float32(0.0):
+                slot = slot_base + slot_lane + Int32(k * _MERGE_SLOT_LANES)
+                src = get_ptr_as_int64(
+                    tmp_output,
+                    cute.crd2idx((q_idx, head_idx, slot, dim0), tmp_output.layout),
+                )
+                x0, x1, x2, x3 = ld_global_v4_u32(src)
+            loaded.append((x0, x1, x2, x3))
+        for k in cutlass.range_constexpr(slots_per_lane):
+            w = weights[k]
+            if w != Float32(0.0):
+                x0, x1, x2, x3 = loaded[k]
+                i = 0
+                for x in (x0, x1, x2, x3):
+                    acc[i] = acc[i] + w * _u32_to_f32(x << Uint32(16))
+                    acc[i + 1] = acc[i + 1] + w * _u32_to_f32(x & Uint32(0xFFFF0000))
+                    i += 2
+    elif cutlass.const_expr(vector_partials):
         loaded = []
         for k in cutlass.range_constexpr(slots_per_lane):
             slot = slot_base + slot_lane + Int32(k * _MERGE_SLOT_LANES)
@@ -354,6 +404,7 @@ def _merge_split_partials(
     static_num_chunks: cutlass.Constexpr,
     vector_output: cutlass.Constexpr,
     vector_partials: cutlass.Constexpr,
+    sm89_w11d: cutlass.Constexpr = False,
 ):
     """Reduce ``num_chunks`` normalized split partials of one (row, head) into
     the CTA's 128-dim output group.
@@ -368,6 +419,17 @@ def _merge_split_partials(
     through shared memory before the sixteen output vectors are stored.
     """
     static_passes, slots_per_lane = _merge_pass_plan(static_num_chunks)
+    use_w11d = cutlass.const_expr(bool(sm89_w11d and target_is_pre_hopper()))
+    if cutlass.const_expr(use_w11d and static_num_chunks is not None):
+        phase2_slots = static_passes * _MERGE_SLOT_LANES * slots_per_lane
+        lse_iters = min(
+            _MERGE_LSE_PER_LANE,
+            max(1, (phase2_slots + _MLA_WARP_THREADS - 1) // _MLA_WARP_THREADS),
+        )
+        active_slot_lanes = min(_MERGE_SLOT_LANES, max(1, int(static_num_chunks)))
+    else:
+        lse_iters = _MERGE_LSE_PER_LANE
+        active_slot_lanes = _MERGE_SLOT_LANES
     tid = Int32(cute.arch.thread_idx()[0])
     lane = cute.arch.lane_idx()
     warp_id = tid >> Int32(5)
@@ -388,46 +450,76 @@ def _merge_split_partials(
     if last_slot < Int32(0):
         last_slot = Int32(0)
 
-    lane_w = cute.make_rmem_tensor(_MERGE_LSE_PER_LANE, Float32)
     acc = cute.make_rmem_tensor(8, Float32)
     for i in cutlass.range_constexpr(8):
         acc[i] = Float32(0.0)
 
-    if warp_id == Int32(0):
-        m = Float32(_NEG_INF)
-        for j in cutlass.range_constexpr(_MERGE_LSE_PER_LANE):
-            c = lane + Int32(j * _MLA_WARP_THREADS)
-            lse_j = Float32(_NEG_INF)
-            if c < num_chunks:
-                lse_j = Float32(tmp_lse[q_idx, head_idx, c])
-            lane_w[j] = lse_j
-            m = attention_ops.fmax(m, lse_j)
-        for off in (16, 8, 4, 2, 1):
-            m = attention_ops.fmax(m, cute.arch.shuffle_sync_bfly(m, offset=off))
-        d = Float32(0.0)
-        for j in cutlass.range_constexpr(_MERGE_LSE_PER_LANE):
-            w_j = Float32(0.0)
-            if lane_w[j] != Float32(_NEG_INF):
-                w_j = _exp2_approx_ftz_f32(lane_w[j] - m)
-            lane_w[j] = w_j
-            d = d + w_j
-        for off in (16, 8, 4, 2, 1):
-            d = d + cute.arch.shuffle_sync_bfly(d, offset=off)
-        scale = Float32(0.0)
-        if d != Float32(0.0):
-            if cutlass.const_expr(has_sink):
-                sink_m = Float32(attn_sink[head_idx] * attention_ops.LOG2_E)
-                new_m = attention_ops.fmax(m, sink_m)
-                prev_scale = _exp2_approx_ftz_f32(m - new_m)
-                sink_scale = _exp2_approx_ftz_f32(sink_m - new_m)
-                scale = prev_scale * cute.arch.rcp_approx(d * prev_scale + sink_scale)
-            else:
-                scale = cute.arch.rcp_approx(d)
-        for j in cutlass.range_constexpr(_MERGE_LSE_PER_LANE):
-            st_shared_f32(
-                weights_addr + (lane + Int32(j * _MLA_WARP_THREADS)) * Int32(4),
-                lane_w[j] * scale,
-            )
+    if cutlass.const_expr(use_w11d and lse_iters == 1):
+        if warp_id == Int32(0):
+            lse0 = Float32(_NEG_INF)
+            if lane < num_chunks:
+                lse0 = Float32(tmp_lse[q_idx, head_idx, lane])
+            m = lse0
+            for off in (16, 8, 4, 2, 1):
+                m = attention_ops.fmax(m, cute.arch.shuffle_sync_bfly(m, offset=off))
+            w0 = Float32(0.0)
+            if lse0 != Float32(_NEG_INF):
+                w0 = _exp2_approx_ftz_f32(lse0 - m)
+            d = w0
+            for off in (16, 8, 4, 2, 1):
+                d = d + cute.arch.shuffle_sync_bfly(d, offset=off)
+            scale = Float32(0.0)
+            if d != Float32(0.0):
+                if cutlass.const_expr(has_sink):
+                    sink_m = Float32(attn_sink[head_idx] * attention_ops.LOG2_E)
+                    new_m = attention_ops.fmax(m, sink_m)
+                    prev_scale = _exp2_approx_ftz_f32(m - new_m)
+                    sink_scale = _exp2_approx_ftz_f32(sink_m - new_m)
+                    scale = prev_scale * cute.arch.rcp_approx(
+                        d * prev_scale + sink_scale
+                    )
+                else:
+                    scale = cute.arch.rcp_approx(d)
+            st_shared_f32(weights_addr + lane * Int32(4), w0 * scale)
+    else:
+        lane_w = cute.make_rmem_tensor(lse_iters, Float32)
+        if warp_id == Int32(0):
+            m = Float32(_NEG_INF)
+            for j in cutlass.range_constexpr(lse_iters):
+                c = lane + Int32(j * _MLA_WARP_THREADS)
+                lse_j = Float32(_NEG_INF)
+                if c < num_chunks:
+                    lse_j = Float32(tmp_lse[q_idx, head_idx, c])
+                lane_w[j] = lse_j
+                m = attention_ops.fmax(m, lse_j)
+            for off in (16, 8, 4, 2, 1):
+                m = attention_ops.fmax(m, cute.arch.shuffle_sync_bfly(m, offset=off))
+            d = Float32(0.0)
+            for j in cutlass.range_constexpr(lse_iters):
+                w_j = Float32(0.0)
+                if lane_w[j] != Float32(_NEG_INF):
+                    w_j = _exp2_approx_ftz_f32(lane_w[j] - m)
+                lane_w[j] = w_j
+                d = d + w_j
+            for off in (16, 8, 4, 2, 1):
+                d = d + cute.arch.shuffle_sync_bfly(d, offset=off)
+            scale = Float32(0.0)
+            if d != Float32(0.0):
+                if cutlass.const_expr(has_sink):
+                    sink_m = Float32(attn_sink[head_idx] * attention_ops.LOG2_E)
+                    new_m = attention_ops.fmax(m, sink_m)
+                    prev_scale = _exp2_approx_ftz_f32(m - new_m)
+                    sink_scale = _exp2_approx_ftz_f32(sink_m - new_m)
+                    scale = prev_scale * cute.arch.rcp_approx(
+                        d * prev_scale + sink_scale
+                    )
+                else:
+                    scale = cute.arch.rcp_approx(d)
+            for j in cutlass.range_constexpr(lse_iters):
+                st_shared_f32(
+                    weights_addr + (lane + Int32(j * _MLA_WARP_THREADS)) * Int32(4),
+                    lane_w[j] * scale,
+                )
     cute.arch.barrier()
 
     vec = tid & Int32(_MERGE_VECTORS - 1)
@@ -450,42 +542,123 @@ def _merge_split_partials(
                 dim0,
                 slots_per_lane=slots_per_lane,
                 vector_partials=vector_partials,
+                sm89_w11d=use_w11d,
             )
     else:
-        for p in cutlass.range_constexpr(static_passes):
-            _merge_accumulate_pass(
-                tmp_output,
-                acc,
-                weights_addr,
-                q_idx,
-                head_idx,
-                Int32(p * _MERGE_PASS_SLOTS),
-                slot_lane,
-                last_slot,
-                dim0,
-                slots_per_lane=slots_per_lane,
-                vector_partials=vector_partials,
-            )
+        if cutlass.const_expr(active_slot_lanes < _MERGE_SLOT_LANES):
+            if slot_lane < Int32(active_slot_lanes):
+                for p in cutlass.range_constexpr(static_passes):
+                    _merge_accumulate_pass(
+                        tmp_output,
+                        acc,
+                        weights_addr,
+                        q_idx,
+                        head_idx,
+                        Int32(p * _MERGE_PASS_SLOTS),
+                        slot_lane,
+                        last_slot,
+                        dim0,
+                        slots_per_lane=slots_per_lane,
+                        vector_partials=vector_partials,
+                        sm89_w11d=use_w11d,
+                    )
+        else:
+            for p in cutlass.range_constexpr(static_passes):
+                _merge_accumulate_pass(
+                    tmp_output,
+                    acc,
+                    weights_addr,
+                    q_idx,
+                    head_idx,
+                    Int32(p * _MERGE_PASS_SLOTS),
+                    slot_lane,
+                    last_slot,
+                    dim0,
+                    slots_per_lane=slots_per_lane,
+                    vector_partials=vector_partials,
+                    sm89_w11d=use_w11d,
+                )
+
+    if cutlass.const_expr(use_w11d and active_slot_lanes == 1):
+        if tid < Int32(_MERGE_VECTORS):
+            out_dim0 = group_idx * Int32(_MLA_GROUP_SIZE) + tid * Int32(8)
+            if cutlass.const_expr(vector_output):
+                dst = get_ptr_as_int64(
+                    output, cute.crd2idx((q_idx, head_idx, out_dim0), output.layout)
+                )
+                store_v4_bf16x2_sm89(
+                    dst,
+                    acc[0],
+                    acc[1],
+                    acc[2],
+                    acc[3],
+                    acc[4],
+                    acc[5],
+                    acc[6],
+                    acc[7],
+                )
+            else:
+                for i in cutlass.range_constexpr(8):
+                    output[q_idx, head_idx, out_dim0 + Int32(i)] = acc[i].to(
+                        output.element_type
+                    )
+        return
 
     red_base = red_addr + (slot_lane * Int32(_MERGE_VECTORS) + vec) * Int32(32)
-    for i in cutlass.range_constexpr(8):
-        st_shared_f32(red_base + Int32(i * 4), acc[i])
+    if cutlass.const_expr(use_w11d):
+        if slot_lane < Int32(active_slot_lanes):
+            st_shared_v4_u32(
+                red_base,
+                _f32_to_bits(acc[0]),
+                _f32_to_bits(acc[1]),
+                _f32_to_bits(acc[2]),
+                _f32_to_bits(acc[3]),
+            )
+            st_shared_v4_u32(
+                red_base + Int32(16),
+                _f32_to_bits(acc[4]),
+                _f32_to_bits(acc[5]),
+                _f32_to_bits(acc[6]),
+                _f32_to_bits(acc[7]),
+            )
+    else:
+        for i in cutlass.range_constexpr(8):
+            st_shared_f32(red_base + Int32(i * 4), acc[i])
     cute.arch.barrier()
 
     if tid < Int32(_MERGE_VECTORS):
         out = [Float32(0.0) for _ in range(8)]
-        for sl in cutlass.range_constexpr(_MERGE_SLOT_LANES):
-            base = red_addr + (Int32(sl * _MERGE_VECTORS) + tid) * Int32(32)
-            for i in cutlass.range_constexpr(8):
-                out[i] = out[i] + ld_shared_f32(base + Int32(i * 4))
+        if cutlass.const_expr(use_w11d):
+            for sl in cutlass.range_constexpr(active_slot_lanes):
+                base = red_addr + (Int32(sl * _MERGE_VECTORS) + tid) * Int32(32)
+                u0, u1, u2, u3 = ld_shared_v4_u32(base)
+                u4, u5, u6, u7 = ld_shared_v4_u32(base + Int32(16))
+                out[0] = out[0] + _u32_to_f32(u0)
+                out[1] = out[1] + _u32_to_f32(u1)
+                out[2] = out[2] + _u32_to_f32(u2)
+                out[3] = out[3] + _u32_to_f32(u3)
+                out[4] = out[4] + _u32_to_f32(u4)
+                out[5] = out[5] + _u32_to_f32(u5)
+                out[6] = out[6] + _u32_to_f32(u6)
+                out[7] = out[7] + _u32_to_f32(u7)
+        else:
+            for sl in cutlass.range_constexpr(_MERGE_SLOT_LANES):
+                base = red_addr + (Int32(sl * _MERGE_VECTORS) + tid) * Int32(32)
+                for i in cutlass.range_constexpr(8):
+                    out[i] = out[i] + ld_shared_f32(base + Int32(i * 4))
         out_dim0 = group_idx * Int32(_MLA_GROUP_SIZE) + tid * Int32(8)
         if cutlass.const_expr(vector_output):
             dst = get_ptr_as_int64(
                 output, cute.crd2idx((q_idx, head_idx, out_dim0), output.layout)
             )
-            store_v4_bf16x2(
-                dst, out[0], out[1], out[2], out[3], out[4], out[5], out[6], out[7]
-            )
+            if cutlass.const_expr(target_is_pre_hopper()):
+                store_v4_bf16x2_sm89(
+                    dst, out[0], out[1], out[2], out[3], out[4], out[5], out[6], out[7]
+                )
+            else:
+                store_v4_bf16x2(
+                    dst, out[0], out[1], out[2], out[3], out[4], out[5], out[6], out[7]
+                )
         else:
             for i in cutlass.range_constexpr(8):
                 output[q_idx, head_idx, out_dim0 + Int32(i)] = out[i].to(
@@ -502,11 +675,13 @@ class SparseMLASplitDecodeMergeKernel:
         vector_output: bool = True,
         vector_partials: bool = True,
         use_pdl: bool = False,
+        sm89_w11d: bool = False,
     ):
         self.static_num_chunks = static_num_chunks
         self.vector_output = bool(vector_output)
         self.vector_partials = bool(vector_partials)
         self.use_pdl = bool(use_pdl)
+        self.sm89_w11d = bool(sm89_w11d)
 
     @cute.jit
     def __call__(
@@ -558,6 +733,7 @@ class SparseMLASplitDecodeMergeKernel:
             static_num_chunks=self.static_num_chunks,
             vector_output=self.vector_output,
             vector_partials=self.vector_partials,
+            sm89_w11d=self.sm89_w11d,
         )
 
 
@@ -570,11 +746,13 @@ class SparseMLASplitDecodeSinkMergeKernel:
         vector_output: bool = True,
         vector_partials: bool = True,
         use_pdl: bool = False,
+        sm89_w11d: bool = False,
     ):
         self.static_num_chunks = static_num_chunks
         self.vector_output = bool(vector_output)
         self.vector_partials = bool(vector_partials)
         self.use_pdl = bool(use_pdl)
+        self.sm89_w11d = bool(sm89_w11d)
 
     @cute.jit
     def __call__(
@@ -629,6 +807,7 @@ class SparseMLASplitDecodeSinkMergeKernel:
             static_num_chunks=self.static_num_chunks,
             vector_output=self.vector_output,
             vector_partials=self.vector_partials,
+            sm89_w11d=self.sm89_w11d,
         )
 
 
@@ -638,9 +817,14 @@ def _build_sparse_mla_split_merge_kernel(
     vector_output: bool = True,
     vector_partials: bool = True,
     use_pdl: bool = False,
+    sm89_w11d: bool = False,
 ) -> SparseMLASplitDecodeMergeKernel:
     return SparseMLASplitDecodeMergeKernel(
-        static_num_chunks, vector_output, vector_partials, use_pdl=use_pdl
+        static_num_chunks,
+        vector_output,
+        vector_partials,
+        use_pdl=use_pdl,
+        sm89_w11d=sm89_w11d,
     )
 
 
@@ -650,9 +834,14 @@ def _build_sparse_mla_split_sink_merge_kernel(
     vector_output: bool = True,
     vector_partials: bool = True,
     use_pdl: bool = False,
+    sm89_w11d: bool = False,
 ) -> SparseMLASplitDecodeSinkMergeKernel:
     return SparseMLASplitDecodeSinkMergeKernel(
-        static_num_chunks, vector_output, vector_partials, use_pdl=use_pdl
+        static_num_chunks,
+        vector_output,
+        vector_partials,
+        use_pdl=use_pdl,
+        sm89_w11d=sm89_w11d,
     )
 
 
@@ -689,7 +878,13 @@ def _sparse_mla_split_decode_merge_flat_launch(
     )
     vector_output = _merge_vector_tensor(output)
     vector_partials = _merge_vector_tensor(tmp_output)
-    use_pdl = sm120_consumer_pdl_enabled(output.device, env_var="B12X_MLA_MERGE_PDL")
+    is_sm89 = target_is_pre_hopper()
+    use_pdl = (
+        False
+        if is_sm89
+        else sm120_consumer_pdl_enabled(output.device, env_var="B12X_MLA_MERGE_PDL")
+    )
+    sm89_w11d = _sm89_mla_decode_w11d_enabled()
     if not has_attn_sink:
         merge_args = (
             _to_kernel_tensor(tmp_output, _torch_to_cutlass_dtype(tmp_output.dtype)),
@@ -701,7 +896,11 @@ def _sparse_mla_split_decode_merge_flat_launch(
         if _prepared is not None:
             return run_compiled(_prepared, merge_args)
         merge_kernel = _build_sparse_mla_split_merge_kernel(
-            static_num_chunks_or_none, vector_output, vector_partials, use_pdl=use_pdl
+            static_num_chunks_or_none,
+            vector_output,
+            vector_partials,
+            use_pdl=use_pdl,
+            sm89_w11d=sm89_w11d,
         )
         merge_cache_key = (
             _tensor_compile_key(
@@ -728,10 +927,10 @@ def _sparse_mla_split_decode_merge_flat_launch(
             int(vector_output),
             int(vector_partials),
             int(use_pdl),
-        )
+        ) + ((int(sm89_w11d),) if is_sm89 else ())
         merge_spec = KernelCompileSpec.from_key(
             "attention.mla.merge",
-            8,
+            9 if is_sm89 else 8,
             merge_cache_key,
             labels=(
                 "tmp_output",
@@ -744,7 +943,8 @@ def _sparse_mla_split_decode_merge_flat_launch(
                 "vector_output",
                 "vector_partials",
                 "use_pdl",
-            ),
+            )
+            + (("sm89_w11d",) if is_sm89 else ()),
         )
         return b12x_launch(
             merge_kernel,
@@ -764,7 +964,11 @@ def _sparse_mla_split_decode_merge_flat_launch(
     if _prepared is not None:
         return run_compiled(_prepared, merge_args)
     merge_kernel = _build_sparse_mla_split_sink_merge_kernel(
-        static_num_chunks_or_none, vector_output, vector_partials, use_pdl=use_pdl
+        static_num_chunks_or_none,
+        vector_output,
+        vector_partials,
+        use_pdl=use_pdl,
+        sm89_w11d=sm89_w11d,
     )
     merge_cache_key = (
         _tensor_compile_key(
@@ -793,10 +997,10 @@ def _sparse_mla_split_decode_merge_flat_launch(
         int(vector_output),
         int(vector_partials),
         int(use_pdl),
-    )
+    ) + ((int(sm89_w11d),) if is_sm89 else ())
     merge_spec = KernelCompileSpec.from_key(
         "attention.mla.sink_merge",
-        8,
+        9 if is_sm89 else 8,
         merge_cache_key,
         labels=(
             "tmp_output",
@@ -811,7 +1015,8 @@ def _sparse_mla_split_decode_merge_flat_launch(
             "vector_output",
             "vector_partials",
             "use_pdl",
-        ),
+        )
+        + (("sm89_w11d",) if is_sm89 else ()),
     )
     return b12x_launch(
         merge_kernel,

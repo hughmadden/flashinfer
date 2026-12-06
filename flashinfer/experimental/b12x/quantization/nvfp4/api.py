@@ -8,7 +8,7 @@ import torch
 from b12x.preparation import Plan
 from b12x.preparation.types import require_prepared
 
-from ..._lib.gating import default_is_supported
+from ..._lib.gating import default_is_supported, is_sm89
 from . import META
 from ._impl import (
     BF16ToFP4TMAOutputs as Outputs,
@@ -41,7 +41,7 @@ def run(
 
 def is_supported(device=None) -> bool:
     """True on SM120/SM121 with nvidia-cutlass-dsl >= 4.6.0."""
-    return default_is_supported(device, requires=META.requires)
+    return not is_sm89(device) and default_is_supported(device, requires=META.requires)
 
 
 __all__ = [

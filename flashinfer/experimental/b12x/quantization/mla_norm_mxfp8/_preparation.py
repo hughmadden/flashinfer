@@ -17,6 +17,9 @@ def compile_norm(payload, pdl, ordinal):
     query = Query(**dict(payload))
     q_weight_dtype = getattr(torch, query.query_weight_dtype)
     kv_weight_dtype = getattr(torch, query.kv_weight_dtype)
+    has_pdl_hw = torch.cuda.get_device_capability(ordinal)[0] >= 9
+    effective_pdl = bool(pdl) and has_pdl_hw
+    effective_release = bool(query.release_dependents) and has_pdl_hw
     rope_args = (
         (
             torch.float32,
@@ -42,13 +45,13 @@ def compile_norm(payload, pdl, ordinal):
             query.kv_features,
             query.epsilon,
             query.min_amax,
-            pdl,
-            query.release_dependents,
+            effective_pdl,
+            effective_release,
             *rope_args,
             grid=(query.rows, 2, 1),
             num_warps=8,
             enable_fp_fusion=False,
-            launch_pdl=pdl,
+            launch_pdl=effective_pdl,
         )
 
 
@@ -148,6 +151,7 @@ class State:
                     "MLA normalization cos/sin requires kv_rope_dim > 0 in Query"
                 )
             cos_stride = sin_stride = 0
+        has_pdl_hw = torch.cuda.get_device_capability(self.device)[0] >= 9
         self.program[(q.rows, 2, 1)](
             projected,
             qw,
@@ -161,8 +165,8 @@ class State:
             q.kv_features,
             q.epsilon,
             q.min_amax,
-            self.programmatic_serialization,
-            q.release_dependents,
+            bool(self.programmatic_serialization) and has_pdl_hw,
+            bool(q.release_dependents) and has_pdl_hw,
             cos,
             sin,
             cos_stride,

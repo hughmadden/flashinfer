@@ -44,6 +44,8 @@ def _should_use_sm121_single_pass_decode(
             return False
         compute_capability = tuple(torch.cuda.get_device_capability())
     if compute_capability != (12, 1):
+        # SM89 (e.g. 114-SM RTX 4090 D) and SM120 use split-K decode rather
+        # than the 48-SM Spark single-pass decode heuristic.
         return False
     if rows < 16 or heads != 32 or int(swa_page_size) != 64:
         return False
@@ -209,10 +211,7 @@ def compressed_sparse_mla_decode_forward(
         )
         if indexed_topk_lengths.device != q3.device:
             raise ValueError("indexed_topk_lengths must be on the same device as q_all")
-        if indexed_page_table is not None and (
-            isinstance(prepared, tuple)
-            or scratch.execution_config.v41_compute_mode != "bf16"
-        ):
+        if indexed_page_table is not None and isinstance(prepared, tuple):
             if cache_format != "deepseek_v41":
                 raise ValueError(
                     "mapped indexed_page_table is only supported for deepseek_v41"
@@ -322,9 +321,7 @@ def compressed_sparse_mla_decode_forward(
         indexed_indices=indexed_indices_2d,
         indexed_topk_lengths=indexed_topk_lengths if has_indexed else None,
         indexed_page_size=indexed_page_size if has_indexed else None,
-        indexed_page_table=indexed_page_table
-        if has_indexed and scratch.execution_config.v41_compute_mode == "bf16"
-        else None,
+        indexed_page_table=indexed_page_table if has_indexed else None,
         attn_sink=attn_sink,
         return_lse=return_lse,
         lse_scale=lse_scale,

@@ -192,7 +192,7 @@ def default_fused_config(query, device, *, ctas_per_row=None):
         else "slice_major"
         if ctas <= 65535
         else "flat",
-        state_reset_pdl=ctas > 1,
+        state_reset_pdl=ctas > 1 and device.compute_capability[0] >= 9,
         mxfp4_aligned_q=aligned_q,
         mxfp4_serial_state_words=2 if serial else 8968,
         mxfp4_histogram_count_bits=16,

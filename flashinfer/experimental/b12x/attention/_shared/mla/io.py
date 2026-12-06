@@ -63,6 +63,13 @@ from b12x._lib.intrinsics.conversion import (
     ue8m0_to_output_scale,
 )
 from b12x._lib.intrinsics.atomics import st_shared_u32
+from ._sm89 import (
+    cp_async_copy_row_bytes_sm89,
+    cp_async_mbar_arrive_noinc_ptr,
+    fence_acq_rel_cta,
+    io_group_sync,
+    target_is_pre_hopper,
+)
 
 # DSV4 KV gmem IO stride: DATA portion only (448 nope + 64 rope * 2B = 576),
 # 16B aligned for cp.async.bulk. == FlashInfer KVIOTraits<DSV4>::IO_STRIDE.
@@ -306,35 +313,45 @@ def io_issue_gather(
     # GLM: 656B contiguous (528 nope+inline-scales + 128 rope), NO footer.
     # NVFP4: 432B contiguous (288 nope+E4M3-scales+pad + 128 rope), NO footer.
     if cutlass.const_expr(dsv41):
-        _IOS = Int64(528 if dsv41_swa else 288)
-        _NOPE = Int32(528 if dsv41_swa else 288)
+        _NOPE_CONST = 528 if dsv41_swa else 288
+        _ROPE_CONST = 0
+        _IOS = Int64(_NOPE_CONST)
+        _NOPE = Int32(_NOPE_CONST)
         _ROPE = Int32(0)
         _ROPE_SRC = Int64(0)
     elif cutlass.const_expr(scale_format == 0):
+        _NOPE_CONST = _DSV4_NOPE_BYTES
+        _ROPE_CONST = _DSV4_ROPE_BYTES
         _IOS = Int64(_DSV4_IO_STRIDE)  # 576 per-token data stride
         _NOPE = Int32(_DSV4_NOPE_BYTES)  # 448 -> kv_fp8 (e4m3 nope)
         _ROPE = Int32(_DSV4_ROPE_BYTES)  # 128 -> kv_rope
         _ROPE_SRC = Int64(_DSV4_NOPE_BYTES)  # rope follows nope in the record
     elif cutlass.const_expr(scale_format == 2):
+        _NOPE_CONST = _NVFP4_NOPE_SCALE_BYTES
         _NOPE = Int32(_NVFP4_NOPE_SCALE_BYTES)
         if cutlass.const_expr(fp8_rope):
+            _ROPE_CONST = _NVFP4_FP8_ROPE_TAIL_BYTES
             _IOS = Int64(_NVFP4_FP8_ROPE_GMEM_STRIDE)
             # Stage scale+pad+FP8 payload contiguously in the existing 128-byte
             # BF16-rope smem row. decode_math interprets scale at +0 and E4M3 at +16.
             _ROPE = Int32(_NVFP4_FP8_ROPE_TAIL_BYTES)
             _ROPE_SRC = Int64(_NVFP4_FP8_ROPE_TAIL_SRC)
         elif cutlass.const_expr(rope_smem_stride):
+            _ROPE_CONST = _NVFP4_ROPE_BYTES
             _IOS = Int64(_NVFP4_GMEM_STRIDE)
             _ROPE = Int32(_NVFP4_ROPE_BYTES)
             _ROPE_SRC = Int64(_NVFP4_ROPE_SRC)
         else:
+            _ROPE_CONST = 0
             _IOS = Int64(_GLM_NEXT_NVFP4_GMEM_STRIDE)
             _ROPE = Int32(0)
             _ROPE_SRC = Int64(_GLM_NEXT_NVFP4_GMEM_STRIDE)
     else:
+        _NOPE_CONST = _GLM_NOPE_SCALE_BYTES
+        _ROPE_CONST = _GLM_ROPE_BYTES if rope_smem_stride else 0
         _IOS = Int64(_GLM_GMEM_STRIDE if rope_smem_stride else _GLM_NEXT_GMEM_STRIDE)
         _NOPE = Int32(_GLM_NOPE_SCALE_BYTES)  # 528 nope+inline-fp32 -> kv_fp8
-        _ROPE = Int32(_GLM_ROPE_BYTES if rope_smem_stride else 0)
+        _ROPE = Int32(_ROPE_CONST)
         _ROPE_SRC = Int64(_GLM_NOPE_SCALE_BYTES)  # rope follows nope+scales
     _FOOT = Int32(scale_bytes_per_token)
     evict_policy = create_l2_evict_first_policy()
@@ -443,7 +460,7 @@ def io_issue_gather(
     # Native H16 can overlap the random scalar footer load with the much larger
     # payload transfer. Its producer leaders set the transaction count without
     # arriving; their post-footer arrivals remain the release condition.
-    if cutlass.const_expr(overlap_footer_gather):
+    if cutlass.const_expr(overlap_footer_gather and not target_is_pre_hopper()):
         if (io_lane & Int32(31)) == Int32(0):
             cute.arch.mbarrier_expect_tx(full_mbar_ptr, Int32(bulk_tx_bytes // 2))
         # H16 has exactly one row per IO thread. Start the random footer load,
@@ -486,9 +503,11 @@ def io_issue_gather(
 
     # DSV4.1 FP8 mode overlaps the bulk payload copy (bytes [0, 528) or [0, 288))
     # with the scalar metadata/scale conversion (disjoint sidecar +544 and kv_sc)
-    # when indices are read directly from _section_idx.
+    # when indices are read directly from _section_idx (SM90+/SM120 bulk TMA path).
     overlap_dsv41_fp8 = cutlass.const_expr(
-        bool(dsv41_fp8) and (mapping_page_table is None)
+        bool(dsv41_fp8)
+        and (mapping_page_table is None)
+        and not target_is_pre_hopper()
     )
     if cutlass.const_expr(overlap_dsv41_fp8):
         if cutlass.const_expr(split_mbar_arrival):
@@ -617,10 +636,70 @@ def io_issue_gather(
     # --- (2) CTA-scope fence: footer/index stores visible before release. ---
     # == FlashInfer __threadfence_block() (issue_gather :281). try_wait.parity
     # has no implicit memory fence so this acq-rel is load-bearing.
-    cute.arch.fence_acq_rel_cta()
+    fence_acq_rel_cta()
 
     # --- (3) Publish the footer stores, or start the conventional payload. ---
-    if cutlass.const_expr(overlap_footer_gather):
+    if cutlass.const_expr(target_is_pre_hopper()):
+        if cutlass.const_expr(mapping_page_table is not None):
+            io_group_sync(io_threads=io_threads)
+        # Coalesced 8-threads-per-row 16B cp.async.cg (128B L2 line / sub-warp).
+        _tpr = 8
+        _rpp = io_threads // _tpr
+        _sub = io_lane & Int32(_tpr - 1)
+        _rip = io_lane >> Int32(3)
+        for _p in cutlass.range_constexpr((bi + _rpp - 1) // _rpp):
+            entry = Int32(_p * _rpp) + _rip
+            if entry < Int32(bi):
+                cand_pos = g_start + entry
+                idx_raw = Int32(-1)
+                if cutlass.const_expr(mapping_page_table is not None):
+                    idx_raw = Int32(token_idx_view[entry])
+                else:
+                    if cand_pos < g_end:
+                        idx_raw = Int32(_section_idx[cand_pos])
+                idx = idx_raw
+                if idx < Int32(0):
+                    idx = Int32(0)
+                block_idx = idx // _section_pbs
+                local_idx = idx - block_idx * _section_pbs
+                data_base_off = (
+                    Int64(block_idx) * _section_stride + Int64(local_idx) * _IOS
+                )
+                data_base_i64 = get_ptr_as_int64(_section_kv, data_base_off)
+                if cutlass.const_expr(packed_glm):
+                    cp_async_copy_row_bytes_sm89(
+                        kv_fp8_dst_addr + entry * Int32(kv_smem_stride),
+                        data_base_i64,
+                        _sub,
+                        copy_bytes=_GLM_GMEM_STRIDE,
+                        threads_per_row=_tpr,
+                    )
+                elif cutlass.const_expr(packed_dsv4):
+                    cp_async_copy_row_bytes_sm89(
+                        kv_fp8_dst_addr + entry * Int32(kv_smem_stride),
+                        data_base_i64,
+                        _sub,
+                        copy_bytes=_DSV4_IO_STRIDE,
+                        threads_per_row=_tpr,
+                    )
+                else:
+                    cp_async_copy_row_bytes_sm89(
+                        kv_fp8_dst_addr + entry * Int32(kv_smem_stride),
+                        data_base_i64,
+                        _sub,
+                        copy_bytes=_NOPE_CONST,
+                        threads_per_row=_tpr,
+                    )
+                    if cutlass.const_expr(rope_smem_stride > 0 and _ROPE_CONST > 0):
+                        cp_async_copy_row_bytes_sm89(
+                            kv_rope_dst_addr + entry * Int32(rope_smem_stride * 2),
+                            data_base_i64 + _ROPE_SRC,
+                            _sub,
+                            copy_bytes=_ROPE_CONST,
+                            threads_per_row=_tpr,
+                        )
+        cp_async_mbar_arrive_noinc_ptr(full_mbar_ptr)
+    elif cutlass.const_expr(overlap_footer_gather):
         if (io_lane & Int32(31)) == Int32(0):
             cute.arch.mbarrier_arrive(full_mbar_ptr)
     elif cutlass.const_expr(overlap_dsv41_fp8):
@@ -675,6 +754,34 @@ def io_issue_packed_payload(
     only fill the shared stage, and the phase cannot complete before the
     producer's later arrival.
     """
+    if cutlass.const_expr(target_is_pre_hopper()):
+        clamped0 = idx0
+        if clamped0 < Int32(0):
+            clamped0 = Int32(0)
+        clamped1 = idx1
+        if clamped1 < Int32(0):
+            clamped1 = Int32(0)
+        blk0 = clamped0 // page_block_size
+        loc0 = clamped0 - blk0 * page_block_size
+        blk1 = clamped1 // page_block_size
+        loc1 = clamped1 - blk1 * page_block_size
+        data0 = Int64(blk0) * stride_kv_block + Int64(loc0) * Int64(record_bytes)
+        data1 = Int64(blk1) * stride_kv_block + Int64(loc1) * Int64(record_bytes)
+        cp_async_copy_row_bytes_sm89(
+            kv_fp8_dst_addr + io_lane * Int32(kv_smem_stride),
+            get_ptr_as_int64(kv_cache_u8, data0),
+            Int32(0),
+            copy_bytes=record_bytes,
+            threads_per_row=1,
+        )
+        cp_async_copy_row_bytes_sm89(
+            kv_fp8_dst_addr + (io_lane + Int32(32)) * Int32(kv_smem_stride),
+            get_ptr_as_int64(kv_cache_u8, data1),
+            Int32(0),
+            copy_bytes=record_bytes,
+            threads_per_row=1,
+        )
+        return
     full_mbar_u32 = shared_ptr_to_u32(full_mbar_ptr)
     if io_lane == Int32(0):
         cute.arch.mbarrier_expect_tx(full_mbar_ptr, Int32(bulk_tx_bytes))
@@ -769,20 +876,21 @@ def io_issue_gather_packed(
     if cand1 >= g_end:
         idx1 = Int32(-1)
 
-    if pre_valid != Int32(2):
-        io_issue_packed_payload(
-            kv_cache_u8,
-            kv_fp8_dst_addr,
-            full_mbar_ptr,
-            idx0,
-            idx1,
-            page_block_size,
-            stride_kv_block,
-            io_lane,
-            kv_smem_stride=kv_smem_stride,
-            record_bytes=record_bytes,
-            bulk_tx_bytes=bulk_tx_bytes,
-        )
+    if cutlass.const_expr(not target_is_pre_hopper()):
+        if pre_valid != Int32(2):
+            io_issue_packed_payload(
+                kv_cache_u8,
+                kv_fp8_dst_addr,
+                full_mbar_ptr,
+                idx0,
+                idx1,
+                page_block_size,
+                stride_kv_block,
+                io_lane,
+                kv_smem_stride=kv_smem_stride,
+                record_bytes=record_bytes,
+                bulk_tx_bytes=bulk_tx_bytes,
+            )
 
     clamped0 = idx0
     if clamped0 < Int32(0):
@@ -832,6 +940,27 @@ def io_issue_gather_packed(
 
     token_idx_view[entry0] = idx0
     token_idx_view[entry1] = idx1
-    cute.arch.fence_acq_rel_cta()
-    if io_lane == Int32(0):
-        cute.arch.mbarrier_arrive(full_mbar_ptr)
+    fence_acq_rel_cta()
+    if cutlass.const_expr(target_is_pre_hopper()):
+        cute.arch.sync_warp()
+        _sub = io_lane & Int32(7)
+        _rip = io_lane >> Int32(3)
+        for _p in cutlass.range_constexpr(16):
+            entry = Int32(_p * 4) + _rip
+            idx = Int32(token_idx_view[entry])
+            if idx < Int32(0):
+                idx = Int32(0)
+            blk = idx // page_block_size
+            loc = idx - blk * page_block_size
+            data_off = Int64(blk) * stride_kv_block + Int64(loc) * Int64(record_bytes)
+            cp_async_copy_row_bytes_sm89(
+                kv_fp8_dst_addr + entry * Int32(kv_smem_stride),
+                get_ptr_as_int64(kv_cache_u8, data_off),
+                _sub,
+                copy_bytes=record_bytes,
+                threads_per_row=8,
+            )
+        cp_async_mbar_arrive_noinc_ptr(full_mbar_ptr)
+    else:
+        if io_lane == Int32(0):
+            cute.arch.mbarrier_arrive(full_mbar_ptr)

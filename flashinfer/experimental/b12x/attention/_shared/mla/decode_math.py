@@ -59,7 +59,6 @@ from b12x._lib.intrinsics.atomics import (
     ld_shared_f32,
     ld_shared_u32,
     st_shared_bf16_from_f32,
-    st_shared_bf16x2_from_f32,
     st_shared_f32,
     st_shared_u32,
     store_bf16x2,
@@ -95,11 +94,54 @@ from b12x._lib.intrinsics.memory import (
     shared_ptr_to_u32,
     st_shared_u8,
     st_shared_v4_u32,
-    st_global_cs_v4_u32,
     st_global_v4_u32,
 )
 from b12x._lib.intrinsics.constants import mma_m16n8k16_f32_bf16
 from b12x._lib.intrinsics.mma import mma_m16n8k32_f32_e4m3, mxfp8_mma_m16n8k32_f32_e4m3
+from ._sm89 import (
+    cvt_e4m3x4_to_f16x2x4_broadcast_sm89,
+    e2m1x16_scale_f16_to_e4m3x16_sm89,
+    e2m1x16_scale_f16_to_e4m3x16_sm89_w13d,
+    e4m3x16_scale_f16_to_e4m3x16_sm89,
+    e4m3x4_f32scale_to_bf16x2x2_sm89,
+    fma_rn_f32_sm89,
+    fp4_decode_2_sm89,
+    mixed_pairs_to_bf16x2_sm89,
+    mul_rn_f32_sm89,
+    mxfp8_pair_to_bf16x2_f32_sm89,
+    mxfp8_pair_to_bf16x2_sm89,
+    nvfp4_pair_to_bf16x2_sm89,
+    nvfp4_two_pairs_to_bf16x2x2_sm89,
+    nvfp4_two_pairs_to_bf16x2x2_sm89_w13d,
+    nvfp4x4_f16scale_to_bf16x2x2_sm89,
+    nvfp4x4_f16scale_to_bf16x2x2_sm89_w13d,
+    pack_f32x2_to_bfloat2_sm89,
+    st_global_cs_v4_u32,
+    st_shared_bf16x2_from_f32,
+    store_bf16x2_sm89,
+    target_is_pre_hopper,
+    ue8m0_byte_to_f32_sm89,
+    ue8m0_normal_word_byte_to_f32_sm89,
+    ue8m0_word_byte_to_f32_sm89,
+)
+
+
+@dsl_user_op
+def _ld_shared_u16_zx_ordered(addr: Int32, *, loc=None, ip=None) -> Uint32:
+    """Side-effecting ld.shared.u16 so LLVM cannot hoist across mbar/warp syncs."""
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [Int32(addr).ir_value(loc=loc, ip=ip)],
+            "ld.shared.u16 $0, [$1];",
+            "=r,r",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
 
 
 @dsl_user_op
@@ -697,6 +739,9 @@ def s0_quantize_q_vec(
     barrier_id: cutlass.Constexpr,
     hpb_local: cutlass.Constexpr = 8,  # heads staged by this CTA (8 or 16)
     coherent_q_loads: cutlass.Constexpr = False,
+    barrier_threads: cutlass.Constexpr = 0,
+    packed_q_scale_words: cutlass.Constexpr = False,
+    sm89_w11d: cutlass.Constexpr = False,
 ):
     """S0 with 16-byte global loads for the 8- and 16-head decode paths.
 
@@ -800,7 +845,18 @@ def s0_quantize_q_vec(
         rounded, _ue8m0 = pow2_ceil_ue8m0(raw)
         if slot < Int32(slots) and lane8 == Int32(0):
             q_sc_view[slot] = rounded
-        inv_scale = Float32(1.0) / rounded
+            if cutlass.const_expr(packed_q_scale_words):
+                st_shared_u8(
+                    q_fp8_base_addr
+                    + h * Int32(q_nope_stride)
+                    + Int32(d_nope)
+                    + blk,
+                    (_ue8m0 & Uint32(255)).to(cutlass.Uint8),
+                )
+        if cutlass.const_expr(sm89_w11d and target_is_pre_hopper()):
+            inv_scale = _ue8m0_zext_byte_to_fp32(Uint32(254) - _ue8m0)
+        else:
+            inv_scale = Float32(1.0) / rounded
         for v in cutlass.range_constexpr(vecs_per_lane):
             packed = []
             for pair in cutlass.range_constexpr(4):
@@ -816,7 +872,10 @@ def s0_quantize_q_vec(
                 out_addr = q_fp8_base_addr + h * Int32(q_nope_stride) + d
                 st_shared_u32(out_addr, b0)
                 st_shared_u32(out_addr + Int32(4), b1)
-    cute.arch.barrier(barrier_id=barrier_id, number_of_threads=num_threads)
+    cute.arch.barrier(
+        barrier_id=barrier_id,
+        number_of_threads=(barrier_threads if barrier_threads else num_threads),
+    )
 
 
 # =============================================================================
@@ -901,6 +960,83 @@ def s1_qk_nope_block_scaled(
             latent_scale_per_token=latent_scale_per_token,
             kv_sc_base_addr=kv_sc_base_addr,
         )
+
+    if cutlass.const_expr(target_is_pre_hopper()):
+        gid = lane >> Int32(2)
+        tid = lane & Int32(3)
+        c0 = warp_first_cand + tid * Int32(2)
+        c1 = c0 + Int32(1)
+        glm_scale_base = Int32(num_scales) * Int32(quant_tile)
+        a_row = (lane & Int32(7)) + ((lane >> Int32(3)) & Int32(1)) * Int32(8)
+        a_col = (lane >> Int32(4)) * Int32(16)
+        b_row = lane & Int32(7)
+        b_col = ((lane >> Int32(3)) & Int32(1)) * Int32(16)
+        hi = cutlass.const_expr(valid_hpb > 8)
+        c0_sc_addr = Int32(0)
+        c1_sc_addr = Int32(0)
+        if cutlass.const_expr(scale_format == 0):
+            c0_sc_addr = kv_sc_base_addr + c0 * Int32(scale_bytes_per_token)
+            c1_sc_addr = kv_sc_base_addr + c1 * Int32(scale_bytes_per_token)
+
+        for blk in cutlass.range_constexpr(num_scales):
+            fa0 = q_sc_view[gid * Int32(num_scales) + Int32(blk)]
+            if cutlass.const_expr(scale_format == 0):
+                fb0 = ue8m0_byte_to_f32_sm89(ld_shared_u8_offset(c0_sc_addr, blk))
+                fb1 = ue8m0_byte_to_f32_sm89(ld_shared_u8_offset(c1_sc_addr, blk))
+            else:
+                fb0 = _u32_to_f32(
+                    ld_shared_u32(
+                        kv_fp8_base_addr
+                        + c0 * Int32(kv_smem_stride)
+                        + glm_scale_base
+                        + Int32(blk) * Int32(4)
+                    )
+                )
+                fb1 = _u32_to_f32(
+                    ld_shared_u32(
+                        kv_fp8_base_addr
+                        + c1 * Int32(kv_smem_stride)
+                        + glm_scale_base
+                        + Int32(blk) * Int32(4)
+                    )
+                )
+            s00 = mul_rn_f32_sm89(fa0, fb0)
+            s01 = mul_rn_f32_sm89(fa0, fb1)
+            s10 = Float32(0.0)
+            s11 = Float32(0.0)
+            if cutlass.const_expr(hi):
+                fa1 = q_sc_view[(gid + Int32(8)) * Int32(num_scales) + Int32(blk)]
+                s10 = mul_rn_f32_sm89(fa1, fb0)
+                s11 = mul_rn_f32_sm89(fa1, fb1)
+
+            acc0 = Float32(0.0)
+            acc1 = Float32(0.0)
+            acc2 = Float32(0.0)
+            acc3 = Float32(0.0)
+            for ks in cutlass.range_constexpr(quant_tile // 32):
+                ko = Int32(blk) * Int32(quant_tile) + Int32(ks) * Int32(32)
+                a_addr = _smem_byte(
+                    q_fp8_base_addr, a_row * Int32(q_nope_stride) + ko + a_col
+                )
+                a0, a1, a2, a3 = ldmatrix_m8n8x4_b16(a_addr)
+                b_addr = _smem_byte(
+                    kv_fp8_base_addr,
+                    warp_first_cand * Int32(kv_smem_stride)
+                    + b_row * Int32(kv_smem_stride)
+                    + ko
+                    + b_col,
+                )
+                b0, b1 = ldmatrix_m8n8x2_b16(b_addr)
+                acc0, acc1, acc2, acc3 = mma_m16n8k32_f32_e4m3(
+                    acc0, acc1, acc2, acc3, a0, a1, a2, a3, b0, b1
+                )
+
+            qk[0] = fma_rn_f32_sm89(acc0, s00, qk[0])
+            qk[1] = fma_rn_f32_sm89(acc1, s01, qk[1])
+            if cutlass.const_expr(hi):
+                qk[2] = fma_rn_f32_sm89(acc2, s10, qk[2])
+                qk[3] = fma_rn_f32_sm89(acc3, s11, qk[3])
+        return qk
 
     gid = lane >> Int32(2)
     tid = lane & Int32(3)
@@ -1100,15 +1236,18 @@ def s1_qk_dsv41_source_decode(
     quant_tile: cutlass.Constexpr,
     q_nope_bf16_stride: cutlass.Constexpr,
     swa: cutlass.Constexpr,
+    sm89_w11d: cutlass.Constexpr = False,
+    sm89_w13d: cutlass.Constexpr = False,
 ):
     """Compile-time source-specialized BF16 QK-NoPE for DSV4.1 decode (0-ULP exact).
 
-    Ports prefill #142 Fix 2 to UnifiedDecodeKernel:
+    Ports prefill #142 Fix 2 + #147 Commit 2 single-path predicated lowering:
       - Compile-time SWA (544B stride, tag @ +528) vs Indexed NVFP4 (304B
         bank-conflict-free stride, tag @ +288).
-      - Per-tile warp vote (`all_valid` / `none_valid`) eliminates inner tag checks.
-      - Hoisted `ld.shared.v4.u32` scale loads (1x for SWA, 2x for NVFP4) and
-        immediate-offset payload loads with zero register spills.
+      - Warp-uniform `none_valid` skip with single predicated MMA path to halve
+        `.text` footprint and eliminate cold I-cache regressions at small P.
+      - Hoisted `ld.shared.v4.u32` scale loads (1x for SWA, 2x for NVFP4),
+        immediate-offset payload loads, and arch-dispatched SM89/SM120 dequant.
     """
     kv_row_stride = cutlass.const_expr(544 if swa else 304)
     tag_off = cutlass.const_expr(528 if swa else 288)
@@ -1127,7 +1266,103 @@ def s1_qk_dsv41_source_decode(
     q0, q1, q2, q3 = qk[0], qk[1], qk[2], qk[3]
 
     if not none_valid:
-        if cutlass.const_expr(swa):
+        if cutlass.const_expr(sm89_w11d and target_is_pre_hopper()):
+            q_base_sm89 = (
+                q_nope_bf16_base_addr
+                + (a_row * Int32(q_nope_bf16_stride) + a_col) * Int32(2)
+            )
+            if cutlass.const_expr(swa):
+                sw0, sw1, sw2, sw3 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+                if valid:
+                    sw0, sw1, sw2, sw3 = ld_shared_v4_u32(row_addr + Int32(512))
+                sc_words = (sw0, sw1, sw2, sw3)
+                lane_data_base = row_addr + tid * Int32(2)
+                for blk in cutlass.range_constexpr(num_scales):
+                    for sg in cutlass.range_constexpr(quant_tile // 32):
+                        scale_idx = blk * 2 + sg
+                        scale_f = ue8m0_word_byte_to_f32_sm89(
+                            sc_words[scale_idx // 4], scale_idx % 4
+                        )
+                        for ks_sub in cutlass.range_constexpr(2):
+                            ks = sg * 2 + ks_sub
+                            ko_imm = blk * quant_tile + ks * 16
+                            if cutlass.const_expr(sm89_w13d):
+                                p0 = cutlass.Uint16(0)
+                                p1 = cutlass.Uint16(0)
+                                if valid:
+                                    p0 = ld_shared_u16_offset(lane_data_base, ko_imm)
+                                    p1 = ld_shared_u16_offset(
+                                        lane_data_base, ko_imm + 8
+                                    )
+                                a0, a1, a2, a3 = ldmatrix_m8n8x4_b16(
+                                    q_base_sm89 + Int32(ko_imm * 2)
+                                )
+                                b0, b1 = Uint32(0), Uint32(0)
+                                if valid:
+                                    b0, b1 = e4m3x4_f32scale_to_bf16x2x2_sm89(
+                                        p0, p1, scale_f
+                                    )
+                            else:
+                                b0, b1 = Uint32(0), Uint32(0)
+                                if valid:
+                                    p0 = ld_shared_u16_offset(lane_data_base, ko_imm)
+                                    p1 = ld_shared_u16_offset(
+                                        lane_data_base, ko_imm + 8
+                                    )
+                                    b0, b1 = e4m3x4_f32scale_to_bf16x2x2_sm89(
+                                        p0, p1, scale_f
+                                    )
+                                a_byte = a_row * Int32(q_nope_bf16_stride * 2) + (
+                                    Int32(ko_imm) + a_col
+                                ) * Int32(2)
+                                a0, a1, a2, a3 = ldmatrix_m8n8x4_b16(
+                                    q_nope_bf16_base_addr + a_byte
+                                )
+                            q0, q1, q2, q3 = mma_m16n8k16_f32_bf16(
+                                q0, q1, q2, q3, a0, a1, a2, a3, b0, b1
+                            )
+            else:
+                sw0, sw1, sw2, sw3 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+                sw4, sw5, sw6, sw7 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+                if valid:
+                    sw0, sw1, sw2, sw3 = ld_shared_v4_u32(row_addr + Int32(256))
+                    sw4, sw5, sw6, sw7 = ld_shared_v4_u32(row_addr + Int32(272))
+                sc_words = (sw0, sw1, sw2, sw3, sw4, sw5, sw6, sw7)
+                lane_data_base = row_addr + tid
+                for blk in cutlass.range_constexpr(num_scales):
+                    sh0, sh1, sh2, sh3 = cvt_e4m3x4_to_f16x2x4_broadcast_sm89(
+                        sc_words[blk]
+                    )
+                    sh_tuple = (sh0, sh1, sh2, sh3)
+                    for ks in cutlass.range_constexpr(quant_tile // 16):
+                        ko_imm = blk * quant_tile + ks * 16
+                        byte_imm = blk * 32 + ks * 8
+                        p0 = Uint32(0)
+                        p1 = Uint32(0)
+                        if valid:
+                            p0 = ld_shared_u8_offset(lane_data_base, byte_imm)
+                            p1 = ld_shared_u8_offset(lane_data_base, byte_imm + 4)
+                        if cutlass.const_expr(sm89_w13d):
+                            a0, a1, a2, a3 = ldmatrix_m8n8x4_b16(
+                                q_base_sm89 + Int32(ko_imm * 2)
+                            )
+                            b0, b1 = nvfp4x4_f16scale_to_bf16x2x2_sm89_w13d(
+                                p0, p1, sh_tuple[ks]
+                            )
+                        else:
+                            b0, b1 = nvfp4x4_f16scale_to_bf16x2x2_sm89(
+                                p0, p1, sh_tuple[ks]
+                            )
+                            a_byte = a_row * Int32(q_nope_bf16_stride * 2) + (
+                                Int32(ko_imm) + a_col
+                            ) * Int32(2)
+                            a0, a1, a2, a3 = ldmatrix_m8n8x4_b16(
+                                q_nope_bf16_base_addr + a_byte
+                            )
+                        q0, q1, q2, q3 = mma_m16n8k16_f32_bf16(
+                            q0, q1, q2, q3, a0, a1, a2, a3, b0, b1
+                        )
+        elif cutlass.const_expr(swa):
             sw0, sw1, sw2, sw3 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
             if valid:
                 sw0, sw1, sw2, sw3 = ld_shared_v4_u32(row_addr + Int32(512))
@@ -1140,7 +1375,12 @@ def s1_qk_dsv41_source_decode(
                     scale_byte = _extract_u8(sc_words[scale_idx // 4], scale_idx % 4)
                     p0 = ld_shared_u16_offset(lane_data_base, ko_imm)
                     p1 = ld_shared_u16_offset(lane_data_base, ko_imm + 8)
-                    b0, b1 = _mixed_pairs_to_bf16x2_sm120(p0, p1, scale_byte, swa=True)
+                    if cutlass.const_expr(target_is_pre_hopper()):
+                        b0, b1 = mixed_pairs_to_bf16x2_sm89(p0, p1, scale_byte, swa=True)
+                    else:
+                        b0, b1 = _mixed_pairs_to_bf16x2_sm120(
+                            p0, p1, scale_byte, swa=True
+                        )
                     if not valid:
                         b0 = Uint32(0)
                         b1 = Uint32(0)
@@ -1166,7 +1406,14 @@ def s1_qk_dsv41_source_decode(
                     scale_byte = _extract_u8(sc_words[blk], ks)
                     p0 = ld_shared_u8_offset(lane_data_base, byte_imm)
                     p1 = ld_shared_u8_offset(lane_data_base, byte_imm + 4)
-                    b0, b1 = _mixed_pairs_to_bf16x2_sm120(p0, p1, scale_byte, swa=False)
+                    if cutlass.const_expr(target_is_pre_hopper()):
+                        b0, b1 = mixed_pairs_to_bf16x2_sm89(
+                            p0, p1, scale_byte, swa=False
+                        )
+                    else:
+                        b0, b1 = _mixed_pairs_to_bf16x2_sm120(
+                            p0, p1, scale_byte, swa=False
+                        )
                     if not valid:
                         b0 = Uint32(0)
                         b1 = Uint32(0)
@@ -1364,6 +1611,72 @@ def s1_qk_nope_block_scaled_glm_h8_swap_ab(
     GLM's arbitrary K scale remains a candidate-wise FP32 post-MMA multiply.
     Q's pow2 scale moves from SFA to SFB, matching its new hardware-B role.
     """
+    if cutlass.const_expr(target_is_pre_hopper()):
+        gid = lane >> Int32(2)
+        tid = lane & Int32(3)
+        a_row = (lane & Int32(7)) + ((lane >> Int32(3)) & Int32(1)) * Int32(8)
+        a_col = (lane >> Int32(4)) * Int32(16)
+        b_row = lane & Int32(7)
+        b_col = ((lane >> Int32(3)) & Int32(1)) * Int32(16)
+        cand0 = warp_first_cand + gid
+        cand1 = cand0 + Int32(8)
+        head0 = tid * Int32(2)
+        head1 = head0 + Int32(1)
+        glm_scale_base = Int32(num_scales) * Int32(quant_tile)
+
+        for blk in cutlass.range_constexpr(num_scales):
+            ks0 = _u32_to_f32(
+                ld_shared_u32(
+                    kv_fp8_base_addr
+                    + cand0 * Int32(kv_smem_stride)
+                    + glm_scale_base
+                    + Int32(blk) * Int32(4)
+                )
+            )
+            ks1 = _u32_to_f32(
+                ld_shared_u32(
+                    kv_fp8_base_addr
+                    + cand1 * Int32(kv_smem_stride)
+                    + glm_scale_base
+                    + Int32(blk) * Int32(4)
+                )
+            )
+            fb0 = q_sc_view[head0 * Int32(num_scales) + Int32(blk)]
+            fb1 = q_sc_view[head1 * Int32(num_scales) + Int32(blk)]
+            s00 = mul_rn_f32_sm89(ks0, fb0)
+            s01 = mul_rn_f32_sm89(ks0, fb1)
+            s10 = mul_rn_f32_sm89(ks1, fb0)
+            s11 = mul_rn_f32_sm89(ks1, fb1)
+
+            acc0 = Float32(0.0)
+            acc1 = Float32(0.0)
+            acc2 = Float32(0.0)
+            acc3 = Float32(0.0)
+            for ks in cutlass.range_constexpr(quant_tile // 32):
+                ko = Int32(blk) * Int32(quant_tile) + Int32(ks) * Int32(32)
+                a_addr = _smem_byte(
+                    kv_fp8_base_addr,
+                    warp_first_cand * Int32(kv_smem_stride)
+                    + a_row * Int32(kv_smem_stride)
+                    + ko
+                    + a_col,
+                )
+                a0, a1, a2, a3 = ldmatrix_m8n8x4_b16(a_addr)
+                b_addr = _smem_byte(
+                    q_fp8_base_addr,
+                    b_row * Int32(q_nope_stride) + ko + b_col,
+                )
+                b0, b1 = ldmatrix_m8n8x2_b16(b_addr)
+                acc0, acc1, acc2, acc3 = mma_m16n8k32_f32_e4m3(
+                    acc0, acc1, acc2, acc3, a0, a1, a2, a3, b0, b1
+                )
+
+            qk[0] = fma_rn_f32_sm89(acc0, s00, qk[0])
+            qk[1] = fma_rn_f32_sm89(acc1, s01, qk[1])
+            qk[2] = fma_rn_f32_sm89(acc2, s10, qk[2])
+            qk[3] = fma_rn_f32_sm89(acc3, s11, qk[3])
+        return qk
+
     gid = lane >> Int32(2)
 
     # A: sixteen candidate rows from K.
@@ -1455,6 +1768,7 @@ def s1_qk_nope_block_scaled_dsv4_h8_swap_ab(
     scale_bytes_per_token: cutlass.Constexpr,
     packed_footer_words: cutlass.Constexpr = False,
     packed_q_scale_words: cutlass.Constexpr = False,
+    sm89_w11d: cutlass.Constexpr = False,
 ):
     """DSV4 H8 QK with candidates in hardware A and heads in hardware B.
 
@@ -1463,6 +1777,125 @@ def s1_qk_nope_block_scaled_dsv4_h8_swap_ab(
     SFA and the per-head Q scale moves to SFB.  Fragment ownership matches the
     GLM H8 swapped path.
     """
+    if cutlass.const_expr(target_is_pre_hopper()):
+        gid = lane >> Int32(2)
+        tid = lane & Int32(3)
+        a_row = (lane & Int32(7)) + ((lane >> Int32(3)) & Int32(1)) * Int32(8)
+        a_col = (lane >> Int32(4)) * Int32(16)
+        b_row = lane & Int32(7)
+        b_col = ((lane >> Int32(3)) & Int32(1)) * Int32(16)
+
+        cand0 = warp_first_cand + gid
+        cand1 = cand0 + Int32(8)
+        head0 = tid * Int32(2)
+        head1 = head0 + Int32(1)
+
+        c0_lo = Uint32(0)
+        c0_hi = Uint32(0)
+        c1_lo = Uint32(0)
+        c1_hi = Uint32(0)
+        c0_sc_addr = Int32(0)
+        c1_sc_addr = Int32(0)
+        if cutlass.const_expr(packed_footer_words):
+            c0_lo, c0_hi = ld_shared_v2_u32(
+                kv_sc_base_addr + cand0 * Int32(scale_bytes_per_token)
+            )
+            c1_lo, c1_hi = ld_shared_v2_u32(
+                kv_sc_base_addr + cand1 * Int32(scale_bytes_per_token)
+            )
+        else:
+            c0_sc_addr = kv_sc_base_addr + cand0 * Int32(scale_bytes_per_token)
+            c1_sc_addr = kv_sc_base_addr + cand1 * Int32(scale_bytes_per_token)
+
+        h0_lo = Uint32(0)
+        h0_hi = Uint32(0)
+        h1_lo = Uint32(0)
+        h1_hi = Uint32(0)
+        if cutlass.const_expr(packed_q_scale_words):
+            q_sc_off = Int32(num_scales * quant_tile)
+            h0_lo, h0_hi = ld_shared_v2_u32(
+                q_fp8_base_addr + head0 * Int32(q_nope_stride) + q_sc_off
+            )
+            h1_lo, h1_hi = ld_shared_v2_u32(
+                q_fp8_base_addr + head1 * Int32(q_nope_stride) + q_sc_off
+            )
+
+        a_base_sm89 = (
+            kv_fp8_base_addr
+            + (warp_first_cand + a_row) * Int32(kv_smem_stride)
+            + a_col
+        )
+        b_base_sm89 = q_fp8_base_addr + b_row * Int32(q_nope_stride) + b_col
+
+        for blk in cutlass.range_constexpr(num_scales):
+            if cutlass.const_expr(packed_footer_words):
+                if cutlass.const_expr(blk < 4):
+                    fa0 = ue8m0_word_byte_to_f32_sm89(c0_lo, blk)
+                    fa1 = ue8m0_word_byte_to_f32_sm89(c1_lo, blk)
+                else:
+                    fa0 = ue8m0_word_byte_to_f32_sm89(c0_hi, blk - 4)
+                    fa1 = ue8m0_word_byte_to_f32_sm89(c1_hi, blk - 4)
+            else:
+                fa0 = ue8m0_byte_to_f32_sm89(ld_shared_u8_offset(c0_sc_addr, blk))
+                fa1 = ue8m0_byte_to_f32_sm89(ld_shared_u8_offset(c1_sc_addr, blk))
+
+            if cutlass.const_expr(packed_q_scale_words):
+                if cutlass.const_expr(sm89_w11d):
+                    if cutlass.const_expr(blk < 4):
+                        fb0 = ue8m0_normal_word_byte_to_f32_sm89(h0_lo, blk)
+                        fb1 = ue8m0_normal_word_byte_to_f32_sm89(h1_lo, blk)
+                    else:
+                        fb0 = ue8m0_normal_word_byte_to_f32_sm89(h0_hi, blk - 4)
+                        fb1 = ue8m0_normal_word_byte_to_f32_sm89(h1_hi, blk - 4)
+                else:
+                    if cutlass.const_expr(blk < 4):
+                        fb0 = ue8m0_word_byte_to_f32_sm89(h0_lo, blk)
+                        fb1 = ue8m0_word_byte_to_f32_sm89(h1_lo, blk)
+                    else:
+                        fb0 = ue8m0_word_byte_to_f32_sm89(h0_hi, blk - 4)
+                        fb1 = ue8m0_word_byte_to_f32_sm89(h1_hi, blk - 4)
+            else:
+                fb0 = q_sc_view[head0 * Int32(num_scales) + Int32(blk)]
+                fb1 = q_sc_view[head1 * Int32(num_scales) + Int32(blk)]
+
+            s00 = mul_rn_f32_sm89(fa0, fb0)
+            s01 = mul_rn_f32_sm89(fa0, fb1)
+            s10 = mul_rn_f32_sm89(fa1, fb0)
+            s11 = mul_rn_f32_sm89(fa1, fb1)
+
+            acc0 = Float32(0.0)
+            acc1 = Float32(0.0)
+            acc2 = Float32(0.0)
+            acc3 = Float32(0.0)
+            for ks in cutlass.range_constexpr(quant_tile // 32):
+                ko = Int32(blk) * Int32(quant_tile) + Int32(ks) * Int32(32)
+                if cutlass.const_expr(sm89_w11d):
+                    a0, a1, a2, a3 = ldmatrix_m8n8x4_b16(a_base_sm89 + ko)
+                    b0, b1 = ldmatrix_m8n8x2_b16(b_base_sm89 + ko)
+                else:
+                    a_addr = _smem_byte(
+                        kv_fp8_base_addr,
+                        warp_first_cand * Int32(kv_smem_stride)
+                        + a_row * Int32(kv_smem_stride)
+                        + ko
+                        + a_col,
+                    )
+                    a0, a1, a2, a3 = ldmatrix_m8n8x4_b16(a_addr)
+                    b_addr = _smem_byte(
+                        q_fp8_base_addr,
+                        b_row * Int32(q_nope_stride) + ko + b_col,
+                    )
+                    b0, b1 = ldmatrix_m8n8x2_b16(b_addr)
+                acc0, acc1, acc2, acc3 = mma_m16n8k32_f32_e4m3(
+                    acc0, acc1, acc2, acc3, a0, a1, a2, a3, b0, b1
+                )
+
+            qk[0] = fma_rn_f32_sm89(acc0, s00, qk[0])
+            qk[1] = fma_rn_f32_sm89(acc1, s01, qk[1])
+            qk[2] = fma_rn_f32_sm89(acc2, s10, qk[2])
+            qk[3] = fma_rn_f32_sm89(acc3, s11, qk[3])
+        return qk
+
     gid = lane >> Int32(2)
 
     a_row = (lane & Int32(7)) + ((lane >> Int32(3)) & Int32(1)) * Int32(8)
@@ -1821,6 +2254,8 @@ def _fp8_rope_pair_bfloat2(
     )
     v0 = cvt_e4m3_to_f32_via_f16(packed & Uint32(0xFF)) * scale
     v1 = cvt_e4m3_to_f32_via_f16((packed >> Uint32(8)) & Uint32(0xFF)) * scale
+    if cutlass.const_expr(target_is_pre_hopper()):
+        return pack_f32x2_to_bfloat2_sm89(v0, v1)
     return pack_f32x2_to_bfloat2(v0, v1)
 
 
@@ -1897,12 +2332,18 @@ def _dsv41_qk_bfloat2x2_source(
         p1 = _ld_u16_zext(row, dim_even + Int32(8))
         if cutlass.const_expr(scale is None):
             scale = _ld_u8_zext(row, Int32(512) + dim_even // Int32(32))
-        b0, b1 = _mixed_pairs_to_bf16x2_sm120(p0, p1, scale, swa=True)
+        if cutlass.const_expr(target_is_pre_hopper()):
+            b0, b1 = mixed_pairs_to_bf16x2_sm89(p0, p1, scale, swa=True)
+        else:
+            b0, b1 = _mixed_pairs_to_bf16x2_sm120(p0, p1, scale, swa=True)
     else:
         p0 = _ld_u8_zext(row, dim_even // Int32(2))
         p1 = _ld_u8_zext(row, dim_even // Int32(2) + Int32(4))
         scale = _ld_u8_zext(row, Int32(256) + dim_even // Int32(16))
-        b0, b1 = _mixed_pairs_to_bf16x2_sm120(p0, p1, scale, swa=False)
+        if cutlass.const_expr(target_is_pre_hopper()):
+            b0, b1 = mixed_pairs_to_bf16x2_sm89(p0, p1, scale, swa=False)
+        else:
+            b0, b1 = _mixed_pairs_to_bf16x2_sm120(p0, p1, scale, swa=False)
     return b0, b1
 
 
@@ -1916,12 +2357,18 @@ def _dsv41_qk_bfloat2x2(base: Int32, entry: Int32, dim_even: Int32):
         p0 = _ld_u16_zext(row, dim_even)
         p1 = _ld_u16_zext(row, dim_even + Int32(8))
         scale = _ld_u8_zext(row, Int32(512) + dim_even // Int32(32))
-        b0, b1 = _mixed_pairs_to_bf16x2_sm120(p0, p1, scale, swa=True)
+        if cutlass.const_expr(target_is_pre_hopper()):
+            b0, b1 = mixed_pairs_to_bf16x2_sm89(p0, p1, scale, swa=True)
+        else:
+            b0, b1 = _mixed_pairs_to_bf16x2_sm120(p0, p1, scale, swa=True)
     elif tag == Int32(0):
         p0 = _ld_u8_zext(row, dim_even // Int32(2))
         p1 = _ld_u8_zext(row, dim_even // Int32(2) + Int32(4))
         scale = _ld_u8_zext(row, Int32(256) + dim_even // Int32(16))
-        b0, b1 = _mixed_pairs_to_bf16x2_sm120(p0, p1, scale, swa=False)
+        if cutlass.const_expr(target_is_pre_hopper()):
+            b0, b1 = mixed_pairs_to_bf16x2_sm89(p0, p1, scale, swa=False)
+        else:
+            b0, b1 = _mixed_pairs_to_bf16x2_sm120(p0, p1, scale, swa=False)
     return b0, b1
 
 
@@ -1966,7 +2413,10 @@ def _nvfp4_pair_bfloat2(
                         kv_fp4_base_addr,
                         entry * Int32(544) + Int32(512) + dim_even // Int32(32),
                     )
-                    result = mxfp8_pair_to_bf16x2_sm120(packed, scale)
+                    if cutlass.const_expr(target_is_pre_hopper()):
+                        result = mxfp8_pair_to_bf16x2_sm89(packed, scale)
+                    else:
+                        result = mxfp8_pair_to_bf16x2_sm120(packed, scale)
                 else:
                     packed = _ld_u8_zext(
                         kv_fp4_base_addr, entry * Int32(544) + dim_even // Int32(2)
@@ -1975,7 +2425,10 @@ def _nvfp4_pair_bfloat2(
                         kv_fp4_base_addr,
                         entry * Int32(544) + Int32(256) + dim_even // Int32(16),
                     )
-                    result = nvfp4_pair_to_bf16x2_sm120(packed, scale)
+                    if cutlass.const_expr(target_is_pre_hopper()):
+                        result = nvfp4_pair_to_bf16x2_sm89(packed, scale)
+                    else:
+                        result = nvfp4_pair_to_bf16x2_sm120(packed, scale)
             return result
         if swa == Int32(1):
             packed = _ld_u16_zext(kv_fp4_base_addr, entry * Int32(544) + dim_even)
@@ -1983,7 +2436,10 @@ def _nvfp4_pair_bfloat2(
                 kv_fp4_base_addr,
                 entry * Int32(544) + Int32(512) + dim_even // Int32(32),
             )
-            result = mxfp8_pair_to_bf16x2_sm120(packed, scale)
+            if cutlass.const_expr(target_is_pre_hopper()):
+                result = mxfp8_pair_to_bf16x2_sm89(packed, scale)
+            else:
+                result = mxfp8_pair_to_bf16x2_sm120(packed, scale)
         elif swa == Int32(0):
             packed = _ld_u8_zext(
                 kv_fp4_base_addr, entry * Int32(544) + dim_even // Int32(2)
@@ -1992,7 +2448,10 @@ def _nvfp4_pair_bfloat2(
                 kv_fp4_base_addr,
                 entry * Int32(544) + Int32(256) + dim_even // Int32(16),
             )
-            result = nvfp4_pair_to_bf16x2_sm120(packed, scale)
+            if cutlass.const_expr(target_is_pre_hopper()):
+                result = nvfp4_pair_to_bf16x2_sm89(packed, scale)
+            else:
+                result = nvfp4_pair_to_bf16x2_sm120(packed, scale)
         return result
     v0 = Float32(0.0)
     v1 = Float32(0.0)
@@ -2013,7 +2472,10 @@ def _nvfp4_pair_bfloat2(
             kv_fp4_base_addr,
             entry * Int32(kv_smem_stride) + (dim_even // Int32(2)),
         )
-        vals_h2 = fp4_decode_2(data_byte)
+        if cutlass.const_expr(target_is_pre_hopper()):
+            vals_h2 = fp4_decode_2_sm89(data_byte)
+        else:
+            vals_h2 = fp4_decode_2(data_byte)
         v0, v1 = f16x2_to_f32x2(vals_h2)
         scale_group = dim_even // Int32(_NVFP4_SCALE_GROUP)
         scale_byte = _ld_u8_zext(
@@ -2029,6 +2491,11 @@ def _nvfp4_pair_bfloat2(
     # This is the single NVFP4 decode dequant point shared by QK and P.V.
     # Apply the outer scale before BF16 packing so both MMAs consume the same
     # true-magnitude latent; the separate RoPE path never calls this helper.
+    if cutlass.const_expr(target_is_pre_hopper()):
+        return pack_f32x2_to_bfloat2_sm89(
+            (v0 * scale_f) * outer,
+            (v1 * scale_f) * outer,
+        )
     return pack_f32x2_to_bfloat2(
         (v0 * scale_f) * outer,
         (v1 * scale_f) * outer,
@@ -2046,6 +2513,7 @@ def s0_normalize_dsv41_kv_to_fp8(
     kv_smem_stride: cutlass.Constexpr,
     ratio_smem_stride: cutlass.Constexpr,
     math_warps: cutlass.Constexpr = 8,
+    tag_offset: cutlass.Constexpr = 528,
 ):
     """Expand producer-normalized DSV41 records to canonical E4M3 in place.
 
@@ -2057,7 +2525,7 @@ def s0_normalize_dsv41_kv_to_fp8(
         entry = warp_id + Int32(row_iter * math_warps)
         row = kv_base_addr + entry * Int32(kv_smem_stride)
         ratio_row = ratio_base_addr + entry * Int32(ratio_smem_stride)
-        tag = ld_shared_u32(row + Int32(528)).to(Int32)
+        tag = ld_shared_u32(row + Int32(tag_offset)).to(Int32)
         if tag == Int32(1):
             for blk in cutlass.range_constexpr(8):
                 dim = Int32(blk * 64) + lane * Int32(2)
@@ -2090,7 +2558,10 @@ def s0_normalize_dsv41_kv_to_fp8(
                 blk = 7 - rev
                 dim = Int32(blk * 64) + lane * Int32(2)
                 ratio = _ld_u16_zext(ratio_row, (dim // Int32(16)) * Int32(2))
-                native_h2 = fp4_decode_2(_ld_u8_zext(row, dim // Int32(2)))
+                if cutlass.const_expr(target_is_pre_hopper()):
+                    native_h2 = fp4_decode_2_sm89(_ld_u8_zext(row, dim // Int32(2)))
+                else:
+                    native_h2 = fp4_decode_2(_ld_u8_zext(row, dim // Int32(2)))
                 ratio_h2 = ratio | (ratio << Uint32(16))
                 scaled_h2 = half2_mul(native_h2, ratio_h2)
                 encoded = Uint32(
@@ -2116,6 +2587,74 @@ def s0_normalize_dsv41_kv_to_fp8(
         else:
             for blk in cutlass.range_constexpr(8):
                 _st_shared_u16(row + Int32(blk * 64) + lane * Int32(2), Uint32(0))
+
+
+@cute.jit
+def s0_normalize_dsv41_kv_to_fp8_sm89(
+    kv_base_addr: Int32,
+    ratio_base_addr: Int32,
+    w_head_sc_view: cute.Tensor,
+    warp_id: Int32,
+    lane: Int32,
+    tid_flat: Int32,
+    *,
+    bi: cutlass.Constexpr,
+    kv_smem_stride: cutlass.Constexpr,
+    ratio_smem_stride: cutlass.Constexpr,
+    math_warps: cutlass.Constexpr = 4,
+    tag_offset: cutlass.Constexpr = 528,
+    num_threads: cutlass.Constexpr = 128,
+    w_head_sc_count: cutlass.Constexpr = 128,
+    zero_w_head_sc: cutlass.Constexpr = True,
+    sm89_w13d: cutlass.Constexpr = False,
+):
+    """Vectorized 16-elem/lane SM89 in-place DSV4.1 -> canonical E4M3 normalizer.
+
+    Ports Wave 10B's 16-wide SM89 normalizer to decode:
+      - NVFP4 (tag==0): 1x LDS.64 + 1x sync_warp + 16-wide expand + 1x STS.128
+        per row (1 sync_warp/row vs 16, 24 SMEM ops vs 192).
+      - SWA (tag==1): skip when ratio==1.0 (0x3C00), else 1x LDS.128 + 16-wide
+        scale + 1x STS.128 (0 sync_warp).
+      - Invalid (tag==2): 1x STS.128(0,0,0,0).
+    Cooperatively zeroes ``w_head_sc_view`` before the caller's barrier so
+    ``s6_xv_nope_dsv4_h8_swap_ab`` eliminates its Barrier #1.
+    """
+    lane_off8 = lane * Int32(8)
+    lane_off16 = lane * Int32(16)
+    lane_off2 = lane * Int32(2)
+    for row_iter in cutlass.range(bi // math_warps, unroll=1):
+        entry = warp_id + Int32(row_iter * math_warps)
+        row = kv_base_addr + entry * Int32(kv_smem_stride)
+        ratio_row = ratio_base_addr + entry * Int32(ratio_smem_stride)
+        tag = ld_shared_u32(row + Int32(tag_offset)).to(Int32)
+        if tag == Int32(1):
+            ratio_swa = _ld_shared_u16_zx_ordered(ratio_row + lane_off2)
+            if ratio_swa != Uint32(0x3C00):
+                s0, s1, s2, s3 = ld_shared_v4_u32(row + lane_off16)
+                o0, o1, o2, o3 = e4m3x16_scale_f16_to_e4m3x16_sm89(
+                    s0, s1, s2, s3, ratio_swa
+                )
+                st_shared_v4_u32(row + lane_off16, o0, o1, o2, o3)
+        elif tag == Int32(0):
+            ratio_idx = _ld_shared_u16_zx_ordered(ratio_row + lane_off2)
+            p0, p1 = ld_shared_v2_u32(row + lane_off8)
+            cute.arch.sync_warp()
+            if cutlass.const_expr(sm89_w13d):
+                e0, e1, e2, e3 = e2m1x16_scale_f16_to_e4m3x16_sm89_w13d(
+                    p0, p1, ratio_idx
+                )
+            else:
+                e0, e1, e2, e3 = e2m1x16_scale_f16_to_e4m3x16_sm89(p0, p1, ratio_idx)
+            st_shared_v4_u32(row + lane_off16, e0, e1, e2, e3)
+        else:
+            st_shared_v4_u32(
+                row + lane_off16, Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+            )
+    if cutlass.const_expr(zero_w_head_sc):
+        i_hs = tid_flat
+        while i_hs < Int32(w_head_sc_count):
+            w_head_sc_view[i_hs] = Float32(0.0)
+            i_hs += Int32(num_threads)
 
 
 @cute.jit
@@ -3087,13 +3626,16 @@ def s6_xv_dsv41_source_decode(
     nt_per_warp_xv: cutlass.Constexpr,
     sm_p_stride: cutlass.Constexpr,
     swa: cutlass.Constexpr,
+    sm89_w11d: cutlass.Constexpr = False,
+    sm89_w13d: cutlass.Constexpr = False,
 ):
     """Compile-time source-specialized BF16 P.V for DSV4.1 decode (0-ULP exact).
 
-    Ports prefill #142 Fix 2 to UnifiedDecodeKernel: pre-loads the 8 per-lane
-    source tags once into an 8-bit `valid_mask`, splits `all_valid` / partial /
-    `none_valid` via warp vote, and uses immediate-offset loads at 544B (SWA) or
-    304B bank-conflict-free (NVFP4) stride.
+    Ports prefill #142 Fix 2 + #147 Commit 2 single-path predicated lowering:
+    pre-loads the 8 per-lane source tags once into an 8-bit `valid_mask`, skips
+    all-invalid warps via `vote_all_sync`, uses immediate-offset loads at 544B
+    (SWA) or 304B bank-conflict-free (NVFP4) stride, and dispatches SM89/SM120
+    pair dequantization.
     """
     kv_row_stride = cutlass.const_expr(544 if swa else 304)
     tag_off = cutlass.const_expr(528 if swa else 288)
@@ -3131,56 +3673,329 @@ def s6_xv_dsv41_source_decode(
         scale_row_base = row0_base + (warp_id >> Int32(1))
 
     if not none_valid:
-        for vc in cutlass.range_constexpr(n_v_chunks):
-            for nt in cutlass.range_constexpr(nt_per_warp_xv):
-                xv0 = Float32(0.0)
-                xv1 = Float32(0.0)
-                xv2 = Float32(0.0)
-                xv3 = Float32(0.0)
-
-                for ks in cutlass.range_constexpr(bi // 16):
-                    r0_imm = ks * 16 * kv_row_stride
-                    r8_imm = (ks * 16 + 8) * kv_row_stride
-                    if cutlass.const_expr(swa):
-                        d_imm = vc * v_chunk + nt * n_warps * 8
-                        s_imm = 512 + (vc * v_chunk + nt * n_warps * 8) // 32
-                        p0 = ld_shared_u16_offset(data_row_base, r0_imm + d_imm)
-                        sc0 = ld_shared_u8_offset(scale_row_base, r0_imm + s_imm)
-                        pair0 = mxfp8_pair_to_bf16x2_sm120(p0, sc0)
-                        p8 = ld_shared_u16_offset(data_row_base, r8_imm + d_imm)
-                        sc8 = ld_shared_u8_offset(scale_row_base, r8_imm + s_imm)
-                        pair8 = mxfp8_pair_to_bf16x2_sm120(p8, sc8)
-                    else:
-                        d_imm = (vc * v_chunk + nt * n_warps * 8) // 2
-                        s_imm = 256 + (vc * v_chunk + nt * n_warps * 8) // 16
-                        p0 = ld_shared_u8_offset(data_row_base, r0_imm + d_imm)
-                        sc0 = ld_shared_u8_offset(scale_row_base, r0_imm + s_imm)
-                        pair0 = nvfp4_pair_to_bf16x2_sm120(p0, sc0)
-                        p8 = ld_shared_u8_offset(data_row_base, r8_imm + d_imm)
-                        sc8 = ld_shared_u8_offset(scale_row_base, r8_imm + s_imm)
-                        pair8 = nvfp4_pair_to_bf16x2_sm120(p8, sc8)
-                    if (valid_mask & Uint32(1 << (ks * 2))) == Uint32(0):
-                        pair0 = Uint32(0)
-                    if (valid_mask & Uint32(1 << (ks * 2 + 1))) == Uint32(0):
-                        pair8 = Uint32(0)
-                    peer0 = cute.arch.shuffle_sync_bfly(pair0, offset=4)
-                    peer8 = cute.arch.shuffle_sync_bfly(pair8, offset=4)
-                    b0 = byte_perm(pair0, peer0, pair_selector)
-                    b1 = byte_perm(pair8, peer8, pair_selector)
-
-                    a_byte = (
-                        a_row * Int32(p_stride) + (Int32(ks * 16) + a_col)
-                    ) * Int32(2)
-                    a0, a1, a2, a3 = ldmatrix_m8n8x4_b16(sm_p_full_addr + a_byte)
-                    xv0, xv1, xv2, xv3 = mma_m16n8k16_f32_bf16(
-                        xv0, xv1, xv2, xv3, a0, a1, a2, a3, b0, b1
+        if cutlass.const_expr(
+            sm89_w11d
+            and target_is_pre_hopper()
+            and nt_per_warp_xv == 1
+            and n_warps == 8
+            and v_chunk == 64
+        ):
+            # SM89 W11D: ks-outer / vc-inner (8x fewer ldmatrix.x4 of sm_p),
+            # hoisted ld.shared.v4.u32 scale loads, and branchless 0-ULP SM89
+            # pair dequantization (matching Wave 10B prefill_mg).
+            if cutlass.const_expr(swa):
+                sc_shift = (warp_id >> Int32(2)).to(Uint32) * Uint32(8)
+            else:
+                sc_shift = (warp_id >> Int32(1)).to(Uint32) * Uint32(8)
+            for ks in cutlass.range_constexpr(bi // 16):
+                r0_imm = ks * 16 * kv_row_stride
+                r8_imm = (ks * 16 + 8) * kv_row_stride
+                valid0 = (valid_mask & Uint32(1 << (ks * 2))) != Uint32(0)
+                valid8 = (valid_mask & Uint32(1 << (ks * 2 + 1))) != Uint32(0)
+                a_byte = (
+                    a_row * Int32(p_stride) + (Int32(ks * 16) + a_col)
+                ) * Int32(2)
+                a0, a1, a2, a3 = ldmatrix_m8n8x4_b16(sm_p_full_addr + a_byte)
+                if cutlass.const_expr(swa):
+                    s0_0, s0_1, s0_2, s0_3 = (
+                        Uint32(0),
+                        Uint32(0),
+                        Uint32(0),
+                        Uint32(0),
                     )
+                    if valid0:
+                        s0_0, s0_1, s0_2, s0_3 = ld_shared_v4_u32(
+                            row0_base + Int32(r0_imm + 512)
+                        )
+                    s8_0, s8_1, s8_2, s8_3 = (
+                        Uint32(0),
+                        Uint32(0),
+                        Uint32(0),
+                        Uint32(0),
+                    )
+                    if valid8:
+                        s8_0, s8_1, s8_2, s8_3 = ld_shared_v4_u32(
+                            row0_base + Int32(r8_imm + 512)
+                        )
+                    s0_w = (
+                        s0_0 >> sc_shift,
+                        s0_1 >> sc_shift,
+                        s0_2 >> sc_shift,
+                        s0_3 >> sc_shift,
+                    )
+                    s8_w = (
+                        s8_0 >> sc_shift,
+                        s8_1 >> sc_shift,
+                        s8_2 >> sc_shift,
+                        s8_3 >> sc_shift,
+                    )
+                    if cutlass.const_expr(sm89_w13d):
+                        p0_cur = cutlass.Uint16(0)
+                        p8_cur = cutlass.Uint16(0)
+                        if valid0:
+                            p0_cur = ld_shared_u16_offset(data_row_base, r0_imm)
+                        if valid8:
+                            p8_cur = ld_shared_u16_offset(data_row_base, r8_imm)
+                        for vc in cutlass.range_constexpr(n_v_chunks):
+                            p0_nxt = cutlass.Uint16(0)
+                            p8_nxt = cutlass.Uint16(0)
+                            if cutlass.const_expr(vc + 1 < n_v_chunks):
+                                nxt_d = (vc + 1) * v_chunk
+                                if valid0:
+                                    p0_nxt = ld_shared_u16_offset(
+                                        data_row_base, r0_imm + nxt_d
+                                    )
+                                if valid8:
+                                    p8_nxt = ld_shared_u16_offset(
+                                        data_row_base, r8_imm + nxt_d
+                                    )
+                            sc_bit = (vc & 1) * 16
+                            pair0 = Uint32(0)
+                            if valid0:
+                                sc0_b = s0_w[vc // 2] >> Uint32(sc_bit)
+                                pair0 = mxfp8_pair_to_bf16x2_f32_sm89(p0_cur, sc0_b)
+                            pair8 = Uint32(0)
+                            if valid8:
+                                sc8_b = s8_w[vc // 2] >> Uint32(sc_bit)
+                                pair8 = mxfp8_pair_to_bf16x2_f32_sm89(p8_cur, sc8_b)
+                            peer0 = cute.arch.shuffle_sync_bfly(pair0, offset=4)
+                            peer8 = cute.arch.shuffle_sync_bfly(pair8, offset=4)
+                            b0 = byte_perm(pair0, peer0, pair_selector)
+                            b1 = byte_perm(pair8, peer8, pair_selector)
+                            d0, d1, d2, d3 = mma_m16n8k16_f32_bf16(
+                                acc_nope[vc][0],
+                                acc_nope[vc][1],
+                                acc_nope[vc][2],
+                                acc_nope[vc][3],
+                                a0,
+                                a1,
+                                a2,
+                                a3,
+                                b0,
+                                b1,
+                            )
+                            acc_nope[vc][0] = d0
+                            acc_nope[vc][1] = d1
+                            acc_nope[vc][2] = d2
+                            acc_nope[vc][3] = d3
+                            p0_cur = p0_nxt
+                            p8_cur = p8_nxt
+                    else:
+                        for vc in cutlass.range_constexpr(n_v_chunks):
+                            d_imm = vc * v_chunk
+                            sc_bit = (vc & 1) * 16
+                            pair0 = Uint32(0)
+                            if valid0:
+                                p0 = ld_shared_u16_offset(data_row_base, r0_imm + d_imm)
+                                sc0_b = s0_w[vc // 2] >> Uint32(sc_bit)
+                                pair0 = mxfp8_pair_to_bf16x2_f32_sm89(p0, sc0_b)
+                            pair8 = Uint32(0)
+                            if valid8:
+                                p8 = ld_shared_u16_offset(data_row_base, r8_imm + d_imm)
+                                sc8_b = s8_w[vc // 2] >> Uint32(sc_bit)
+                                pair8 = mxfp8_pair_to_bf16x2_f32_sm89(p8, sc8_b)
+                            peer0 = cute.arch.shuffle_sync_bfly(pair0, offset=4)
+                            peer8 = cute.arch.shuffle_sync_bfly(pair8, offset=4)
+                            b0 = byte_perm(pair0, peer0, pair_selector)
+                            b1 = byte_perm(pair8, peer8, pair_selector)
+                            d0, d1, d2, d3 = mma_m16n8k16_f32_bf16(
+                                acc_nope[vc][0],
+                                acc_nope[vc][1],
+                                acc_nope[vc][2],
+                                acc_nope[vc][3],
+                                a0,
+                                a1,
+                                a2,
+                                a3,
+                                b0,
+                                b1,
+                            )
+                            acc_nope[vc][0] = d0
+                            acc_nope[vc][1] = d1
+                            acc_nope[vc][2] = d2
+                            acc_nope[vc][3] = d3
+                else:
+                    for vc_half in cutlass.range_constexpr(n_v_chunks // 4):
+                        sc_off = 256 + vc_half * 16
+                        s0_0, s0_1, s0_2, s0_3 = (
+                            Uint32(0),
+                            Uint32(0),
+                            Uint32(0),
+                            Uint32(0),
+                        )
+                        if valid0:
+                            s0_0, s0_1, s0_2, s0_3 = ld_shared_v4_u32(
+                                row0_base + Int32(r0_imm + sc_off)
+                            )
+                        s8_0, s8_1, s8_2, s8_3 = (
+                            Uint32(0),
+                            Uint32(0),
+                            Uint32(0),
+                            Uint32(0),
+                        )
+                        if valid8:
+                            s8_0, s8_1, s8_2, s8_3 = ld_shared_v4_u32(
+                                row0_base + Int32(r8_imm + sc_off)
+                            )
+                        s0_w = (
+                            s0_0 >> sc_shift,
+                            s0_1 >> sc_shift,
+                            s0_2 >> sc_shift,
+                            s0_3 >> sc_shift,
+                        )
+                        s8_w = (
+                            s8_0 >> sc_shift,
+                            s8_1 >> sc_shift,
+                            s8_2 >> sc_shift,
+                            s8_3 >> sc_shift,
+                        )
+                        if cutlass.const_expr(sm89_w13d):
+                            p0_cur = Uint32(0)
+                            p8_cur = Uint32(0)
+                            d_imm0 = (vc_half * 4 * v_chunk) // 2
+                            if valid0:
+                                p0_cur = ld_shared_u8_offset(
+                                    data_row_base, r0_imm + d_imm0
+                                )
+                            if valid8:
+                                p8_cur = ld_shared_u8_offset(
+                                    data_row_base, r8_imm + d_imm0
+                                )
+                            for vc_sub in cutlass.range_constexpr(4):
+                                vc = vc_half * 4 + vc_sub
+                                p0_nxt = Uint32(0)
+                                p8_nxt = Uint32(0)
+                                if cutlass.const_expr(vc_sub < 3):
+                                    nxt_d = ((vc + 1) * v_chunk) // 2
+                                    if valid0:
+                                        p0_nxt = ld_shared_u8_offset(
+                                            data_row_base, r0_imm + nxt_d
+                                        )
+                                    if valid8:
+                                        p8_nxt = ld_shared_u8_offset(
+                                            data_row_base, r8_imm + nxt_d
+                                        )
+                                pair0, pair8 = nvfp4_two_pairs_to_bf16x2x2_sm89_w13d(
+                                    p0_cur, s0_w[vc_sub], p8_cur, s8_w[vc_sub]
+                                )
+                                peer0 = cute.arch.shuffle_sync_bfly(pair0, offset=4)
+                                peer8 = cute.arch.shuffle_sync_bfly(pair8, offset=4)
+                                b0 = byte_perm(pair0, peer0, pair_selector)
+                                b1 = byte_perm(pair8, peer8, pair_selector)
+                                d0, d1, d2, d3 = mma_m16n8k16_f32_bf16(
+                                    acc_nope[vc][0],
+                                    acc_nope[vc][1],
+                                    acc_nope[vc][2],
+                                    acc_nope[vc][3],
+                                    a0,
+                                    a1,
+                                    a2,
+                                    a3,
+                                    b0,
+                                    b1,
+                                )
+                                acc_nope[vc][0] = d0
+                                acc_nope[vc][1] = d1
+                                acc_nope[vc][2] = d2
+                                acc_nope[vc][3] = d3
+                                p0_cur = p0_nxt
+                                p8_cur = p8_nxt
+                        else:
+                            for vc_sub in cutlass.range_constexpr(4):
+                                vc = vc_half * 4 + vc_sub
+                                d_imm = (vc * v_chunk) // 2
+                                p0 = Uint32(0)
+                                if valid0:
+                                    p0 = ld_shared_u8_offset(
+                                        data_row_base, r0_imm + d_imm
+                                    )
+                                p8 = Uint32(0)
+                                if valid8:
+                                    p8 = ld_shared_u8_offset(
+                                        data_row_base, r8_imm + d_imm
+                                    )
+                                pair0, pair8 = nvfp4_two_pairs_to_bf16x2x2_sm89(
+                                    p0, s0_w[vc_sub], p8, s8_w[vc_sub]
+                                )
+                                peer0 = cute.arch.shuffle_sync_bfly(pair0, offset=4)
+                                peer8 = cute.arch.shuffle_sync_bfly(pair8, offset=4)
+                                b0 = byte_perm(pair0, peer0, pair_selector)
+                                b1 = byte_perm(pair8, peer8, pair_selector)
+                                d0, d1, d2, d3 = mma_m16n8k16_f32_bf16(
+                                    acc_nope[vc][0],
+                                    acc_nope[vc][1],
+                                    acc_nope[vc][2],
+                                    acc_nope[vc][3],
+                                    a0,
+                                    a1,
+                                    a2,
+                                    a3,
+                                    b0,
+                                    b1,
+                                )
+                                acc_nope[vc][0] = d0
+                                acc_nope[vc][1] = d1
+                                acc_nope[vc][2] = d2
+                                acc_nope[vc][3] = d3
+        else:
+            for vc in cutlass.range_constexpr(n_v_chunks):
+                for nt in cutlass.range_constexpr(nt_per_warp_xv):
+                    xv0 = Float32(0.0)
+                    xv1 = Float32(0.0)
+                    xv2 = Float32(0.0)
+                    xv3 = Float32(0.0)
 
-                at = vc * nt_per_warp_xv + nt
-                acc_nope[at][0] = acc_nope[at][0] + xv0
-                acc_nope[at][1] = acc_nope[at][1] + xv1
-                acc_nope[at][2] = acc_nope[at][2] + xv2
-                acc_nope[at][3] = acc_nope[at][3] + xv3
+                    for ks in cutlass.range_constexpr(bi // 16):
+                        r0_imm = ks * 16 * kv_row_stride
+                        r8_imm = (ks * 16 + 8) * kv_row_stride
+                        if cutlass.const_expr(swa):
+                            d_imm = vc * v_chunk + nt * n_warps * 8
+                            s_imm = 512 + (vc * v_chunk + nt * n_warps * 8) // 32
+                            p0 = ld_shared_u16_offset(data_row_base, r0_imm + d_imm)
+                            sc0 = ld_shared_u8_offset(scale_row_base, r0_imm + s_imm)
+                            p8 = ld_shared_u16_offset(data_row_base, r8_imm + d_imm)
+                            sc8 = ld_shared_u8_offset(scale_row_base, r8_imm + s_imm)
+                            if cutlass.const_expr(target_is_pre_hopper()):
+                                pair0 = mxfp8_pair_to_bf16x2_sm89(p0, sc0)
+                                pair8 = mxfp8_pair_to_bf16x2_sm89(p8, sc8)
+                            else:
+                                pair0 = mxfp8_pair_to_bf16x2_sm120(p0, sc0)
+                                pair8 = mxfp8_pair_to_bf16x2_sm120(p8, sc8)
+                        else:
+                            d_imm = (vc * v_chunk + nt * n_warps * 8) // 2
+                            s_imm = 256 + (vc * v_chunk + nt * n_warps * 8) // 16
+                            p0 = ld_shared_u8_offset(data_row_base, r0_imm + d_imm)
+                            sc0 = ld_shared_u8_offset(scale_row_base, r0_imm + s_imm)
+                            p8 = ld_shared_u8_offset(data_row_base, r8_imm + d_imm)
+                            sc8 = ld_shared_u8_offset(scale_row_base, r8_imm + s_imm)
+                            if cutlass.const_expr(target_is_pre_hopper()):
+                                pair0 = nvfp4_pair_to_bf16x2_sm89(p0, sc0)
+                                pair8 = nvfp4_pair_to_bf16x2_sm89(p8, sc8)
+                            else:
+                                pair0 = nvfp4_pair_to_bf16x2_sm120(p0, sc0)
+                                pair8 = nvfp4_pair_to_bf16x2_sm120(p8, sc8)
+                        if (valid_mask & Uint32(1 << (ks * 2))) == Uint32(0):
+                            pair0 = Uint32(0)
+                        if (valid_mask & Uint32(1 << (ks * 2 + 1))) == Uint32(0):
+                            pair8 = Uint32(0)
+                        peer0 = cute.arch.shuffle_sync_bfly(pair0, offset=4)
+                        peer8 = cute.arch.shuffle_sync_bfly(pair8, offset=4)
+                        b0 = byte_perm(pair0, peer0, pair_selector)
+                        b1 = byte_perm(pair8, peer8, pair_selector)
+
+                        a_byte = (
+                            a_row * Int32(p_stride) + (Int32(ks * 16) + a_col)
+                        ) * Int32(2)
+                        a0, a1, a2, a3 = ldmatrix_m8n8x4_b16(sm_p_full_addr + a_byte)
+                        xv0, xv1, xv2, xv3 = mma_m16n8k16_f32_bf16(
+                            xv0, xv1, xv2, xv3, a0, a1, a2, a3, b0, b1
+                        )
+
+                    at = vc * nt_per_warp_xv + nt
+                    acc_nope[at][0] = acc_nope[at][0] + xv0
+                    acc_nope[at][1] = acc_nope[at][1] + xv1
+                    acc_nope[at][2] = acc_nope[at][2] + xv2
+                    acc_nope[at][3] = acc_nope[at][3] + xv3
     return acc_nope
 
 
@@ -3392,6 +4207,9 @@ def s6_xv_nope_dsv4_h8_swap_ab(
     barrier_id: cutlass.Constexpr,
     barrier_threads: cutlass.Constexpr = 0,  # barrier width override (0 -> num_threads)
     packed_footer_words: cutlass.Constexpr = False,
+    sm89_w11d: cutlass.Constexpr = False,
+    v_has_rope: cutlass.Constexpr = True,
+    w_head_sc_prezeroed: cutlass.Constexpr = False,
 ):
     """DSV4 H8 PV fed directly by the swapped score fragment.
 
@@ -3410,6 +4228,156 @@ def s6_xv_nope_dsv4_h8_swap_ab(
     head1 = head0 + Int32(1)
     cand0 = warp_id * Int32(16) + gid
     cand1 = cand0 + Int32(8)
+
+    if cutlass.const_expr(sm89_w11d and target_is_pre_hopper()):
+        if cutlass.const_expr(v_has_rope):
+            st_shared_bf16_from_f32(
+                sm_p_full_addr + (head0 * Int32(sm_p_stride) + cand0) * Int32(2),
+                w_pre[0],
+            )
+            st_shared_bf16_from_f32(
+                sm_p_full_addr + (head1 * Int32(sm_p_stride) + cand0) * Int32(2),
+                w_pre[1],
+            )
+            st_shared_bf16_from_f32(
+                sm_p_full_addr + (head0 * Int32(sm_p_stride) + cand1) * Int32(2),
+                w_pre[2],
+            )
+            st_shared_bf16_from_f32(
+                sm_p_full_addr + (head1 * Int32(sm_p_stride) + cand1) * Int32(2),
+                w_pre[3],
+            )
+        if cutlass.const_expr(not w_head_sc_prezeroed):
+            z_i = tid_flat
+            while z_i < Int32(n_v_chunks * hpb):
+                w_head_sc_view[z_i] = Float32(0.0)
+                z_i += Int32(num_threads)
+            cute.arch.barrier(**bar_kw)
+
+        scale_base = shared_ptr_to_u32(w_head_sc_view.iterator)
+        f0_lo = Uint32(0)
+        f0_hi = Uint32(0)
+        f1_lo = Uint32(0)
+        f1_hi = Uint32(0)
+        c0_sc_addr = Int32(0)
+        c1_sc_addr = Int32(0)
+        if cutlass.const_expr(packed_footer_words):
+            f0_lo, f0_hi = ld_shared_v2_u32(
+                kv_sc_base_addr + cand0 * Int32(scale_bytes_per_token)
+            )
+            f1_lo, f1_hi = ld_shared_v2_u32(
+                kv_sc_base_addr + cand1 * Int32(scale_bytes_per_token)
+            )
+        else:
+            c0_sc_addr = kv_sc_base_addr + cand0 * Int32(scale_bytes_per_token)
+            c1_sc_addr = kv_sc_base_addr + cand1 * Int32(scale_bytes_per_token)
+
+        # Warp-reduce across the 8 gid lanes sharing (head0, head1) so only
+        # gid==0 issues atomic_max_shared_f32 (8x fewer shared atomics).
+        for vc in cutlass.range_constexpr(n_v_chunks):
+            if cutlass.const_expr(packed_footer_words):
+                if cutlass.const_expr(vc < 4):
+                    vsc0 = ue8m0_word_byte_to_f32_sm89(f0_lo, vc)
+                    vsc1 = ue8m0_word_byte_to_f32_sm89(f1_lo, vc)
+                else:
+                    vsc0 = ue8m0_word_byte_to_f32_sm89(f0_hi, vc - 4)
+                    vsc1 = ue8m0_word_byte_to_f32_sm89(f1_hi, vc - 4)
+            else:
+                vsc0 = ue8m0_byte_to_f32_sm89(ld_shared_u8_offset(c0_sc_addr, vc))
+                vsc1 = ue8m0_byte_to_f32_sm89(ld_shared_u8_offset(c1_sc_addr, vc))
+            m0 = fmax_f32(fabs_f32(w_pre[0] * vsc0), fabs_f32(w_pre[2] * vsc1))
+            m1 = fmax_f32(fabs_f32(w_pre[1] * vsc0), fabs_f32(w_pre[3] * vsc1))
+            for off in (4, 8, 16):
+                m0 = fmax_f32(m0, cute.arch.shuffle_sync_bfly(m0, offset=off))
+                m1 = fmax_f32(m1, cute.arch.shuffle_sync_bfly(m1, offset=off))
+            if gid == Int32(0):
+                atomic_max_shared_f32(
+                    scale_base + (Int32(vc) * Int32(hpb) + head0) * Int32(4),
+                    m0,
+                )
+                atomic_max_shared_f32(
+                    scale_base + (Int32(vc) * Int32(hpb) + head1) * Int32(4),
+                    m1,
+                )
+        cute.arch.barrier(**bar_kw)
+
+        a_row = (lane & Int32(7)) + ((lane >> Int32(3)) & Int32(1)) * Int32(8)
+        a_col = (lane >> Int32(4)) * Int32(16)
+        is_hi = gid >> Int32(2)
+        g4 = gid & Int32(3)
+        target_head = head0 + is_hi
+        col4 = warp_id * Int32(16) + g4 * Int32(4)
+
+        # Inline scale + reciprocal computation eliminates the rescale pass and
+        # Barrier #3; single-shuffle 4B packing turns 4x STS.8 into 1x bank-free
+        # STS.32 per lane.
+        for vc in cutlass.range_constexpr(n_v_chunks):
+            w_fp8_addr = w_fp8_base_addr + Int32(vc & 1) * Int32(hpb * w_fp8_stride)
+            sc0 = fmax_f32(
+                w_head_sc_view[Int32(vc) * Int32(hpb) + head0], Float32(1e-10)
+            ) * Float32(1.0 / _FP8_MAX)
+            sc1 = fmax_f32(
+                w_head_sc_view[Int32(vc) * Int32(hpb) + head1], Float32(1e-10)
+            ) * Float32(1.0 / _FP8_MAX)
+            si0 = rcp_approx_ftz(sc0)
+            si1 = rcp_approx_ftz(sc1)
+            if cutlass.const_expr(packed_footer_words):
+                if cutlass.const_expr(vc < 4):
+                    vsc0 = ue8m0_word_byte_to_f32_sm89(f0_lo, vc)
+                    vsc1 = ue8m0_word_byte_to_f32_sm89(f1_lo, vc)
+                else:
+                    vsc0 = ue8m0_word_byte_to_f32_sm89(f0_hi, vc - 4)
+                    vsc1 = ue8m0_word_byte_to_f32_sm89(f1_hi, vc - 4)
+            else:
+                vsc0 = ue8m0_byte_to_f32_sm89(ld_shared_u8_offset(c0_sc_addr, vc))
+                vsc1 = ue8m0_byte_to_f32_sm89(ld_shared_u8_offset(c1_sc_addr, vc))
+
+            p_h0 = _cvt_f32x2_to_e4m3x2(w_pre[0] * vsc0 * si0, w_pre[2] * vsc1 * si0)
+            p_h1 = _cvt_f32x2_to_e4m3x2(w_pre[1] * vsc0 * si1, w_pre[3] * vsc1 * si1)
+            send_val = p_h1
+            if is_hi != Int32(0):
+                send_val = p_h0
+            recv_val = cute.arch.shuffle_sync_bfly(send_val, offset=16)
+            lo_pair = p_h0
+            hi_pair = recv_val
+            if is_hi != Int32(0):
+                lo_pair = recv_val
+                hi_pair = p_h1
+            w_word = byte_perm(lo_pair, hi_pair, Int32(0x5140))
+            st_shared_u32(
+                w_fp8_addr + target_head * Int32(w_fp8_stride) + col4, w_word
+            )
+            cute.arch.barrier(**bar_kw)
+
+            sc_row = fmax_f32(
+                w_head_sc_view[Int32(vc) * Int32(hpb) + gid], Float32(1e-10)
+            ) * Float32(1.0 / _FP8_MAX)
+            for nt in cutlass.range_constexpr(nt_per_warp_xv):
+                dim = Int32(vc) * Int32(v_chunk) + (
+                    Int32(nt) * Int32(n_warps) + warp_id
+                ) * Int32(8)
+                xv0 = Float32(0.0)
+                xv1 = Float32(0.0)
+                xv2 = Float32(0.0)
+                xv3 = Float32(0.0)
+                for kstep in cutlass.range_constexpr(bi // 32):
+                    ko = Int32(kstep) * Int32(32)
+                    a_addr = w_fp8_addr + a_row * Int32(w_fp8_stride) + ko + a_col
+                    a0, a1, a2, a3 = ldmatrix_m8n8x4_b16(a_addr)
+                    b0, b1 = _d2_load_b_fp8_perm(
+                        kv_fp8_base_addr,
+                        ko,
+                        dim,
+                        lane,
+                        kv_smem_stride=kv_smem_stride,
+                    )
+                    xv0, xv1, xv2, xv3 = mma_m16n8k32_f32_e4m3(
+                        xv0, xv1, xv2, xv3, a0, a1, a2, a3, b0, b1
+                    )
+                at = vc * nt_per_warp_xv + nt
+                acc_nope[at][0] = acc_nope[at][0] + xv0 * sc_row
+                acc_nope[at][1] = acc_nope[at][1] + xv1 * sc_row
+        return acc_nope
 
     # Swapped score-fragment ownership -> ordinary [head, candidate] staging.
     st_shared_bf16_from_f32(
@@ -3827,23 +4795,14 @@ def s7_epilogue(
                 + tid * Int32(2)
             )
             if cutlass.const_expr(coalesced_output):
-                if cutlass.const_expr(streaming_output):
-                    if lo_valid:
+                if lo_valid:
+                    if cutlass.const_expr(streaming_output):
                         st_shared_bf16x2_from_f32(
                             staging_base_addr + (gid * Int32(d_v) + d0) * Int32(2),
                             acc_nope[at][0] * inv_g0,
                             acc_nope[at][1] * inv_g0,
                         )
-                    if cutlass.const_expr(valid_hpb > 8):
-                        if hi_valid:
-                            st_shared_bf16x2_from_f32(
-                                staging_base_addr
-                                + ((gid + Int32(8)) * Int32(d_v) + d0) * Int32(2),
-                                acc_nope[at][2] * inv_g1,
-                                acc_nope[at][3] * inv_g1,
-                            )
-                else:
-                    if lo_valid:
+                    else:
                         st_shared_bf16_from_f32(
                             staging_base_addr + (gid * Int32(d_v) + d0) * Int32(2),
                             acc_nope[at][0] * inv_g0,
@@ -3853,8 +4812,16 @@ def s7_epilogue(
                             + (gid * Int32(d_v) + d0 + Int32(1)) * Int32(2),
                             acc_nope[at][1] * inv_g0,
                         )
-                    if cutlass.const_expr(valid_hpb > 8):
-                        if hi_valid:
+                if cutlass.const_expr(valid_hpb > 8):
+                    if hi_valid:
+                        if cutlass.const_expr(streaming_output):
+                            st_shared_bf16x2_from_f32(
+                                staging_base_addr
+                                + ((gid + Int32(8)) * Int32(d_v) + d0) * Int32(2),
+                                acc_nope[at][2] * inv_g1,
+                                acc_nope[at][3] * inv_g1,
+                            )
+                        else:
                             st_shared_bf16_from_f32(
                                 staging_base_addr
                                 + ((gid + Int32(8)) * Int32(d_v) + d0) * Int32(2),
@@ -3867,21 +4834,44 @@ def s7_epilogue(
                                 acc_nope[at][3] * inv_g1,
                             )
             elif cutlass.const_expr(_ot == cutlass.BFloat16):
-                if lo_valid:
-                    store_bf16x2(
-                        get_ptr_as_int64(out_o, cute.crd2idx((gid, d0), out_o.layout)),
-                        acc_nope[at][0] * inv_g0,
-                        acc_nope[at][1] * inv_g0,
-                    )
-                if cutlass.const_expr(valid_hpb > 8):
-                    if hi_valid:
+                if cutlass.const_expr(target_is_pre_hopper()):
+                    if lo_valid:
+                        store_bf16x2_sm89(
+                            get_ptr_as_int64(
+                                out_o, cute.crd2idx((gid, d0), out_o.layout)
+                            ),
+                            acc_nope[at][0] * inv_g0,
+                            acc_nope[at][1] * inv_g0,
+                        )
+                    if cutlass.const_expr(valid_hpb > 8):
+                        if hi_valid:
+                            store_bf16x2_sm89(
+                                get_ptr_as_int64(
+                                    out_o,
+                                    cute.crd2idx((gid + Int32(8), d0), out_o.layout),
+                                ),
+                                acc_nope[at][2] * inv_g1,
+                                acc_nope[at][3] * inv_g1,
+                            )
+                else:
+                    if lo_valid:
                         store_bf16x2(
                             get_ptr_as_int64(
-                                out_o, cute.crd2idx((gid + Int32(8), d0), out_o.layout)
+                                out_o, cute.crd2idx((gid, d0), out_o.layout)
                             ),
-                            acc_nope[at][2] * inv_g1,
-                            acc_nope[at][3] * inv_g1,
+                            acc_nope[at][0] * inv_g0,
+                            acc_nope[at][1] * inv_g0,
                         )
+                    if cutlass.const_expr(valid_hpb > 8):
+                        if hi_valid:
+                            store_bf16x2(
+                                get_ptr_as_int64(
+                                    out_o,
+                                    cute.crd2idx((gid + Int32(8), d0), out_o.layout),
+                                ),
+                                acc_nope[at][2] * inv_g1,
+                                acc_nope[at][3] * inv_g1,
+                            )
             else:
                 if lo_valid:
                     out_o[gid, d0] = (acc_nope[at][0] * inv_g0).to(_ot)
@@ -3927,21 +4917,44 @@ def s7_epilogue(
                             acc_rope[r + 3] * inv_g1,
                         )
             elif cutlass.const_expr(_ot == cutlass.BFloat16):
-                if lo_valid:
-                    store_bf16x2(
-                        get_ptr_as_int64(out_o, cute.crd2idx((gid, rd0), out_o.layout)),
-                        acc_rope[r + 0] * inv_g0,
-                        acc_rope[r + 1] * inv_g0,
-                    )
-                if cutlass.const_expr(valid_hpb > 8):
-                    if hi_valid:
+                if cutlass.const_expr(target_is_pre_hopper()):
+                    if lo_valid:
+                        store_bf16x2_sm89(
+                            get_ptr_as_int64(
+                                out_o, cute.crd2idx((gid, rd0), out_o.layout)
+                            ),
+                            acc_rope[r + 0] * inv_g0,
+                            acc_rope[r + 1] * inv_g0,
+                        )
+                    if cutlass.const_expr(valid_hpb > 8):
+                        if hi_valid:
+                            store_bf16x2_sm89(
+                                get_ptr_as_int64(
+                                    out_o,
+                                    cute.crd2idx((gid + Int32(8), rd0), out_o.layout),
+                                ),
+                                acc_rope[r + 2] * inv_g1,
+                                acc_rope[r + 3] * inv_g1,
+                            )
+                else:
+                    if lo_valid:
                         store_bf16x2(
                             get_ptr_as_int64(
-                                out_o, cute.crd2idx((gid + Int32(8), rd0), out_o.layout)
+                                out_o, cute.crd2idx((gid, rd0), out_o.layout)
                             ),
-                            acc_rope[r + 2] * inv_g1,
-                            acc_rope[r + 3] * inv_g1,
+                            acc_rope[r + 0] * inv_g0,
+                            acc_rope[r + 1] * inv_g0,
                         )
+                    if cutlass.const_expr(valid_hpb > 8):
+                        if hi_valid:
+                            store_bf16x2(
+                                get_ptr_as_int64(
+                                    out_o,
+                                    cute.crd2idx((gid + Int32(8), rd0), out_o.layout),
+                                ),
+                                acc_rope[r + 2] * inv_g1,
+                                acc_rope[r + 3] * inv_g1,
+                            )
             else:
                 if lo_valid:
                     out_o[gid, rd0] = (acc_rope[r + 0] * inv_g0).to(_ot)

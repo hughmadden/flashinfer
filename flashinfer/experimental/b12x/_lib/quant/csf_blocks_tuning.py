@@ -10,6 +10,7 @@ times the expert count expand every expert at every effort.
 """
 
 from dataclasses import asdict, dataclass, field, replace
+import os
 
 import torch
 
@@ -126,6 +127,38 @@ def _parameters(query, device):
     )
 
 
+_VALID_CSF_GROUPS = (1, 2, 4, 8, 16, 32, 64)
+
+
+def sm89_csf_groups_per_task() -> int:
+    """Return the default SM89 CSF `groups_per_task` setting.
+
+    Env override ``B12X_SM89_CSF_GROUPS_PER_TASK`` accepts ``auto`` (default
+    ``16`` with 4 KiB SMEM looped prefetched expansion) or an explicit power of
+    two in ``{1, 2, 4, 8, 16, 32, 64}`` for A/B benchmarking.
+    """
+    raw = os.environ.get("B12X_SM89_CSF_GROUPS_PER_TASK", "").strip().lower()
+    if raw in ("", "auto"):
+        return 16
+    val = int(raw)
+    if val not in _VALID_CSF_GROUPS:
+        raise ValueError(
+            f"B12X_SM89_CSF_GROUPS_PER_TASK must be 'auto' or in {_VALID_CSF_GROUPS}, got {raw!r}"
+        )
+    return val
+
+
+def _default_config(query, device) -> CsfExpansionConfig:
+    groups = 8
+    if device is not None and device.compute_capability == (8, 9):
+        groups = sm89_csf_groups_per_task()
+    return CsfExpansionConfig(
+        groups_per_task=groups,
+        shared_exceptions=True,
+        bitmap_routes=_uses_presence(query),
+    )
+
+
 TUNING = TuningContract(
     component_id="quantization.csf_block_expansion",
     query_schema_version=9,
@@ -138,9 +171,7 @@ TUNING = TuningContract(
     decode_config=CsfExpansionConfig.from_config,
     validate_query=_validate_query,
     validate_config=_validate_config,
-    default_config=lambda query, device: CsfExpansionConfig(
-        bitmap_routes=_uses_presence(query)
-    ),
+    default_config=_default_config,
     knobs=(
         Knob(name="groups_per_task", values=(1, 2, 4, 8, 16, 32, 64)),
         Knob(name="shared_exceptions", values=(False, True)),

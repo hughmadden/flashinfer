@@ -308,8 +308,14 @@ def run_unified_prefill(
     ):
         from .prefill_mg import run_unified_prefill_mg
 
+        from ._sm89 import target_is_pre_hopper
+
         partitions = _mg_head_partitions(heads, hpb)
-        if model_type == ModelType.DSV41 and traits.fp8_internal:
+        if (
+            model_type == ModelType.DSV41
+            and traits.fp8_internal
+            and not target_is_pre_hopper()
+        ):
             # DSV4.1 FP8-PV requires 544-byte in-place normalization plus
             # sidecar scale/ratio buffers (99.7 KiB at mg_n_hg=1), permitting
             # one 16-head group per CTA. BF16 mode uses the 80.5 KiB hybrid

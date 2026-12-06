@@ -59,6 +59,12 @@ def validate_config(query, config, device):
         )
     if config.programmatic_serialization and not query.affine_prefetch_ready:
         raise ValueError("programmatic affine prefetch requires declared readiness")
+    if (
+        config.programmatic_serialization
+        and device is not None
+        and device.compute_capability[0] < 9
+    ):
+        raise ValueError("programmatic serialization requires SM90 or newer")
 
 
 TUNING = TuningContract(
@@ -83,7 +89,10 @@ TUNING = TuningContract(
     ),
     parameters=lambda q, d: {
         "programmatic_serialization": (False, True)
-        if q.affine_prefetch_ready
+        if (
+            q.affine_prefetch_ready
+            and (d is None or d.compute_capability[0] >= 9)
+        )
         else (False,)
     },
 )

@@ -69,7 +69,7 @@ class B12XCompressedSparseMLAScratchCaps:
     indexed_page_size: int | None = None
     shared_width_capacity: bool | None = field(default=None, repr=False)
     use_cuda_graph: bool = False
-    compute_mode: Literal["auto", "bf16"] = "auto"
+    compute_mode: Literal["auto", "bf16", "fp8"] = "auto"
 
     def __post_init__(self) -> None:
         device = torch.device(self.device)
@@ -87,10 +87,12 @@ class B12XCompressedSparseMLAScratchCaps:
             raise ValueError(
                 f"unsupported compressed MLA cache_format {self.cache_format!r}"
             )
-        if self.compute_mode not in ("auto", "bf16"):
-            raise ValueError("compute_mode must be 'auto' or 'bf16'")
+        if self.compute_mode not in ("auto", "bf16", "fp8"):
+            raise ValueError("compute_mode must be 'auto', 'bf16', or 'fp8'")
         if self.compute_mode != "auto" and self.cache_format != "deepseek_v41":
-            raise ValueError("compute_mode='bf16' requires cache_format='deepseek_v41'")
+            raise ValueError(
+                f"compute_mode={self.compute_mode!r} requires cache_format='deepseek_v41'"
+            )
         if self.mode not in ("decode", "extend", "verify", "draft_extend"):
             raise ValueError(f"unsupported compressed sparse MLA mode {self.mode!r}")
         legacy_shared_width = (
@@ -282,7 +284,6 @@ def _mapped_index_width(caps, execution_config):
         caps.cache_format == "deepseek_v41"
         and execution_config is not None
         and not execution_config.single_pass
-        and execution_config.v41_compute_mode == "bf16"
     ):
         return 0
     return int(caps.indexed_width)

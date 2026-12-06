@@ -20,6 +20,13 @@ from b12x._lib.intrinsics.memory import (
 )
 from b12x._lib.intrinsics.atomics import st_shared_u32
 from .io import stage_dsv41_fp8_scales
+from ._sm89 import (
+    cp_async_copy_row_bytes_sm89,
+    cp_async_mbar_arrive_noinc_ptr,
+    fence_acq_rel_cta,
+    stage_dsv41_fp8_scales_sm89,
+    target_is_pre_hopper,
+)
 
 _DSV4_IO_STRIDE = 576
 _DSV4_NOPE_BYTES = 448
@@ -118,7 +125,37 @@ def io_issue_gather_dsv4_nope(
             st_shared_u32(kv_sc_dst_addr + s_byte + Int32(4), f1)
         eo += Int32(io_threads)
 
-    cute.arch.fence_acq_rel_cta()
+    fence_acq_rel_cta()
+
+    if cutlass.const_expr(target_is_pre_hopper()):
+        _tpr = 8
+        _rpp = io_threads // _tpr
+        _sub = io_lane & Int32(_tpr - 1)
+        _rip = io_lane >> Int32(3)
+        for _p in cutlass.range_constexpr((bi + _rpp - 1) // _rpp):
+            entry = Int32(_p * _rpp) + _rip
+            if entry < Int32(bi):
+                cand_pos = g_start + entry
+                idx_raw = Int32(-1)
+                if cand_pos < g_end:
+                    idx_raw = Int32(topk_indices[cand_pos])
+                idx = idx_raw
+                if idx < Int32(0):
+                    idx = Int32(0)
+                block_idx = idx // page_block_size
+                local_idx = idx - block_idx * page_block_size
+                data_base_off = (
+                    Int64(block_idx) * stride_kv_block + Int64(local_idx) * _ios
+                )
+                cp_async_copy_row_bytes_sm89(
+                    kv_fp8_dst_addr + entry * Int32(kv_smem_stride),
+                    get_ptr_as_int64(kv_cache_u8, data_base_off),
+                    _sub,
+                    copy_bytes=_DSV4_NOPE_BYTES,
+                    threads_per_row=_tpr,
+                )
+        cp_async_mbar_arrive_noinc_ptr(full_mbar_ptr)
+        return
 
     if io_lane == Int32(0):
         cute.arch.mbarrier_arrive_and_expect_tx(
@@ -174,6 +211,8 @@ def io_issue_gather_glm_mg(
     dsv41_fp8: cutlass.Constexpr = False,
     ratio_dst_addr: Int32 = Int32(0),
     ratio_stride: cutlass.Constexpr = 0,
+    pbs_const: cutlass.Constexpr = 0,
+    sm89_w13d: cutlass.Constexpr = False,
 ):
     """Gather one BI=64 GLM prefill tile into MG smem.
 
@@ -189,40 +228,57 @@ def io_issue_gather_glm_mg(
     NVFP4_E4M3 (2, NVFP4 432B/288B) record geometry."""
     if cutlass.const_expr(dsv41):
         _ios = Int64(528 if dsv41_swa else 288)
-        _nope = Int32(528 if dsv41_swa else 288)
-        _tag_off = Int32(528 if (dsv41_swa or kv_smem_stride >= 544) else 288)
-        eo = Int32(0)
-        for _ in cutlass.range_constexpr((bi + io_threads - 1) // io_threads):
-            entry = eo + io_lane
-            if entry < Int32(bi):
-                idx_raw = Int32(-1)
-                if g_start + entry < g_end:
-                    idx_raw = Int32(topk_indices[g_start + entry])
-                source_tag = Uint32(2)
-                if idx_raw >= Int32(0):
-                    source_tag = Uint32(1 if dsv41_swa else 0)
-                st_shared_u32(
-                    kv_fp8_dst_addr + entry * Int32(kv_smem_stride) + _tag_off,
-                    source_tag,
+        _nope_const = (
+            (512 if dsv41_swa else 256) if dsv41_fp8 else (528 if dsv41_swa else 288)
+        )
+        _nope = Int32(_nope_const)
+        _tag_off = Int32(
+            512
+            if (dsv41_fp8 and kv_smem_stride == 528)
+            else (528 if (dsv41_swa or kv_smem_stride >= 544) else 288)
+        )
+        if cutlass.const_expr(
+            not (
+                target_is_pre_hopper()
+                and (
+                    dsv41_fp8
+                    or (sm89_w13d and io_threads == 64 and bi == 64)
                 )
-                if cutlass.const_expr(dsv41_fp8):
-                    metadata_idx = idx_raw
-                    if metadata_idx < Int32(0):
-                        metadata_idx = Int32(0)
-                    metadata_block = metadata_idx // page_block_size
-                    metadata_local = metadata_idx - metadata_block * page_block_size
-                    stage_dsv41_fp8_scales(
-                        kv_cache_u8,
-                        Int64(metadata_block) * stride_kv_block
-                        + Int64(metadata_local) * _ios,
-                        ratio_dst_addr + entry * Int32(ratio_stride),
-                        kv_sc_dst_addr + entry * Int32(8),
-                        idx_raw >= Int32(0),
-                        swa=dsv41_swa,
+            )
+        ):
+            eo = Int32(0)
+            for _ in cutlass.range_constexpr((bi + io_threads - 1) // io_threads):
+                entry = eo + io_lane
+                if entry < Int32(bi):
+                    idx_raw = Int32(-1)
+                    if g_start + entry < g_end:
+                        idx_raw = Int32(topk_indices[g_start + entry])
+                    source_tag = Uint32(2)
+                    if idx_raw >= Int32(0):
+                        source_tag = Uint32(1 if dsv41_swa else 0)
+                    st_shared_u32(
+                        kv_fp8_dst_addr + entry * Int32(kv_smem_stride) + _tag_off,
+                        source_tag,
                     )
-            eo += Int32(io_threads)
-        cute.arch.fence_acq_rel_cta()
+                    if cutlass.const_expr(dsv41_fp8):
+                        metadata_idx = idx_raw
+                        if metadata_idx < Int32(0):
+                            metadata_idx = Int32(0)
+                        metadata_block = metadata_idx // page_block_size
+                        metadata_local = metadata_idx - metadata_block * page_block_size
+                        stage_dsv41_fp8_scales(
+                            kv_cache_u8,
+                            Int64(metadata_block) * stride_kv_block
+                            + Int64(metadata_local) * _ios,
+                            ratio_dst_addr + entry * Int32(ratio_stride),
+                            kv_sc_dst_addr + entry * Int32(8),
+                            idx_raw >= Int32(0),
+                            swa=dsv41_swa,
+                        )
+                eo += Int32(io_threads)
+            fence_acq_rel_cta()
     elif cutlass.const_expr(scale_format == 2):
+        _nope_const = _NVFP4_NOPE_SCALE_BYTES
         if cutlass.const_expr(fp8_rope):
             _ios = Int64(_NVFP4_FP8_ROPE_IO_STRIDE)
         elif cutlass.const_expr(has_rope):
@@ -231,6 +287,7 @@ def io_issue_gather_glm_mg(
             _ios = Int64(_GLM_NEXT_NVFP4_IO_STRIDE)
         _nope = Int32(_NVFP4_NOPE_SCALE_BYTES)
     else:
+        _nope_const = _GLM_NOPE_SCALE_BYTES
         _ios = Int64(_GLM_IO_STRIDE if has_rope else _GLM_NEXT_IO_STRIDE)
         _nope = Int32(_GLM_NOPE_SCALE_BYTES)
 
@@ -262,7 +319,188 @@ def io_issue_gather_glm_mg(
                     )
                 st_shared_u32(kv_sc_dst_addr + entry * Int32(4), f1)
             eo += Int32(io_threads)
-        cute.arch.fence_acq_rel_cta()
+        fence_acq_rel_cta()
+
+    if cutlass.const_expr(target_is_pre_hopper()):
+        _tpr = 8
+        _rpp = io_threads // _tpr
+        _sub = io_lane & Int32(_tpr - 1)
+        _rip = io_lane >> Int32(3)
+        _pbs_pow2 = cutlass.const_expr(
+            pbs_const > 0 and (int(pbs_const) & (int(pbs_const) - 1)) == 0
+        )
+        _pbs_shift = cutlass.const_expr(
+            int(pbs_const).bit_length() - 1 if _pbs_pow2 else 0
+        )
+        _pbs_mask = cutlass.const_expr(int(pbs_const) - 1 if _pbs_pow2 else 0)
+        tile_valid = Int32(bi)
+        if cutlass.const_expr(dsv41):
+            tile_valid = g_end - g_start
+            if tile_valid < Int32(0):
+                tile_valid = Int32(0)
+            if tile_valid > Int32(bi):
+                tile_valid = Int32(bi)
+        if cutlass.const_expr(dsv41 and sm89_w13d and io_threads == 64 and bi == 64):
+            # Wave 13D SM89 IO gather: each of the 64 IO threads loads its own
+            # topk_indices[g_start + io_lane] ONCE (2 coalesced 128B warp loads
+            # instead of 576 redundant global loads), broadcasts across each
+            # 8-lane row subwarp via 2-cycle shuffle_sync, issues all cp.async
+            # payload copies first, and overlaps disjoint tag/scale writes +
+            # CTA fence under the in-flight DMA.
+            my_idx = Int32(-1)
+            if io_lane < tile_valid:
+                my_idx = Int32(topk_indices[g_start + io_lane])
+            io_warp_base = io_lane & Int32(-32)
+            sub_row = (io_lane & Int32(31)) >> Int32(3)
+            for _p in cutlass.range_constexpr(8):
+                src_lane = Int32(_p * 4) + sub_row
+                entry = io_warp_base + src_lane
+                idx_raw = Int32(cute.arch.shuffle_sync(my_idx, src_lane))
+                if idx_raw >= Int32(0):
+                    if cutlass.const_expr(_pbs_pow2):
+                        block_idx = idx_raw >> Int32(_pbs_shift)
+                        local_idx = idx_raw & Int32(_pbs_mask)
+                    else:
+                        block_idx = idx_raw // page_block_size
+                        local_idx = idx_raw - block_idx * page_block_size
+                    data_base_off = (
+                        Int64(block_idx) * stride_kv_block
+                        + Int64(local_idx) * _ios
+                    )
+                    cp_async_copy_row_bytes_sm89(
+                        kv_fp8_dst_addr + entry * Int32(kv_smem_stride),
+                        get_ptr_as_int64(kv_cache_u8, data_base_off),
+                        _sub,
+                        copy_bytes=_nope_const,
+                        threads_per_row=_tpr,
+                    )
+            source_tag = Uint32(2)
+            if my_idx >= Int32(0):
+                source_tag = Uint32(1 if dsv41_swa else 0)
+            st_shared_u32(
+                kv_fp8_dst_addr + io_lane * Int32(kv_smem_stride) + _tag_off,
+                source_tag,
+            )
+            if cutlass.const_expr(dsv41_fp8):
+                metadata_idx = my_idx
+                if metadata_idx < Int32(0):
+                    metadata_idx = Int32(0)
+                if cutlass.const_expr(_pbs_pow2):
+                    metadata_block = metadata_idx >> Int32(_pbs_shift)
+                    metadata_local = metadata_idx & Int32(_pbs_mask)
+                else:
+                    metadata_block = metadata_idx // page_block_size
+                    metadata_local = metadata_idx - metadata_block * page_block_size
+                stage_dsv41_fp8_scales_sm89(
+                    kv_cache_u8,
+                    Int64(metadata_block) * stride_kv_block
+                    + Int64(metadata_local) * _ios,
+                    ratio_dst_addr + io_lane * Int32(ratio_stride),
+                    kv_sc_dst_addr + io_lane * Int32(8),
+                    my_idx >= Int32(0),
+                    swa=dsv41_swa,
+                )
+            fence_acq_rel_cta()
+            cp_async_mbar_arrive_noinc_ptr(full_mbar_ptr)
+            return
+        idx_raw = Int32(-1)
+        cand_pos = Int32(0)
+        idx = Int32(0)
+        block_idx = Int32(0)
+        local_idx = Int32(0)
+        data_base_off = Int64(0)
+        for _p in cutlass.range_constexpr((bi + _rpp - 1) // _rpp):
+            entry = Int32(_p * _rpp) + _rip
+            if entry < tile_valid:
+                cand_pos = g_start + entry
+                idx_raw = Int32(-1)
+                if cand_pos < g_end:
+                    idx_raw = Int32(topk_indices[cand_pos])
+                if cutlass.const_expr(dsv41):
+                    if idx_raw >= Int32(0):
+                        if cutlass.const_expr(_pbs_pow2):
+                            block_idx = idx_raw >> Int32(_pbs_shift)
+                            local_idx = idx_raw & Int32(_pbs_mask)
+                        else:
+                            block_idx = idx_raw // page_block_size
+                            local_idx = idx_raw - block_idx * page_block_size
+                        data_base_off = (
+                            Int64(block_idx) * stride_kv_block
+                            + Int64(local_idx) * _ios
+                        )
+                        cp_async_copy_row_bytes_sm89(
+                            kv_fp8_dst_addr + entry * Int32(kv_smem_stride),
+                            get_ptr_as_int64(kv_cache_u8, data_base_off),
+                            _sub,
+                            copy_bytes=_nope_const,
+                            threads_per_row=_tpr,
+                        )
+                else:
+                    idx = idx_raw
+                    if idx < Int32(0):
+                        idx = Int32(0)
+                    if cutlass.const_expr(_pbs_pow2):
+                        block_idx = idx >> Int32(_pbs_shift)
+                        local_idx = idx & Int32(_pbs_mask)
+                    else:
+                        block_idx = idx // page_block_size
+                        local_idx = idx - block_idx * page_block_size
+                    data_base_off = (
+                        Int64(block_idx) * stride_kv_block + Int64(local_idx) * _ios
+                    )
+                    cp_async_copy_row_bytes_sm89(
+                        kv_fp8_dst_addr + entry * Int32(kv_smem_stride),
+                        get_ptr_as_int64(kv_cache_u8, data_base_off),
+                        _sub,
+                        copy_bytes=_nope_const,
+                        threads_per_row=_tpr,
+                    )
+        # Overlap DSV4.1 FP8 tag + canonical scale/ratio staging with the
+        # in-flight cp.async payload copies issued above. Disjoint SMEM regions:
+        # cp.async writes [0..512) (SWA) or [0..256) (Indexed), while tags land
+        # at +512 and scales/ratios land in separate kv_sc / kv_ratio arrays.
+        if cutlass.const_expr(dsv41 and dsv41_fp8):
+            eo_sm89 = Int32(0)
+            tag_idx_raw = Int32(-1)
+            source_tag = Uint32(2)
+            metadata_idx = Int32(0)
+            metadata_block = Int32(0)
+            metadata_local = Int32(0)
+            for _ in cutlass.range_constexpr((bi + io_threads - 1) // io_threads):
+                entry = eo_sm89 + io_lane
+                if entry < Int32(bi):
+                    tag_idx_raw = Int32(-1)
+                    if g_start + entry < g_end:
+                        tag_idx_raw = Int32(topk_indices[g_start + entry])
+                    source_tag = Uint32(2)
+                    if tag_idx_raw >= Int32(0):
+                        source_tag = Uint32(1 if dsv41_swa else 0)
+                    st_shared_u32(
+                        kv_fp8_dst_addr + entry * Int32(kv_smem_stride) + _tag_off,
+                        source_tag,
+                    )
+                    metadata_idx = tag_idx_raw
+                    if metadata_idx < Int32(0):
+                        metadata_idx = Int32(0)
+                    if cutlass.const_expr(_pbs_pow2):
+                        metadata_block = metadata_idx >> Int32(_pbs_shift)
+                        metadata_local = metadata_idx & Int32(_pbs_mask)
+                    else:
+                        metadata_block = metadata_idx // page_block_size
+                        metadata_local = metadata_idx - metadata_block * page_block_size
+                    stage_dsv41_fp8_scales_sm89(
+                        kv_cache_u8,
+                        Int64(metadata_block) * stride_kv_block
+                        + Int64(metadata_local) * _ios,
+                        ratio_dst_addr + entry * Int32(ratio_stride),
+                        kv_sc_dst_addr + entry * Int32(8),
+                        tag_idx_raw >= Int32(0),
+                        swa=dsv41_swa,
+                    )
+                eo_sm89 += Int32(io_threads)
+            fence_acq_rel_cta()
+        cp_async_mbar_arrive_noinc_ptr(full_mbar_ptr)
+        return
 
     if cutlass.const_expr(dsv41 and not dsv41_fp8):
         tile_valid = g_end - g_start

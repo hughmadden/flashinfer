@@ -67,6 +67,7 @@ mode, so the mode is server-static and joins the kernel compile identity.
 from __future__ import annotations
 
 from functools import lru_cache
+import os
 from threading import RLock
 
 import cuda.bindings.driver as cuda
@@ -108,6 +109,11 @@ from b12x._lib.intrinsics.quantization import (
     quantize_and_pack_16_fast,
 )
 from b12x._lib.utils.device import current_cuda_stream
+from ._sm89 import (
+    quantize_and_pack_16_div_rn_sm89,
+    quantize_and_pack_16_fast_sm89,
+    target_is_pre_hopper,
+)
 
 _KV_LORA_RANK = 512
 _PE_DIM = 64
@@ -144,6 +150,16 @@ _GLM_NEXT_RECORD_BYTES = _GLM_NEXT_LATENT_DIM + _GLM_NEXT_NUM_GROUPS * 4
 _GLM_NEXT_NVFP4_RECORD_BYTES = 304
 _GLM_NEXT_E4M3_MAX_RCP = 1.0 / 448.0
 _GLM_NEXT_WRITER_LOCK = RLock()
+_SM89_MLA_DECODE_W11D_ENV = "B12X_SM89_MLA_DECODE_W11D"
+
+
+def _sm89_mla_decode_w11d_enabled() -> bool:
+    if not target_is_pre_hopper():
+        return False
+    raw = os.environ.get(_SM89_MLA_DECODE_W11D_ENV)
+    if raw is None or raw == "":
+        return True
+    return raw.strip().lower() not in ("0", "false", "off", "no")
 _GLM_NEXT_WRITER_COMPILED: dict[tuple[int, int, torch.dtype], object] = {}
 _NVFP4_WRITER_COMPILED: dict[
     tuple[int, int, torch.dtype, torch.dtype, bool, bool], object
@@ -352,9 +368,14 @@ class ConcatAndCacheNvfp4MlaFp8RopeKernel:
                         scale_u32 = cvt_f32_to_e4m3(scale_f32)
                         decoded_scale = cvt_e4m3_to_f32_via_f16(scale_u32)
                         if decoded_scale != Float32(0.0):
-                            packed64 = quantize_and_pack_16_fast(
-                                vals, rcp_approx_ftz(decoded_scale) * inv_latent
-                            )
+                            if cutlass.const_expr(target_is_pre_hopper()):
+                                packed64 = quantize_and_pack_16_fast_sm89(
+                                    vals, rcp_approx_ftz(decoded_scale) * inv_latent
+                                )
+                            else:
+                                packed64 = quantize_and_pack_16_fast(
+                                    vals, rcp_approx_ftz(decoded_scale) * inv_latent
+                                )
                     st_global_u64(dst + tid.to(Int64) * Int64(8), packed64)
                     st_global_u8(
                         dst + Int64(_NOPE_BYTES) + tid.to(Int64),
@@ -378,10 +399,22 @@ class ConcatAndCacheNvfp4MlaFp8RopeKernel:
                         if cutlass.const_expr(self.dsv41):
                             # x / s, not x * (1/s): the rounded reciprocal moves
                             # exact E2M1 midpoints off their ties-to-even.
-                            packed64 = quantize_and_pack_16_div_rn(vals, decoded_scale)
+                            if cutlass.const_expr(target_is_pre_hopper()):
+                                packed64 = quantize_and_pack_16_div_rn_sm89(
+                                    vals, decoded_scale
+                                )
+                            else:
+                                packed64 = quantize_and_pack_16_div_rn(
+                                    vals, decoded_scale
+                                )
                         else:
                             inv_scale = rcp_approx_ftz(decoded_scale)
-                            packed64 = quantize_and_pack_16_fast(vals, inv_scale)
+                            if cutlass.const_expr(target_is_pre_hopper()):
+                                packed64 = quantize_and_pack_16_fast_sm89(
+                                    vals, inv_scale
+                                )
+                            else:
+                                packed64 = quantize_and_pack_16_fast(vals, inv_scale)
                     st_global_u64(dst + tid.to(Int64) * Int64(8), packed64)
                     st_global_u8(
                         dst + Int64(_NOPE_BYTES) + tid.to(Int64),
@@ -536,12 +569,20 @@ class ConcatAndCacheGlmNextMlaKernel:
     per source token.
     """
 
-    def __init__(self, block_size: int, dsv41: bool = False):
+    def __init__(self, block_size: int, dsv41: bool = False, sm89_w11d: bool = False):
         self.block_size = int(block_size)
         self.dsv41 = bool(dsv41)
+        self.sm89_w11d = bool(sm89_w11d)
         self.snapshot_tokens = 0
         self.group_size = 32 if dsv41 else _GLM_NEXT_GROUP_SIZE
         self.lanes_per_group = self.group_size // 4
+        self.block_size_is_pow2 = (
+            self.block_size > 0 and (self.block_size & (self.block_size - 1)) == 0
+        )
+        self.block_size_shift = self.block_size.bit_length() - 1
+        self.block_size_mask = self.block_size - 1
+        self.lanes_shift = self.lanes_per_group.bit_length() - 1
+        self.lanes_mask = self.lanes_per_group - 1
 
     @cute.jit
     def __call__(
@@ -610,6 +651,124 @@ class ConcatAndCacheGlmNextMlaKernel:
         token64 = token.to(Int64)
 
         slot = Int64(slot_mapping[token])
+        if cutlass.const_expr(self.sm89_w11d and target_is_pre_hopper()):
+            if (slot >= Int64(0)) & (slot < slot_capacity):
+                block_idx = Int64(0)
+                block_off = Int64(0)
+                if cutlass.const_expr(self.block_size_is_pow2):
+                    block_idx = slot >> Int64(self.block_size_shift)
+                    block_off = slot & Int64(self.block_size_mask)
+                else:
+                    if slot <= Int64(0x7FFFFFFF):
+                        slot32 = slot.to(Int32)
+                        blk32 = slot32 // Int32(self.block_size)
+                        off32 = slot32 - blk32 * Int32(self.block_size)
+                        block_idx = blk32.to(Int64)
+                        block_off = off32.to(Int64)
+                    else:
+                        block_idx = slot // Int64(self.block_size)
+                        block_off = slot - block_idx * Int64(self.block_size)
+
+                write_ok = cutlass.Boolean(True)
+                if cutlass.const_expr(self.snapshot_tokens > 0):
+                    write_ok = block_off >= Int64(self.snapshot_tokens)
+                if write_ok:
+                    dst = (
+                        get_ptr_as_int64(kv_cache, 0)
+                        + block_idx * block_stride
+                        + block_off * entry_stride
+                    )
+                    group = tid >> Int32(self.lanes_shift)
+                    lane = tid & Int32(self.lanes_mask)
+                    src_elem = (
+                        token64 * kv_c_stride
+                        + group.to(Int64) * Int64(self.group_size)
+                        + lane.to(Int64) * Int64(4)
+                    )
+                    pair01 = _ld_global_u32(get_ptr_as_int64(kv_c, src_elem))
+                    pair23 = _ld_global_u32(
+                        get_ptr_as_int64(kv_c, src_elem + Int64(2))
+                    )
+                    v0, v1 = _bf16x2_to_f32x2(pair01)
+                    v2, v3 = _bf16x2_to_f32x2(pair23)
+
+                    group_amax = fabs_f32(v0)
+                    group_amax = fmax_f32(group_amax, fabs_f32(v1))
+                    group_amax = fmax_f32(group_amax, fabs_f32(v2))
+                    group_amax = fmax_f32(group_amax, fabs_f32(v3))
+                    group_amax = fmax_f32(
+                        group_amax,
+                        cute.arch.shuffle_sync_bfly(group_amax, offset=1),
+                    )
+                    group_amax = fmax_f32(
+                        group_amax,
+                        cute.arch.shuffle_sync_bfly(group_amax, offset=2),
+                    )
+                    group_amax = fmax_f32(
+                        group_amax,
+                        cute.arch.shuffle_sync_bfly(group_amax, offset=4),
+                    )
+                    if cutlass.const_expr(not self.dsv41):
+                        group_amax = fmax_f32(
+                            group_amax,
+                            cute.arch.shuffle_sync_bfly(group_amax, offset=8),
+                        )
+                        group_amax = fmax_f32(
+                            group_amax,
+                            cute.arch.shuffle_sync_bfly(group_amax, offset=16),
+                        )
+
+                    if cutlass.const_expr(self.dsv41):
+                        scale, scale_byte = pow2_ceil_ue8m0(
+                            fmax_f32(group_amax, Float32(1e-4))
+                            * Float32(_E4M3_MAX_RCP)
+                        )
+                    else:
+                        scale = Float32(1.0)
+                        if group_amax != Float32(0.0):
+                            scale = group_amax * Float32(_GLM_NEXT_E4M3_MAX_RCP)
+                    inv_scale = rcp_approx_ftz(scale)
+                    packed = cvt_f32x4_to_e4m3x4(
+                        v0 * inv_scale,
+                        v1 * inv_scale,
+                        v2 * inv_scale,
+                        v3 * inv_scale,
+                    )
+                    st_global_u32(
+                        dst
+                        + group.to(Int64) * Int64(self.group_size)
+                        + lane.to(Int64) * Int64(4),
+                        packed,
+                    )
+                    if cutlass.const_expr(self.dsv41):
+                        # Pack all 4 groups owned by this warp into one aligned u32 store.
+                        sb0 = scale_byte & Uint32(0xFF)
+                        sb1 = cute.arch.shuffle_sync(sb0, Int32(8))
+                        sb2 = cute.arch.shuffle_sync(sb0, Int32(16))
+                        sb3 = cute.arch.shuffle_sync(sb0, Int32(24))
+                        if (tid & Int32(31)) == Int32(0):
+                            packed_sb = (
+                                sb0
+                                | (sb1 << Uint32(8))
+                                | (sb2 << Uint32(16))
+                                | (sb3 << Uint32(24))
+                            )
+                            st_global_u32(
+                                dst
+                                + Int64(_GLM_NEXT_SCALE_OFFSET)
+                                + (tid >> Int32(5)).to(Int64) * Int64(4),
+                                packed_sb,
+                            )
+                    else:
+                        if lane == Int32(0):
+                            st_global_f32(
+                                dst
+                                + Int64(_GLM_NEXT_SCALE_OFFSET)
+                                + group.to(Int64) * Int64(4),
+                                scale,
+                            )
+            return
+
         valid = (slot >= Int64(0)) & (slot < slot_capacity)
         if cutlass.const_expr(self.snapshot_tokens > 0):
             valid = valid & (
@@ -702,12 +861,25 @@ class ConcatAndCacheGlmNextMlaKernel:
 class SnapshotAndCacheDsv41SwaKernel(ConcatAndCacheGlmNextMlaKernel):
     """Copy immutable ring bytes and encode appended records into disjoint ranges."""
 
-    def __init__(self, block_size: int, snapshot_tokens: int):
-        super().__init__(block_size, dsv41=True)
+    def __init__(self, block_size: int, snapshot_tokens: int, sm89_w11d: bool = False):
+        super().__init__(block_size, dsv41=True, sm89_w11d=sm89_w11d)
         self.snapshot_tokens = snapshot_tokens
         total_bytes = snapshot_tokens * 528
         self.wide_copy = (total_bytes % 2048) == 0
-        self.copy_tiles = total_bytes // (2048 if self.wide_copy else 1024)
+        raw_tiles = total_bytes // (2048 if self.wide_copy else 1024)
+        self.raw_copy_tiles = raw_tiles
+        if self.sm89_w11d and target_is_pre_hopper():
+            # Coarsen to a power-of-2 CTA count per request (2-4 hoisted 16B
+            # loads per CTA) to eliminate runtime div.s32 and cut wave overhead.
+            target_tiles = max(1, (raw_tiles + 1) // 2)
+            pow2_tiles = 1 << (target_tiles.bit_length() - 1)
+            self.copy_tiles = min(32, max(1, pow2_tiles))
+        else:
+            self.copy_tiles = raw_tiles
+        self.copy_tiles_shift = self.copy_tiles.bit_length() - 1
+        self.copy_tiles_mask = self.copy_tiles - 1
+        self.full_copy_iters = raw_tiles // self.copy_tiles
+        self.rem_copy_tiles = raw_tiles % self.copy_tiles
 
     @cute.jit
     def __call__(
@@ -763,25 +935,71 @@ class SnapshotAndCacheDsv41SwaKernel(ConcatAndCacheGlmNextMlaKernel):
         tid, _, _ = cute.arch.thread_idx()
         copies = num_requests * Int32(self.copy_tiles)
         if task < copies:
-            request = task // Int32(self.copy_tiles)
-            tile = task % Int32(self.copy_tiles)
-            state = Int64(history_rows[request])
-            if (state >= Int64(0)) & (state < history_capacity):
-                if cutlass.const_expr(self.wide_copy):
-                    offset = Int64(tile) * Int64(2048) + Int64(tid) * Int64(16)
-                    source = (
-                        get_ptr_as_int64(history, 0) + state * history_stride + offset
-                    )
-                    destination = (
-                        get_ptr_as_int64(cache, 0)
-                        + Int64(request) * cache_stride
-                        + offset
-                    )
-                    v0, v1, v2, v3 = ld_global_nc_v4_u32(source)
-                    st_global_v4_u32(destination, v0, v1, v2, v3)
+            if cutlass.const_expr(self.sm89_w11d and target_is_pre_hopper()):
+                if cutlass.const_expr(self.copy_tiles_shift == 0):
+                    request = task
+                    tile = Int32(0)
                 else:
-                    if Int32(tid) < Int32(64):
-                        offset = Int64(tile) * Int64(1024) + Int64(tid) * Int64(16)
+                    request = task >> Int32(self.copy_tiles_shift)
+                    tile = task & Int32(self.copy_tiles_mask)
+                state = Int64(history_rows[request])
+                if (state >= Int64(0)) & (state < history_capacity):
+                    tile_bytes = 2048 if self.wide_copy else 1024
+                    active_copy_lane = cutlass.Boolean(True)
+                    if cutlass.const_expr(not self.wide_copy):
+                        active_copy_lane = Int32(tid) < Int32(64)
+                    if active_copy_lane:
+                        base_src = (
+                            get_ptr_as_int64(history, 0)
+                            + state * history_stride
+                            + Int64(tid) * Int64(16)
+                        )
+                        base_dst = (
+                            get_ptr_as_int64(cache, 0)
+                            + Int64(request) * cache_stride
+                            + Int64(tid) * Int64(16)
+                        )
+                        loaded = []
+                        for it in cutlass.range_constexpr(self.full_copy_iters):
+                            off = Int64(tile + Int32(it * self.copy_tiles)) * Int64(
+                                tile_bytes
+                            )
+                            loaded.append(ld_global_nc_v4_u32(base_src + off))
+                        tail0 = Uint32(0)
+                        tail1 = Uint32(0)
+                        tail2 = Uint32(0)
+                        tail3 = Uint32(0)
+                        if cutlass.const_expr(self.rem_copy_tiles > 0):
+                            if tile < Int32(self.rem_copy_tiles):
+                                tail_off = Int64(
+                                    tile
+                                    + Int32(self.full_copy_iters * self.copy_tiles)
+                                ) * Int64(tile_bytes)
+                                tail0, tail1, tail2, tail3 = ld_global_nc_v4_u32(
+                                    base_src + tail_off
+                                )
+                        for it in cutlass.range_constexpr(self.full_copy_iters):
+                            off = Int64(tile + Int32(it * self.copy_tiles)) * Int64(
+                                tile_bytes
+                            )
+                            v0, v1, v2, v3 = loaded[it]
+                            st_global_v4_u32(base_dst + off, v0, v1, v2, v3)
+                        if cutlass.const_expr(self.rem_copy_tiles > 0):
+                            if tile < Int32(self.rem_copy_tiles):
+                                tail_off = Int64(
+                                    tile
+                                    + Int32(self.full_copy_iters * self.copy_tiles)
+                                ) * Int64(tile_bytes)
+                                st_global_v4_u32(
+                                    base_dst + tail_off, tail0, tail1, tail2, tail3
+                                )
+            else:
+                request = task // Int32(self.copy_tiles)
+                tile = task % Int32(self.copy_tiles)
+                state = Int64(history_rows[request])
+                if (state >= Int64(0)) & (state < history_capacity):
+                    if cutlass.const_expr(self.wide_copy):
+                        offset = Int64(tile) * Int64(2048) + Int64(tid) * Int64(16)
                         source = (
                             get_ptr_as_int64(history, 0)
                             + state * history_stride
@@ -794,6 +1012,21 @@ class SnapshotAndCacheDsv41SwaKernel(ConcatAndCacheGlmNextMlaKernel):
                         )
                         v0, v1, v2, v3 = ld_global_nc_v4_u32(source)
                         st_global_v4_u32(destination, v0, v1, v2, v3)
+                    else:
+                        if Int32(tid) < Int32(64):
+                            offset = Int64(tile) * Int64(1024) + Int64(tid) * Int64(16)
+                            source = (
+                                get_ptr_as_int64(history, 0)
+                                + state * history_stride
+                                + offset
+                            )
+                            destination = (
+                                get_ptr_as_int64(cache, 0)
+                                + Int64(request) * cache_stride
+                                + offset
+                            )
+                            v0, v1, v2, v3 = ld_global_nc_v4_u32(source)
+                            st_global_v4_u32(destination, v0, v1, v2, v3)
         else:
             self._write_record(
                 kv_c,
@@ -1458,11 +1691,15 @@ def page_nbytes(
 
 
 @lru_cache(maxsize=None)
-def _build_compressed_cache_writer(page_size: int, cache_kind: str, cache_format: str):
+def _build_compressed_cache_writer(
+    page_size: int, cache_kind: str, cache_format: str, sm89_w11d: bool = False
+):
     if cache_format == "deepseek_v4":
         return DeepSeekV4CacheWriter(page_size)
     if cache_kind == "swa":
-        return ConcatAndCacheGlmNextMlaKernel(page_size, dsv41=True)
+        return ConcatAndCacheGlmNextMlaKernel(
+            page_size, dsv41=True, sm89_w11d=sm89_w11d
+        )
     return ConcatAndCacheNvfp4MlaFp8RopeKernel(
         page_size, is_bf16=True, has_rope=False, dsv41=True
     )
@@ -1556,31 +1793,37 @@ def _compressed_cache_writer_args(
 def _compressed_cache_writer_launch(
     kv, cache, slot_mapping, page_size, cache_kind, cache_format
 ):
-    kernel = _build_compressed_cache_writer(page_size, cache_kind, cache_format)
+    sm89_w11d = _sm89_mla_decode_w11d_enabled()
+    kernel = _build_compressed_cache_writer(
+        page_size, cache_kind, cache_format, sm89_w11d=sm89_w11d
+    )
     args = _compressed_cache_writer_args(
         kv, cache, slot_mapping, page_size, cache_kind, cache_format
     )
+    is_sm89 = target_is_pre_hopper()
+    base_key = (
+        tensor_compile_fact("kv", kv, dynamic_dims=(0,), dynamic_strides=(0,)),
+        tensor_compile_fact(
+            "cache", cache, dynamic_dims=(0, 1), dynamic_strides=(0,)
+        ),
+        tensor_compile_fact("slot_mapping", slot_mapping, dynamic_dims=(0,)),
+        page_size,
+        cache_kind,
+        cache_format,
+    )
+    base_labels = (
+        "kv",
+        "cache",
+        "slot_mapping",
+        "page_size",
+        "cache_kind",
+        "cache_format",
+    )
     spec = KernelCompileSpec.from_key(
         "attention.compressed_sparse_mla.kv_cache",
-        1,
-        (
-            tensor_compile_fact("kv", kv, dynamic_dims=(0,), dynamic_strides=(0,)),
-            tensor_compile_fact(
-                "cache", cache, dynamic_dims=(0, 1), dynamic_strides=(0,)
-            ),
-            tensor_compile_fact("slot_mapping", slot_mapping, dynamic_dims=(0,)),
-            page_size,
-            cache_kind,
-            cache_format,
-        ),
-        labels=(
-            "kv",
-            "cache",
-            "slot_mapping",
-            "page_size",
-            "cache_kind",
-            "cache_format",
-        ),
+        2 if is_sm89 else 1,
+        base_key + ((int(sm89_w11d),) if is_sm89 else ()),
+        labels=base_labels + (("sm89_w11d",) if is_sm89 else ()),
     )
     return kernel, args, spec
 
@@ -1644,8 +1887,10 @@ def _validate_cache_snapshot(
 
 
 @lru_cache(maxsize=None)
-def _build_snapshot_cache_writer(page_size, snapshot_tokens):
-    return SnapshotAndCacheDsv41SwaKernel(page_size, snapshot_tokens)
+def _build_snapshot_cache_writer(page_size, snapshot_tokens, sm89_w11d: bool = False):
+    return SnapshotAndCacheDsv41SwaKernel(
+        page_size, snapshot_tokens, sm89_w11d=sm89_w11d
+    )
 
 
 def _snapshot_cache_writer_args(kv, cache, slots, history, history_rows, page_size):
@@ -1671,13 +1916,20 @@ def _snapshot_cache_writer_args(kv, cache, slots, history, history_rows, page_si
 def _snapshot_cache_writer_launch(
     kv, cache, slots, history, history_rows, page_size, snapshot_tokens
 ):
-    kernel = _build_snapshot_cache_writer(page_size, snapshot_tokens)
+    sm89_w11d = _sm89_mla_decode_w11d_enabled()
+    kernel = _build_snapshot_cache_writer(
+        page_size, snapshot_tokens, sm89_w11d=sm89_w11d
+    )
     args = _snapshot_cache_writer_args(
         kv, cache, slots, history, history_rows, page_size
     )
+    is_sm89 = target_is_pre_hopper()
+    extra_facts = {"page_size": page_size, "snapshot_tokens": snapshot_tokens}
+    if is_sm89:
+        extra_facts["sm89_w11d"] = int(sm89_w11d)
     spec = KernelCompileSpec.from_facts(
         "attention.compressed_sparse_mla.snapshot_cache",
-        2,
+        3 if is_sm89 else 2,
         tensor_compile_fact("kv", kv, dynamic_dims=(0,), dynamic_strides=(0,)),
         tensor_compile_fact("cache", cache, dynamic_dims=(0, 1), dynamic_strides=(0,)),
         tensor_compile_fact("slots", slots, dynamic_dims=(0,)),
@@ -1685,6 +1937,6 @@ def _snapshot_cache_writer_launch(
             "history", history, dynamic_dims=(0, 1), dynamic_strides=(0,)
         ),
         tensor_compile_fact("history_rows", history_rows, dynamic_dims=(0,)),
-        {"page_size": page_size, "snapshot_tokens": snapshot_tokens},
+        extra_facts,
     )
     return kernel, args, spec

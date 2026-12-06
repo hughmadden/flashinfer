@@ -472,11 +472,29 @@ class _Pair:
         ) and isinstance(self.second, CompactBlockStoragePlane)
         self.shared_words = 0
         if self.compact_pair:
-            self.shared_words = max(
-                self.first.groups_per_task * 128 if self.first.shared_exceptions else 0,
-                self.second.groups_per_task * 128
+            first_words = (
+                (
+                    self.first.warps
+                    if self.first.uses_prefetched_group
+                    else self.first.groups_per_task
+                )
+                * 128
+                if self.first.shared_exceptions
+                else 0
+            )
+            second_words = (
+                (
+                    self.second.warps
+                    if self.second.uses_prefetched_group
+                    else self.second.groups_per_task
+                )
+                * 128
                 if self.second.shared_exceptions
-                else 0,
+                else 0
+            )
+            self.shared_words = max(
+                first_words,
+                second_words,
                 2 * self.packed_routes.rounded if self.packed_routes is not None else 0,
             )
         self.threads = max(

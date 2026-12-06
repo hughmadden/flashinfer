@@ -13,7 +13,7 @@ import cutlass
 import cutlass.cute as cute
 
 from .smem import SM120_SMEM_CARVEOUT_BYTES
-from .traits import ComputeMode, ModelType, ScaleFormat, UnifiedMLATraits
+from .traits import ComputeMode, ModelType, UnifiedMLATraits
 
 _MG_N_HG = 2
 _KV_BUF_COUNT = 2
@@ -106,7 +106,11 @@ class SmemLayoutMG:
 
 
 def make_smem_layout_mg(
-    traits: UnifiedMLATraits, mg_n_hg: int = _MG_N_HG
+    traits: UnifiedMLATraits,
+    mg_n_hg: int = _MG_N_HG,
+    *,
+    sm89_dsv41_fp8_qk: bool = False,
+    sm89_dsv41_swa_stride_560: bool = False,
 ) -> SmemLayoutMG:
     # DSV4 (has_extra_cache) staged the 448B NoPE only (rope from global, UE8M0
     # footer in kv_sc). GLM (ARBITRARY_FP32, no extra cache) stages the 528B
@@ -124,7 +128,7 @@ def make_smem_layout_mg(
     d_nope = traits.d_nope
     num_scales = traits.num_scales
     n_v_chunks = traits.n_v_chunks
-    q_nope_stride = traits.q_nope_stride
+    q_nope_stride = 528 if sm89_dsv41_fp8_qk else traits.q_nope_stride
     bufs = _KV_BUF_COUNT
     # MG head-group count: 2 (heads % 32 == 0, the validated path) or 1 (heads ==
     # 16, the small-TP shard). All *_bytes (group buffers) below are mg_n_hg *
@@ -133,12 +137,23 @@ def make_smem_layout_mg(
     # across both, so the group-0 byte offsets the kernel computes are unchanged.
     heads_per_cta = mg_n_hg * hpb
 
-    bf16_qk = traits.compute_mode == ComputeMode.BF16
+    bf16_qk = (traits.compute_mode == ComputeMode.BF16) and not sm89_dsv41_fp8_qk
     # BF16-QK and GLM FP8 use Q-rope scratch aliased onto W_FP8. BF16 reloads
     # that small scratch cooperatively between tiles instead of keeping the
     # ldmatrix fragments live (and spilled) across the full kernel.
     alias_qrope = bf16_qk or is_glm
     dsv41_fp8_pv = traits.model_type == ModelType.DSV41 and traits.fp8_internal
+    # DSV4.1 FP8-PV at mg_n_hg==2 single-buffers the 528B zero-bank-conflict KV
+    # stage (512B payload + source_tag at +512) plus scale/ratio sidecars, fitting
+    # 32 heads/CTA in 80.0 KiB (< 99 KiB SM89/SM120 carveout) and halving CTA
+    # count, global KV gather, and in-place normalization work on H=32/64 prefill.
+    # On SM89 with native FP8 QK (``sm89_dsv41_fp8_qk=True``), Q shrinks from
+    # 33,280B BF16 to 16,896B E4M3 (with inline UE8M0 scales in the 16B row tail)
+    # and ``reduce`` aliases warp_sum onto warp_max (disjoint lifetimes), letting
+    # full double-buffered KV (bufs=2) fit mg_n_hg==2 in 100,992B <= 101,376B.
+    dsv41_fp8_single_buf = dsv41_fp8_pv and mg_n_hg == 2 and not sm89_dsv41_fp8_qk
+    if dsv41_fp8_single_buf:
+        bufs = 1
     # DSV4.1 BF16 at mg_n_hg==2 uses a hybrid KV stage: three 64x304B buffers
     # (58,368B total) triple-buffer indexed NVFP4 tiles (304B bank-conflict-free
     # stride) and single-buffer 64x544B SWA MXFP8 tiles in slots 0..1 (34,816B
@@ -155,8 +170,28 @@ def make_smem_layout_mg(
     # stride (448-B payload + 16-B pad) is part of the shared-memory bank layout,
     # not merely copy padding; FlashInfer retains it for BF16 QK as well.  The
     # XV-RoPE weights alias W_FP8 below, so the padded double buffer still fits
-    # the SM120 carveout.
-    kv_smem_stride = 304 if dsv41_hybrid_kv else traits.kv_smem_stride
+    # the SM120 carveout.  DSV4.1 FP8-PV uses a 528-B stride (512-B canonical
+    # E4M3 payload + 4-B source_tag at +512; 528 % 128 == 16 -> 0-way ldmatrix
+    # bank conflicts) because scales are staged directly into kv_sc/kv_ratio.
+    # On SM89 BF16 mg_n_hg==1, SWA uses a 560-B stride (560/4 % 32 == 12 -> 0-way
+    # bank conflicts for 8-row LDS.128/u16 accesses; still fits 99 KiB double-buf).
+    kv_smem_stride = (
+        304
+        if dsv41_hybrid_kv
+        else (
+            528
+            if dsv41_fp8_pv
+            else (
+                560
+                if (
+                    sm89_dsv41_swa_stride_560
+                    and traits.model_type == ModelType.DSV41
+                    and not traits.fp8_internal
+                )
+                else traits.kv_smem_stride
+            )
+        )
+    )
 
     off = 0
 
@@ -203,11 +238,20 @@ def make_smem_layout_mg(
         q_fp8_bytes = mg_n_hg * q_fp8_group_bytes
         off = q_fp8_off + q_fp8_bytes
 
-        q_sc_off = off
-        q_sc_stride = num_scales
-        q_sc_group_bytes = hpb * num_scales * 4
-        q_sc_bytes = mg_n_hg * q_sc_group_bytes
-        off = q_sc_off + q_sc_bytes
+        if sm89_dsv41_fp8_qk:
+            # SM89 DSV4.1 native FP8 QK packs the 8 UE8M0 scale bytes inline in
+            # each q_fp8 row's 16B bank-padding tail [512..520), so no separate
+            # q_sc region is needed (saves 1,024B for mg_n_hg==2).
+            q_sc_off = 0
+            q_sc_stride = 0
+            q_sc_group_bytes = 0
+            q_sc_bytes = 0
+        else:
+            q_sc_off = off
+            q_sc_stride = num_scales
+            q_sc_group_bytes = hpb * num_scales * 4
+            q_sc_bytes = mg_n_hg * q_sc_group_bytes
+            off = q_sc_off + q_sc_bytes
 
     off = _align_up(off, 128)
     kv_fp8_off = off
@@ -260,9 +304,18 @@ def make_smem_layout_mg(
     off = mbar_off + mbar_bytes
 
     reduce_off = off
-    reduce_group_bytes = 2 * _MATH_WARPS * hpb * 4
-    reduce_warp_max_group_off = 0
-    reduce_warp_sum_group_off = _MATH_WARPS * hpb * 4
+    if sm89_dsv41_fp8_qk:
+        # warp_max is only live inside the tile loop (S4) while warp_sum is
+        # written only in s4_finalize_row_sum_mg2 after the tile loop and its
+        # closing barrier. Aliasing them saves 1,024B at mg_n_hg==2 so full
+        # double-buffered KV fits in 100,992B (< 101,376B SM89 carveout).
+        reduce_group_bytes = _MATH_WARPS * hpb * 4
+        reduce_warp_max_group_off = 0
+        reduce_warp_sum_group_off = 0
+    else:
+        reduce_group_bytes = 2 * _MATH_WARPS * hpb * 4
+        reduce_warp_max_group_off = 0
+        reduce_warp_sum_group_off = _MATH_WARPS * hpb * 4
     reduce_bytes = mg_n_hg * reduce_group_bytes
     off = reduce_off + reduce_bytes
 
@@ -276,11 +329,7 @@ def make_smem_layout_mg(
     w_fp8_stride = bi + _W_FP8_PAD
     w_fp8_group_bytes = hpb * w_fp8_stride
     w_fp8_parity_bytes = mg_n_hg * w_fp8_group_bytes
-    w_fp8_bufs = (
-        4
-        if (is_glm and traits.scale_format == ScaleFormat.ARBITRARY_FP32)
-        else _W_FP8_BUF_COUNT
-    )
+    w_fp8_bufs = _W_FP8_BUF_COUNT
     off = w_fp8_off + w_fp8_parity_bytes * w_fp8_bufs
 
     if alias_qrope:
@@ -371,9 +420,18 @@ def make_smem_layout_mg(
 
 
 def get_prefill_mg_shared_storage_cls(
-    traits: UnifiedMLATraits, mg_n_hg: int = _MG_N_HG
+    traits: UnifiedMLATraits,
+    mg_n_hg: int = _MG_N_HG,
+    *,
+    sm89_dsv41_fp8_qk: bool = False,
+    sm89_dsv41_swa_stride_560: bool = False,
 ):
-    layout = make_smem_layout_mg(traits, mg_n_hg)
+    layout = make_smem_layout_mg(
+        traits,
+        mg_n_hg,
+        sm89_dsv41_fp8_qk=sm89_dsv41_fp8_qk,
+        sm89_dsv41_swa_stride_560=sm89_dsv41_swa_stride_560,
+    )
 
     class SharedStorageMG:
         pass
@@ -444,14 +502,25 @@ def get_prefill_mg_shared_storage_cls(
             **tail,
         }
     elif is_glm:
-        # GLM FP8: {q_fp8, q_sc} only; Q-rope scratch aliases W_FP8 (no field).
-        SharedStorageMG.__annotations__ = {
-            "q_fp8": cute.struct.Align[
-                cute.struct.MemRange[cutlass.Uint8, int(layout.q_fp8_bytes)], 128
-            ],
-            "q_sc": cute.struct.MemRange[cutlass.Float32, int(layout.q_sc_bytes // 4)],
-            **tail,
-        }
+        # GLM FP8: {q_fp8, q_sc} only (or {q_fp8} when q_sc_bytes==0 for SM89
+        # DSV4.1 inline UE8M0 Q scales); Q-rope scratch aliases W_FP8.
+        if layout.q_sc_bytes > 0:
+            SharedStorageMG.__annotations__ = {
+                "q_fp8": cute.struct.Align[
+                    cute.struct.MemRange[cutlass.Uint8, int(layout.q_fp8_bytes)], 128
+                ],
+                "q_sc": cute.struct.MemRange[
+                    cutlass.Float32, int(layout.q_sc_bytes // 4)
+                ],
+                **tail,
+            }
+        else:
+            SharedStorageMG.__annotations__ = {
+                "q_fp8": cute.struct.Align[
+                    cute.struct.MemRange[cutlass.Uint8, int(layout.q_fp8_bytes)], 128
+                ],
+                **tail,
+            }
     else:
         SharedStorageMG.__annotations__ = {
             "q_rope": cute.struct.Align[
@@ -467,10 +536,9 @@ def get_prefill_mg_shared_storage_cls(
     if layout.bf16_qk:
         expected_offsets = {"q_nope_bf16": layout.q_nope_bf16_off}
     elif is_glm:
-        expected_offsets = {
-            "q_fp8": layout.q_fp8_off,
-            "q_sc": layout.q_sc_off,
-        }
+        expected_offsets = {"q_fp8": layout.q_fp8_off}
+        if layout.q_sc_bytes > 0:
+            expected_offsets["q_sc"] = layout.q_sc_off
     else:
         expected_offsets = {
             "q_rope": layout.q_rope_off,
@@ -542,7 +610,8 @@ def _run_module_asserts() -> None:
         fp8_internal=True,
     )
     v41_layout = make_smem_layout_mg(v41_fp8, mg_n_hg=1)
-    assert v41_layout.kv_smem_stride == 544
+    assert v41_layout.kv_smem_stride == 528
+    assert v41_layout.kv_bufs == 2
     assert v41_layout.kv_sc_buf_bytes == 64 * 8
     assert v41_layout.kv_ratio_stride == 64
     assert v41_layout.kv_ratio_buf_bytes == 64 * 64
@@ -552,6 +621,39 @@ def _run_module_asserts() -> None:
     )
     get_prefill_mg_shared_storage_cls(v41_fp8, mg_n_hg=1)
 
+    v41_layout_2 = make_smem_layout_mg(v41_fp8, mg_n_hg=2)
+    assert v41_layout_2.heads_per_cta == 32
+    assert v41_layout_2.kv_smem_stride == 528
+    assert v41_layout_2.kv_bufs == 1
+    assert v41_layout_2.kv_sc_buf_bytes == 64 * 8
+    assert v41_layout_2.kv_ratio_stride == 64
+    assert v41_layout_2.kv_ratio_buf_bytes == 64 * 64
+    assert v41_layout_2.total_bytes < SM120_SMEM_CARVEOUT_BYTES, (
+        f"V4.1 FP8-PV MG2 prefill smem {v41_layout_2.total_bytes}B exceeds "
+        f"SM120 carveout {SM120_SMEM_CARVEOUT_BYTES}B"
+    )
+    get_prefill_mg_shared_storage_cls(v41_fp8, mg_n_hg=2)
+
+    # SM89 native FP8-QK + FP8-PV DSV4.1 layout: inline UE8M0 Q scales +
+    # aliased warp_max/warp_sum fit full double-buffered KV at mg_n_hg in {1,2}.
+    for nhg in (1, 2):
+        v41_sm89_fp8 = make_smem_layout_mg(
+            v41_fp8, mg_n_hg=nhg, sm89_dsv41_fp8_qk=True
+        )
+        assert not v41_sm89_fp8.bf16_qk
+        assert v41_sm89_fp8.q_nope_stride == 528
+        assert v41_sm89_fp8.q_sc_bytes == 0
+        assert v41_sm89_fp8.kv_smem_stride == 528
+        assert v41_sm89_fp8.kv_bufs == 2
+        assert v41_sm89_fp8.reduce_warp_sum_group_off == 0
+        assert v41_sm89_fp8.total_bytes < SM120_SMEM_CARVEOUT_BYTES, (
+            f"SM89 V4.1 FP8-QK MG{nhg} smem {v41_sm89_fp8.total_bytes}B exceeds "
+            f"carveout {SM120_SMEM_CARVEOUT_BYTES}B"
+        )
+        get_prefill_mg_shared_storage_cls(
+            v41_fp8, mg_n_hg=nhg, sm89_dsv41_fp8_qk=True
+        )
+
     v41_bf16 = make_unified_traits(
         ModelType.DSV41, ComputeMode.BF16, ScaleFormat.NVFP4_E4M3
     )
@@ -559,6 +661,16 @@ def _run_module_asserts() -> None:
     assert v41_bf16_1.kv_smem_stride == 544
     assert v41_bf16_1.total_bytes < SM120_SMEM_CARVEOUT_BYTES
     get_prefill_mg_shared_storage_cls(v41_bf16, mg_n_hg=1)
+
+    v41_bf16_1_560 = make_smem_layout_mg(
+        v41_bf16, mg_n_hg=1, sm89_dsv41_swa_stride_560=True
+    )
+    assert v41_bf16_1_560.kv_smem_stride == 560
+    assert v41_bf16_1_560.kv_bufs == 2
+    assert v41_bf16_1_560.total_bytes < SM120_SMEM_CARVEOUT_BYTES
+    get_prefill_mg_shared_storage_cls(
+        v41_bf16, mg_n_hg=1, sm89_dsv41_swa_stride_560=True
+    )
 
     v41_bf16_2 = make_smem_layout_mg(v41_bf16, mg_n_hg=2)
     assert v41_bf16_2.heads_per_cta == 32

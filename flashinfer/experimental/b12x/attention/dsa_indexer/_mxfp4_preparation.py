@@ -101,7 +101,9 @@ def resolve_fused_mxfp4_kwargs(query, config, device):
         grid_layout=fused.grid_layout,
         ordered_output=fused.ordered_output,
         output_position_capacity=query.max_page_table_width * query.page_size,
-        state_reset_pdl=fused.state_reset_pdl,
+        state_reset_pdl=(
+            fused.state_reset_pdl and device.identity.compute_capability[0] >= 9
+        ),
         vector_output_pairs=fused.vector_output_pairs,
         mxfp4_warp_weights=fused.mxfp4_warp_weights,
         mxfp4_aligned_q=fused.mxfp4_aligned_q,

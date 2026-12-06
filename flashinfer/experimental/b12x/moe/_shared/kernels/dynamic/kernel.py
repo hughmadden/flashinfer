@@ -770,7 +770,9 @@ class MoEDynamicKernelBackend:
         self.w4a8_named_pipeline = (
             self.w4a8_repacked and self.is_w4a8 and mma_tiler_mn[0] <= 32
         )
-        self.smem_capacity = utils.get_smem_capacity_in_bytes("sm_120")
+        from b12x._lib.sm80_pipeline import target_smem_arch
+
+        self.smem_capacity = utils.get_smem_capacity_in_bytes(target_smem_arch())
         self.buffer_align_bytes = 1024
 
         self.epilog_sync_barrier = pipeline.NamedBarrier(

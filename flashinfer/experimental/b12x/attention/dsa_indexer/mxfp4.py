@@ -20,6 +20,7 @@ from ..._lib.compiler import KernelCompileSpec, compile as b12x_compile
 from ..._lib.program_cache import program_cache
 from b12x._lib.intrinsics.conversion import (
     cvt_fp32x2_to_e2m1x2,
+    e2m1x8_to_e4m3x8,
     f16x2_to_f32x2,
     pow2_ceil_ue8m0,
     ue8m0_to_output_scale,
@@ -35,6 +36,7 @@ from b12x._lib.intrinsics.memory import (
     st_global_v4_u32,
     u32_as_f32,
 )
+from b12x._lib.intrinsics.mma import mma_m16n8k32_f32_e4m3
 from b12x._lib.intrinsics.atomics import (
     atomic_add_shared_i32,
     ld_shared_i32,
@@ -43,6 +45,7 @@ from b12x._lib.intrinsics.atomics import (
     st_shared_i32,
 )
 from ..._lib.runtime_control import raise_if_kernel_resolution_frozen
+from b12x._lib.sm80_pipeline import target_is_pre_hopper
 from b12x._lib.utils.device import current_cuda_stream
 from b12x._lib.utils.pointers import make_ptr
 
@@ -126,7 +129,10 @@ class _Quantize:
             _, sf = pow2_ceil_ue8m0(amax * Float32(1.0 / 6.0))
             scaled = v * ue8m0_to_output_scale(sf)
             other = cute.arch.shuffle_sync_bfly(scaled, offset=1)
-            packed = cvt_fp32x2_to_e2m1x2(scaled, other)
+            if cutlass.const_expr(target_is_pre_hopper()):
+                packed = _cvt_fp32x2_to_e2m1x2_sm89(scaled, other)
+            else:
+                packed = cvt_fp32x2_to_e2m1x2(scaled, other)
             data_base = Int64(row) * Int64(64)
             scale_base = Int64(row) * Int64(4)
             valid = True
@@ -151,7 +157,102 @@ class _Quantize:
 
 
 @dsl_user_op
-def _mxfp4_mma(
+def _cvt_fp32x2_to_e2m1x2_sm89(
+    v0: Float32, v1: Float32, *, loc=None, ip=None
+) -> Uint32:
+    """Branchless SM89 FP32x2 -> E2M1x2 matching ``cvt.rn.satfinite.e2m1x2.f32``.
+
+    ``v0`` occupies low nibble [3:0] and ``v1`` occupies high nibble [7:4].
+    """
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [
+                Float32(v0).ir_value(loc=loc, ip=ip),
+                Float32(v1).ir_value(loc=loc, ip=ip),
+            ],
+            """
+            {
+                .reg .pred p2, p1, p0;
+                .reg .b32 b, u, s, t1, t0l, t0h, t0, r0, r1;
+
+                mov.b32 b, $1;
+                and.b32 u, b, 0x7FFFFFFF;
+                shr.u32 s, b, 28;
+                and.b32 s, s, 8;
+                setp.ge.u32 p2, u, 0x3FE00000;
+                selp.u32 t1, 0x40600000, 0x3F400000, p2;
+                setp.ge.u32 p1, u, t1;
+                selp.u32 t0l, 0x3FA00000, 0x3E800000, p1;
+                selp.u32 t0h, 0x40A00000, 0x40200000, p1;
+                selp.u32 t0, t0h, t0l, p2;
+                setp.gt.u32 p0, u, t0;
+                selp.u32 r0, 4, 0, p2;
+                @p1 add.u32 r0, r0, 2;
+                @p0 add.u32 r0, r0, 1;
+                or.b32 r0, r0, s;
+
+                mov.b32 b, $2;
+                and.b32 u, b, 0x7FFFFFFF;
+                shr.u32 s, b, 28;
+                and.b32 s, s, 8;
+                setp.ge.u32 p2, u, 0x3FE00000;
+                selp.u32 t1, 0x40600000, 0x3F400000, p2;
+                setp.ge.u32 p1, u, t1;
+                selp.u32 t0l, 0x3FA00000, 0x3E800000, p1;
+                selp.u32 t0h, 0x40A00000, 0x40200000, p1;
+                selp.u32 t0, t0h, t0l, p2;
+                setp.gt.u32 p0, u, t0;
+                selp.u32 r1, 4, 0, p2;
+                @p1 add.u32 r1, r1, 2;
+                @p0 add.u32 r1, r1, 1;
+                or.b32 r1, r1, s;
+
+                shl.b32 r1, r1, 4;
+                or.b32 $0, r0, r1;
+            }
+            """,
+            "=r,f,f",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _ue8m0_byte_to_f32_sm89(byte_u32: Uint32, *, loc=None, ip=None) -> Float32:
+    """Decode UE8M0 byte -> FP32 (0 -> 2^-127, 1..254 -> 2^(b-127), 255 -> NaN)."""
+    return Float32(
+        llvm.inline_asm(
+            T.f32(),
+            [Uint32(byte_u32).ir_value(loc=loc, ip=ip)],
+            """
+            {
+                .reg .pred p_zero, p_nan;
+                .reg .b32 s_bits;
+                shl.b32 s_bits, $1, 23;
+                setp.eq.u32 p_zero, $1, 0;
+                selp.b32 s_bits, 0x00400000, s_bits, p_zero;
+                setp.eq.u32 p_nan, $1, 255;
+                selp.b32 s_bits, 0x7FC00000, s_bits, p_nan;
+                mov.b32 $0, s_bits;
+            }
+            """,
+            "=f,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _mxfp4_mma_sm120(
     d0,
     d1,
     d2,
@@ -198,6 +299,140 @@ def _mxfp4_mma(
     return tuple(
         Float32(llvm.extractvalue(T.f32(), result, [i], loc=loc, ip=ip))
         for i in range(4)
+    )
+
+
+@cute.jit
+def _mxfp4_mma_sm89(
+    d0: Float32,
+    d1: Float32,
+    d2: Float32,
+    d3: Float32,
+    a0: Uint32,
+    a1: Uint32,
+    a2: Uint32,
+    a3: Uint32,
+    b0: Uint32,
+    b1: Uint32,
+    sfa: Uint32,
+    sfb: Uint32,
+    *,
+    scale_byte_id: cutlass.Constexpr = 0,
+):
+    """Exact SM89 E2M1xE2M1 m16n8k64 via 2x FP8 m16n8k32 MMA + UE8M0 scaling.
+
+    Each E2M1 value is an exact multiple of 0.5 in [-6, 6], so every product is
+    an integer multiple of 0.25 in [-36, 36] and any 32-term sum lies in
+    [-1152, 1152] (<= 4608 quanta < 2^13), giving ZERO truncation error inside
+    Ada's 13-bit FP8 MMA accumulator. Because ``e2m1x8_to_e4m3x8`` applies the
+    exact same K-index permutation to both A and B within each K32 half, no
+    cross-lane K shuffle is needed before ``mma_m16n8k32_f32_e4m3``.
+    """
+    a0_lo, a0_hi = e2m1x8_to_e4m3x8(a0)
+    a1_lo, a1_hi = e2m1x8_to_e4m3x8(a1)
+    b0_lo, b0_hi = e2m1x8_to_e4m3x8(b0)
+    p0, p1, p2, p3 = mma_m16n8k32_f32_e4m3(
+        Float32(0.0),
+        Float32(0.0),
+        Float32(0.0),
+        Float32(0.0),
+        a0_lo,
+        a1_lo,
+        a0_hi,
+        a1_hi,
+        b0_lo,
+        b0_hi,
+    )
+
+    a2_lo, a2_hi = e2m1x8_to_e4m3x8(a2)
+    a3_lo, a3_hi = e2m1x8_to_e4m3x8(a3)
+    b1_lo, b1_hi = e2m1x8_to_e4m3x8(b1)
+    q0, q1, q2, q3 = mma_m16n8k32_f32_e4m3(
+        Float32(0.0),
+        Float32(0.0),
+        Float32(0.0),
+        Float32(0.0),
+        a2_lo,
+        a3_lo,
+        a2_hi,
+        a3_hi,
+        b1_lo,
+        b1_hi,
+    )
+
+    lane = cute.arch.lane_idx()
+    g_base = lane & ~Int32(3)
+    c = lane & Int32(3)
+    sfa_r0 = cute.arch.shuffle_sync(sfa, g_base)
+    sfa_r1 = cute.arch.shuffle_sync(sfa, g_base | Int32(1))
+    sfb_c0 = cute.arch.shuffle_sync(sfb, c * Int32(8))
+    sfb_c1 = cute.arch.shuffle_sync(sfb, c * Int32(8) + Int32(4))
+
+    shift0 = Uint32(scale_byte_id * 8)
+    shift1 = Uint32((scale_byte_id + 1) * 8)
+    sa0_0 = _ue8m0_byte_to_f32_sm89((sfa_r0 >> shift0) & Uint32(0xFF))
+    sa1_0 = _ue8m0_byte_to_f32_sm89((sfa_r1 >> shift0) & Uint32(0xFF))
+    sb0_0 = _ue8m0_byte_to_f32_sm89((sfb_c0 >> shift0) & Uint32(0xFF))
+    sb1_0 = _ue8m0_byte_to_f32_sm89((sfb_c1 >> shift0) & Uint32(0xFF))
+    sa0_1 = _ue8m0_byte_to_f32_sm89((sfa_r0 >> shift1) & Uint32(0xFF))
+    sa1_1 = _ue8m0_byte_to_f32_sm89((sfa_r1 >> shift1) & Uint32(0xFF))
+    sb0_1 = _ue8m0_byte_to_f32_sm89((sfb_c0 >> shift1) & Uint32(0xFF))
+    sb1_1 = _ue8m0_byte_to_f32_sm89((sfb_c1 >> shift1) & Uint32(0xFF))
+
+    d0 = d0 + (p0 * sa0_0) * sb0_0 + (q0 * sa0_1) * sb0_1
+    d1 = d1 + (p1 * sa0_0) * sb1_0 + (q1 * sa0_1) * sb1_1
+    d2 = d2 + (p2 * sa1_0) * sb0_0 + (q2 * sa1_1) * sb0_1
+    d3 = d3 + (p3 * sa1_0) * sb1_0 + (q3 * sa1_1) * sb1_1
+    return d0, d1, d2, d3
+
+
+@cute.jit
+def _mxfp4_mma(
+    d0,
+    d1,
+    d2,
+    d3,
+    a0,
+    a1,
+    a2,
+    a3,
+    b0,
+    b1,
+    sfa,
+    sfb,
+    *,
+    scale_byte_id: cutlass.Constexpr = 0,
+):
+    if cutlass.const_expr(target_is_pre_hopper()):
+        return _mxfp4_mma_sm89(
+            d0,
+            d1,
+            d2,
+            d3,
+            a0,
+            a1,
+            a2,
+            a3,
+            b0,
+            b1,
+            sfa,
+            sfb,
+            scale_byte_id=scale_byte_id,
+        )
+    return _mxfp4_mma_sm120(
+        d0,
+        d1,
+        d2,
+        d3,
+        a0,
+        a1,
+        a2,
+        a3,
+        b0,
+        b1,
+        sfa,
+        sfb,
+        scale_byte_id=scale_byte_id,
     )
 
 
@@ -778,7 +1013,8 @@ class _FusedStateReset:
 
     @cute.kernel
     def kernel(self, state: cute.Tensor, live_rows: Int32):
-        cute.arch.griddepcontrol_launch_dependents()
+        if cutlass.const_expr(not target_is_pre_hopper()):
+            cute.arch.griddepcontrol_launch_dependents()
         tx, _, _ = cute.arch.thread_idx()
         bx, _, _ = cute.arch.block_idx()
         word = Int32(bx) * Int32(1024) + Int32(tx) * Int32(4)
@@ -1383,7 +1619,7 @@ def _fused_pack_bf16_pair(lo, hi, *, loc=None, ip=None):
 
 
 @dsl_user_op
-def _fused_bf16_pair_accumulate(total, packed, *, loc=None, ip=None):
+def _fused_bf16_pair_accumulate_sm120(total, packed, *, loc=None, ip=None):
     result = llvm.inline_asm(
         T.f32(),
         [
@@ -1408,7 +1644,44 @@ def _fused_bf16_pair_accumulate(total, packed, *, loc=None, ip=None):
 
 
 @dsl_user_op
-def _fused_bf16_products_packed(d0, d1, w0, w1, *, fused_relu=False, loc=None, ip=None):
+def _fused_bf16_pair_accumulate_sm89(total, packed, *, loc=None, ip=None):
+    result = llvm.inline_asm(
+        T.f32(),
+        [
+            Float32(total).ir_value(loc=loc, ip=ip),
+            Uint32(packed).ir_value(loc=loc, ip=ip),
+        ],
+        """{
+        .reg .b32 lo_u, hi_u;
+        .reg .f32 lo_f, hi_f, partial;
+        shl.b32 lo_u, $2, 16;
+        and.b32 hi_u, $2, 0xFFFF0000;
+        mov.b32 lo_f, lo_u;
+        mov.b32 hi_f, hi_u;
+        add.rn.f32 partial, lo_f, $1;
+        add.rn.f32 $0, hi_f, partial;
+        }""",
+        "=f,f,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return Float32(result)
+
+
+@cute.jit
+def _fused_bf16_pair_accumulate(total, packed):
+    if cutlass.const_expr(target_is_pre_hopper()):
+        return _fused_bf16_pair_accumulate_sm89(total, packed)
+    return _fused_bf16_pair_accumulate_sm120(total, packed)
+
+
+@dsl_user_op
+def _fused_bf16_products_packed_sm120(
+    d0, d1, w0, w1, *, fused_relu=False, loc=None, ip=None
+):
     operands = [Float32(v).ir_value(loc=loc, ip=ip) for v in (d0, d1)]
     operands.extend(
         llvm.bitcast(T.i16(), v.ir_value(loc=loc, ip=ip), loc=loc, ip=ip)
@@ -1442,7 +1715,57 @@ def _fused_bf16_products_packed(d0, d1, w0, w1, *, fused_relu=False, loc=None, i
 
 
 @dsl_user_op
-def _fused_bf16_products_word(d0, d1, weights, *, fused_relu=False, loc=None, ip=None):
+def _fused_bf16_products_packed_sm89(d0, d1, w0, w1, *, loc=None, ip=None):
+    operands = [Float32(v).ir_value(loc=loc, ip=ip) for v in (d0, d1)]
+    operands.extend(
+        llvm.bitcast(T.i16(), v.ir_value(loc=loc, ip=ip), loc=loc, ip=ip)
+        for v in (w0, w1)
+    )
+    result = llvm.inline_asm(
+        T.i32(),
+        operands,
+        """{
+        .reg .b32 dots, d0_u, d1_u, weights, w0_u, w1_u;
+        .reg .f32 f0, f1, wf0, wf1, p0, p1;
+        cvt.rn.bf16x2.f32 dots, $2, $1;
+        shl.b32 d0_u, dots, 16;
+        and.b32 d1_u, dots, 0xFFFF0000;
+        mov.b32 f0, d0_u;
+        mov.b32 f1, d1_u;
+        max.f32 f0, f0, 0f00000000;
+        max.f32 f1, f1, 0f00000000;
+        mov.b32 weights, {$3, $4};
+        shl.b32 w0_u, weights, 16;
+        and.b32 w1_u, weights, 0xFFFF0000;
+        mov.b32 wf0, w0_u;
+        mov.b32 wf1, w1_u;
+        mul.rn.f32 p0, f0, wf0;
+        mul.rn.f32 p1, f1, wf1;
+        cvt.rn.bf16x2.f32 $0, p1, p0;
+        }""",
+        "=r,f,f,h,h",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return Uint32(result)
+
+
+@cute.jit
+def _fused_bf16_products_packed(
+    d0, d1, w0, w1, *, fused_relu: cutlass.Constexpr = False
+):
+    if cutlass.const_expr(target_is_pre_hopper()):
+        return _fused_bf16_products_packed_sm89(d0, d1, w0, w1)
+    return _fused_bf16_products_packed_sm120(d0, d1, w0, w1, fused_relu=fused_relu)
+
+
+@dsl_user_op
+def _fused_bf16_products_word_sm120(
+    d0, d1, weights, *, fused_relu=False, loc=None, ip=None
+):
     operands = [Float32(v).ir_value(loc=loc, ip=ip) for v in (d0, d1)]
     operands.append(Uint32(weights).ir_value(loc=loc, ip=ip))
     conversion = (
@@ -1469,6 +1792,50 @@ def _fused_bf16_products_word(d0, d1, weights, *, fused_relu=False, loc=None, ip
         ip=ip,
     )
     return Uint32(result)
+
+
+@dsl_user_op
+def _fused_bf16_products_word_sm89(d0, d1, weights, *, loc=None, ip=None):
+    operands = [Float32(v).ir_value(loc=loc, ip=ip) for v in (d0, d1)]
+    operands.append(Uint32(weights).ir_value(loc=loc, ip=ip))
+    result = llvm.inline_asm(
+        T.i32(),
+        operands,
+        """{
+        .reg .b32 dots, d0_u, d1_u, w0_u, w1_u;
+        .reg .f32 f0, f1, wf0, wf1, p0, p1;
+        cvt.rn.bf16x2.f32 dots, $2, $1;
+        shl.b32 d0_u, dots, 16;
+        and.b32 d1_u, dots, 0xFFFF0000;
+        mov.b32 f0, d0_u;
+        mov.b32 f1, d1_u;
+        max.f32 f0, f0, 0f00000000;
+        max.f32 f1, f1, 0f00000000;
+        shl.b32 w0_u, $3, 16;
+        and.b32 w1_u, $3, 0xFFFF0000;
+        mov.b32 wf0, w0_u;
+        mov.b32 wf1, w1_u;
+        mul.rn.f32 p0, f0, wf0;
+        mul.rn.f32 p1, f1, wf1;
+        cvt.rn.bf16x2.f32 $0, p1, p0;
+        }""",
+        "=r,f,f,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return Uint32(result)
+
+
+@cute.jit
+def _fused_bf16_products_word(
+    d0, d1, weights, *, fused_relu: cutlass.Constexpr = False
+):
+    if cutlass.const_expr(target_is_pre_hopper()):
+        return _fused_bf16_products_word_sm89(d0, d1, weights)
+    return _fused_bf16_products_word_sm120(d0, d1, weights, fused_relu=fused_relu)
 
 
 @dsl_user_op
