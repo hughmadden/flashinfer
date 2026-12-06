@@ -19,6 +19,9 @@ from ._tuning import MhcConfig, MhcQuery, TUNING
 
 _CONTROL_NAMES = (
     "B12X_AUTOTUNE_EFFORT",
+    "B12X_MHC_SM89_W10C",
+    "B12X_MHC_SM89_W12B",
+    "B12X_MHC_SM89_FUSED_PREFILL",
     "B12X_MHC_PREFILL_TF32_MMA",
     "B12X_MHC_PREFILL_BF16_MMA",
     "B12X_MHC_PREFILL_BF16_MIN_TOKENS",
@@ -325,6 +328,10 @@ def _compile_mhc(query_payload, config_payload, native_payload, ordinal):
         if native.route == "tf32_fused":
             from . import _fused_tf32
 
+            sm89_w12b = (
+                query.controls.get("B12X_MHC_SM89_W10C", "1") != "0"
+                and query.controls.get("B12X_MHC_SM89_W12B", "1") != "0"
+            )
             mix, y = operands["mix"], operands["y"]
             programs["partial"] = _fused_tf32.partial(
                 x=x,
@@ -339,6 +346,7 @@ def _compile_mhc(query_payload, config_payload, native_payload, ordinal):
                 pre_only=query.operation == "pre",
                 tile_m=config.projection_tile_m,
                 fuse_norm=query.has_norm_weight,
+                sm89_w12b=sm89_w12b,
             )
             programs["finalize"] = _fused_tf32.finalize(
                 residual=out,
@@ -351,6 +359,8 @@ def _compile_mhc(query_payload, config_payload, native_payload, ordinal):
                 norm_weight=norm,
                 pre_mix=mix,
                 pre_out=mix,
+                tile_m=config.projection_tile_m,
+                sm89_w12b=sm89_w12b,
                 **_fused_numerics(query),
             )
             return programs
@@ -644,6 +654,7 @@ def _launchers(query, config, native, programs):
             "finalize": attach_programs(
                 partial(
                     _fused_tf32.finalize,
+                    tile_m=config.projection_tile_m,
                     _prepared=programs["finalize"],
                     **_fused_numerics(query),
                 ),

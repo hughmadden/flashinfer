@@ -48,8 +48,97 @@ from b12x._lib.intrinsics.memory import (
     u32_as_f32,
 )
 from b12x._lib.intrinsics.atomics import st_shared_u32
+from b12x._lib.sm80_pipeline import Sm80CpAsyncPipeline, target_is_pre_hopper
 from b12x._lib.utils.device import current_cuda_stream
 from ._alias import overlaps
+
+
+def _mhc_sm89_w10c_enabled() -> bool:
+    """Enable Wave 10C SM89 mHC prefill optimizations (set B12X_MHC_SM89_W10C=0 for baseline A/B)."""
+    return target_is_pre_hopper() and os.getenv("B12X_MHC_SM89_W10C", "1") != "0"
+
+
+@dsl_user_op
+def _bf16x2_to_f32x2(packed: Uint32, *, loc=None, ip=None):
+    """Unpack packed bf16x2 u32 into (lo, hi) FP32 in 2 PTX ops (no scale mul)."""
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.f32(), T.f32()]),
+        [Uint32(packed).ir_value(loc=loc, ip=ip)],
+        "{\n"
+        "  .reg .b32 lo, hi;\n"
+        "  shl.b32 lo, $2, 16;\n"
+        "  and.b32 hi, $2, 0xFFFF0000;\n"
+        "  mov.b32 $0, lo;\n"
+        "  mov.b32 $1, hi;\n"
+        "}\n",
+        "=f,=f,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Float32(llvm.extractvalue(T.f32(), result, [0], loc=loc, ip=ip)),
+        Float32(llvm.extractvalue(T.f32(), result, [1], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def _ld_global_evict_first_v4_u32(
+    addr: Int64, cache_policy: cutlass.Uint64, *, loc=None, ip=None
+):
+    """16B streaming global load with L1::no_allocate + L2::evict_first."""
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32()] * 4),
+        [
+            Int64(addr).ir_value(loc=loc, ip=ip),
+            cutlass.Uint64(cache_policy).ir_value(loc=loc, ip=ip),
+        ],
+        "ld.global.nc.L1::no_allocate.L2::cache_hint.L2::128B.v4.u32 {$0, $1, $2, $3}, [$4], $5;",
+        "=r,=r,=r,=r,l,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return tuple(
+        Uint32(llvm.extractvalue(T.i32(), result, [i], loc=loc, ip=ip))
+        for i in range(4)
+    )
+
+
+@dsl_user_op
+def _st_global_cs_v4_u32(
+    addr: Int64,
+    v0: Uint32,
+    v1: Uint32,
+    v2: Uint32,
+    v3: Uint32,
+    *,
+    loc=None,
+    ip=None,
+) -> None:
+    """16B cache-streaming global store (evict-first in L2)."""
+    llvm.inline_asm(
+        None,
+        [
+            Int64(addr).ir_value(loc=loc, ip=ip),
+            Uint32(v0).ir_value(loc=loc, ip=ip),
+            Uint32(v1).ir_value(loc=loc, ip=ip),
+            Uint32(v2).ir_value(loc=loc, ip=ip),
+            Uint32(v3).ir_value(loc=loc, ip=ip),
+        ],
+        "st.global.cs.v4.u32 [$0], {$1, $2, $3, $4};",
+        "l,r,r,r,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
 
 _PREFILL_TF32_TMA_LONG_4096_K_SPLITS = (
     None  # placeholder: undefined in the b12x migration; set the real value
@@ -85,7 +174,7 @@ def _load_mhc_word(address: Int64, *, loc=None, ip=None):
 @dsl_user_op
 def _load_mhc_finalize_u32(address: Int64, *, loc=None, ip=None):
     """Load 32 bits coherently when consumer PDL is enabled."""
-    if _MHC_PDL:
+    if _mhc_pdl_enabled():
         return _load_mhc_word(address, loc=loc, ip=ip)
     return ld_global_nc_u32(address, loc=loc, ip=ip)
 
@@ -296,6 +385,11 @@ _MIXES = 24
 _PARTIALS = 1 + _MIXES
 _PARTIALS_PER_CTA = 2
 _MHC_PDL = os.getenv("B12X_MHC_PDL", "0") != "0"
+
+
+def _mhc_pdl_enabled() -> bool:
+    """PDL requires Hopper+ (SM90+); disable cleanly on SM89/pre-Hopper."""
+    return _MHC_PDL and not target_is_pre_hopper()
 # Partials handled per post_pre-partial CTA. mix_groups = ceil(25/this), so the
 # partial-kernel grid is (32 source tiles x mix_groups). 4 (-> 7 groups, 224
 # CTAs) maximizes fn-read parallelism without excess grid-scheduling overhead.
@@ -981,7 +1075,7 @@ class MHCPostPrePartialKernel:
             ),
             block=[self.num_threads, 1, 1],
             stream=stream,
-            use_pdl=_MHC_PDL,
+            use_pdl=_mhc_pdl_enabled(),
         )
 
     @cute.kernel
@@ -999,7 +1093,7 @@ class MHCPostPrePartialKernel:
     ):
         # Launched early behind the one-shot all-reduce that produces x; wait
         # for it to complete before any global read.
-        if const_expr(_MHC_PDL):
+        if const_expr(_mhc_pdl_enabled()):
             cute.arch.griddepcontrol_wait()
         hidden_tile, partial_group, token = cute.arch.block_idx()
         token = Int64(token)
@@ -1192,7 +1286,7 @@ class MHCPostPrePartialKernel:
                                 gtotal
                             )
 
-        if const_expr(_MHC_PDL):
+        if const_expr(_mhc_pdl_enabled()):
             cute.arch.sync_threads()
             cute.arch.griddepcontrol_launch_dependents()
 
@@ -1607,7 +1701,7 @@ class MHCPostPreDecodeSplitNPartialKernel:
                             lane,
                         ] = total
 
-        if const_expr(_MHC_PDL):
+        if const_expr(_mhc_pdl_enabled()):
             cute.arch.sync_threads()
             cute.arch.griddepcontrol_launch_dependents()
 
@@ -2199,7 +2293,7 @@ class MHCPostPrePrefillGramKernel:
             grid=(num_tokens, 1, 1),
             block=[self.num_threads, 1, 1],
             stream=stream,
-            use_pdl=_MHC_PDL,
+            use_pdl=_mhc_pdl_enabled(),
         )
 
     @cute.kernel
@@ -2227,7 +2321,7 @@ class MHCPostPrePrefillGramKernel:
             _post_pre_prefill_gram_storage_cls(self.num_threads, self.lagged_mix)
         )
 
-        if const_expr(_MHC_PDL):
+        if const_expr(_mhc_pdl_enabled()):
             cute.arch.griddepcontrol_wait()
 
         # Broadcast per-token post and comb coefficients across every warp via registers.
@@ -2580,7 +2674,7 @@ class MHCPostPrePrefillGramKernel:
                         total_sq_out += gtotal
                 partials[token, Int32(0), Int32(0)] = total_sq_out
 
-        if const_expr(_MHC_PDL):
+        if const_expr(_mhc_pdl_enabled()):
             cute.arch.sync_threads()
             cute.arch.griddepcontrol_launch_dependents()
 
@@ -3169,7 +3263,7 @@ class MHCPrefillTf32ProjectTmaKernel:
             block=[self.num_threads, 1, 1],
             stream=stream,
             min_blocks_per_mp=1,
-            use_pdl=_MHC_PDL,
+            use_pdl=_mhc_pdl_enabled(),
         )
 
     @cute.kernel
@@ -3189,7 +3283,7 @@ class MHCPrefillTf32ProjectTmaKernel:
         m_tile, n_tile, k_split = cute.arch.block_idx()
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
 
-        if const_expr(_MHC_PDL):
+        if const_expr(_mhc_pdl_enabled()):
             cute.arch.griddepcontrol_wait()
 
         partial_row = k_split + Int32(1)
@@ -3417,9 +3511,803 @@ class MHCPrefillTf32ProjectTmaKernel:
                 producer_state.advance()
             load_pipeline.producer_tail(producer_state)
 
-        if const_expr(_MHC_PDL):
+        if const_expr(_mhc_pdl_enabled()):
             cute.arch.sync_threads()
             cute.arch.griddepcontrol_launch_dependents()
+
+
+class MHCPrefillBf16ProjectCpAsyncKernel(MHCPrefillBf16ProjectTmaKernel):
+    """Pre-Hopper (SM80/SM86/SM89) cp.async form of ``MHCPrefillBf16ProjectTmaKernel``."""
+
+    @cute.jit
+    def __call__(
+        self,
+        out_flat: cute.Tensor,
+        fn_bf16: cute.Tensor,
+        partials: cute.Tensor,
+        num_tokens: Int32,
+        stream: cuda.CUstream,
+    ):
+        if const_expr(out_flat.element_type != cutlass.BFloat16):
+            raise TypeError("out_flat must be BFloat16")
+        if const_expr(fn_bf16.element_type != cutlass.BFloat16):
+            raise TypeError("fn_bf16 must be BFloat16")
+        if const_expr(partials.element_type != cutlass.Float32):
+            raise TypeError("partials must be Float32")
+
+        sA_layout, sB_layout = self._get_smem_layouts()
+        tiled_mma = self._get_tiled_mma()
+        SharedStorage = self._get_shared_storage_cls(sA_layout, sB_layout)
+        grid_m = (num_tokens + Int32(self.tile_m - 1)) // Int32(self.tile_m)
+        self.kernel(
+            out_flat,
+            fn_bf16,
+            partials,
+            sA_layout,
+            sB_layout,
+            tiled_mma,
+            SharedStorage,
+            num_tokens,
+        ).launch(
+            grid=(grid_m, self.n_tiles, 1),
+            block=[self.num_threads, 1, 1],
+            stream=stream,
+            min_blocks_per_mp=1,
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        out_flat: cute.Tensor,
+        fn_bf16: cute.Tensor,
+        partials: cute.Tensor,
+        sA_layout: cute.ComposedLayout,
+        sB_layout: cute.ComposedLayout,
+        tiled_mma: cute.TiledMma,
+        SharedStorage: cutlass.Constexpr,
+        num_tokens: Int32,
+    ):
+        tidx, _, _ = cute.arch.thread_idx()
+        m_tile, n_tile, _ = cute.arch.block_idx()
+        warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
+
+        smem = cutlass_utils.SmemAllocator()
+        storage = smem.allocate(SharedStorage)
+        sA = storage.sA.get_tensor(sA_layout.outer, swizzle=sA_layout.inner)
+        sB = storage.sB.get_tensor(sB_layout.outer, swizzle=sB_layout.inner)
+
+        load_pipeline = Sm80CpAsyncPipeline.create(
+            num_stages=self.num_stages,
+            producer_threads=32,
+            consumer_warps=self.num_compute_warps,
+            barrier_storage=storage.mbar_ptr.data_ptr(),
+            tidx=tidx,
+        )
+
+        if warp_idx < Int32(self.num_compute_warps):
+            consumer_state = pipeline.make_pipeline_state(
+                pipeline.PipelineUserType.Consumer,
+                self.num_stages,
+            )
+            thr_mma = tiled_mma.get_slice(tidx)
+            tCsA = thr_mma.partition_A(sA)
+            tCsB = thr_mma.partition_B(sB)
+            tCrA = thr_mma.make_fragment_A(tCsA[None, None, None, 0])
+            tCrB = thr_mma.make_fragment_B(tCsB[None, None, None, 0])
+            acc_shape = thr_mma.partition_shape_C((self.tile_m, self.tile_n))
+            acc = cute.make_rmem_tensor(acc_shape, Float32)
+            acc.fill(0.0)
+            smem_copy_atom_A = cute.make_copy_atom(
+                warp.LdMatrix8x8x16bOp(transpose=False, num_matrices=4),
+                cutlass.BFloat16,
+            )
+            smem_copy_atom_B = cute.make_copy_atom(
+                warp.LdMatrix8x8x16bOp(transpose=False, num_matrices=4),
+                cutlass.BFloat16,
+            )
+            smem_thr_copy_A = cute.make_tiled_copy_A(
+                smem_copy_atom_A,
+                tiled_mma,
+            ).get_slice(tidx)
+            smem_thr_copy_B = cute.make_tiled_copy_B(
+                smem_copy_atom_B,
+                tiled_mma,
+            ).get_slice(tidx)
+            tSsA = smem_thr_copy_A.partition_S(sA)
+            tSsB = smem_thr_copy_B.partition_S(sB)
+
+            for _k_tile in cutlass.range_constexpr(self.k_tiles):
+                load_pipeline.consumer_wait(consumer_state)
+                _mhc_warp_mma_gemm(
+                    thr_mma,
+                    acc,
+                    tCrA,
+                    tCrB,
+                    tSsA[None, None, None, consumer_state.index],
+                    tSsB[None, None, None, consumer_state.index],
+                    smem_thr_copy_A,
+                    smem_thr_copy_B,
+                )
+                load_pipeline.consumer_release(consumer_state)
+                consumer_state.advance()
+
+            acc_mn = _reshape_acc_to_mn(acc)
+            coord_mn = _reshape_acc_to_mn(
+                thr_mma.partition_C(
+                    cute.make_identity_tensor((self.tile_m, self.tile_n))
+                )
+            )
+            for acc_m in cutlass.range_constexpr(cute.size(acc_mn.shape[0])):
+                for acc_n in cutlass.range_constexpr(cute.size(acc_mn.shape[1])):
+                    coord = coord_mn[acc_m, acc_n]
+                    token = m_tile * Int32(self.tile_m) + coord[0]
+                    mix = n_tile * Int32(self.tile_n) + coord[1]
+                    if token < num_tokens and mix < Int32(_MIXES):
+                        partials[token, Int32(0), mix + Int32(1)] = acc_mn[
+                            acc_m,
+                            acc_n,
+                        ]
+
+        elif warp_idx == Int32(self.producer_warp):
+            k_chunks = self.tile_k // 8
+            threads_k = min(32, k_chunks & -k_chunks)
+            threads_m = 32 // threads_k
+            tiled_copy = cute.make_tiled_copy_tv(
+                cute.make_copy_atom(
+                    cpasync.CopyG2SOp(cache_mode=cpasync.LoadCacheMode.GLOBAL),
+                    cutlass.BFloat16,
+                    num_bits_per_copy=128,
+                ),
+                cute.make_ordered_layout((threads_m, threads_k), order=(1, 0)),
+                cute.make_layout((1, 8)),
+            )
+            thread_copy = tiled_copy.get_slice(tidx - Int32(self.producer_warp * 32))
+            aligned_out = _assume_tma_source_aligned(out_flat)
+            aligned_fn = _assume_tma_source_aligned(fn_bf16)
+            source_a = thread_copy.partition_S(
+                cute.local_tile(aligned_out, (self.tile_m, self.tile_k), (None, None))
+            )
+            rows_a = thread_copy.partition_S(
+                cute.local_tile(
+                    cute.make_identity_tensor((num_tokens, self.total_k)),
+                    (self.tile_m, self.tile_k),
+                    (None, None),
+                )
+            )
+            target_a = thread_copy.partition_D(sA)
+            source_b = thread_copy.partition_S(
+                cute.local_tile(aligned_fn, (self.tile_n, self.tile_k), (None, None))
+            )
+            rows_b = thread_copy.partition_S(
+                cute.local_tile(
+                    cute.make_identity_tensor((_MIXES, self.total_k)),
+                    (self.tile_n, self.tile_k),
+                    (None, None),
+                )
+            )
+            target_b = thread_copy.partition_D(sB)
+            producer_state = pipeline.make_pipeline_state(
+                pipeline.PipelineUserType.Producer,
+                self.num_stages,
+            )
+            for k_tile in cutlass.range_constexpr(self.k_tiles):
+                load_pipeline.producer_acquire(producer_state)
+                stage = producer_state.index
+                for copy_m in cutlass.range_constexpr(cute.size(target_a.shape[1])):
+                    if rows_a[0, copy_m, 0, m_tile, k_tile][0] < num_tokens:
+                        cute.copy(
+                            tiled_copy,
+                            source_a[None, copy_m, None, m_tile, k_tile],
+                            target_a[None, copy_m, None, stage],
+                        )
+                for copy_n in cutlass.range_constexpr(cute.size(target_b.shape[1])):
+                    if rows_b[0, copy_n, 0, n_tile, k_tile][0] < Int32(_MIXES):
+                        cute.copy(
+                            tiled_copy,
+                            source_b[None, copy_n, None, n_tile, k_tile],
+                            target_b[None, copy_n, None, stage],
+                        )
+                load_pipeline.producer_commit(producer_state)
+                producer_state.advance()
+            load_pipeline.producer_tail(producer_state)
+
+
+class MHCPrefillTf32ProjectCpAsyncKernel(MHCPrefillTf32ProjectTmaKernel):
+    """Pre-Hopper (SM80/SM86/SM89) cp.async form of ``MHCPrefillTf32ProjectTmaKernel``."""
+
+    def __init__(
+        self,
+        *,
+        cooperative_cpasync: bool = False,
+        **kwargs,
+    ):
+        super().__init__(**kwargs)
+        self.cooperative_cpasync = bool(cooperative_cpasync)
+        k_chunks_a = self.tile_k // 8
+        self.tk_a = min(32, k_chunks_a & -k_chunks_a)
+        self.tm_a_warp = 32 // self.tk_a
+        m_groups = self.tile_m // self.tm_a_warp
+        k_chunks_b = self.tile_k // 4
+        self.tk_b = min(32, k_chunks_b & -k_chunks_b)
+        self.tn_b_warp = 32 // self.tk_b
+        n_groups = self.tile_n // self.tn_b_warp
+        self.copy_warps_a = 1
+        self.copy_warps_b = 1
+        if self.cooperative_cpasync:
+            for w in range(self.num_compute_warps, 0, -1):
+                if m_groups % w == 0:
+                    self.copy_warps_a = w
+                    break
+            for w in range(self.num_compute_warps, 0, -1):
+                if n_groups % w == 0:
+                    self.copy_warps_b = w
+                    break
+            self.num_threads = self.num_compute_warps * 32
+
+    @cute.jit
+    def _issue_stage_coop(
+        self,
+        tiled_copy_a,
+        source_a,
+        rows_a,
+        target_a,
+        tiled_copy_b,
+        source_b,
+        rows_b,
+        target_b,
+        m_tile: Int32,
+        n_tile: Int32,
+        k_tile: Int32,
+        stage: Int32,
+        num_tokens: Int32,
+        tidx: Int32,
+    ):
+        if const_expr(self.copy_warps_a == self.num_compute_warps):
+            for copy_m in cutlass.range_constexpr(cute.size(target_a.shape[1])):
+                if rows_a[0, copy_m, 0, m_tile, k_tile][0] < num_tokens:
+                    cute.copy(
+                        tiled_copy_a,
+                        source_a[None, copy_m, None, m_tile, k_tile],
+                        target_a[None, copy_m, None, stage],
+                    )
+        else:
+            if tidx < Int32(self.copy_warps_a * 32):
+                for copy_m in cutlass.range_constexpr(cute.size(target_a.shape[1])):
+                    if rows_a[0, copy_m, 0, m_tile, k_tile][0] < num_tokens:
+                        cute.copy(
+                            tiled_copy_a,
+                            source_a[None, copy_m, None, m_tile, k_tile],
+                            target_a[None, copy_m, None, stage],
+                        )
+        if const_expr(self.copy_warps_b == self.num_compute_warps):
+            for copy_n in cutlass.range_constexpr(cute.size(target_b.shape[1])):
+                if rows_b[0, copy_n, 0, n_tile, k_tile][0] < Int32(_MIXES):
+                    cute.copy(
+                        tiled_copy_b,
+                        source_b[None, copy_n, None, n_tile, k_tile],
+                        target_b[None, copy_n, None, stage],
+                    )
+        else:
+            if tidx < Int32(self.copy_warps_b * 32):
+                for copy_n in cutlass.range_constexpr(cute.size(target_b.shape[1])):
+                    if rows_b[0, copy_n, 0, n_tile, k_tile][0] < Int32(_MIXES):
+                        cute.copy(
+                            tiled_copy_b,
+                            source_b[None, copy_n, None, n_tile, k_tile],
+                            target_b[None, copy_n, None, stage],
+                        )
+
+    @cute.jit
+    def __call__(
+        self,
+        out_flat: cute.Tensor,
+        fn: cute.Tensor,
+        partials: cute.Tensor,
+        num_tokens: Int32,
+        stream: cuda.CUstream,
+    ):
+        if const_expr(out_flat.element_type != cutlass.BFloat16):
+            raise TypeError("out_flat must be BFloat16")
+        if const_expr(fn.element_type != cutlass.Float32):
+            raise TypeError("fn must be Float32")
+        if const_expr(partials.element_type != cutlass.Float32):
+            raise TypeError("partials must be Float32")
+
+        sA_layout, sB_layout = self._get_smem_layouts()
+        SharedStorage = self._get_shared_storage_cls(sA_layout, sB_layout)
+        grid_m = (num_tokens + Int32(self.tile_m - 1)) // Int32(self.tile_m)
+        self.kernel(
+            out_flat,
+            fn,
+            partials,
+            sA_layout,
+            sB_layout,
+            SharedStorage,
+            num_tokens,
+        ).launch(
+            grid=(grid_m, self.n_tiles, self.k_splits),
+            block=[self.num_threads, 1, 1],
+            stream=stream,
+            min_blocks_per_mp=1,
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        out_flat: cute.Tensor,
+        fn: cute.Tensor,
+        partials: cute.Tensor,
+        sA_layout: cute.ComposedLayout,
+        sB_layout: cute.ComposedLayout,
+        SharedStorage: cutlass.Constexpr,
+        num_tokens: Int32,
+    ):
+        tidx, _, _ = cute.arch.thread_idx()
+        m_tile, n_tile, k_split = cute.arch.block_idx()
+        warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
+
+        partial_row = k_split + Int32(1)
+        if k_split == Int32(0):
+            partial_row = Int32(0)
+
+        smem = cutlass_utils.SmemAllocator()
+        storage = smem.allocate(SharedStorage)
+        sA = storage.sA.get_tensor(sA_layout.outer, swizzle=sA_layout.inner)
+        sB = storage.sB.get_tensor(sB_layout.outer, swizzle=sB_layout.inner)
+
+        if const_expr(self.cooperative_cpasync):
+            # All compute warps cooperatively issue cp.async 16B loads (zero idle
+            # producer warp, zero mbarrier spinloop overhead).
+            tm_a = self.tm_a_warp * self.copy_warps_a
+            tiled_copy_a = cute.make_tiled_copy_tv(
+                cute.make_copy_atom(
+                    cpasync.CopyG2SOp(cache_mode=cpasync.LoadCacheMode.GLOBAL),
+                    cutlass.BFloat16,
+                    num_bits_per_copy=128,
+                ),
+                cute.make_ordered_layout((tm_a, self.tk_a), order=(1, 0)),
+                cute.make_layout((1, 8)),
+            )
+            tn_b = self.tn_b_warp * self.copy_warps_b
+            tiled_copy_b = cute.make_tiled_copy_tv(
+                cute.make_copy_atom(
+                    cpasync.CopyG2SOp(cache_mode=cpasync.LoadCacheMode.GLOBAL),
+                    cutlass.Float32,
+                    num_bits_per_copy=128,
+                ),
+                cute.make_ordered_layout((tn_b, self.tk_b), order=(1, 0)),
+                cute.make_layout((1, 4)),
+            )
+            copy_tidx_a = tidx
+            if const_expr(self.copy_warps_a < self.num_compute_warps):
+                if tidx >= Int32(self.copy_warps_a * 32):
+                    copy_tidx_a = Int32(0)
+            copy_tidx_b = tidx
+            if const_expr(self.copy_warps_b < self.num_compute_warps):
+                if tidx >= Int32(self.copy_warps_b * 32):
+                    copy_tidx_b = Int32(0)
+            thr_copy_a = tiled_copy_a.get_slice(copy_tidx_a)
+            thr_copy_b = tiled_copy_b.get_slice(copy_tidx_b)
+            aligned_out = _assume_tma_source_aligned(out_flat)
+            aligned_fn = _assume_tma_source_aligned(fn)
+            source_a = thr_copy_a.partition_S(
+                cute.local_tile(aligned_out, (self.tile_m, self.tile_k), (None, None))
+            )
+            rows_a = thr_copy_a.partition_S(
+                cute.local_tile(
+                    cute.make_identity_tensor((num_tokens, self.total_k)),
+                    (self.tile_m, self.tile_k),
+                    (None, None),
+                )
+            )
+            target_a = thr_copy_a.partition_D(sA)
+            source_b = thr_copy_b.partition_S(
+                cute.local_tile(aligned_fn, (self.tile_n, self.tile_k), (None, None))
+            )
+            rows_b = thr_copy_b.partition_S(
+                cute.local_tile(
+                    cute.make_identity_tensor((_MIXES, self.total_k)),
+                    (self.tile_n, self.tile_k),
+                    (None, None),
+                )
+            )
+            target_b = thr_copy_b.partition_D(sB)
+
+            warp_m = warp_idx // Int32(self.num_n_warps)
+            warp_n = warp_idx % Int32(self.num_n_warps)
+            lane = tidx & Int32(31)
+            lane_group = lane >> Int32(2)
+            lane_in_group = lane & Int32(3)
+            lane_pair_base = lane_in_group * Int32(2)
+            warp_m_base = warp_m * Int32(16)
+            row0 = warp_m_base + lane_group
+            row1 = row0 + Int32(8)
+            token0 = m_tile * Int32(self.tile_m) + row0
+            token1 = token0 + Int32(8)
+            acc = cute.make_rmem_tensor(
+                cute.make_layout((self.n_mma_tiles_per_warp, 4), stride=(4, 1)),
+                Float32,
+            )
+            acc.fill(0.0)
+            if const_expr(self.split_fp32_fn):
+                acc_low = cute.make_rmem_tensor(
+                    cute.make_layout((self.n_mma_tiles_per_warp, 4), stride=(4, 1)),
+                    Float32,
+                )
+                acc_low.fill(0.0)
+                acc_sum = cute.make_rmem_tensor(
+                    cute.make_layout((self.n_mma_tiles_per_warp, 4), stride=(4, 1)),
+                    Float32,
+                )
+                acc_sum.fill(0.0)
+
+            k_base = k_split * Int32(self.k_tiles_per_split)
+            prefetch = min(self.num_stages - 1, self.k_tiles_per_split)
+            for p_idx in cutlass.range_constexpr(prefetch):
+                self._issue_stage_coop(
+                    tiled_copy_a,
+                    source_a,
+                    rows_a,
+                    target_a,
+                    tiled_copy_b,
+                    source_b,
+                    rows_b,
+                    target_b,
+                    m_tile,
+                    n_tile,
+                    k_base + Int32(p_idx),
+                    Int32(p_idx),
+                    num_tokens,
+                    tidx,
+                )
+                cute.arch.cp_async_commit_group()
+
+            for step in range(0, self.k_tiles_per_split, 1, unroll=1):
+                cons_stage = Int32(step) % Int32(self.num_stages)
+                next_step = Int32(step) + Int32(prefetch)
+                if next_step < Int32(self.k_tiles_per_split):
+                    prod_stage = next_step % Int32(self.num_stages)
+                    self._issue_stage_coop(
+                        tiled_copy_a,
+                        source_a,
+                        rows_a,
+                        target_a,
+                        tiled_copy_b,
+                        source_b,
+                        rows_b,
+                        target_b,
+                        m_tile,
+                        n_tile,
+                        k_base + next_step,
+                        prod_stage,
+                        num_tokens,
+                        tidx,
+                    )
+                    cute.arch.cp_async_commit_group()
+                    cute.arch.cp_async_wait_group(prefetch)
+                else:
+                    cute.arch.cp_async_wait_group(0)
+                cute.arch.sync_threads()
+
+                for kk in cutlass.range_constexpr(self.tile_k // 8):
+                    k0 = Int32(kk * 8)
+                    a_k0 = k0 + lane_in_group
+                    a_k1 = a_k0 + Int32(4)
+
+                    a0_f = Float32(sA[row0, a_k0, cons_stage])
+                    a1_f = Float32(sA[row1, a_k0, cons_stage])
+                    a2_f = Float32(sA[row0, a_k1, cons_stage])
+                    a3_f = Float32(sA[row1, a_k1, cons_stage])
+
+                    a0_tf32 = f32_to_raw_bits(a0_f)
+                    a1_tf32 = f32_to_raw_bits(a1_f)
+                    a2_tf32 = f32_to_raw_bits(a2_f)
+                    a3_tf32 = f32_to_raw_bits(a3_f)
+                    for warp_mma_n in cutlass.range_constexpr(
+                        self.n_mma_tiles_per_warp
+                    ):
+                        mma_n = Int32(warp_mma_n * self.num_n_warps) + warp_n
+                        b_mix_local = Int32(mma_n * 8) + lane_group
+                        b0_f = Float32(sB[b_mix_local, a_k0, cons_stage])
+                        b1_f = Float32(sB[b_mix_local, a_k1, cons_stage])
+                        b0_tf32 = f32_to_raw_bits(b0_f)
+                        b1_tf32 = f32_to_raw_bits(b1_f)
+                        if const_expr(self.split_fp32_fn):
+                            b0_tf32 = f32_to_tf32_bits(b0_f)
+                            b1_tf32 = f32_to_tf32_bits(b1_f)
+                            l0, l1, l2, l3 = tf32_mma_m16n8k8_f32(
+                                acc_low[warp_mma_n, 0],
+                                acc_low[warp_mma_n, 1],
+                                acc_low[warp_mma_n, 2],
+                                acc_low[warp_mma_n, 3],
+                                a0_tf32,
+                                a1_tf32,
+                                a2_tf32,
+                                a3_tf32,
+                                _tf32_residual_bits(b0_f, b0_tf32),
+                                _tf32_residual_bits(b1_f, b1_tf32),
+                            )
+                            acc_low[warp_mma_n, 0] = l0
+                            acc_low[warp_mma_n, 1] = l1
+                            acc_low[warp_mma_n, 2] = l2
+                            acc_low[warp_mma_n, 3] = l3
+
+                        d0, d1, d2, d3 = tf32_mma_m16n8k8_f32(
+                            acc[warp_mma_n, 0],
+                            acc[warp_mma_n, 1],
+                            acc[warp_mma_n, 2],
+                            acc[warp_mma_n, 3],
+                            a0_tf32,
+                            a1_tf32,
+                            a2_tf32,
+                            a3_tf32,
+                            b0_tf32,
+                            b1_tf32,
+                        )
+                        acc[warp_mma_n, 0] = d0
+                        acc[warp_mma_n, 1] = d1
+                        acc[warp_mma_n, 2] = d2
+                        acc[warp_mma_n, 3] = d3
+                        if const_expr(self.split_fp32_fn and kk % 4 == 3):
+                            for column in cutlass.range_constexpr(4):
+                                acc_sum[warp_mma_n, column] += (
+                                    acc[warp_mma_n, column]
+                                    + acc_low[warp_mma_n, column]
+                                )
+                                acc[warp_mma_n, column] = Float32(0)
+                                acc_low[warp_mma_n, column] = Float32(0)
+                cute.arch.sync_threads()
+
+            for warp_mma_n in cutlass.range_constexpr(self.n_mma_tiles_per_warp):
+                if const_expr(self.split_fp32_fn):
+                    for column in cutlass.range_constexpr(4):
+                        acc[warp_mma_n, column] = (
+                            acc_sum[warp_mma_n, column]
+                            + acc[warp_mma_n, column]
+                            + acc_low[warp_mma_n, column]
+                        )
+                ep_mma_n = Int32(warp_mma_n * self.num_n_warps) + warp_n
+                mix0 = n_tile * Int32(self.tile_n) + Int32(ep_mma_n * 8) + lane_pair_base
+                mix1 = mix0 + Int32(1)
+                if token0 < num_tokens:
+                    if mix0 < Int32(_MIXES):
+                        partials[token0, partial_row, mix0 + Int32(1)] = acc[
+                            warp_mma_n, 0
+                        ]
+                    if mix1 < Int32(_MIXES):
+                        partials[token0, partial_row, mix1 + Int32(1)] = acc[
+                            warp_mma_n, 1
+                        ]
+                if token1 < num_tokens:
+                    if mix0 < Int32(_MIXES):
+                        partials[token1, partial_row, mix0 + Int32(1)] = acc[
+                            warp_mma_n, 2
+                        ]
+                    if mix1 < Int32(_MIXES):
+                        partials[token1, partial_row, mix1 + Int32(1)] = acc[
+                            warp_mma_n, 3
+                        ]
+        else:
+            load_pipeline = Sm80CpAsyncPipeline.create(
+                num_stages=self.num_stages,
+                producer_threads=32,
+                consumer_warps=self.num_compute_warps,
+                barrier_storage=storage.mbar_ptr.data_ptr(),
+                tidx=tidx,
+            )
+
+            if warp_idx < Int32(self.num_compute_warps):
+                warp_m = warp_idx // Int32(self.num_n_warps)
+                warp_n = warp_idx % Int32(self.num_n_warps)
+                lane = tidx & Int32(31)
+                lane_group = lane >> Int32(2)
+                lane_in_group = lane & Int32(3)
+                lane_pair_base = lane_in_group * Int32(2)
+                warp_m_base = warp_m * Int32(16)
+                row0 = warp_m_base + lane_group
+                row1 = row0 + Int32(8)
+                token0 = m_tile * Int32(self.tile_m) + row0
+                token1 = token0 + Int32(8)
+                acc = cute.make_rmem_tensor(
+                    cute.make_layout((self.n_mma_tiles_per_warp, 4), stride=(4, 1)),
+                    Float32,
+                )
+                acc.fill(0.0)
+                if const_expr(self.split_fp32_fn):
+                    acc_low = cute.make_rmem_tensor(
+                        cute.make_layout((self.n_mma_tiles_per_warp, 4), stride=(4, 1)),
+                        Float32,
+                    )
+                    acc_low.fill(0.0)
+                    acc_sum = cute.make_rmem_tensor(
+                        cute.make_layout((self.n_mma_tiles_per_warp, 4), stride=(4, 1)),
+                        Float32,
+                    )
+                    acc_sum.fill(0.0)
+                consumer_state = pipeline.make_pipeline_state(
+                    pipeline.PipelineUserType.Consumer,
+                    self.num_stages,
+                )
+                for _k_tile in range(0, self.k_tiles_per_split, 1, unroll=1):
+                    load_pipeline.consumer_wait(consumer_state)
+                    for kk in cutlass.range_constexpr(self.tile_k // 8):
+                        k0 = Int32(kk * 8)
+                        a_k0 = k0 + lane_in_group
+                        a_k1 = a_k0 + Int32(4)
+
+                        a0_f = Float32(sA[row0, a_k0, consumer_state.index])
+                        a1_f = Float32(sA[row1, a_k0, consumer_state.index])
+                        a2_f = Float32(sA[row0, a_k1, consumer_state.index])
+                        a3_f = Float32(sA[row1, a_k1, consumer_state.index])
+
+                        a0_tf32 = f32_to_raw_bits(a0_f)
+                        a1_tf32 = f32_to_raw_bits(a1_f)
+                        a2_tf32 = f32_to_raw_bits(a2_f)
+                        a3_tf32 = f32_to_raw_bits(a3_f)
+                        for warp_mma_n in cutlass.range_constexpr(
+                            self.n_mma_tiles_per_warp
+                        ):
+                            mma_n = Int32(warp_mma_n * self.num_n_warps) + warp_n
+                            b_mix_local = Int32(mma_n * 8) + lane_group
+                            b0_f = Float32(sB[b_mix_local, a_k0, consumer_state.index])
+                            b1_f = Float32(sB[b_mix_local, a_k1, consumer_state.index])
+                            b0_tf32 = f32_to_raw_bits(b0_f)
+                            b1_tf32 = f32_to_raw_bits(b1_f)
+                            if const_expr(self.split_fp32_fn):
+                                b0_tf32 = f32_to_tf32_bits(b0_f)
+                                b1_tf32 = f32_to_tf32_bits(b1_f)
+                                l0, l1, l2, l3 = tf32_mma_m16n8k8_f32(
+                                    acc_low[warp_mma_n, 0],
+                                    acc_low[warp_mma_n, 1],
+                                    acc_low[warp_mma_n, 2],
+                                    acc_low[warp_mma_n, 3],
+                                    a0_tf32,
+                                    a1_tf32,
+                                    a2_tf32,
+                                    a3_tf32,
+                                    _tf32_residual_bits(b0_f, b0_tf32),
+                                    _tf32_residual_bits(b1_f, b1_tf32),
+                                )
+                                acc_low[warp_mma_n, 0] = l0
+                                acc_low[warp_mma_n, 1] = l1
+                                acc_low[warp_mma_n, 2] = l2
+                                acc_low[warp_mma_n, 3] = l3
+
+                            d0, d1, d2, d3 = tf32_mma_m16n8k8_f32(
+                                acc[warp_mma_n, 0],
+                                acc[warp_mma_n, 1],
+                                acc[warp_mma_n, 2],
+                                acc[warp_mma_n, 3],
+                                a0_tf32,
+                                a1_tf32,
+                                a2_tf32,
+                                a3_tf32,
+                                b0_tf32,
+                                b1_tf32,
+                            )
+                            acc[warp_mma_n, 0] = d0
+                            acc[warp_mma_n, 1] = d1
+                            acc[warp_mma_n, 2] = d2
+                            acc[warp_mma_n, 3] = d3
+                            if const_expr(self.split_fp32_fn and kk % 4 == 3):
+                                for column in cutlass.range_constexpr(4):
+                                    acc_sum[warp_mma_n, column] += (
+                                        acc[warp_mma_n, column]
+                                        + acc_low[warp_mma_n, column]
+                                    )
+                                    acc[warp_mma_n, column] = Float32(0)
+                                    acc_low[warp_mma_n, column] = Float32(0)
+                    load_pipeline.consumer_release(consumer_state)
+                    consumer_state.advance()
+
+                for warp_mma_n in cutlass.range_constexpr(self.n_mma_tiles_per_warp):
+                    if const_expr(self.split_fp32_fn):
+                        for column in cutlass.range_constexpr(4):
+                            acc[warp_mma_n, column] = (
+                                acc_sum[warp_mma_n, column]
+                                + acc[warp_mma_n, column]
+                                + acc_low[warp_mma_n, column]
+                            )
+                    mma_n = Int32(warp_mma_n * self.num_n_warps) + warp_n
+                    mix0 = n_tile * Int32(self.tile_n) + Int32(mma_n * 8) + lane_pair_base
+                    mix1 = mix0 + Int32(1)
+                    if token0 < num_tokens:
+                        if mix0 < Int32(_MIXES):
+                            partials[token0, partial_row, mix0 + Int32(1)] = acc[
+                                warp_mma_n, 0
+                            ]
+                        if mix1 < Int32(_MIXES):
+                            partials[token0, partial_row, mix1 + Int32(1)] = acc[
+                                warp_mma_n, 1
+                            ]
+                    if token1 < num_tokens:
+                        if mix0 < Int32(_MIXES):
+                            partials[token1, partial_row, mix0 + Int32(1)] = acc[
+                                warp_mma_n, 2
+                            ]
+                        if mix1 < Int32(_MIXES):
+                            partials[token1, partial_row, mix1 + Int32(1)] = acc[
+                                warp_mma_n, 3
+                            ]
+
+            elif warp_idx == Int32(self.producer_warp):
+                k_chunks_a = self.tile_k // 8
+                tk_a = min(32, k_chunks_a & -k_chunks_a)
+                tm_a = 32 // tk_a
+                tiled_copy_a = cute.make_tiled_copy_tv(
+                    cute.make_copy_atom(
+                        cpasync.CopyG2SOp(cache_mode=cpasync.LoadCacheMode.GLOBAL),
+                        cutlass.BFloat16,
+                        num_bits_per_copy=128,
+                    ),
+                    cute.make_ordered_layout((tm_a, tk_a), order=(1, 0)),
+                    cute.make_layout((1, 8)),
+                )
+                k_chunks_b = self.tile_k // 4
+                tk_b = min(32, k_chunks_b & -k_chunks_b)
+                tn_b = 32 // tk_b
+                tiled_copy_b = cute.make_tiled_copy_tv(
+                    cute.make_copy_atom(
+                        cpasync.CopyG2SOp(cache_mode=cpasync.LoadCacheMode.GLOBAL),
+                        cutlass.Float32,
+                        num_bits_per_copy=128,
+                    ),
+                    cute.make_ordered_layout((tn_b, tk_b), order=(1, 0)),
+                    cute.make_layout((1, 4)),
+                )
+                lane_p = tidx - Int32(self.producer_warp * 32)
+                thr_copy_a = tiled_copy_a.get_slice(lane_p)
+                thr_copy_b = tiled_copy_b.get_slice(lane_p)
+                aligned_out = _assume_tma_source_aligned(out_flat)
+                aligned_fn = _assume_tma_source_aligned(fn)
+                source_a = thr_copy_a.partition_S(
+                    cute.local_tile(aligned_out, (self.tile_m, self.tile_k), (None, None))
+                )
+                rows_a = thr_copy_a.partition_S(
+                    cute.local_tile(
+                        cute.make_identity_tensor((num_tokens, self.total_k)),
+                        (self.tile_m, self.tile_k),
+                        (None, None),
+                    )
+                )
+                target_a = thr_copy_a.partition_D(sA)
+                source_b = thr_copy_b.partition_S(
+                    cute.local_tile(aligned_fn, (self.tile_n, self.tile_k), (None, None))
+                )
+                rows_b = thr_copy_b.partition_S(
+                    cute.local_tile(
+                        cute.make_identity_tensor((_MIXES, self.total_k)),
+                        (self.tile_n, self.tile_k),
+                        (None, None),
+                    )
+                )
+                target_b = thr_copy_b.partition_D(sB)
+                producer_state = pipeline.make_pipeline_state(
+                    pipeline.PipelineUserType.Producer,
+                    self.num_stages,
+                )
+                for _k_tile in range(0, self.k_tiles_per_split, 1, unroll=1):
+                    load_pipeline.producer_acquire(producer_state)
+                    stage = producer_state.index
+                    k_tile = k_split * Int32(self.k_tiles_per_split) + producer_state.count
+                    for copy_m in cutlass.range_constexpr(cute.size(target_a.shape[1])):
+                        if rows_a[0, copy_m, 0, m_tile, k_tile][0] < num_tokens:
+                            cute.copy(
+                                tiled_copy_a,
+                                source_a[None, copy_m, None, m_tile, k_tile],
+                                target_a[None, copy_m, None, stage],
+                            )
+                    for copy_n in cutlass.range_constexpr(cute.size(target_b.shape[1])):
+                        if rows_b[0, copy_n, 0, n_tile, k_tile][0] < Int32(_MIXES):
+                            cute.copy(
+                                tiled_copy_b,
+                                source_b[None, copy_n, None, n_tile, k_tile],
+                                target_b[None, copy_n, None, stage],
+                            )
+                    load_pipeline.producer_commit(producer_state)
+                    producer_state.advance()
+                load_pipeline.producer_tail(producer_state)
+
 
 
 class MHCPrefillBf16ProjectKernel:
@@ -3757,7 +4645,7 @@ class MHCFinalizeGramKernel:
                 grid=((num_tokens + Int32(7)) // Int32(8), 1, 1),
                 block=[self.num_threads, 1, 1],
                 stream=stream,
-                use_pdl=_MHC_PDL,
+                use_pdl=_mhc_pdl_enabled(),
             )
         else:
             self.kernel(
@@ -3775,7 +4663,7 @@ class MHCFinalizeGramKernel:
                 grid=(self.hidden_tiles // self.tiles_per_cta, num_tokens, 1),
                 block=[self.num_threads, 1, 1],
                 stream=stream,
-                use_pdl=_MHC_PDL,
+                use_pdl=_mhc_pdl_enabled(),
             )
 
     @cute.kernel
@@ -3797,7 +4685,7 @@ class MHCFinalizeGramKernel:
         tile_group = Int32(tile_group)
         tidx = Int32(cute.arch.thread_idx()[0])
 
-        if const_expr(_MHC_PDL):
+        if const_expr(_mhc_pdl_enabled()):
             cute.arch.griddepcontrol_wait()
 
         smem = cutlass_utils.SmemAllocator()
@@ -4846,7 +5734,7 @@ class MHCFinalizeGramKernel:
     ):
         tile_group, _, _ = cute.arch.block_idx()
         tidx = Int32(cute.arch.thread_idx()[0])
-        if const_expr(_MHC_PDL):
+        if const_expr(_mhc_pdl_enabled()):
             cute.arch.griddepcontrol_wait()
         warp = tidx >> Int32(5)
         lane = tidx & Int32(31)
@@ -5006,18 +5894,33 @@ def _prefill_bf16_project_kernel(
 
 
 @lru_cache(maxsize=16)
-def _prefill_bf16_project_tma_kernel(
+def _prefill_bf16_project_tma_kernel_for_arch(
     hidden_size: int,
     split_k: int,
+    pre_hopper: bool,
 ) -> MHCPrefillBf16ProjectTmaKernel:
-    return MHCPrefillBf16ProjectTmaKernel(
+    kernel_cls = (
+        MHCPrefillBf16ProjectCpAsyncKernel
+        if pre_hopper
+        else MHCPrefillBf16ProjectTmaKernel
+    )
+    return kernel_cls(
         hidden_size=hidden_size,
         split_k=split_k,
     )
 
 
+def _prefill_bf16_project_tma_kernel(
+    hidden_size: int,
+    split_k: int,
+) -> MHCPrefillBf16ProjectTmaKernel:
+    return _prefill_bf16_project_tma_kernel_for_arch(
+        hidden_size, split_k, target_is_pre_hopper()
+    )
+
+
 @lru_cache(maxsize=16)
-def _prefill_tf32_project_kernel(
+def _prefill_tf32_project_kernel_for_arch(
     hidden_size: int,
     split_k: int,
     tile_m: int,
@@ -5027,8 +5930,24 @@ def _prefill_tf32_project_kernel(
     num_m_warps: int,
     num_n_warps: int,
     k_splits: int,
-    split_fp32_fn: bool = False,
+    split_fp32_fn: bool,
+    pre_hopper: bool,
+    cooperative_cpasync: bool,
 ) -> MHCPrefillTf32ProjectTmaKernel:
+    if pre_hopper:
+        return MHCPrefillTf32ProjectCpAsyncKernel(
+            hidden_size=hidden_size,
+            split_k=split_k,
+            tile_m=tile_m,
+            tile_n=tile_n,
+            tile_k=tile_k,
+            num_stages=num_stages,
+            num_m_warps=num_m_warps,
+            num_n_warps=num_n_warps,
+            k_splits=k_splits,
+            split_fp32_fn=split_fp32_fn,
+            cooperative_cpasync=cooperative_cpasync,
+        )
     return MHCPrefillTf32ProjectTmaKernel(
         hidden_size=hidden_size,
         split_k=split_k,
@@ -5040,6 +5959,41 @@ def _prefill_tf32_project_kernel(
         num_n_warps=num_n_warps,
         k_splits=k_splits,
         split_fp32_fn=split_fp32_fn,
+    )
+
+
+def _prefill_tf32_project_kernel(
+    hidden_size: int,
+    split_k: int,
+    tile_m: int,
+    tile_n: int,
+    tile_k: int,
+    num_stages: int,
+    num_m_warps: int,
+    num_n_warps: int,
+    k_splits: int,
+    split_fp32_fn: bool = False,
+    cooperative_cpasync: bool | None = None,
+) -> MHCPrefillTf32ProjectTmaKernel:
+    pre_hopper = target_is_pre_hopper()
+    coop = (
+        _mhc_sm89_w10c_enabled()
+        if cooperative_cpasync is None
+        else bool(cooperative_cpasync)
+    )
+    return _prefill_tf32_project_kernel_for_arch(
+        hidden_size,
+        split_k,
+        tile_m,
+        tile_n,
+        tile_k,
+        num_stages,
+        num_m_warps,
+        num_n_warps,
+        k_splits,
+        split_fp32_fn,
+        pre_hopper,
+        coop,
     )
 
 
@@ -5241,7 +6195,7 @@ def _run_mhc_post_pre_partial_launch(
             ("tile_n", decode_tile_n),
             ("bf16x2", decode_bf16x2),
             ("compute_gram", compute_gram),
-            ("pdl", _MHC_PDL),
+            ("pdl", _mhc_pdl_enabled()),
             cache_key,
         )
         kernel = _post_pre_decode_split_n_partial_kernel(
@@ -5262,7 +6216,7 @@ def _run_mhc_post_pre_partial_launch(
             ("threads", _THREADS),
             ("compute_gram", compute_gram),
             ("lagged_mix", lagged_mix),
-            ("pdl", _MHC_PDL),
+            ("pdl", _mhc_pdl_enabled()),
             cache_key,
         )
         kernel = _post_pre_partial_kernel(
@@ -5287,7 +6241,7 @@ def _run_mhc_post_pre_partial_launch(
             ("threads", _THREADS),
             ("compute_gram", compute_gram),
             ("lagged_mix", lagged_mix),
-            ("pdl", _MHC_PDL),
+            ("pdl", _mhc_pdl_enabled()),
             cache_key,
         )
         kernel = _post_pre_partial_kernel(
@@ -5761,7 +6715,7 @@ def _run_mhc_post_pre_prefill_gram_launch(
         ("lagged_mix", lagged_mix),
         ("fuse_norm", fuse_norm),
         ("norm_eps", norm_eps),
-        ("pdl", _MHC_PDL),
+        ("pdl", _mhc_pdl_enabled()),
         cache_key,
     )
     return _compile_mhc_entry(
@@ -5858,6 +6812,7 @@ def _run_mhc_prefill_bf16_project_launch(
             ("stages", _PREFILL_TMA_STAGES),
             ("compute_warps", _PREFILL_TMA_COMPUTE_WARPS),
             ("threads", _PREFILL_TMA_THREADS),
+            *((("load_path", "cpasync"),) if target_is_pre_hopper() else ()),
             cache_key,
         )
         return _compile_mhc_entry(
@@ -6030,10 +6985,21 @@ def _run_mhc_prefill_tf32_project_launch(
         ("threads", kernel.num_threads),
         ("k_splits", kernel.k_splits),
         ("split_fp32_fn", bool(split_fp32_fn)),
-        ("pdl", _MHC_PDL),
+        *(
+            (("cooperative_cpasync", _mhc_sm89_w10c_enabled()),)
+            if target_is_pre_hopper()
+            else ()
+        ),
+        ("pdl", _mhc_pdl_enabled()),
         (
             "operand_layout",
-            "tma_swizzled_branchless_a_bf16_b_f32_rawtf32_m16n8k8_v7",
+            (
+                "cpasync_coop_swizzled_branchless_a_bf16_b_f32_rawtf32_m16n8k8_v2"
+                if _mhc_sm89_w10c_enabled()
+                else "cpasync_swizzled_branchless_a_bf16_b_f32_rawtf32_m16n8k8_v1"
+            )
+            if target_is_pre_hopper()
+            else "tma_swizzled_branchless_a_bf16_b_f32_rawtf32_m16n8k8_v7",
         ),
         cache_key,
     )
@@ -6484,7 +7450,7 @@ def _run_mhc_finalize_gram_launch(
         ("single_cta_threads", single_cta_threads),
         ("single_cta_groups", single_cta_groups),
         ("active_source_splits", active_source_splits),
-        ("pdl", _MHC_PDL),
+        ("pdl", _mhc_pdl_enabled()),
         ("norm_eps", norm_eps if fuse_norm else 0.0),
         rms_eps,
         hc_eps,

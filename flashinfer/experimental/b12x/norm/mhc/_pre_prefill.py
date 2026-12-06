@@ -25,10 +25,10 @@ from b12x._lib.utils.device import current_cuda_stream
 from ._alias import overlaps
 from ._kernels import (
     _MHC_MULT,
-    _MHC_PDL,
     _compile_mhc_entry,
     _contract_four,
     _load_mhc_pack,
+    _mhc_pdl_enabled,
     _norm_weight_kernel_tensor,
     _prefill_vec_threads,
     _store_mhc_pack,
@@ -45,6 +45,7 @@ class _PrepareLaggedPrefill:
         lagged_y: bool = False,
         fuse_norm: bool = False,
         norm_eps: float = 0.0,
+        use_pdl: bool = False,
     ):
         self.hidden = int(hidden)
         if self.hidden % 8 != 0:
@@ -54,6 +55,7 @@ class _PrepareLaggedPrefill:
         self.lagged_y = bool(lagged_y)
         self.fuse_norm = bool(fuse_norm) and self.lagged_y
         self.norm_eps = float(norm_eps)
+        self._use_pdl = bool(use_pdl)
         self.total_packs = self.hidden // 8
         self.num_threads = _prefill_vec_threads(self.hidden)
         self.num_warps = self.num_threads // 32
@@ -75,7 +77,7 @@ class _PrepareLaggedPrefill:
             grid=(tokens, 1, 1),
             block=(self.num_threads, 1, 1),
             stream=stream,
-            use_pdl=_MHC_PDL,
+            use_pdl=self._use_pdl,
         )
 
     @cute.kernel
@@ -101,7 +103,7 @@ class _PrepareLaggedPrefill:
         )
         sq_total = smem.allocate_tensor(Float32, cute.make_layout((1,)), 16)
 
-        if const_expr(_MHC_PDL):
+        if const_expr(self._use_pdl):
             cute.arch.griddepcontrol_wait()
 
         in0 = Float32(0.0)
@@ -304,18 +306,25 @@ class _PrepareLaggedPrefill:
                             y_reg[pack_iter, 3],
                         )
 
-        if const_expr(_MHC_PDL):
+        if const_expr(self._use_pdl):
             cute.arch.sync_threads()
             cute.arch.griddepcontrol_launch_dependents()
 
 
 @cache
-def _kernel(hidden: int, lagged_y: bool, fuse_norm: bool, norm_eps: float):
+def _kernel(
+    hidden: int,
+    lagged_y: bool,
+    fuse_norm: bool,
+    norm_eps: float,
+    use_pdl: bool,
+):
     return _PrepareLaggedPrefill(
         hidden,
         lagged_y=lagged_y,
         fuse_norm=fuse_norm,
         norm_eps=norm_eps,
+        use_pdl=use_pdl,
     )
 
 
@@ -437,11 +446,12 @@ def prepare_lagged_prefill(
     )
     if _prepared is not None:
         return run_compiled(_prepared, args)
+    use_pdl = _mhc_pdl_enabled()
     key = (
         ("lagged_y", lagged_y),
         ("fuse_norm", fuse_norm),
         ("norm_eps", float(norm_eps) if fuse_norm else 0.0),
-        ("pdl", _MHC_PDL),
+        ("pdl", use_pdl),
         *(
             tensor_key(
                 name,
@@ -468,7 +478,13 @@ def prepare_lagged_prefill(
             else ("norm_weight", None),
         )
     return _compile_mhc_entry(
-        _kernel(hidden, lagged_y, fuse_norm, float(norm_eps) if fuse_norm else 0.0),
+        _kernel(
+            hidden,
+            lagged_y,
+            fuse_norm,
+            float(norm_eps) if fuse_norm else 0.0,
+            use_pdl,
+        ),
         compile_spec=KernelCompileSpec.from_key(
             "norm.mhc.lagged_prefill_prepare", 4, key
         ),
