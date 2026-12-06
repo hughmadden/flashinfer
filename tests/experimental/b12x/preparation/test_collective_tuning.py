@@ -442,6 +442,56 @@ def test_plain_catalog_uses_storage_bounds_instead_of_shape_policy(shape, world,
             )
 
 
+@pytest.mark.parametrize(
+    ("setup_flag", "expect_hier4x2"),
+    [
+        ({}, False),
+        ({"sm89_w11b": True}, True),
+        ({"sm89_w13c_oneshot": True}, True),
+    ],
+)
+def test_sm89_tp8_setup_gates_hier4x2_sentinel_rsag_alternative(
+    setup_flag, expect_hier4x2
+):
+    from b12x.comm.pcie._collective_tuning import oneshot_alternatives
+    from b12x.comm.pcie._tuning import PcieQuery
+
+    packs = 192
+    capacity = 192
+    world = 8
+    native = PcieQuery(
+        surface="OneshotAllReduce.all_reduce",
+        world_size=world,
+        rank=0,
+        topology="pcie_ipc",
+        call=FrozenMapping(
+            dict(
+                dtype="bfloat16",
+                transport="pull",
+                threads=256,
+                blocks=8,
+                eager_threads=256,
+                eager_blocks=8,
+                stage_input=True,
+                size_packs=packs,
+                remote_push_region_packs=capacity,
+                payload_ready_region_packs=(1 + 2 * (world - 1)) * capacity,
+            )
+        ),
+        setup=FrozenMapping(
+            dict(
+                shape=(3, 512),
+                variants=((False, 0), (True, 0), (True, 1)),
+                eager_buffer_bytes=capacity * 16,
+                eager_storage_shards=1 + 2 * (world - 1) + world,
+                **setup_flag,
+            )
+        ),
+    )
+    alternatives = oneshot_alternatives(native, object())
+    assert ("hier4x2_sentinel_rsag" in alternatives) is expect_hier4x2
+
+
 def test_collective_signature_distinguishes_shapes_but_not_rank_ordinals():
     from b12x.comm.pcie._collective_tuning import (
         CollectiveConfig,

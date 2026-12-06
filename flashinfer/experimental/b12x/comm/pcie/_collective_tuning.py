@@ -923,7 +923,10 @@ def oneshot_alternatives(query, runtime):
             <= int(query.setup["eager_storage_shards"]) * capacity
         ):
             modes += ["remote_push_full", "remote_push_rsag"]
-            if query.world_size == 8:
+            if query.world_size == 8 and (
+                query.setup.get("sm89_w11b")
+                or query.setup.get("sm89_w13c_oneshot")
+            ):
                 modes.append("hier4x2_sentinel_rsag")
     elif query.world_size == 4:
         modes += ["stage_remote_push"]

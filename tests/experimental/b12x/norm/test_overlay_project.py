@@ -169,6 +169,81 @@ def test_reference_4stream_glp_projection():
         assert torch.equal(x[1, s].view(torch.int16), expected.view(torch.int16))
 
 
+@pytest.mark.parametrize("streams", [1, 4])
+def test_reference_ignores_padded_and_oob_requests(streams):
+    """Padded (-1) and out-of-range request indices must stay bit-identical
+    even when overlay_slots[-1] holds an active overlay."""
+    torch.manual_seed(123)
+    hidden, tokens = 128, 5
+    shape = (tokens, hidden) if streams == 1 else (tokens, streams, hidden)
+    x = torch.randn(shape, dtype=torch.bfloat16)
+    x_orig = x.clone()
+    requests = torch.tensor([0, -1, 1, -1, 99], dtype=torch.int64)
+    # Slot -1 (index 2) is active (1.0), so Python wrap-around would corrupt padded rows.
+    overlay_slots = torch.tensor([0.0, 1.0, 1.0], dtype=torch.float32)
+
+    meta = torch.zeros((2, 2, 16, 4), dtype=torch.int32)
+    scales = torch.zeros((2, 2, 16), dtype=torch.float32)
+    pool = torch.zeros((4, hidden), dtype=torch.float32)
+    r = torch.randn(hidden, dtype=torch.float32)
+    r = r / r.norm()
+    pool[0] = r
+    meta[0, 0, 10] = torch.tensor([0, 0, 1, 0], dtype=torch.int32)
+    scales[0, 0, 10] = 3.5
+
+    overlay_project.reference_apply(
+        x, requests, overlay_slots, meta, scales, pool, site=0, layer=10
+    )
+
+    # Stock row (0), padded rows (1, 3 -> req_idx=-1), and OOB row (4 -> req_idx=99) are bit-identical.
+    for idx in (0, 1, 3, 4):
+        assert torch.equal(x[idx].view(torch.int16), x_orig[idx].view(torch.int16))
+
+    # Valid active row (token 2 -> req_idx=1 -> overlay_slots[1] == 1.0) gets projected.
+    y = x_orig[2].float()
+    expected = (y - 3.5 * ((y @ r).unsqueeze(-1) * r)).to(torch.bfloat16)
+    assert torch.equal(x[2].view(torch.int16), expected.view(torch.int16))
+    assert not torch.equal(x[2].view(torch.int16), x_orig[2].view(torch.int16))
+
+
+def test_overlay_project_kernel_signature_and_compile_spec_version(monkeypatch):
+    """Verify num_slots bounds-check wiring and KernelCompileSpec version bump."""
+    if not overlay_project._HAS_CUTE:
+        pytest.skip("cutlass DSL not installed")
+
+    import contextlib
+    import inspect
+
+    call_fn = getattr(overlay_project.OverlayRowProject.__call__, "_func", overlay_project.OverlayRowProject.__call__)
+    kernel_fn = getattr(overlay_project.OverlayRowProject.kernel, "_func", overlay_project.OverlayRowProject.kernel)
+    call_params = list(inspect.signature(call_fn).parameters)[1:]
+    kernel_params = list(inspect.signature(kernel_fn).parameters)[1:]
+    assert "num_slots" in call_params
+    assert "num_slots" in kernel_params
+    assert call_params.index("num_slots") == call_params.index("tokens") + 1
+    assert call_params.index("site_layer_idx") == call_params.index("num_slots") + 1
+    assert kernel_params.index("site_layer_idx") == kernel_params.index("num_slots") + 1
+
+    captured = {}
+
+    def fake_compile_cute(entry, *args, compile_spec=None, **kwargs):
+        captured["entry"] = entry
+        captured["args"] = args
+        captured["compile_spec"] = compile_spec
+        return "compiled_stub"
+
+    monkeypatch.setattr(overlay_project, "compile_cute", fake_compile_cute)
+    monkeypatch.setattr(overlay_project, "current_cuda_stream", lambda: "stream_stub")
+    monkeypatch.setattr(torch.cuda, "device", lambda dev: contextlib.nullcontext())
+
+    compile_fn = getattr(overlay_project._compile, "__wrapped__", overlay_project._compile)
+    result = compile_fn(128, 1, 8, False, 0)
+    assert result == "compiled_stub"
+    assert len(captured["args"]) == len(call_params)
+    assert captured["compile_spec"].kernel_id == "norm.overlay_project"
+    assert captured["compile_spec"].version == 2
+
+
 @pytest.mark.parametrize(
     ("cap", "expected"),
     [
@@ -195,9 +270,9 @@ def test_fake_tensor_tracing_overlay_project():
     assert plan.contract is overlay_project.TUNING
 
     with FakeTensorMode():
-        x = torch.empty((4, 128), dtype=torch.bfloat16, device="cuda")
-        requests = torch.zeros((4,), dtype=torch.int64, device="cuda")
-        overlay_slots = torch.zeros((2,), dtype=torch.float32, device="cuda")
+        x = torch.empty((5, 128), dtype=torch.bfloat16, device="cuda")
+        requests = torch.empty((5,), dtype=torch.int64, device="cuda")
+        overlay_slots = torch.zeros((3,), dtype=torch.float32, device="cuda")
         meta = torch.zeros((2, 2, 4, 4), dtype=torch.int32, device="cuda")
         scales = torch.zeros((2, 2, 4), dtype=torch.float32, device="cuda")
         pool = torch.zeros((4, 128), dtype=torch.float32, device="cuda")
@@ -213,7 +288,24 @@ def test_fake_tensor_tracing_overlay_project():
             plan=plan,
         )
         assert out is x
-        assert out.shape == (4, 128)
+        assert out.shape == (5, 128)
+
+
+def test_overlay_project_has_zero_op_boundary_violations():
+    from pathlib import Path
+    import importlib.util
+
+    op_boundary_path = (
+        Path(__file__).resolve().parents[1] / "preparation" / "test_op_boundary.py"
+    )
+    spec = importlib.util.spec_from_file_location("_test_op_boundary", op_boundary_path)
+    mod = importlib.util.module_from_spec(spec)
+    assert spec is not None and spec.loader is not None
+    spec.loader.exec_module(mod)
+    overlay_violations = [
+        v for v in mod.op_boundary_violations() if "overlay_project" in v
+    ]
+    assert overlay_violations == []
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires assigned CUDA GPU")
@@ -299,3 +391,54 @@ def test_cuda_graph_matches_reference_and_preserves_stock_bits(streams, single_r
                 assert torch.equal(x[idx].view(torch.int16), seed[idx].view(torch.int16))
         torch.testing.assert_close(x, expected, atol=1e-2, rtol=1e-2)
         graph.reset()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires assigned CUDA GPU")
+@torch.no_grad()
+def test_cuda_padded_and_oob_requests_leave_padded_rows_bit_identical():
+    torch.cuda.set_device(0)
+    rng = torch.Generator(device="cuda").manual_seed(2027)
+    tokens, hidden = 5, 256
+    x = torch.randn((tokens, hidden), device="cuda", dtype=torch.bfloat16, generator=rng)
+    x_orig = x.clone()
+    requests = torch.tensor([0, -1, 1, -1, 99], device="cuda", dtype=torch.int64)
+    overlay_slots = torch.tensor([0.0, 1.0, 1.0], device="cuda", dtype=torch.float32)
+    meta = torch.zeros((2, 2, 16, 4), device="cuda", dtype=torch.int32)
+    scales = torch.zeros((2, 2, 16), device="cuda", dtype=torch.float32)
+    pool = torch.zeros((4, hidden), device="cuda", dtype=torch.float32)
+    r = torch.randn(hidden, device="cuda", dtype=torch.float32, generator=rng)
+    r = r / r.norm()
+    pool[0] = r
+    meta[0, 0, 10] = torch.tensor([0, 0, 1, 0], device="cuda", dtype=torch.int32)
+    scales[0, 0, 10] = 3.5
+
+    query = overlay_project.query_from_call(
+        x, requests, overlay_slots, meta, scales, pool, site=0, layer=10, max_rank=8
+    )
+    plan = overlay_project.plan(query, device=x.device)
+    with PreparationSession(device=x.device, autotune=False) as session:
+        session.prepare(
+            (
+                plan.request(
+                    name="overlay_project_padded",
+                    prepare_call=lambda state: PreparedCall(
+                        run=lambda: state.run(
+                            x, requests, overlay_slots, meta, scales, pool, site=0, layer=10
+                        ),
+                        output=x,
+                    ),
+                ),
+            )
+        )
+        x.copy_(x_orig)
+        expected = x_orig.clone()
+        overlay_project.reference_apply(
+            expected, requests, overlay_slots, meta, scales, pool, site=0, layer=10
+        )
+        overlay_project.run(
+            x, requests, overlay_slots, meta, scales, pool, site=0, layer=10, plan=plan
+        )
+        torch.cuda.synchronize()
+        for idx in (0, 1, 3, 4):
+            assert torch.equal(x[idx].view(torch.int16), x_orig[idx].view(torch.int16))
+        torch.testing.assert_close(x[2], expected[2], atol=1e-2, rtol=1e-2)

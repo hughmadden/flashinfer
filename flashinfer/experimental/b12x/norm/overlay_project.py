@@ -67,6 +67,7 @@ if _HAS_CUTE:
             scales: cute.Pointer,
             pool: cute.Pointer,
             tokens: Int32,
+            num_slots: Int32,
             site_layer_idx: Int32,
             site_layer_stride: Int32,
             max_overlays: Int32,
@@ -80,6 +81,7 @@ if _HAS_CUTE:
                 meta,
                 scales,
                 pool,
+                num_slots,
                 site_layer_idx,
                 site_layer_stride,
                 max_overlays,
@@ -98,6 +100,7 @@ if _HAS_CUTE:
             meta: cute.Pointer,
             scales: cute.Pointer,
             pool: cute.Pointer,
+            num_slots: Int32,
             site_layer_idx: Int32,
             site_layer_stride: Int32,
             max_overlays: Int32,
@@ -118,7 +121,9 @@ if _HAS_CUTE:
             req_idx = Int32(0)
             if not self.single_request:
                 req_idx = Int32(requests[Int64(token_idx)])
-            slot_val = Float32(overlay_slots[Int64(req_idx)])
+            slot_val = Float32(0.0)
+            if req_idx >= Int32(0) and req_idx < num_slots:
+                slot_val = Float32(overlay_slots[Int64(req_idx)])
             vid = Int32(0)
             if slot_val >= Float32(0.5):
                 vid = Int32(slot_val + Float32(0.5))
@@ -209,13 +214,14 @@ if _HAS_CUTE:
                 scale_ptr,
                 pool_ptr,
                 Int32(1),
+                Int32(1),
                 Int32(0),
                 Int32(1),
                 Int32(1),
                 current_cuda_stream(),
                 compile_spec=KernelCompileSpec.from_key(
                     "norm.overlay_project",
-                    1,
+                    2,
                     (hidden_size, streams, max_rank, single_request),
                 ),
             )
@@ -317,8 +323,11 @@ def reference_apply(
         single_request=single_request,
     )
     flat = x.view(tokens, streams, hidden)
+    num_slots = overlay_slots.numel()
     for t in range(tokens):
         req_idx = 0 if single_request else int(requests[t].item())
+        if not (0 <= req_idx < num_slots):
+            continue
         slot_val = float(overlay_slots[req_idx].item())
         vid = int(slot_val + 0.5) if slot_val >= 0.5 else 0
         if not (1 <= vid <= max_overlays):
@@ -374,6 +383,7 @@ def _run_state(state, x, requests, overlay_slots, meta, scales, pool, *, site, l
             make_ptr(Float32, scales.data_ptr(), cute.AddressSpace.gmem, assumed_align=4),
             make_ptr(Float32, pool.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
             Int32(tokens),
+            Int32(overlay_slots.numel()),
             Int32(site * num_layers + layer),
             Int32(num_sites * num_layers),
             Int32(max_overlays),
