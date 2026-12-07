@@ -32,14 +32,40 @@ def test_exlr8_sm120_reexport_and_aliases() -> None:
     assert exlr8_sm120.load_exlr8_functions is exlr8_sm89.load_exlr8_ep8_functions
 
 
-def test_fused_sigmoid_router_imports_and_inlined_helpers() -> None:
-    """Verify _fused_sigmoid_router imports cleanly against upstream b12x with 0 upstream edits."""
+def test_fused_sigmoid_router_imports_and_inlined_helpers(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify _fused_sigmoid_router imports cleanly, sets B-04/B-05 invariants, and supports num_valid_tokens."""
+    import inspect
     import b12x.moe._fused_sigmoid_router as router_mod
+    import b12x._lib.utils.pdl as pdl_mod
 
     assert hasattr(router_mod, "_ld_global_cs_v4_u32")
     assert hasattr(router_mod, "_ld_global_cs_v4_u32_coherent")
+    assert hasattr(router_mod, "_ld_global_cg_s32")
     assert router_mod._ld_global_cs_v4_u32.__module__ == router_mod.__name__
     assert router_mod._ld_global_cs_v4_u32_coherent.__module__ == router_mod.__name__
+
+    # B-04: redux.sync collectives MUST set has_side_effects=True so LLVM cannot hoist/predicate them
+    for fn in (router_mod._redux_max_u32, router_mod._redux_max_s32):
+        src = inspect.getsource(fn)
+        assert "has_side_effects=True" in src, f"{fn.__name__} missing has_side_effects=True"
+
+    # B-04: kernel __call__ / kernel accept num_valid_tokens + has_valid_tokens
+    call_params = list(inspect.signature(router_mod.FusedTensorCoreSigmoidRouterKernel.__call__).parameters)
+    assert "num_valid_tokens" in call_params and "has_valid_tokens" in call_params
+
+    # B-05: compile_fused_sigmoid_router wires B12X_FUSED_ROUTER_PDL with default=True on SM120
+    comp_src = inspect.getsource(router_mod.compile_fused_sigmoid_router)
+    assert 'env_var="B12X_FUSED_ROUTER_PDL"' in comp_src
+    assert "default=True" in comp_src
+    monkeypatch.setattr(pdl_mod, "get_sm_version", lambda _dev: 120)
+    monkeypatch.delenv("B12X_FUSED_ROUTER_PDL", raising=False)
+    monkeypatch.delenv("B12X_SM120_CONSUMER_PDL", raising=False)
+    assert pdl_mod.sm120_consumer_pdl_enabled(0, env_var="B12X_FUSED_ROUTER_PDL", default=True) is True
+    monkeypatch.setenv("B12X_FUSED_ROUTER_PDL", "0")
+    assert pdl_mod.sm120_consumer_pdl_enabled(0, env_var="B12X_FUSED_ROUTER_PDL", default=True) is False
+    monkeypatch.setattr(pdl_mod, "get_sm_version", lambda _dev: 89)
+    monkeypatch.delenv("B12X_FUSED_ROUTER_PDL", raising=False)
+    assert pdl_mod.sm120_consumer_pdl_enabled(0, env_var="B12X_FUSED_ROUTER_PDL", default=True) is False
 
     k_pdl = router_mod.FusedTensorCoreSigmoidRouterKernel(
         hidden=8192,
@@ -80,7 +106,7 @@ def test_cubin_arch_and_cache_dir(monkeypatch: pytest.MonkeyPatch, tmp_path) -> 
 
 
 def test_default_prefill_r_cap_ep4_and_ep8(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify default_prefill_r_cap scales as min(1.0, 3.0 / ep_size) with env override."""
+    """Verify default_prefill_r_cap uses 1.0 at EP<=4 (B-03, zero dropped routes) and 0.375 at EP8."""
     monkeypatch.delenv("FLARE_ERGO_EXLR8_PREFILL_RCAP_FRAC", raising=False)
 
     # T <= 128 always gets full max_tokens * top_k
@@ -91,12 +117,12 @@ def test_default_prefill_r_cap_ep4_and_ep8(monkeypatch: pytest.MonkeyPatch) -> N
     assert default_prefill_r_cap(4096, 8) == int(4096 * 8 * 0.375)
     assert default_prefill_r_cap(4096, 8, ep_size=8) == 12288
 
-    # EP4: 3.0 / 4 = 0.75
-    assert default_prefill_r_cap(4096, 8, ep_size=4) == int(4096 * 8 * 0.75)
-    assert default_prefill_r_cap(4096, 8, ep_size=4) == 24576
-    assert default_prefill_r_cap(16384, 8, ep_size=4) == 98304
+    # EP4 (B-03): 1.0 -> full capacity, mathematically 0 dropped routes even on 512-tok SWA chunks
+    assert default_prefill_r_cap(4096, 8, ep_size=4) == 4096 * 8
+    assert default_prefill_r_cap(4096, 8, ep_size=4) == 32768
+    assert default_prefill_r_cap(16384, 8, ep_size=4) == 16384 * 8
 
-    # EP2 / EP1: min(1.0, 3.0 / ep_size) = 1.0 -> full
+    # EP2 / EP1: 1.0 -> full
     assert default_prefill_r_cap(4096, 8, ep_size=2) == 32768
     assert default_prefill_r_cap(4096, 8, ep_size=1) == 32768
 
@@ -125,7 +151,7 @@ def test_workspace_ep4_e_local_64_and_bounds() -> None:
     assert ws64.sk_buf.shape == (16 * 16, 256)
 
     r_cap_ep4 = default_prefill_r_cap(512, 8, ep_size=4)
-    assert r_cap_ep4 == 3072
+    assert r_cap_ep4 == 4096
     ws_prefill = Exlr8Ep8Workspace(
         device=torch.device("cpu"),
         max_tokens=512,
@@ -137,9 +163,9 @@ def test_workspace_ep4_e_local_64_and_bounds() -> None:
         r_cap=r_cap_ep4,
         fp8_only=True,
     )
-    assert ws_prefill.r_cap == 3072
+    assert ws_prefill.r_cap == 4096
     assert ws_prefill.sk_buf is None
-    assert ws_prefill.sorted_ridx.shape == (3072,)
+    assert ws_prefill.sorted_ridx.shape == (4096,)
     assert ws_prefill.route_to_pos.shape == (512 * 8,)
 
     # E_local = 128 allowed; 0 and 129 rejected
@@ -423,6 +449,17 @@ def test_dec_fp16_nb1_hfma2_overflow_safety_and_accuracy() -> None:
 
     rel_err = float((acc_fp32 - ref).abs() / (ref.abs() + 1e-30))
     assert rel_err < 2e-3, f"hfma2 relative error too high: {rel_err}"
+
+    # B-09: small-magnitude input (amax << FP16 min normal 6.1e-5) stays full-precision
+    # when normalized by sc = amax / 256.0 instead of sc = 1.0!
+    x_small = torch.randn((1, 128), dtype=torch.float32) * 1e-6
+    amax_s = float(x_small.abs().max())
+    sc_b09 = amax_s / 256.0 if amax_s > 1e-30 else 1.0
+    x_norm_f16 = (x_small / sc_b09).to(torch.float16)
+    rec = x_norm_f16.float() * sc_b09
+    err_b09 = float((rec - x_small).norm() / x_small.norm())
+    err_unnorm = float((x_small.to(torch.float16).float() - x_small).norm() / x_small.norm())
+    assert err_b09 < 1e-3 and err_b09 < err_unnorm * 0.05
 
 
 @pytest.mark.parametrize("e_local", [1, 32, 64, 128])

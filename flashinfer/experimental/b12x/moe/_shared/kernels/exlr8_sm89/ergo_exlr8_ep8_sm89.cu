@@ -9,9 +9,9 @@
 //      in ALL weight tile decode loops (both dec_fp8 and prefill)!
 //   2. Single-word K2 shf.r.wrap.b32 (30-bit span fits in 1x 32-bit funnel shift)
 //      for BOTH CB_MCG and CB_MUL1 -> eliminates 64-bit shifts & second window!
-//   3. Double-buffered coalesced 16B cp.async.cg.L2::cache_hint (evict_first)
-//      sm_wraw[2] -> 100% 128B-aligned streaming weight loads without polluting
-//      SM120 128 MB L2 cache (keeps hot activations/KV resident)!
+//   3. Double-buffered coalesced 16B cp.async.cg sm_wraw[2] -> 100% 128B-aligned
+//      L1-bypassing weight loads (avoids ptxas 13.2 sm_120a odd desc[UR] bug on
+//      L2::cache_hint with uniform SMEM double-buffer bases)!
 //   4. True __hfma2 (fma.rn.f16x2) inner loop in dec_fp16 nb==1
 //      (cap=256 -> max sum <= 16,176 << 65,504) -> eliminates 96 FP16->FP32
 //      CVTs per bc per warp!
@@ -102,18 +102,12 @@ __device__ __forceinline__ uint32_t smem_u32addr(const void* ptr) {
     return static_cast<uint32_t>(__cvta_generic_to_shared(ptr));
 }
 
-__device__ __forceinline__ uint64_t l2_evict_first_policy() {
-    uint64_t policy;
-    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
-    return policy;
-}
-
-__device__ __forceinline__ void cp_async_16_w_stream(
-    uint32_t smem_addr, const void* gmem_ptr, uint64_t l2_policy
+__device__ __forceinline__ void cp_async_16(
+    uint32_t smem_addr, const void* gmem_ptr
 ) {
     asm volatile(
-        "cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;\n"
-        :: "r"(smem_addr), "l"(gmem_ptr), "l"(l2_policy)
+        "cp.async.cg.shared.global [%0], [%1], 16;\n"
+        :: "r"(smem_addr), "l"(gmem_ptr)
     );
 }
 
@@ -521,19 +515,18 @@ __device__ __forceinline__ void exlr8_decode_b_fp16_smem(
     }
 }
 
-// Helper to stage one 128x128 weight block (4 KiB K2 / 6 KiB K3) using 256 threads
-// Uses L2::evict_first streaming cache policy to preserve SM120 128 MB L2 for activations/KV.
+// Helper to stage one 128x128 weight block (4 KiB K2 / 6 KiB K3) using 256 threads.
+// Uses plain cp.async.cg (L1-bypass, zero odd desc[UR] on ptxas 13.2 sm_120a).
 template <int K>
 __device__ __forceinline__ void exlr8_cp_async_wblk_256(
     uint32_t smem_dst_addr, const uint32_t* gmem_blk_ptr, uint32_t tid
 ) {
-    const uint64_t l2_pol = l2_evict_first_policy();
     // K=2: 256 chunks x 16B = 4096 B (1 per thread)
     // K=3: 384 chunks x 16B = 6144 B (1 per thread + 1 for tid < 128)
-    cp_async_16_w_stream(smem_dst_addr + tid * 16u, gmem_blk_ptr + tid * 4u, l2_pol);
+    cp_async_16(smem_dst_addr + tid * 16u, gmem_blk_ptr + tid * 4u);
     if constexpr (K == 3) {
         if (tid < 128u) {
-            cp_async_16_w_stream(smem_dst_addr + (tid + 256u) * 16u, gmem_blk_ptr + (tid + 256u) * 4u, l2_pol);
+            cp_async_16(smem_dst_addr + (tid + 256u) * 16u, gmem_blk_ptr + (tid + 256u) * 4u);
         }
     }
 }
@@ -903,8 +896,9 @@ extern "C" __global__ __launch_bounds__(256, 4) void exlr8_up_prep_fp16(
     float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
     #pragma unroll
     for (int d = 16; d >= 1; d >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, d));
-    // Cap at 256.0f so nb==1 hfma2 (16 products/lane * 256 * 3.5 = 14,336 << 65,504) never overflows!
-    const float sc = (amax > 256.0f) ? (amax * (1.0f / 256.0f)) : 1.0f;
+    // Normalize non-zero 128-blocks to amax=256.0f (aligned with exlr8_up_prep_f16suh_fp16):
+    // guarantees zero FP16 subnormal loss for small amax AND max |h| <= 16,176 << 65,504 in nb==1 __hfma2!
+    const float sc = (amax > 1e-30f) ? (amax * (1.0f / 256.0f)) : 1.0f;
     const float inv_sc = 1.0f / sc;
     v.x *= inv_sc; v.y *= inv_sc; v.z *= inv_sc; v.w *= inv_sc;
 
@@ -2147,12 +2141,11 @@ __device__ __forceinline__ void exlr8_prefill_impl(
 
     const uint32_t sm_w_base = smem_u32addr(sm_wraw);
     const uint32_t sm_b_base = smem_u32addr(sm_b);
-    const uint64_t l2_w_pol  = l2_evict_first_policy();
 
     {
         const uint64_t blk0 = IS_DOWN ? static_cast<uint64_t>(br) : (static_cast<uint64_t>(br) * n_bc);
         if (tid < W_CP_CHUNKS) {
-            cp_async_16_w_stream(sm_w_base + tid * 16u, sm_w_exp + blk0 * BLK_WORDS + tid * 4u, l2_w_pol);
+            cp_async_16(sm_w_base + tid * 16u, sm_w_exp + blk0 * BLK_WORDS + tid * 4u);
         }
         cp_async_commit();
     }
@@ -2260,7 +2253,7 @@ __device__ __forceinline__ void exlr8_prefill_impl(
                 ? (static_cast<uint64_t>(bc + 1u) * n_br + br)
                 : (static_cast<uint64_t>(br) * n_bc + (bc + 1u));
             if (tid < W_CP_CHUNKS) {
-                cp_async_16_w_stream(sm_w_base + tid * 16u, sm_w_exp + blk_nxt * BLK_WORDS + tid * 4u, l2_w_pol);
+                cp_async_16(sm_w_base + tid * 16u, sm_w_exp + blk_nxt * BLK_WORDS + tid * 4u);
             }
             cp_async_commit();
         }

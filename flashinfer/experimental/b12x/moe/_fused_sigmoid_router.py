@@ -137,6 +137,25 @@ def _ld_global_cg_f32(addr: Int64, *, loc=None, ip=None) -> Float32:
 
 
 @dsl_user_op
+def _ld_global_cg_s32(addr: Int64, *, loc=None, ip=None) -> Int32:
+    # Side-effecting L2-coherent load so dynamic valid-token reads cannot hoist
+    # above PDL griddepcontrol_wait.
+    return Int32(
+        llvm.inline_asm(
+            T.i32(),
+            [Int64(addr).ir_value(loc=loc, ip=ip)],
+            "ld.global.cg.s32 $0, [$1];",
+            "=r,l",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
 def _f32_to_u32(value: Float32, *, loc=None, ip=None) -> Uint32:
     return Uint32(
         llvm.inline_asm(
@@ -161,7 +180,7 @@ def _redux_max_u32(value: Uint32, *, loc=None, ip=None) -> Uint32:
             [Uint32(value).ir_value(loc=loc, ip=ip)],
             "redux.sync.max.u32 $0, $1, 0xffffffff;",
             "=r,r",
-            has_side_effects=False,
+            has_side_effects=True,
             is_align_stack=False,
             asm_dialect=llvm.AsmDialect.AD_ATT,
             loc=loc,
@@ -178,7 +197,7 @@ def _redux_max_s32(value: Int32, *, loc=None, ip=None) -> Int32:
             [Int32(value).ir_value(loc=loc, ip=ip)],
             "redux.sync.max.s32 $0, $1, 0xffffffff;",
             "=r,r",
-            has_side_effects=False,
+            has_side_effects=True,
             is_align_stack=False,
             asm_dialect=llvm.AsmDialect.AD_ATT,
             loc=loc,
@@ -287,6 +306,8 @@ class FusedTensorCoreSigmoidRouterKernel:
         weights: cute.Pointer,
         rows: Int32,
         x_stride: Int64,
+        num_valid_tokens: cute.Pointer,
+        has_valid_tokens: Int32,
         stream: cuda.CUstream,
     ):
         self.kernel(
@@ -301,6 +322,8 @@ class FusedTensorCoreSigmoidRouterKernel:
             _flat(weights),
             rows,
             x_stride,
+            num_valid_tokens,
+            has_valid_tokens,
         ).launch(
             grid=(self.n_blocks, self.split_k, 1),
             block=(self.warps * _LANES, 1, 1),
@@ -322,9 +345,19 @@ class FusedTensorCoreSigmoidRouterKernel:
         weights: cute.Tensor,
         rows: Int32,
         x_stride: Int64,
+        num_valid_tokens: cute.Pointer,
+        has_valid_tokens: Int32,
     ):
         if cutlass.const_expr(self.use_pdl):
             cute.arch.griddepcontrol_wait()
+
+        valid_rows = rows
+        if has_valid_tokens != Int32(0):
+            vt = _ld_global_cg_s32(Int64(num_valid_tokens.toint()))
+            if vt < Int32(0):
+                vt = Int32(0)
+            if vt < valid_rows:
+                valid_rows = vt
 
         thread, _, _ = cute.arch.thread_idx()
         n_tile, k_split, _ = cute.arch.block_idx()
@@ -347,84 +380,101 @@ class FusedTensorCoreSigmoidRouterKernel:
                 acc[mt, e] = Float32(0.0)
 
         split_chunk_base = Int32(k_split) * self.chunks_per_split
-        for step in cutlass.range_constexpr(self.chunks_per_warp):
-            chunk = split_chunk_base + warp * self.chunks_per_warp + step
-            if cutlass.const_expr(self.chunk_k == 64):
-                offset = Int64(chunk * 128 + quad * 32)
-                pa = weight_base + Int64(row_a) * weight_stride * 2 + offset
-                pb = weight_base + Int64(row_b) * weight_stride * 2 + offset
-                if cutlass.const_expr(self.use_pdl):
-                    wa0, wa1, wa2, wa3 = _ld_global_cs_v4_u32_coherent(pa)
-                    wa4, wa5, wa6, wa7 = _ld_global_cs_v4_u32_coherent(pa + Int64(16))
-                    wb0, wb1, wb2, wb3 = _ld_global_cs_v4_u32_coherent(pb)
-                    wb4, wb5, wb6, wb7 = _ld_global_cs_v4_u32_coherent(pb + Int64(16))
-                else:
-                    wa0, wa1, wa2, wa3 = _ld_global_cs_v4_u32(pa)
-                    wa4, wa5, wa6, wa7 = _ld_global_cs_v4_u32(pa + Int64(16))
-                    wb0, wb1, wb2, wb3 = _ld_global_cs_v4_u32(pb)
-                    wb4, wb5, wb6, wb7 = _ld_global_cs_v4_u32(pb + Int64(16))
-                wa = (wa0, wa1, wa2, wa3, wa4, wa5, wa6, wa7)
-                wb = (wb0, wb1, wb2, wb3, wb4, wb5, wb6, wb7)
-                for mt in cutlass.range_constexpr(self.max_m_tiles):
-                    token = cutlass.min(Int32(mt * 8) + group, rows - 1)
-                    px = x_base + Int64(token) * x_stride * 2 + offset
+        if valid_rows > Int32(0):
+            for step in cutlass.range_constexpr(self.chunks_per_warp):
+                chunk = split_chunk_base + warp * self.chunks_per_warp + step
+                if cutlass.const_expr(self.chunk_k == 64):
+                    offset = Int64(chunk * 128 + quad * 32)
+                    pa = weight_base + Int64(row_a) * weight_stride * 2 + offset
+                    pb = weight_base + Int64(row_b) * weight_stride * 2 + offset
                     if cutlass.const_expr(self.use_pdl):
-                        x0, x1, x2, x3 = ld_global_v4_u32(px)
-                        x4, x5, x6, x7 = ld_global_v4_u32(px + Int64(16))
+                        wa0, wa1, wa2, wa3 = _ld_global_cs_v4_u32_coherent(pa)
+                        wa4, wa5, wa6, wa7 = _ld_global_cs_v4_u32_coherent(pa + Int64(16))
+                        wb0, wb1, wb2, wb3 = _ld_global_cs_v4_u32_coherent(pb)
+                        wb4, wb5, wb6, wb7 = _ld_global_cs_v4_u32_coherent(pb + Int64(16))
                     else:
-                        x0, x1, x2, x3 = ld_global_nc_v4_u32(px)
-                        x4, x5, x6, x7 = ld_global_nc_v4_u32(px + Int64(16))
-                    xs = (x0, x1, x2, x3, x4, x5, x6, x7)
-                    a0, a1, a2, a3 = acc[mt, 0], acc[mt, 1], acc[mt, 2], acc[mt, 3]
-                    for s in cutlass.range_constexpr(4):
-                        a0, a1, a2, a3 = bf16_mma_m16n8k16_f32(
-                            a0,
-                            a1,
-                            a2,
-                            a3,
-                            wa[2 * s],
-                            wb[2 * s],
-                            wa[2 * s + 1],
-                            wb[2 * s + 1],
-                            xs[2 * s],
-                            xs[2 * s + 1],
-                        )
-                    acc[mt, 0], acc[mt, 1], acc[mt, 2], acc[mt, 3] = a0, a1, a2, a3
-            else:
-                offset = Int64(chunk * 64 + quad * 16)
-                pa = weight_base + Int64(row_a) * weight_stride * 2 + offset
-                pb = weight_base + Int64(row_b) * weight_stride * 2 + offset
-                if cutlass.const_expr(self.use_pdl):
-                    wa0, wa1, wa2, wa3 = _ld_global_cs_v4_u32_coherent(pa)
-                    wb0, wb1, wb2, wb3 = _ld_global_cs_v4_u32_coherent(pb)
+                        wa0, wa1, wa2, wa3 = _ld_global_cs_v4_u32(pa)
+                        wa4, wa5, wa6, wa7 = _ld_global_cs_v4_u32(pa + Int64(16))
+                        wb0, wb1, wb2, wb3 = _ld_global_cs_v4_u32(pb)
+                        wb4, wb5, wb6, wb7 = _ld_global_cs_v4_u32(pb + Int64(16))
+                    wa = (wa0, wa1, wa2, wa3, wa4, wa5, wa6, wa7)
+                    wb = (wb0, wb1, wb2, wb3, wb4, wb5, wb6, wb7)
+                    for mt in cutlass.range_constexpr(self.max_m_tiles):
+                        if Int32(mt * 8) < valid_rows:
+                            row_idx = Int32(mt * 8) + group
+                            x0 = Uint32(0)
+                            x1 = Uint32(0)
+                            x2 = Uint32(0)
+                            x3 = Uint32(0)
+                            x4 = Uint32(0)
+                            x5 = Uint32(0)
+                            x6 = Uint32(0)
+                            x7 = Uint32(0)
+                            if row_idx < valid_rows:
+                                px = x_base + Int64(row_idx) * x_stride * 2 + offset
+                                if cutlass.const_expr(self.use_pdl):
+                                    x0, x1, x2, x3 = ld_global_v4_u32(px)
+                                    x4, x5, x6, x7 = ld_global_v4_u32(px + Int64(16))
+                                else:
+                                    x0, x1, x2, x3 = ld_global_nc_v4_u32(px)
+                                    x4, x5, x6, x7 = ld_global_nc_v4_u32(px + Int64(16))
+                            xs = (x0, x1, x2, x3, x4, x5, x6, x7)
+                            a0, a1, a2, a3 = acc[mt, 0], acc[mt, 1], acc[mt, 2], acc[mt, 3]
+                            for s in cutlass.range_constexpr(4):
+                                a0, a1, a2, a3 = bf16_mma_m16n8k16_f32(
+                                    a0,
+                                    a1,
+                                    a2,
+                                    a3,
+                                    wa[2 * s],
+                                    wb[2 * s],
+                                    wa[2 * s + 1],
+                                    wb[2 * s + 1],
+                                    xs[2 * s],
+                                    xs[2 * s + 1],
+                                )
+                            acc[mt, 0], acc[mt, 1], acc[mt, 2], acc[mt, 3] = a0, a1, a2, a3
                 else:
-                    wa0, wa1, wa2, wa3 = _ld_global_cs_v4_u32(pa)
-                    wb0, wb1, wb2, wb3 = _ld_global_cs_v4_u32(pb)
-                wa = (wa0, wa1, wa2, wa3)
-                wb = (wb0, wb1, wb2, wb3)
-                for mt in cutlass.range_constexpr(self.max_m_tiles):
-                    token = cutlass.min(Int32(mt * 8) + group, rows - 1)
-                    px = x_base + Int64(token) * x_stride * 2 + offset
+                    offset = Int64(chunk * 64 + quad * 16)
+                    pa = weight_base + Int64(row_a) * weight_stride * 2 + offset
+                    pb = weight_base + Int64(row_b) * weight_stride * 2 + offset
                     if cutlass.const_expr(self.use_pdl):
-                        x0, x1, x2, x3 = ld_global_v4_u32(px)
+                        wa0, wa1, wa2, wa3 = _ld_global_cs_v4_u32_coherent(pa)
+                        wb0, wb1, wb2, wb3 = _ld_global_cs_v4_u32_coherent(pb)
                     else:
-                        x0, x1, x2, x3 = ld_global_nc_v4_u32(px)
-                    xs = (x0, x1, x2, x3)
-                    a0, a1, a2, a3 = acc[mt, 0], acc[mt, 1], acc[mt, 2], acc[mt, 3]
-                    for s in cutlass.range_constexpr(2):
-                        a0, a1, a2, a3 = bf16_mma_m16n8k16_f32(
-                            a0,
-                            a1,
-                            a2,
-                            a3,
-                            wa[2 * s],
-                            wb[2 * s],
-                            wa[2 * s + 1],
-                            wb[2 * s + 1],
-                            xs[2 * s],
-                            xs[2 * s + 1],
-                        )
-                    acc[mt, 0], acc[mt, 1], acc[mt, 2], acc[mt, 3] = a0, a1, a2, a3
+                        wa0, wa1, wa2, wa3 = _ld_global_cs_v4_u32(pa)
+                        wb0, wb1, wb2, wb3 = _ld_global_cs_v4_u32(pb)
+                    wa = (wa0, wa1, wa2, wa3)
+                    wb = (wb0, wb1, wb2, wb3)
+                    for mt in cutlass.range_constexpr(self.max_m_tiles):
+                        if Int32(mt * 8) < valid_rows:
+                            row_idx = Int32(mt * 8) + group
+                            x0 = Uint32(0)
+                            x1 = Uint32(0)
+                            x2 = Uint32(0)
+                            x3 = Uint32(0)
+                            if row_idx < valid_rows:
+                                px = x_base + Int64(row_idx) * x_stride * 2 + offset
+                                if cutlass.const_expr(self.use_pdl):
+                                    x0, x1, x2, x3 = ld_global_v4_u32(px)
+                                else:
+                                    x0, x1, x2, x3 = ld_global_nc_v4_u32(px)
+                            xs = (x0, x1, x2, x3)
+                            a0, a1, a2, a3 = acc[mt, 0], acc[mt, 1], acc[mt, 2], acc[mt, 3]
+                            for s in cutlass.range_constexpr(2):
+                                a0, a1, a2, a3 = bf16_mma_m16n8k16_f32(
+                                    a0,
+                                    a1,
+                                    a2,
+                                    a3,
+                                    wa[2 * s],
+                                    wb[2 * s],
+                                    wa[2 * s + 1],
+                                    wb[2 * s + 1],
+                                    xs[2 * s],
+                                    xs[2 * s + 1],
+                                )
+                            acc[mt, 0], acc[mt, 1], acc[mt, 2], acc[mt, 3] = a0, a1, a2, a3
 
         storage = cutlass.utils.SmemAllocator().allocate(self._shared_storage_cls())
         partials = storage.partials.get_tensor(
@@ -564,7 +614,7 @@ class FusedTensorCoreSigmoidRouterKernel:
                 ]
             for rg in cutlass.range_constexpr(row_iters):
                 row = Int32(rg * self.warps) + warp
-                if row < rows:
+                if row < valid_rows:
                     row_base = logits_base + Int64(row) * logits_stride * Int64(4)
                     raw = [
                         _ld_global_cg_f32(
@@ -634,6 +684,12 @@ class FusedTensorCoreSigmoidRouterKernel:
                         selected[out_idx] = chosen_logit
                         ids[out_idx] = chosen_id
                         weights[out_idx] = chosen_weight
+                elif row < rows:
+                    if lane < Int32(self.top_k):
+                        out_idx = Int64(row) * Int64(self.top_k) + Int64(lane)
+                        selected[out_idx] = Float32(0.0)
+                        ids[out_idx] = Int32(-1)
+                        weights[out_idx] = Float32(0.0)
 
             cute.arch.sync_threads()
             if Int32(thread) == 0:
@@ -712,7 +768,12 @@ def compile_fused_sigmoid_router(
     )
 
     resolved_pdl = (
-        (_ROUTER_PDL and sm120_consumer_pdl_enabled(ordinal, env_var="B12X_TC_GEMV_PDL"))
+        (
+            _ROUTER_PDL
+            and sm120_consumer_pdl_enabled(
+                ordinal, env_var="B12X_FUSED_ROUTER_PDL", default=True
+            )
+        )
         if use_pdl is None
         else bool(use_pdl)
     )
@@ -730,7 +791,7 @@ def compile_fused_sigmoid_router(
 
     spec = KernelCompileSpec.from_key(
         "moe.fused_tc_sigmoid_router",
-        4,
+        5,
         (
             hidden,
             experts,
@@ -761,11 +822,14 @@ def compile_fused_sigmoid_router(
             ptr(Float32, 16, 4),
             Int32(1),
             Int64(hidden),
+            ptr(Int32, 16, 4),
+            Int32(0),
             current_cuda_stream(),
             compile_spec=spec,
         )
 
     dummy_bias_ptr = ptr(Float32, 16, 4)
+    dummy_valid_ptr = ptr(Int32, 16, 4)
 
     def run(
         source: torch.Tensor,
@@ -777,6 +841,7 @@ def compile_fused_sigmoid_router(
         selected: torch.Tensor,
         ids: torch.Tensor,
         weights: torch.Tensor,
+        num_valid_tokens: torch.Tensor | None = None,
     ) -> None:
         if source.ndim != 2:
             raise ValueError(
@@ -841,6 +906,22 @@ def compile_fused_sigmoid_router(
             bias_ptr = ptr(Float32, correction_bias.data_ptr(), 4)
         else:
             bias_ptr = dummy_bias_ptr
+        if num_valid_tokens is not None:
+            if (
+                num_valid_tokens.dtype != torch.int32
+                or num_valid_tokens.ndim > 1
+                or num_valid_tokens.numel() != 1
+                or not num_valid_tokens.is_contiguous()
+                or num_valid_tokens.device != expected_device
+            ):
+                raise ValueError(
+                    "num_valid_tokens must be a contiguous int32 1-element tensor on the router device"
+                )
+            valid_ptr = ptr(Int32, num_valid_tokens.data_ptr(), 4)
+            has_valid_flag = Int32(1)
+        else:
+            valid_ptr = dummy_valid_ptr
+            has_valid_flag = Int32(0)
         if (
             source.data_ptr() % 16
             or weight.data_ptr() % 16
@@ -864,6 +945,8 @@ def compile_fused_sigmoid_router(
                     ptr(Float32, weights.data_ptr(), 4),
                     Int32(rows),
                     Int64(source.stride(0)),
+                    valid_ptr,
+                    has_valid_flag,
                     current_cuda_stream(),
                 ),
             )

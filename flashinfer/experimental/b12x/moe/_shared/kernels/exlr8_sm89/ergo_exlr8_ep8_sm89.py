@@ -432,14 +432,14 @@ def max_tasks_bound(max_tokens: int, top_k: int, e_local: int, bm: int, r_cap: i
 
 
 def default_prefill_r_cap(max_tokens: int, top_k: int, ep_size: int = 8) -> int:
-    """Tightened EP route capacity for prefill (min(1.0, 3.0 / ep_size) load, guarded by E-01)."""
+    """EP route capacity for prefill (1.0 for EP<=4 so 0 routes drop; min(1.0, 3.0 / ep_size) for EP>4)."""
     eff_ep = int(ep_size)
     if eff_ep <= 0:
         raise ValueError(f"ep_size must be positive, got {ep_size}")
     full = max_tokens * top_k
     if max_tokens <= 128:
         return full
-    default_frac = min(1.0, 3.0 / float(eff_ep))
+    default_frac = 1.0 if eff_ep <= 4 else min(1.0, 3.0 / float(eff_ep))
     env_raw = os.environ.get("FLARE_ERGO_EXLR8_PREFILL_RCAP_FRAC")
     frac = float(env_raw) if env_raw is not None and env_raw.strip() != "" else default_frac
     if frac >= 1.0:
