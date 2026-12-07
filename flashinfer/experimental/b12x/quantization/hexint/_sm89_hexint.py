@@ -1,10 +1,10 @@
-"""Native SM89 (Ada Lovelace) HexInt8 (HX8) & HexInt6 (HX6) CUDA kernel launcher.
+"""Native SM89 / SM12x (Ada & Blackwell) HexInt8 (HX8) & HexInt6 (HX6) CUDA kernel launcher.
 
-Compiles ``hexint_sm89.cu`` into a cached ELF64 ``sm_89`` cubin via
-``nvcc --cubin``, loads it per CUDA device with ``cuModuleLoadData`` (captured
-automatically by heliopause during CUDA graph export for
-``CUDA_DISABLE_JIT=1`` serving), and launches via ``cuLaunchKernel`` on the
-active PyTorch CUDA stream.
+Compiles ``hexint_sm89.cu`` into a cached ELF64 cubin (``sm_89`` on Ada,
+``sm_120a`` / ``sm_121a`` on Blackwell) via ``nvcc --cubin``, loads it per CUDA
+device with ``cuModuleLoadData`` (captured automatically by heliopause during
+CUDA graph export for ``CUDA_DISABLE_JIT=1`` serving), and launches via
+``cuLaunchKernel`` on the active PyTorch CUDA stream.
 """
 
 from __future__ import annotations
@@ -13,25 +13,27 @@ import ctypes
 import hashlib
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
+import sys
 from typing import Callable
 
 import cuda.bindings.driver as cu
 import torch
 
 from b12x._lib.compile_plan import planning
-from b12x.attention.paged._sm89_paged_decode import (
-    Sm89CubinProgram,
-    target_sm89_capability,
-)
+from b12x._lib.sm80_pipeline import target_arch_major_minor
+from b12x.attention.paged._sm89_paged_decode import Sm89CubinProgram
 
 _SOURCE = Path(__file__).with_name("hexint_sm89.cu")
 _CUBIN_CACHE: dict[tuple[int, int], bytes] = {}
 _MODULES: dict[int, tuple[object, dict[str, object]]] = {}
+_SM_COUNT_CACHE: dict[int, int] = {}
 
 _ALIGN = 256
 _DEFAULT_SM_COUNT_SM89 = 114  # RTX 4090 D (AD102)
+_DEFAULT_SM_COUNT_SM121 = 48  # NVIDIA GB10 (DGX Spark)
 _MAX_MOE_EXPERTS = 1024
 _DEFAULT_MOE_PREFILL_THRESHOLD = 128
 _DEFAULT_MOE_PREFILL_THRESHOLD_I128 = 256
@@ -51,6 +53,7 @@ _KERNELS = (
     "hx8_decode_tc_m1_fused_sm89",
     "hx8_decode_tc_m8_fused_sm89",
     "hx8_decode_tc_w8a16_sm89",
+    "hx8_decode_tc_w8a16_m16_sm89",
     "hx8_unrht_bf16_sm89",
     "hx8_gemm_bf16_n32_sm89",
     "hx8_gemm_w8a8_m32n64_sm89",
@@ -77,6 +80,7 @@ _KERNELS = (
     "hx6_moe_prefill_fc2_sm89",
     "hx6_moe_prefill_fc2_n512_nofinal_sm89",
     "hx6_moe_prefill_fc2_n512_i128_nofinal_sm89",
+    "hx6_moe_prefill_fc2_n512_i512_nofinal_sm89",
     "hx6_moe_prefill_fc2_bm128_sm89",
     "hx6_accum_to_bf16_sm89",
 )
@@ -166,22 +170,128 @@ def source_digest() -> str:
     return hashlib.sha256(_SOURCE.read_bytes()).hexdigest()[:24]
 
 
-def _cubin_arch_for_capability(capability: tuple[int, int]) -> str:
+def _offline_compile_active() -> bool:
+    if os.environ.get("B12X_OFFLINE_COMPILE_DEVICE_ORDINAL"):
+        return True
+    compiler = sys.modules.get("b12x._lib.compiler")
+    return bool(
+        compiler is not None
+        and getattr(compiler, "_OFFLINE_COMPILE_DEVICE_ORDINAL", None) is not None
+    )
+
+
+def _cubin_arch(capability: tuple[int, int]) -> str:
+    """Format the nvcc ``-arch`` target string for a ``(major, minor)`` capability."""
     major, minor = int(capability[0]), int(capability[1])
-    if major >= 10:
+    if major >= 9:
         return f"sm_{major}{minor}a"
     return f"sm_{major}{minor}"
 
 
-def _sm_count_for(device: torch.device | int | None) -> int:
-    if device is not None and torch.cuda.is_available():
-        if isinstance(device, torch.device):
-            if device.type == "cuda":
-                ordinal = torch.cuda.current_device() if device.index is None else int(device.index)
-                return int(torch.cuda.get_device_properties(ordinal).multi_processor_count)
-        elif isinstance(device, int) and not isinstance(device, bool):
-            return int(torch.cuda.get_device_properties(int(device)).multi_processor_count)
+_cubin_arch_for_capability = _cubin_arch
+
+
+def _parse_arch_capability(raw: str | None) -> tuple[int, int] | None:
+    if not raw:
+        return None
+    m = re.fullmatch(r"(?:sm_|compute_)?(\d+)(\d)[a-z]?", raw.strip().lower())
+    if m is None:
+        return None
+    return int(m.group(1)), int(m.group(2))
+
+
+def _target_hexint_capability(device: object = None) -> tuple[int, int]:
+    """Resolve ``(major, minor)`` capability safely in both runtime and planning modes."""
+    for obj in (device, getattr(device, "identity", None)):
+        cc = getattr(obj, "compute_capability", None)
+        if cc is not None:
+            return int(cc[0]), int(cc[1])
+
+    env_cap = _parse_arch_capability(os.environ.get("CUTE_DSL_ARCH"))
+    offline = _offline_compile_active()
+    can_query_cuda = (
+        torch.cuda.is_available()
+        and (offline or not planning() or torch.cuda.is_initialized())
+    )
+
+    if isinstance(device, str):
+        device = torch.device(device)
+    if isinstance(device, torch.device) and device.type == "cuda":
+        if can_query_cuda:
+            ordinal = (
+                torch.cuda.current_device()
+                if device.index is None
+                else int(device.index)
+            )
+            cap = torch.cuda.get_device_capability(ordinal)
+            return int(cap[0]), int(cap[1])
+    elif isinstance(device, int) and not isinstance(device, bool):
+        if can_query_cuda:
+            cap = torch.cuda.get_device_capability(int(device))
+            return int(cap[0]), int(cap[1])
+    elif device is None:
+        if env_cap is not None:
+            return env_cap
+        if can_query_cuda:
+            cap = torch.cuda.get_device_capability(torch.cuda.current_device())
+            return int(cap[0]), int(cap[1])
+
+    if env_cap is not None:
+        return env_cap
+    major, minor = target_arch_major_minor()
+    return int(major), int(minor)
+
+
+def _device_sm_count(device: object = None) -> int:
+    """Return the multiprocessor count for ``device`` (cached per CUDA ordinal)."""
+    for obj in (device, getattr(device, "identity", None)):
+        for attr in ("multi_processor_count", "sm_count"):
+            val = getattr(obj, attr, None)
+            if val is not None:
+                return max(1, int(val))
+
+    offline = _offline_compile_active()
+    can_query_cuda = (
+        torch.cuda.is_available()
+        and (offline or not planning() or torch.cuda.is_initialized())
+    )
+
+    if isinstance(device, str):
+        device = torch.device(device)
+
+    ordinal: int | None = None
+    if isinstance(device, torch.device):
+        if device.type == "cuda" and can_query_cuda:
+            ordinal = (
+                torch.cuda.current_device()
+                if device.index is None
+                else int(device.index)
+            )
+    elif isinstance(device, int) and not isinstance(device, bool):
+        if can_query_cuda:
+            ordinal = int(device)
+    elif device is None and can_query_cuda and not os.environ.get("CUTE_DSL_ARCH"):
+        ordinal = int(torch.cuda.current_device())
+
+    if ordinal is not None:
+        if not offline:
+            cached = _SM_COUNT_CACHE.get(ordinal)
+            if cached is not None:
+                return cached
+        sm_count = max(
+            1, int(torch.cuda.get_device_properties(ordinal).multi_processor_count)
+        )
+        if not offline:
+            _SM_COUNT_CACHE[ordinal] = sm_count
+        return sm_count
+
+    cap = _target_hexint_capability(device)
+    if cap == (12, 1):
+        return _DEFAULT_SM_COUNT_SM121
     return _DEFAULT_SM_COUNT_SM89
+
+
+_sm_count_for = _device_sm_count
 
 
 def compile_sm89_hexint_cubin(capability: tuple[int, int] = (8, 9)) -> bytes:
@@ -197,7 +307,7 @@ def compile_sm89_hexint_cubin(capability: tuple[int, int] = (8, 9)) -> bytes:
     ver = subprocess.run(
         [nvcc, "--version"], check=True, capture_output=True, text=True
     ).stdout
-    arch = _cubin_arch_for_capability(capability)
+    arch = _cubin_arch(capability)
     digest = hashlib.sha256(
         arch.encode() + b"\0" + ver.encode() + b"\0" + src_bytes
     ).hexdigest()[:24]
@@ -257,9 +367,9 @@ def prepare_sm89_hexint_program(
     *,
     name: str = "hexint_sm89",
 ) -> Sm89CubinProgram:
-    """Compile (unless planning) and return an ownership-safe SM89/SM121 program carrier."""
-    cap = target_sm89_capability(device)
-    arch = _cubin_arch_for_capability(cap)
+    """Compile (unless planning) and return an ownership-safe cubin program carrier."""
+    cap = _target_hexint_capability(device)
+    arch = _cubin_arch(cap)
     if not planning():
         compile_sm89_hexint_cubin(cap)
     return Sm89CubinProgram(name=name, arch=arch, digest=source_digest())
@@ -523,8 +633,19 @@ def prepare_hx6_moe_weights(
 # ---------------------------------------------------------------------------
 
 
-def _hx8_use_fused_m1(k: int, n: int) -> bool:
+def _hx8_w8a16_max_m(sm_count: int = _DEFAULT_SM_COUNT_SM89) -> int:
+    # On GB10 (48 SMs, 273 GB/s), the 16-row Swap-AB W8A16 TC-GEMV beats W8A8 m32n64
+    # across all Qwen4 TP1 shapes for 9 <= M <= 16 while preserving exact W8A16 fidelity.
+    return 16 if sm_count <= 64 else _DEFAULT_HX8_W8A16_MAX_M
+
+
+def _hx8_use_fused_m1(
+    k: int, n: int, sm_count: int = _DEFAULT_SM_COUNT_SM89
+) -> bool:
     if os.environ.get("B12X_HX8_DISABLE_M1_FUSED") == "1":
+        return False
+    if sm_count <= 64:
+        # On GB10, cooperative SMEM RHT-128 hx8_decode_tc_m8_fused beats m1_fused even at M=1.
         return False
     num_kb = k // 128
     # For small K (e.g., shared_expert.down_proj 2048x256, num_kb=2), single-launch
@@ -532,35 +653,46 @@ def _hx8_use_fused_m1(k: int, n: int) -> bool:
     return num_kb <= 4
 
 
-def _hx8_use_fused_m8(k: int, n: int) -> bool:
-    if os.environ.get("B12X_HX8_DISABLE_M8_FUSED") == "1":
+def _hx8_use_fused_m8(
+    m: int, k: int, n: int, sm_count: int = _DEFAULT_SM_COUNT_SM89
+) -> bool:
+    if m > 8 or os.environ.get("B12X_HX8_DISABLE_M8_FUSED") == "1":
         return False
     num_kb = k // 128
-    # Single-launch 32-row/CTA cooperative SMEM RHT-128 + Swap-AB FP16 TC-GEMV for small K <= 512
+    if sm_count <= 64:
+        # On GB10 (48 SMs, 273 GB/s), the generalized arbitrary-K single-launch fused RHT-128
+        # kernel eliminates standalone hx_prep_rht128_f16 launch overhead for small K (<= 512),
+        # wide N (>= 8192 for M<=8), and medium-wide N (>= 2048 for M<=4).
+        return num_kb <= 4 or n >= 8192 or (n >= 2048 and m <= 4)
+    # Single-launch 16-row/CTA cooperative SMEM RHT-128 + Swap-AB FP16 TC-GEMV for small K <= 512
     # (eliminates prep launch + 2-wave stragglers on shared_expert.down_proj 2048x256!).
     return num_kb <= 4
 
 
-def _hx8_decode_split_k(m: int, k: int, n: int) -> int:
+def _hx8_decode_split_k(
+    m: int, k: int, n: int, sm_count: int = _DEFAULT_SM_COUNT_SM89
+) -> int:
     n16 = n // 16
     num_kb = k // 128
     if num_kb <= 2 or n16 >= 32:
         return 1
-    target = _cdiv(2 * _DEFAULT_SM_COUNT_SM89, max(1, n16))
+    target = _cdiv(2 * sm_count, max(1, n16))
     sk = 1
     while sk * 2 <= min(16, num_kb) and sk < target:
         sk *= 2
     return sk
 
 
-def _hx8_bf16_n32_split_k(m: int, k: int, n: int) -> int:
+def _hx8_bf16_n32_split_k(
+    m: int, k: int, n: int, sm_count: int = _DEFAULT_SM_COUNT_SM89
+) -> int:
     num_kt = k // 64
     if num_kt <= 2:
         return 1
     tiles = _cdiv(m, 32) * _cdiv(n, 32)
-    if tiles >= 2 * _DEFAULT_SM_COUNT_SM89:
+    if tiles >= 2 * sm_count:
         return 1
-    target = _cdiv(2 * _DEFAULT_SM_COUNT_SM89, max(1, tiles))
+    target = _cdiv(2 * sm_count, max(1, tiles))
     sk = 1
     while sk * 2 <= min(16, num_kt) and sk < target:
         sk *= 2
@@ -579,22 +711,34 @@ def _hx8_prefill_kernel_spec(
     m: int,
     n: int,
     *,
+    k: int = 2048,
     sm_count: int = _DEFAULT_SM_COUNT_SM89,
     allow_bm128: bool | None = None,
 ) -> tuple[str, int, int, int]:
     """Return ``(kernel_name, bm, bn, threads)`` for Regime 4 W8A8 HX8 prefill.
 
-    For ``M >= 256`` with ``B12X_HX8_PREFILL_BM128 != '0'``:
-      - ``hx8_gemm_w8a8_m128n128_sm89`` (512 threads, 2-stage) for wide N when CTA count
-        saturates the device cleanly;
-      - ``hx8_gemm_w8a8_m128n64_sm89`` (256 threads, 2 CTAs/SM) for narrow TP4/TP2 shards
-        (e.g. ``N=256..1024``) or mid-M shapes where ``BN=64`` doubles wave parallelism;
-      - Falls back to ``hx8_gemm_w8a8_m64n{64,128}_sm89`` when ``M < 256`` or BM=128
-        would under-fill SMs.
+    On GB10 (``sm_count <= 64``, 48 SMs), silicon microbenchmarks prove:
+      - Hoisted-scale 3-stage ``hx8_gemm_w8a8_m64n128_sm89`` (256 threads, 2 CTAs/SM,
+        118 regs, 105.6 TF) beats 2-stage ``m128n128`` (87.0 TF) on wide-N prefill
+        (``N >= 2048, M > 256, K > 512``).
+      - 2-stage ``hx8_gemm_w8a8_m128n64_sm89`` (256 threads, 2 CTAs/SM) wins on
+        narrow-N shapes (``N < 2048, M >= 256``) when ``B12X_HX8_PREFILL_BM128 != '0'``.
+
+    On SM89 (``sm_count > 64``), ``M >= 256`` with ``B12X_HX8_PREFILL_BM128 != '0'``
+    selects ``m128n128`` for wide N and ``m128n64`` for narrow shards.
     """
-    m_int, n_int = int(m), int(n)
+    m_int, n_int, k_int = int(m), int(n), int(k)
     sm = max(1, int(sm_count))
     use_bm128 = _hx8_prefill_bm128_enabled() if allow_bm128 is None else bool(allow_bm128)
+    if sm <= 64:
+        grid_m = _cdiv(m_int, 64)
+        grid_n128 = _cdiv(n_int, 128)
+        if use_bm128 and m_int >= 256 and n_int < 2048 and (_cdiv(m_int, 128) * _cdiv(n_int, 64) >= sm):
+            return "hx8_gemm_w8a8_m128n64_sm89", 128, 64, 256
+        if n_int < 2048 or k_int <= 512 or m_int <= 256 or (grid_m * grid_n128 < 2 * sm):
+            return "hx8_gemm_w8a8_m64n64_sm89", 64, 64, 128
+        return "hx8_gemm_w8a8_m64n128_sm89", 64, 128, 256
+
     if use_bm128 and m_int >= 256:
         grid_m128 = _cdiv(m_int, 128)
         grid_n128 = _cdiv(n_int, 128)
@@ -617,7 +761,19 @@ def _hx8_prefill_kernel_spec(
     return "hx8_gemm_w8a8_m64n128_sm89", 64, 128, 256
 
 
-def _hx8_use_m32n64(m: int, n: int) -> bool:
+def _hx8_use_m32n64(
+    m: int, k: int, n: int, sm_count: int = _DEFAULT_SM_COUNT_SM89
+) -> bool:
+    if sm_count <= 64:
+        # On GB10 (48 SMs), m64n64 beats m32n64 at M=64 (1x vs 2x weight reads) and for
+        # small-K or already-saturated tiles at M<=32; use m32n64 split-K only when under-occupied.
+        if k <= 512:
+            return False
+        if m <= 32:
+            return (_cdiv(m, 32) * _cdiv(n, 64)) < sm_count
+        if m <= _DEFAULT_HX8_MID_MAX_M and (_cdiv(m, 64) * _cdiv(n, 64) < 16):
+            return True
+        return False
     if m <= 64:
         return True
     if m <= _DEFAULT_HX8_MID_MAX_M and (_cdiv(m, 64) * _cdiv(n, 64) <= 32):
@@ -625,36 +781,42 @@ def _hx8_use_m32n64(m: int, n: int) -> bool:
     return False
 
 
-def _hx8_mid_split_k(m: int, k: int, n: int) -> int:
+def _hx8_mid_split_k(
+    m: int, k: int, n: int, sm_count: int = _DEFAULT_SM_COUNT_SM89
+) -> int:
     num_kb = k // 128
-    if num_kb <= 2:
+    if num_kb <= 2 or (sm_count <= 64 and num_kb <= 4):
         return 1
     tiles = _cdiv(m, 32) * _cdiv(n, 64)
-    if tiles >= _DEFAULT_SM_COUNT_SM89:
+    if tiles >= sm_count:
         return 1
     max_sk = 8
     if num_kb <= 16 and tiles > 16:
         max_sk = int(os.environ.get("B12X_HX8_M32N64_MAX_SK", "4"))
-    target = _cdiv(2 * _DEFAULT_SM_COUNT_SM89, max(1, tiles))
+    target = _cdiv(2 * sm_count, max(1, tiles))
     sk = 1
     while sk * 2 <= min(max_sk, num_kb) and sk < target:
         sk *= 2
     return sk
 
 
-def _hx8_decode_bytes(m: int, k: int, n: int) -> int:
+def _hx8_decode_bytes(
+    m: int, k: int, n: int, sm_count: int = _DEFAULT_SM_COUNT_SM89
+) -> int:
     x_rot = _align_up(m * k * 2)
     x_s = _align_up(m * (k // 128) * 4)
-    sk = _hx8_decode_split_k(m, k, n)
+    sk = _hx8_decode_split_k(m, k, n, sm_count)
     n16 = n // 16
     partials = _align_up(n16 * sk * m * 16 * 4) if sk > 1 else 0
     flags = _align_up(n16 * 4) if sk > 1 else 0
     return x_rot + x_s + partials + flags
 
 
-def _hx8_bf16_n32_bytes(m: int, k: int, n: int) -> int:
+def _hx8_bf16_n32_bytes(
+    m: int, k: int, n: int, sm_count: int = _DEFAULT_SM_COUNT_SM89
+) -> int:
     w_bf16 = _align_up(n * k * 2)
-    sk = _hx8_bf16_n32_split_k(m, k, n)
+    sk = _hx8_bf16_n32_split_k(m, k, n, sm_count)
     if sk <= 1:
         return w_bf16
     tiles = _cdiv(m, 32) * _cdiv(n, 32)
@@ -663,10 +825,12 @@ def _hx8_bf16_n32_bytes(m: int, k: int, n: int) -> int:
     return w_bf16 + partials + flags
 
 
-def _hx8_mid_bytes(m: int, k: int, n: int) -> int:
+def _hx8_mid_bytes(
+    m: int, k: int, n: int, sm_count: int = _DEFAULT_SM_COUNT_SM89
+) -> int:
     x_q = _align_up(m * k)
     x_s = _align_up(m * (k // 128) * 4)
-    sk = _hx8_mid_split_k(m, k, n)
+    sk = _hx8_mid_split_k(m, k, n, sm_count)
     tiles = _cdiv(m, 32) * _cdiv(n, 64)
     partials = _align_up(tiles * sk * 32 * 64 * 4) if sk > 1 else 0
     flags = _align_up(tiles * 4) if sk > 1 else 0
@@ -680,7 +844,11 @@ def _hx8_prefill_bytes(m: int, k: int, n: int) -> int:
 
 
 def hx8_linear_workspace_bytes(
-    max_tokens: int, in_features: int, out_features: int
+    max_tokens: int,
+    in_features: int,
+    out_features: int,
+    *,
+    device: object = None,
 ) -> int:
     """Return monotonic caller-owned scratch bytes covering all ``1 <= M <= max_tokens``."""
     mt = max(1, int(max_tokens))
@@ -689,23 +857,25 @@ def hx8_linear_workspace_bytes(
     if (k % 128) != 0 or (n % 16) != 0:
         raise ValueError(f"HX8 requires K % 128 == 0 and N % 16 == 0, got K={k}, N={n}")
 
+    sm_count = _device_sm_count(device)
+    w8a16_max_m = _hx8_w8a16_max_m(sm_count)
     # Monotonic max over all regimes reachable for 1 <= M <= max_tokens.
-    m_dec = min(mt, _DEFAULT_HX8_W8A16_MAX_M)
-    req = _hx8_decode_bytes(m_dec, k, n)
-    if mt > _DEFAULT_HX8_W8A16_MAX_M:
+    m_dec = min(mt, w8a16_max_m)
+    req = _hx8_decode_bytes(m_dec, k, n, sm_count)
+    if mt > w8a16_max_m:
         if n <= 64:
-            max_gm = min(2 * _DEFAULT_SM_COUNT_SM89, _cdiv(mt, 32))
+            max_gm = min(2 * sm_count, _cdiv(mt, 32))
             for gm in range(1, max_gm + 1):
                 cand_m = min(mt, gm * 32)
-                if cand_m > _DEFAULT_HX8_W8A16_MAX_M:
-                    req = max(req, _hx8_bf16_n32_bytes(cand_m, k, n))
-            req = max(req, _hx8_bf16_n32_bytes(mt, k, n))
+                if cand_m > w8a16_max_m:
+                    req = max(req, _hx8_bf16_n32_bytes(cand_m, k, n, sm_count))
+            req = max(req, _hx8_bf16_n32_bytes(mt, k, n, sm_count))
         else:
             max_mid_gm = _cdiv(min(mt, _DEFAULT_HX8_MID_MAX_M), 32)
             for gm in range(1, max_mid_gm + 1):
                 cand_m = min(mt, gm * 32)
-                if cand_m > _DEFAULT_HX8_W8A16_MAX_M and _hx8_use_m32n64(cand_m, n):
-                    req = max(req, _hx8_mid_bytes(cand_m, k, n))
+                if cand_m > w8a16_max_m and _hx8_use_m32n64(cand_m, k, n, sm_count):
+                    req = max(req, _hx8_mid_bytes(cand_m, k, n, sm_count))
             req = max(req, _hx8_prefill_bytes(mt, k, n))
     return _align_up(max(req, _ALIGN))
 
@@ -738,7 +908,11 @@ def hx8_linear_out(
     if not source.is_contiguous() or not output.is_contiguous():
         raise ValueError("hx8_linear_out requires contiguous source and output")
 
-    arena = workspace.view(torch.uint8).reshape(-1)
+    arena = (
+        workspace
+        if (workspace.dtype == torch.uint8 and workspace.ndim == 1)
+        else workspace.view(torch.uint8).reshape(-1)
+    )
     arena_bytes = int(arena.numel())
     base_ptr = int(arena.data_ptr())
     off = 0
@@ -755,14 +929,16 @@ def hx8_linear_out(
         return ptr
 
     fns = load_sm89_hexint_functions(source.device)
+    sm_count = _device_sm_count(source.device)
+    w8a16_max_m = _hx8_w8a16_max_m(sm_count)
     n16 = n // 16
 
     with torch.cuda.device(source.device):
         stream_ptr = int(torch.cuda.current_stream(source.device).cuda_stream)
 
-        # Regime 1: Decode W8A16 Swap-AB FP16 Tensor-Core GEMV (M <= 8)
-        if m <= _DEFAULT_HX8_W8A16_MAX_M:
-            if m == 1 and _hx8_use_fused_m1(k, n):
+        # Regime 1: Decode W8A16 Swap-AB FP16 Tensor-Core GEMV (M <= 8 on SM89, M <= 16 on GB10)
+        if m <= w8a16_max_m:
+            if m == 1 and _hx8_use_fused_m1(k, n, sm_count):
                 _launch(
                     fns["hx8_decode_tc_m1_fused_sm89"],
                     (_cdiv(n16, 2), 1, 1),
@@ -780,7 +956,7 @@ def hx8_linear_out(
                 )
                 return
 
-            if _hx8_use_fused_m8(k, n):
+            if _hx8_use_fused_m8(m, k, n, sm_count):
                 _launch(
                     fns["hx8_decode_tc_m8_fused_sm89"],
                     (n16, 1, 1),
@@ -799,7 +975,7 @@ def hx8_linear_out(
                 )
                 return
 
-            sk = _hx8_decode_split_k(m, k, n)
+            sk = _hx8_decode_split_k(m, k, n, sm_count)
             x_rot_ptr = take(m * k * 2)
             x_s_ptr = take(m * num_kb * 4)
             part_ptr = take(n16 * sk * m * 16 * 4) if sk > 1 else 0
@@ -823,8 +999,13 @@ def hx8_linear_out(
                     ctypes.c_int32(k),
                 ],
             )
+            dec_kernel = (
+                "hx8_decode_tc_w8a16_sm89"
+                if m <= 8
+                else "hx8_decode_tc_w8a16_m16_sm89"
+            )
             _launch(
-                fns["hx8_decode_tc_w8a16_sm89"],
+                fns[dec_kernel],
                 (n16, sk, 1),
                 (128, 1, 1),
                 stream_ptr,
@@ -847,7 +1028,7 @@ def hx8_linear_out(
         # Regime 2: Narrow-N <= 64 Dual-Side Inverse-RHT + Native BF16 TC GEMM (exact W8A16!)
         # Un-rotates tiny W [N, K] ONCE (128x less FWHT work than rotating X [4096, K]!)
         if n <= 64:
-            sk = _hx8_bf16_n32_split_k(m, k, n)
+            sk = _hx8_bf16_n32_split_k(m, k, n, sm_count)
             grid_m = _cdiv(m, 32)
             grid_n = _cdiv(n, 32)
             tiles = grid_m * grid_n
@@ -892,10 +1073,10 @@ def hx8_linear_out(
             return
 
         # Regime 3: Batched Decode / Low-CTA Mid-M W8A8 (BM=32, BN=64 + split_k)
-        if _hx8_use_m32n64(m, n):
+        if _hx8_use_m32n64(m, k, n, sm_count):
             x_q_ptr = take(m * k)
             x_s_ptr = take(m * num_kb * 4)
-            sk = _hx8_mid_split_k(m, k, n)
+            sk = _hx8_mid_split_k(m, k, n, sm_count)
             grid_n = _cdiv(n, 64)
             grid_m = _cdiv(m, 32)
             tiles = grid_m * grid_n
@@ -970,7 +1151,7 @@ def hx8_linear_out(
             ],
         )
         kname, bm_tile, bn_tile, threads = _hx8_prefill_kernel_spec(
-            m, n, sm_count=_sm_count_for(source.device)
+            m, n, k=k, sm_count=sm_count
         )
         _launch(
             fns[kname],
@@ -1120,10 +1301,11 @@ def hx8_linear_prequant_out(
     if n <= 64:
         raise ValueError(f"hx8_linear_prequant_out requires N > 64 (W8A8 regime), got N={n}")
 
+    sm_count = _device_sm_count(x_q.device)
     fns = load_sm89_hexint_functions(x_q.device)
     with torch.cuda.device(x_q.device):
         stream_ptr = int(torch.cuda.current_stream(x_q.device).cuda_stream)
-        if _hx8_use_m32n64(m, n):
+        if _hx8_use_m32n64(m, k, n, sm_count=sm_count):
             arena = workspace.view(torch.uint8).reshape(-1)
             arena_bytes = int(arena.numel())
             base_ptr = int(arena.data_ptr())
@@ -1140,7 +1322,7 @@ def hx8_linear_prequant_out(
                     )
                 return ptr
 
-            sk = _hx8_mid_split_k(m, k, n)
+            sk = _hx8_mid_split_k(m, k, n, sm_count=sm_count)
             grid_n = _cdiv(n, 64)
             grid_m = _cdiv(m, 32)
             tiles = grid_m * grid_n
@@ -1176,7 +1358,7 @@ def hx8_linear_prequant_out(
             return
 
         kname, bm_tile, bn_tile, threads = _hx8_prefill_kernel_spec(
-            m, n, sm_count=_sm_count_for(x_q.device)
+            m, n, k=k, sm_count=sm_count
         )
         _launch(
             fns[kname],
@@ -1243,6 +1425,7 @@ def hx8_swiglu_down_out(
             )
         return ptr
 
+    sm_count = _device_sm_count(gate_up.device)
     fns = load_sm89_hexint_functions(gate_up.device)
     x_q_ptr = take(m * k)
     x_s_ptr = take(m * num_kb * 4)
@@ -1250,8 +1433,8 @@ def hx8_swiglu_down_out(
 
     with torch.cuda.device(gate_up.device):
         stream_ptr = int(torch.cuda.current_stream(gate_up.device).cuda_stream)
-        if _hx8_use_m32n64(m, n):
-            sk = _hx8_mid_split_k(m, k, n)
+        if _hx8_use_m32n64(m, k, n, sm_count=sm_count):
+            sk = _hx8_mid_split_k(m, k, n, sm_count=sm_count)
             grid_n = _cdiv(n, 64)
             grid_m = _cdiv(m, 32)
             tiles = grid_m * grid_n
@@ -1314,7 +1497,7 @@ def hx8_swiglu_down_out(
             ],
         )
         kname, bm_tile, bn_tile, threads = _hx8_prefill_kernel_spec(
-            m, n, sm_count=_sm_count_for(gate_up.device)
+            m, n, k=k, sm_count=sm_count
         )
         _launch(
             fns[kname],
@@ -1351,6 +1534,7 @@ def _hx6_decode_fc1_ksplit(
     intermediate_size: int,
     num_experts: int,
     top_k: int,
+    sm_count: int = _DEFAULT_SM_COUNT_SM89,
 ) -> int:
     num_kb = int(hidden_size) // 128
     blocks_i128 = int(intermediate_size) // 128
@@ -1362,11 +1546,21 @@ def _hx6_decode_fc1_ksplit(
     else:
         est_groups = min(e_int, max(1, t_int * tk_int))
     base_ctas = est_groups * blocks_i128
-    if base_ctas >= _DEFAULT_SM_COUNT_SM89:
+    if sm_count <= 64:
+        # On GB10 (48 SMs, 273 GB/s), 32 CTAs already saturate LPDDR5X bandwidth;
+        # avoid atomic split-K overhead unless base_ctas is well below 2/3 of SM count.
+        if base_ctas >= max(1, (sm_count * 2) // 3):
+            return 1
+        if base_ctas <= max(8, sm_count // 4) and num_kb >= 4:
+            return 4
+        if num_kb >= 2:
+            return 2
         return 1
-    if base_ctas <= 32 and num_kb >= 8:
+    if base_ctas >= sm_count:
+        return 1
+    if base_ctas <= max(16, (sm_count * 32) // 114) and num_kb >= 8:
         return 8
-    if base_ctas <= 72 and num_kb >= 4:
+    if base_ctas <= max(32, (sm_count * 72) // 114) and num_kb >= 4:
         return 4
     if num_kb >= 2:
         return 2
@@ -1374,11 +1568,22 @@ def _hx6_decode_fc1_ksplit(
 
 
 def _hx6_decode_fc2_config(
-    num_tokens: int, hidden_size: int, num_experts: int, top_k: int
+    num_tokens: int,
+    hidden_size: int,
+    num_experts: int,
+    top_k: int,
+    sm_count: int = _DEFAULT_SM_COUNT_SM89,
 ) -> tuple[int, bool]:
     # Returns (bn, fused_reduce)
     est_groups = min(int(num_experts), max(1, int(num_tokens) * int(top_k)))
-    bn = 128 if (est_groups * (hidden_size // 128) >= 4 * _DEFAULT_SM_COUNT_SM89) else 64
+    if sm_count <= 64:
+        # On GB10 (48 SMs), bn=128 saturates the GPU even at T=1 (8*16=128 CTAs),
+        # halving mid_rot reads vs bn=64. Separate topk_reduce beats .gpu-fence fused
+        # reduce at T<=4 (L2-hot fc2_part) and T>=32 (parallel T*16 CTAs vs 16 CTAs).
+        if est_groups * (hidden_size // 128) >= sm_count:
+            return 128, (8 <= int(num_tokens) <= 16)
+        return 64, True
+    bn = 128 if (est_groups * (hidden_size // 128) >= 4 * sm_count) else 64
     fused_reduce = int(num_tokens) <= 32
     if not fused_reduce:
         bn = 128
@@ -1386,12 +1591,12 @@ def _hx6_decode_fc2_config(
 
 
 def _hx6_decode_workspace_for_t(
-    t: int, h: int, i: int, e: int, top_k: int
+    t: int, h: int, i: int, e: int, top_k: int, sm_count: int = _DEFAULT_SM_COUNT_SM89
 ) -> int:
     routes = t * top_k
     max_g = _hx6_max_groups(t, top_k, e, 8)
-    ks = _hx6_decode_fc1_ksplit(t, h, i, e, top_k)
-    bn, _ = _hx6_decode_fc2_config(t, h, e, top_k)
+    ks = _hx6_decode_fc1_ksplit(t, h, i, e, top_k, sm_count)
+    bn, _ = _hx6_decode_fc2_config(t, h, e, top_k, sm_count)
 
     total = 0
     total += _align_up(t * h * 2)                          # x_rot_bf16
@@ -1456,6 +1661,8 @@ def hx6_moe_workspace_bytes(
     intermediate_size: int,
     num_experts: int,
     top_k: int,
+    *,
+    device: object = None,
 ) -> int:
     """Return monotonic caller-owned scratch bytes covering all ``1 <= T <= max_tokens``."""
     mt = max(1, int(max_tokens))
@@ -1472,6 +1679,7 @@ def hx6_moe_workspace_bytes(
             f"HX6 MoE supports 1 <= num_experts <= {_MAX_MOE_EXPERTS}, got {e}"
         )
 
+    sm_count = _device_sm_count(device)
     prefill_thresh = _moe_prefill_threshold(i)
     verify_min = _moe_w6a8_verify_min_m(i)
     verify_capable = (verify_min is not None) and ((i // 128) <= 4)
@@ -1481,9 +1689,9 @@ def hx6_moe_workspace_bytes(
     if t_dec > 0:
         scan_hi = min(t_dec, 512)
         for cand in range(1, scan_hi + 1):
-            req = max(req, _hx6_decode_workspace_for_t(cand, h, i, e, tk))
+            req = max(req, _hx6_decode_workspace_for_t(cand, h, i, e, tk, sm_count))
         if t_dec > scan_hi:
-            req = max(req, _hx6_decode_workspace_for_t(t_dec, h, i, e, tk))
+            req = max(req, _hx6_decode_workspace_for_t(t_dec, h, i, e, tk, sm_count))
     if verify_capable:
         t_ver_hi = min(mt, prefill_thresh)
         if t_ver_hi >= verify_min:
@@ -1559,7 +1767,11 @@ def hx6_moe_out(
     ids_is_i64 = 1 if router_ids.dtype == torch.int64 else 0
     rw_is_bf16 = 1 if router_weights.dtype == torch.bfloat16 else 0
 
-    arena = workspace.view(torch.uint8).reshape(-1)
+    arena = (
+        workspace
+        if (workspace.dtype == torch.uint8 and workspace.ndim == 1)
+        else workspace.view(torch.uint8).reshape(-1)
+    )
     arena_bytes = int(arena.numel())
     base_ptr = int(arena.data_ptr())
     off = 0
@@ -1576,6 +1788,7 @@ def hx6_moe_out(
         return ptr
 
     fns = load_sm89_hexint_functions(source.device)
+    sm_count = _device_sm_count(source.device)
     routes = t_tok * top_k
     num_kb_h = h // 128
     num_kb_i = i_size // 128
@@ -1589,8 +1802,8 @@ def hx6_moe_out(
             # ---------------------- DECODE (W6A16) ----------------------
             group_m = 8
             max_g = _hx6_max_groups(t_tok, top_k, e, group_m)
-            ks = _hx6_decode_fc1_ksplit(t_tok, h, i_size, e, top_k)
-            bn, fused_reduce = _hx6_decode_fc2_config(t_tok, h, e, top_k)
+            ks = _hx6_decode_fc1_ksplit(t_tok, h, i_size, e, top_k, sm_count)
+            bn, fused_reduce = _hx6_decode_fc2_config(t_tok, h, e, top_k, sm_count)
 
             x_rot_ptr = take(t_tok * h * 2)
             x_bias_ptr = take(t_tok * num_kb_h * 4)
@@ -1978,14 +2191,19 @@ def hx6_moe_out(
 
         use_multi_route = routes > 1024
         n512_env = os.environ.get("B12X_HX6_MOE_FC2_N512")
-        n512_shape_ok = (not use_bm128) and (i_size in (128, 256)) and ((h % 512) == 0)
+        n512_i128_256_ok = (not use_bm128) and (i_size in (128, 256)) and ((h % 512) == 0)
+        n512_i512_ok = (not use_bm128) and (i_size == 512) and ((h % 512) == 0)
         if n512_env == "0":
-            use_fc2_n512 = False
+            use_fc2_n512_i128_256 = False
+            use_fc2_n512_i512 = False
         elif n512_env == "1":
-            use_fc2_n512 = n512_shape_ok
+            use_fc2_n512_i128_256 = n512_i128_256_ok
+            use_fc2_n512_i512 = n512_i512_ok
         else:
             n512_min_t = 64 if i_size == 128 else 1025
-            use_fc2_n512 = n512_shape_ok and (t_tok >= n512_min_t)
+            use_fc2_n512_i128_256 = n512_i128_256_ok and (t_tok >= n512_min_t)
+            use_fc2_n512_i512 = n512_i512_ok and (sm_count <= 64 or t_tok > 1024)
+        use_fc2_n512 = use_fc2_n512_i128_256 or use_fc2_n512_i512
         fuse_zero_in_prep = t_tok < 1024
 
         x_q_ptr = take(t_tok * h)
@@ -2170,8 +2388,8 @@ def hx6_moe_out(
             ],
         )
 
-        # 5. Grouped FC2 W6A8 + weighted FP32 atomicAdd (+ 114-SM FP32->BF16 cast at large T!)
-        if use_fc2_n512:
+        # 5. Grouped FC2 W6A8 + weighted FP32 atomicAdd (+ all-SM FP32->BF16 cast!)
+        if use_fc2_n512_i128_256:
             _launch(
                 fns["hx6_moe_prefill_fc2_n512_i128_nofinal_sm89" if i_size == 128 else "hx6_moe_prefill_fc2_n512_nofinal_sm89"],
                 (h // 512, max_g, 1),
@@ -2191,6 +2409,46 @@ def hx6_moe_out(
                     ctypes.c_int32(h),
                     ctypes.c_int32(i_size),
                     ctypes.c_int32(top_k),
+                ],
+            )
+            conv_blocks = _cdiv(total_f32 // 4, 256)
+            _launch(
+                fns["hx6_accum_to_bf16_sm89"],
+                (max(1, conv_blocks), 1, 1),
+                (256, 1, 1),
+                stream_ptr,
+                [
+                    ctypes.c_uint64(accum_ptr),
+                    ctypes.c_uint64(output.data_ptr()),
+                    ctypes.c_int64(total_f32),
+                ],
+            )
+        elif use_fc2_n512_i512:
+            # Pin 32 KiB mid_q8 in SMEM across 4x128=512 output cols (2 CTAs/SM <= 48 KiB SMEM);
+            # flipped grid (max_g, h//512) keeps the 512-col accum_f32 slab L2-hot on GB10 24 MiB L2.
+            sub_tiles = 4
+            flip_grid = 1
+            _launch(
+                fns["hx6_moe_prefill_fc2_n512_i512_nofinal_sm89"],
+                (max_g, h // (128 * sub_tiles), 1),
+                (256, 1, 1),
+                stream_ptr,
+                [
+                    ctypes.c_uint64(mid_q8_ptr),
+                    ctypes.c_uint64(mid_s_ptr),
+                    ctypes.c_uint64(w2_packed.data_ptr()),
+                    ctypes.c_uint64(s2_packed.data_ptr()),
+                    ctypes.c_uint64(meta_ptr),
+                    ctypes.c_uint64(sorted_ptr),
+                    ctypes.c_uint64(router_weights.data_ptr()),
+                    ctypes.c_int32(rw_is_bf16),
+                    ctypes.c_uint64(active_ptr),
+                    ctypes.c_uint64(accum_ptr),
+                    ctypes.c_int32(h),
+                    ctypes.c_int32(i_size),
+                    ctypes.c_int32(top_k),
+                    ctypes.c_int32(sub_tiles),
+                    ctypes.c_int32(flip_grid),
                 ],
             )
             conv_blocks = _cdiv(total_f32 // 4, 256)

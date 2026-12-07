@@ -48,15 +48,31 @@ from b12x.quantization.hexint import (
     unpack_16x6b_torch,
     unpack_rht_signs_u32,
 )
-from b12x.quantization.hexint._sm89_hexint import _KERNELS, _SOURCE, _find_nvcc
+from types import SimpleNamespace
+
+from b12x.quantization.hexint._sm89_hexint import (
+    _KERNELS,
+    _SM_COUNT_CACHE,
+    _SOURCE,
+    _cubin_arch,
+    _device_sm_count,
+    _find_nvcc,
+    _hx6_decode_fc1_ksplit,
+    _hx6_decode_fc2_config,
+    _hx8_use_fused_m1,
+    _hx8_use_fused_m8,
+    _hx8_use_m32n64,
+    _hx8_w8a16_max_m,
+    _target_hexint_capability,
+)
 
 
-def _require_sm89() -> torch.device:
+def _require_hexint_gpu() -> torch.device:
     if not torch.cuda.is_available():
-        pytest.skip("CUDA required for SM89 hexint tests")
-    cap = torch.cuda.get_device_capability(0)
-    if cap != (8, 9):
-        pytest.skip(f"SM89 GPU required, found sm_{cap[0]}{cap[1]}")
+        pytest.skip("CUDA required for hexint tests")
+    cap = tuple(int(x) for x in torch.cuda.get_device_capability(0))
+    if cap not in ((8, 9), (12, 0), (12, 1)):
+        pytest.skip(f"SM89/SM12x GPU required, found sm_{cap[0]}{cap[1]}")
     return torch.device("cuda", 0)
 
 
@@ -125,10 +141,11 @@ def _make_hx6_moe_fixture(
 # ---------------------------------------------------------------------------
 
 
-def test_zero_register_spills_all_kernels() -> None:
+@pytest.mark.parametrize("arch", ["sm_89", "sm_121a"])
+def test_zero_register_spills_all_kernels(arch: str) -> None:
     nvcc = _find_nvcc()
     with tempfile.TemporaryDirectory() as td:
-        out_cubin = Path(td) / "hexint_sm89.cubin"
+        out_cubin = Path(td) / f"hexint_{arch}.cubin"
         proc = subprocess.run(
             [
                 nvcc,
@@ -137,15 +154,18 @@ def test_zero_register_spills_all_kernels() -> None:
                 "-std=c++17",
                 "--ptxas-options=-v",
                 "--cubin",
-                "-arch=sm_89",
+                f"-arch={arch}",
                 "-o",
                 str(out_cubin),
                 str(_SOURCE),
             ],
-            check=True,
             capture_output=True,
             text=True,
         )
+        if proc.returncode != 0:
+            if arch != "sm_89" and "Unsupported gpu architecture" in (proc.stderr + proc.stdout):
+                pytest.skip(f"nvcc does not support {arch}")
+            raise AssertionError(f"nvcc failed for {arch}:\n{proc.stderr}\n{proc.stdout}")
         assert out_cubin.is_file() and out_cubin.read_bytes().startswith(b"\x7fELF")
 
     log = proc.stderr + "\n" + proc.stdout
@@ -155,18 +175,88 @@ def test_zero_register_spills_all_kernels() -> None:
     )
     found = {name: (int(st), int(ss), int(sl)) for name, st, ss, sl in entries}
     for kname in _KERNELS:
-        assert kname in found, f"kernel {kname!r} missing from ptxas report"
+        assert kname in found, f"kernel {kname!r} missing from ptxas report for {arch}"
         stack, spill_st, spill_ld = found[kname]
         assert stack == 0 and spill_st == 0 and spill_ld == 0, (
-            f"kernel {kname} spilled: stack={stack}, stores={spill_st}, loads={spill_ld}"
+            f"kernel {kname} spilled on {arch}: stack={stack}, stores={spill_st}, loads={spill_ld}"
         )
 
 
+def test_cubin_arch_dynamic_sm_count_and_planning_mode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import b12x.quantization.hexint._sm89_hexint as mod
+
+    # Arch formatting contract
+    assert _cubin_arch((8, 9)) == "sm_89"
+    assert _cubin_arch((12, 0)) == "sm_120a"
+    assert _cubin_arch((12, 1)) == "sm_121a"
+
+    # Explicit synthetic device descriptors (no CUDA touch required)
+    fake_ad102 = SimpleNamespace(compute_capability=(8, 9), multi_processor_count=114)
+    fake_gb10 = SimpleNamespace(compute_capability=(12, 1), multi_processor_count=48)
+    assert _target_hexint_capability(fake_ad102) == (8, 9)
+    assert _target_hexint_capability(fake_gb10) == (12, 1)
+    assert _device_sm_count(fake_ad102) == 114
+    assert _device_sm_count(fake_gb10) == 48
+
+    # SM89 heuristic invariance (sm_count=114)
+    assert _hx8_w8a16_max_m(114) == 8
+    assert _hx8_use_fused_m1(256, 2048, 114) is True
+    assert _hx8_use_fused_m1(2048, 12352, 114) is False
+    assert _hx8_use_fused_m8(4, 256, 2048, 114) is True
+    assert _hx8_use_fused_m8(4, 2048, 12352, 114) is False
+    assert _hx8_use_m32n64(64, 2048, 6176, 114) is True
+    assert _hx6_decode_fc1_ksplit(1, 2048, 256, 256, 8, 114) == 8
+    assert _hx6_decode_fc2_config(1, 2048, 256, 8, 114) == (64, True)
+
+    # GB10 SM121 heuristics (sm_count=48)
+    assert _hx8_w8a16_max_m(48) == 16
+    assert _hx8_use_fused_m1(512, 2048, 48) is False
+    assert _hx8_use_fused_m8(1, 2048, 12352, 48) is True
+    assert _hx8_use_fused_m8(8, 2048, 12352, 48) is True
+    assert _hx8_use_fused_m8(4, 4096, 2048, 48) is True
+    assert _hx8_use_fused_m8(8, 4096, 2048, 48) is False
+    assert _hx8_use_m32n64(64, 2048, 12352, 48) is False
+    assert _hx8_use_m32n64(32, 2048, 1024, 48) is True
+    assert _hx6_decode_fc1_ksplit(1, 2048, 512, 256, 8, 48) == 1
+    assert _hx6_decode_fc2_config(1, 2048, 256, 8, 48) == (128, False)
+    assert _hx6_decode_fc2_config(8, 2048, 256, 8, 48) == (128, True)
+    assert _hx6_decode_fc2_config(32, 2048, 256, 8, 48) == (128, False)
+
+    # Planning mode with CUDA uninitialized must NOT touch CUDA or fail
+    monkeypatch.setattr(mod, "planning", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: False)
+    monkeypatch.delenv("B12X_OFFLINE_COMPILE_DEVICE_ORDINAL", raising=False)
+    monkeypatch.setenv("CUTE_DSL_ARCH", "sm_121a")
+    prog_plan = prepare_sm89_hexint_program()
+    assert prog_plan.arch == "sm_121a"
+    assert _device_sm_count() == 48
+    ws_lin = hx8_linear_workspace_bytes(4096, 2048, 12352)
+    ws_moe = hx6_moe_workspace_bytes(4096, 2048, 512, 256, 8)
+    assert ws_lin > 0 and ws_moe > 0
+
+    monkeypatch.setenv("CUTE_DSL_ARCH", "sm_89")
+    prog_89 = prepare_sm89_hexint_program()
+    assert prog_89.arch == "sm_89"
+    assert _device_sm_count() == 114
+
+    # Live GPU dynamic SM count caching check
+    monkeypatch.undo()
+    dev = _require_hexint_gpu()
+    _SM_COUNT_CACHE.pop(0, None)
+    expected_sms = int(torch.cuda.get_device_properties(dev).multi_processor_count)
+    assert _device_sm_count(dev) == expected_sms
+    assert _SM_COUNT_CACHE.get(0) == expected_sms
+
+
 def test_program_carrier_and_module_load() -> None:
-    dev = _require_sm89()
+    dev = _require_hexint_gpu()
+    cap = tuple(int(x) for x in torch.cuda.get_device_capability(dev))
+    expected_arch = f"sm_{cap[0]}{cap[1]}a" if cap[0] >= 9 else f"sm_{cap[0]}{cap[1]}"
     prog = prepare_sm89_hexint_program(dev)
     assert isinstance(prog, Sm89CubinProgram)
-    assert prog.arch == "sm_89"
+    assert prog.arch == expected_arch
     assert len(prog.digest) == 24
     fns = load_sm89_hexint_functions(dev)
     assert set(fns.keys()) == set(_KERNELS)
@@ -194,7 +284,7 @@ def test_rht_signs_and_slicing_exact() -> None:
     assert torch.equal(unpack_rht_signs_u32(u_full), s_full.to(torch.float32))
 
     # Custom allocate hook
-    dev = _require_sm89()
+    dev = _require_hexint_gpu()
     alloc_calls = []
 
     def custom_alloc(shape, *, dtype, device):
@@ -222,7 +312,7 @@ def test_pack_unpack_16x6b_roundtrip() -> None:
 
 @pytest.mark.parametrize("shape", [(32, 2048), (512, 2048), (2048, 256), (5120, 2048)])
 def test_prepare_hx8_linear_weight_bit_exact(shape: tuple[int, int]) -> None:
-    dev = _require_sm89()
+    dev = _require_hexint_gpu()
     n, k = shape
     gen = torch.Generator().manual_seed(101 + n + k)
     w_i8 = torch.randint(-128, 128, (n, k), generator=gen, dtype=torch.int8).to(dev)
@@ -250,7 +340,7 @@ def test_prepare_hx8_linear_weight_bit_exact(shape: tuple[int, int]) -> None:
 
 @pytest.mark.parametrize("cfg", [(4, 2048, 256), (2, 2048, 512), (8, 512, 128)])
 def test_prepare_hx6_moe_weights_bit_exact(cfg: tuple[int, int, int]) -> None:
-    dev = _require_sm89()
+    dev = _require_hexint_gpu()
     e, h, i = cfg
     gen = torch.Generator().manual_seed(202 + e + i)
     q13 = torch.randint(-31, 32, (e, 2 * i, h), generator=gen, dtype=torch.int8)
@@ -295,7 +385,14 @@ def test_prepare_hx6_moe_weights_bit_exact(cfg: tuple[int, int, int]) -> None:
 # ---------------------------------------------------------------------------
 
 _QWEN4_DENSE_SHAPES = (
-    (6176, 2048),  # fused in_proj_qkvzba (6176 % 16 == 0, 6176 % 64 == 32)
+    # TP=1 Qwen4-35B-A3B shapes (GB10 Spark / single-GPU)
+    (12352, 2048),  # GDN fused in_proj_qkvzba TP1 (12352 % 128 == 64)
+    (8192, 2048),   # QSA q_proj TP1
+    (2048, 4096),   # GDN out_proj / QSA o_proj TP1 (K=4096)
+    (1024, 2048),   # QSA kv_proj / shared expert gate_up TP1
+    (2048, 512),    # shared expert down_proj TP1
+    # TP=2 Qwen4-35B-A3B & narrow-N shapes
+    (6176, 2048),   # fused in_proj_qkvzba TP2 (6176 % 16 == 0, 6176 % 64 == 32)
     (5120, 2048),
     (32, 2048),
     (48, 2048),
@@ -307,16 +404,17 @@ _QWEN4_DENSE_SHAPES = (
 
 @pytest.mark.parametrize("shape", _QWEN4_DENSE_SHAPES)
 def test_hx8_linear_all_shapes_and_regimes(shape: tuple[int, int]) -> None:
-    dev = _require_sm89()
+    dev = _require_hexint_gpu()
     n, k = shape
     w_i8, s_f16, w_p, s_p, sign_bits = _make_hx8_fixture(n, k, dev, seed=300 + n + k)
+    w8a16_max_m = _hx8_w8a16_max_m(_device_sm_count(dev))
 
     # Single reusable workspace sized for max_tokens=4096 -> must work for all M <= 4096!
-    ws_bytes = hx8_linear_workspace_bytes(4096, k, n)
+    ws_bytes = hx8_linear_workspace_bytes(4096, k, n, device=dev)
     ws = torch.empty((ws_bytes,), dtype=torch.uint8, device=dev)
 
     gen = torch.Generator(device="cpu").manual_seed(777 + n)
-    for m in (1, 2, 3, 4, 8, 9, 16, 32, 64, 65, 128, 256, 1024, 4096):
+    for m in (1, 2, 3, 4, 8, 9, 12, 16, 24, 32, 64, 65, 128, 256, 512, 1024, 4096):
         x = (torch.randn((m, k), generator=gen, dtype=torch.float32) * 0.5).to(torch.bfloat16).to(dev)
         out = torch.full((m, n), float("nan"), dtype=torch.bfloat16, device=dev)
         hx8_linear_out(x, w_p, s_p, sign_bits, out, ws)
@@ -327,8 +425,8 @@ def test_hx8_linear_all_shapes_and_regimes(shape: tuple[int, int]) -> None:
         cos_a16, rel_a16 = _cosine_and_rel_err(out, ref_a16)
         assert cos_a16 > 0.9999, f"HX8 ({n},{k}) M={m}: cos_a16={cos_a16:.6f}, rel={rel_a16:.5f}"
 
-        if m <= 8 or n <= 64:
-            # Exact W8A16 mode (decode M<=8 and dual-side inverse-RHT N<=64) must match FP32 W8A16!
+        if m <= w8a16_max_m or n <= 64:
+            # Exact W8A16 mode (decode M<=w8a16_max_m and dual-side inverse-RHT N<=64) must match FP32 W8A16!
             assert cos_a16 > 0.99998 and rel_a16 < 0.006, (
                 f"HX8 W8A16 ({n},{k}) M={m}: cos={cos_a16:.7f}, rel={rel_a16:.6f}"
             )
@@ -341,7 +439,7 @@ def test_hx8_linear_all_shapes_and_regimes(shape: tuple[int, int]) -> None:
 
 
 def test_hx8_linear_m0_and_3d_and_zero_input() -> None:
-    dev = _require_sm89()
+    dev = _require_hexint_gpu()
     n, k = 512, 2048
     w_i8, s_f16, w_p, s_p, sign_bits = _make_hx8_fixture(n, k, dev, seed=404)
     ws = torch.empty((hx8_linear_workspace_bytes(16, k, n),), dtype=torch.uint8, device=dev)
@@ -359,11 +457,12 @@ def test_hx8_linear_m0_and_3d_and_zero_input() -> None:
     cos, _ = _cosine_and_rel_err(o3, ref3)
     assert cos > 0.99999
 
-    # Exact zero input in both W8A16 (M=4) and W8A8 (M=16)
-    for m in (4, 16):
+    # Exact zero input in W8A16 m8 (M=4), W8A16 m16 (M=16), and W8A8 (M=32)
+    ws32 = torch.empty((hx8_linear_workspace_bytes(32, k, n, device=dev),), dtype=torch.uint8, device=dev)
+    for m in (4, 16, 32):
         xz = torch.zeros((m, k), dtype=torch.bfloat16, device=dev)
         oz = torch.full((m, n), 1.0, dtype=torch.bfloat16, device=dev)
-        hx8_linear_out(xz, w_p, s_p, sign_bits, oz, ws)
+        hx8_linear_out(xz, w_p, s_p, sign_bits, oz, ws32)
         torch.cuda.synchronize()
         assert torch.all(oz == 0)
 
@@ -375,7 +474,7 @@ def test_hx8_linear_m0_and_3d_and_zero_input() -> None:
 
 def test_hx6_moe_qwen4_tp2_all_regimes() -> None:
     """Full Qwen4-35B-A3B TP2 geometry (E=256, top_k=8, H=2048, I=256) across T=1..4096."""
-    dev = _require_sm89()
+    dev = _require_hexint_gpu()
     e, top_k, h, i = 256, 8, 2048, 256
     w13_u, s13, w2_u, s2, w13_p, s13_p, w2_p, s2_p, sgu, sdn = _make_hx6_moe_fixture(
         e, h, i, dev, seed=9001
@@ -423,9 +522,71 @@ def test_hx6_moe_qwen4_tp2_all_regimes() -> None:
             )
 
 
+def test_hx6_moe_qwen4_tp1_all_regimes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Full Qwen4-35B-A3B TP1 geometry (E=256, top_k=8, H=2048, I=512) across T=1..4096."""
+    dev = _require_hexint_gpu()
+    e, top_k, h, i = 256, 8, 2048, 512
+    w13_u, s13, w2_u, s2, w13_p, s13_p, w2_p, s2_p, sgu, sdn = _make_hx6_moe_fixture(
+        e, h, i, dev, seed=9101
+    )
+
+    ws_bytes = hx6_moe_workspace_bytes(4096, h, i, e, top_k, device=dev)
+    ws = torch.empty((ws_bytes,), dtype=torch.uint8, device=dev)
+
+    gen = torch.Generator(device="cpu").manual_seed(9102)
+    for t_tok in (1, 2, 4, 8, 16, 32, 64, 128, 256, 1024, 4096):
+        x = (torch.randn((t_tok, h), generator=gen) * 0.4).to(torch.bfloat16).to(dev)
+        logits = torch.randn((t_tok, e), generator=gen)
+        vals, ids = torch.topk(logits, top_k, dim=-1)
+        weights = torch.softmax(vals, dim=-1).to(torch.float32).to(dev)
+        ids = ids.to(torch.int32).to(dev)
+
+        out = torch.full((t_tok, h), float("nan"), dtype=torch.bfloat16, device=dev)
+        hx6_moe_out(x, w13_p, s13_p, w2_p, s2_p, sgu, sdn, ids, weights, out, ws)
+        torch.cuda.synchronize()
+        assert torch.isfinite(out).all(), f"NaN/Inf in HX6 MoE TP1 T={t_tok}"
+
+        check_t = min(t_tok, 64)
+        ref_a16 = hx6_moe_reference(
+            x[:check_t], w13_u, s13, w2_u, s2, sgu, sdn, ids[:check_t], weights[:check_t],
+            quantize_activations=False,
+        )
+        cos_a16, rel_a16 = _cosine_and_rel_err(out[:check_t], ref_a16)
+        assert cos_a16 > 0.9999, f"HX6 MoE TP1 T={t_tok}: cos_a16={cos_a16:.6f}, rel={rel_a16:.5f}"
+
+        if t_tok <= 128:
+            assert cos_a16 > 0.99998 and rel_a16 < 0.008, (
+                f"HX6 MoE TP1 W6A16 T={t_tok}: cos={cos_a16:.7f}, rel={rel_a16:.6f}"
+            )
+        else:
+            ref_a8 = hx6_moe_reference(
+                x[:check_t], w13_u, s13, w2_u, s2, sgu, sdn, ids[:check_t], weights[:check_t],
+                quantize_activations=True,
+            )
+            cos_a8, rel_a8 = _cosine_and_rel_err(out[:check_t], ref_a8)
+            assert cos_a8 > 0.99997 and rel_a8 < 0.009, (
+                f"HX6 MoE TP1 W6A8 T={t_tok}: cos_a8={cos_a8:.7f}, rel_a8={rel_a8:.6f}"
+            )
+
+    # Also verify B12X_HX6_MOE_FC2_N512=0 fallback path on I=512 prefill
+    monkeypatch.setenv("B12X_HX6_MOE_FC2_N512", "0")
+    x256 = (torch.randn((256, h), generator=gen) * 0.4).to(torch.bfloat16).to(dev)
+    vals, ids = torch.topk(torch.randn((256, e), generator=gen), top_k, dim=-1)
+    weights = torch.softmax(vals, dim=-1).float().to(dev)
+    ids = ids.to(torch.int32).to(dev)
+    out256 = torch.full((256, h), float("nan"), dtype=torch.bfloat16, device=dev)
+    hx6_moe_out(x256, w13_p, s13_p, w2_p, s2_p, sgu, sdn, ids, weights, out256, ws)
+    torch.cuda.synchronize()
+    ref256 = hx6_moe_reference(
+        x256[:32], w13_u, s13, w2_u, s2, sgu, sdn, ids[:32], weights[:32], quantize_activations=True
+    )
+    cos_fb, rel_fb = _cosine_and_rel_err(out256[:32], ref256)
+    assert cos_fb > 0.99997 and rel_fb < 0.009
+
+
 def test_hx6_moe_tp1_i512_and_bf16_weights_and_i64_ids() -> None:
     """Verify TP1 I=512, int64 router_ids, and bfloat16 router_weights in decode & prefill."""
-    dev = _require_sm89()
+    dev = _require_hexint_gpu()
     e, top_k, h, i = 16, 4, 2048, 512
     w13_u, s13, w2_u, s2, w13_p, s13_p, w2_p, s2_p, sgu, sdn = _make_hx6_moe_fixture(
         e, h, i, dev, seed=711
@@ -451,7 +612,7 @@ def test_hx6_moe_tp1_i512_and_bf16_weights_and_i64_ids() -> None:
 @pytest.mark.parametrize("t_tok", [8, 64, 192, 320])
 def test_hx6_moe_padding_invalid_routes_skew_and_duplicates(t_tok: int) -> None:
     """Verify num_valid_tokens < T, n_valid == 0, router_ids == -1, duplicate & skewed routing."""
-    dev = _require_sm89()
+    dev = _require_hexint_gpu()
     e, top_k, h, i = 32, 8, 512, 128
     w13_u, s13, w2_u, s2, w13_p, s13_p, w2_p, s2_p, sgu, sdn = _make_hx6_moe_fixture(
         e, h, i, dev, seed=808 + t_tok
@@ -502,7 +663,7 @@ def test_hx6_moe_padding_invalid_routes_skew_and_duplicates(t_tok: int) -> None:
 
 def test_hx6_w6a16_bias_cancellation_adversarial() -> None:
     """Prove 0x4300 BF16 MMA + (-160*sum) cancels exactly even on all-zero weights & DC offset X."""
-    dev = _require_sm89()
+    dev = _require_hexint_gpu()
     e, top_k, h, i = 4, 2, 256, 128
     # All-zero int6 weights (code c = 32 -> 0x4320 = 160.0f) + non-zero scale + huge constant X!
     q13 = torch.zeros((e, 2 * i, h), dtype=torch.int8)
@@ -531,12 +692,12 @@ def test_hx6_w6a16_bias_cancellation_adversarial() -> None:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("m", [1, 8, 32, 256])
+@pytest.mark.parametrize("m", [1, 8, 16, 32, 256])
 def test_hx8_cuda_graph_capture_and_deterministic_replay(m: int) -> None:
-    dev = _require_sm89()
+    dev = _require_hexint_gpu()
     n, k = 2048, 2048
     w_i8, s_f16, w_p, s_p, sign_bits = _make_hx8_fixture(n, k, dev, seed=600 + m)
-    ws = torch.empty((hx8_linear_workspace_bytes(m, k, n),), dtype=torch.uint8, device=dev)
+    ws = torch.empty((hx8_linear_workspace_bytes(m, k, n, device=dev),), dtype=torch.uint8, device=dev)
 
     x_buf = torch.randn((m, k), dtype=torch.bfloat16, device=dev) * 0.4
     out_buf = torch.empty((m, n), dtype=torch.bfloat16, device=dev)
@@ -562,14 +723,71 @@ def test_hx8_cuda_graph_capture_and_deterministic_replay(m: int) -> None:
     torch.cuda.synchronize()
     assert torch.equal(out_buf, res1), f"HX8 CUDA graph replay non-deterministic at M={m}"
 
-    ref1 = hx8_linear_reference(x1, w_i8, s_f16, sign_bits, quantize_activations=(m > 8))
+    w8a16_max_m = _hx8_w8a16_max_m(_device_sm_count(dev))
+    ref1 = hx8_linear_reference(x1, w_i8, s_f16, sign_bits, quantize_activations=(m > w8a16_max_m))
     cos, _ = _cosine_and_rel_err(res1, ref1)
     assert cos > 0.99995
 
 
+@pytest.mark.parametrize("t_tok", [1, 8, 16, 64, 256, 1024])
+def test_hx6_moe_tp1_i512_cuda_graph_dynamic_nvt(t_tok: int) -> None:
+    """CUDA Graph capture/replay for TP1 I=512 (covering fc2_n512_i512_nofinal & n_valid==0)."""
+    dev = _require_hexint_gpu()
+    e, top_k, h, i = 64, 8, 2048, 512
+    w13_u, s13, w2_u, s2, w13_p, s13_p, w2_p, s2_p, sgu, sdn = _make_hx6_moe_fixture(
+        e, h, i, dev, seed=750 + t_tok
+    )
+    ws = torch.empty((hx6_moe_workspace_bytes(t_tok, h, i, e, top_k, device=dev),), dtype=torch.uint8, device=dev)
+
+    x_buf = torch.randn((t_tok, h), dtype=torch.bfloat16, device=dev) * 0.4
+    ids_buf = torch.randint(0, e, (t_tok, top_k), dtype=torch.int32, device=dev)
+    wts_buf = torch.softmax(torch.randn((t_tok, top_k), device=dev), dim=-1).to(torch.float32)
+    nvt_buf = torch.tensor([t_tok], dtype=torch.int32, device=dev)
+    out_buf = torch.empty((t_tok, h), dtype=torch.bfloat16, device=dev)
+
+    hx6_moe_out(x_buf, w13_p, s13_p, w2_p, s2_p, sgu, sdn, ids_buf, wts_buf, out_buf, ws, nvt_buf)
+    torch.cuda.synchronize()
+
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        hx6_moe_out(x_buf, w13_p, s13_p, w2_p, s2_p, sgu, sdn, ids_buf, wts_buf, out_buf, ws, nvt_buf)
+
+    # Replay 1: partial n_live
+    x_new = torch.randn((t_tok, h), dtype=torch.bfloat16, device=dev) * 0.4
+    ids_new = torch.randint(0, e, (t_tok, top_k), dtype=torch.int32, device=dev)
+    wts_new = torch.softmax(torch.randn((t_tok, top_k), device=dev), dim=-1).to(torch.float32)
+    n_live = max(1, t_tok // 2) if t_tok > 1 else 1
+    x_buf.copy_(x_new)
+    ids_buf.copy_(ids_new)
+    wts_buf.copy_(wts_new)
+    nvt_buf.fill_(n_live)
+    out_buf.fill_(float("nan"))
+    g.replay()
+    torch.cuda.synchronize()
+    res1 = out_buf.clone()
+    assert torch.isfinite(res1).all()
+    if n_live < t_tok:
+        assert torch.all(res1[n_live:] == 0)
+
+    check_n = min(n_live, 32)
+    ref = hx6_moe_reference(
+        x_new[:check_n], w13_u, s13, w2_u, s2, sgu, sdn, ids_new[:check_n], wts_new[:check_n],
+        quantize_activations=(t_tok > 128),
+    )
+    cos, _ = _cosine_and_rel_err(res1[:check_n], ref)
+    assert cos > 0.99995
+
+    # Replay 2: n_valid == 0 -> entire output must be exact 0.0!
+    nvt_buf.fill_(0)
+    out_buf.fill_(float("nan"))
+    g.replay()
+    torch.cuda.synchronize()
+    assert torch.all(out_buf == 0), f"TP1 I=512 n_valid==0 failed at T={t_tok}"
+
+
 @pytest.mark.parametrize("t_tok", [1, 8, 32, 128, 256, 1536])
 def test_hx6_moe_cuda_graph_capture_and_replay_with_dynamic_nvt(t_tok: int) -> None:
-    dev = _require_sm89()
+    dev = _require_hexint_gpu()
     e, top_k, h, i = 64, 8, 1024, 256
     w13_u, s13, w2_u, s2, w13_p, s13_p, w2_p, s2_p, sgu, sdn = _make_hx6_moe_fixture(
         e, h, i, dev, seed=700 + t_tok
@@ -634,7 +852,7 @@ def test_hx6_moe_prefill_threshold_override_workspace_parity(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """P0-3: B12X_HX6_MOE_PREFILL_THRESHOLD=256 must size decode workspace for T=256 cleanly."""
-    dev = _require_sm89()
+    dev = _require_hexint_gpu()
     monkeypatch.setenv("B12X_HX6_MOE_PREFILL_THRESHOLD", "256")
     monkeypatch.setenv("B12X_HX6_MOE_W6A8_VERIFY_MIN_M", "off")
     e, top_k, h, i, t_tok = 64, 8, 1024, 256, 256
@@ -661,7 +879,7 @@ def test_hx6_moe_prefill_threshold_override_workspace_parity(
 
 def test_hx6_moe_rejects_excess_experts() -> None:
     """P2-3: Host guards must reject E <= 0 and E > 1024 consistently."""
-    dev = _require_sm89()
+    dev = _require_hexint_gpu()
     with pytest.raises(ValueError, match="1024"):
         hx6_moe_workspace_bytes(16, 256, 128, 1025, 4)
     with pytest.raises(ValueError, match="1024"):
@@ -693,13 +911,14 @@ def test_hx6_moe_rejects_excess_experts() -> None:
 
 def test_p0_2_cross_cta_barrier_200_iter_cuda_graph_stress() -> None:
     """P0-2 stress: 200 back-to-back CUDA Graph replays across ALL 6 cross-CTA barrier paths."""
-    dev = _require_sm89()
+    dev = _require_hexint_gpu()
 
-    # 1-3: HX8 split-K barrier paths:
+    # 1-4: HX8 split-K barrier paths:
     #   (32, 2048) M=8   -> hx8_decode_tc_w8a16_sm89 (split_k=16)
+    #   (32, 2048) M=16  -> hx8_decode_tc_w8a16_m16_sm89 (split_k=16 on GB10) / bf16_n32 (SM89)
     #   (32, 2048) M=128 -> hx8_gemm_bf16_n32_sm89 (split_k=16)
     #   (512, 2048) M=64 -> hx8_gemm_w8a8_m32n64_sm89 (split_k=4)
-    for (n, k, m) in ((32, 2048, 8), (32, 2048, 128), (512, 2048, 64)):
+    for (n, k, m) in ((32, 2048, 8), (32, 2048, 16), (32, 2048, 128), (512, 2048, 64)):
         _, _, w_p, s_p, sb = _make_hx8_fixture(n, k, dev, seed=910 + n + m)
         ws = torch.empty((hx8_linear_workspace_bytes(m, k, n),), dtype=torch.uint8, device=dev)
         x = torch.randn((m, k), dtype=torch.bfloat16, device=dev) * 0.4
