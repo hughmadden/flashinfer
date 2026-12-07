@@ -197,18 +197,19 @@ def test_select_default_plan_sm120_ep4_and_sm89_preservation(monkeypatch: pytest
     monkeypatch.delenv("FLARE_ERGO_EXLR8_PREFILL_ACC", raising=False)
 
     expected_sm120_ep4 = [
-        (1,     ("dec_fp16",       16,  1, 16, 8)),
-        (2,     ("dec_fp16",       16,  1, 16, 8)),
-        (3,     ("dec_fp16",       16,  1,  8, 4)),
-        (9,     ("dec_fp16",       16,  1,  8, 4)),
-        (10,    ("dec_fp16",       16,  1,  4, 2)),
-        (16,    ("dec_fp16",       16,  1,  4, 2)),
+        (1,     ("dec_fp16",       16,  1,  8, 4)),
+        (2,     ("dec_fp16",       16,  1,  8, 4)),
+        (4,     ("dec_fp16",       16,  1,  8, 4)),
+        (5,     ("dec_fp16",       16,  1,  4, 4)),
+        (9,     ("dec_fp16",       16,  1,  4, 4)),
+        (10,    ("dec_fp16",       16,  1,  4, 4)),
+        (16,    ("dec_fp16",       16,  1,  4, 4)),
         (17,    ("dec_fp16",       16,  1,  2, 1)),
         (36,    ("dec_fp16",       16,  1,  2, 1)),
         (37,    ("dec_fp8",        16,  1,  2, 1)),
         (64,    ("dec_fp8",        16,  1,  2, 1)),
-        (65,    ("dec_fp8",        16,  1,  2, 1)),
-        (128,   ("dec_fp8",        16,  1,  2, 1)),
+        (65,    ("dec_fp8",        16,  1,  1, 1)),
+        (128,   ("dec_fp8",        16,  1,  1, 1)),
         (129,   ("dec_fp8",        16,  2,  1, 1)),
         (512,   ("dec_fp8",        16,  2,  1, 1)),
         (513,   ("prefill_f32acc", 64,  1,  1, 1)),
@@ -254,6 +255,31 @@ def test_select_default_plan_sm120_ep4_and_sm89_preservation(monkeypatch: pytest
         assert (p_pre_4096["mode"], p_pre_4096["bm"]) == ("prefill_f16acc", 256)
         p_pre_8192 = select_default_plan(8192, 2, codebook="mcg", ep_size=8, sm_count=sm)
         assert (p_pre_8192["mode"], p_pre_8192["bm"]) == ("prefill_f16acc", 320)
+
+
+def test_thread_local_pdl_launch_config_caching() -> None:
+    """W2-04: Verify _get_thread_pdl_config caches one pre-wired CUlaunchConfig per thread."""
+    import threading
+    from b12x.moe._shared.kernels.exlr8_sm89 import ergo_exlr8_ep8_sm89 as exlr8_mod
+
+    if not hasattr(exlr8_mod.cu, "CUlaunchConfig"):
+        pytest.skip("CUlaunchConfig unavailable in this cuda-python build")
+    c0 = exlr8_mod._get_thread_pdl_config()
+    c1 = exlr8_mod._get_thread_pdl_config()
+    assert c0 is c1
+    assert c0.numAttrs == 1
+
+    other: list[object] = []
+
+    def worker() -> None:
+        other.append(exlr8_mod._get_thread_pdl_config())
+
+    t = threading.Thread(target=worker)
+    t.start()
+    t.join()
+    assert len(other) == 1
+    assert other[0] is not c0
+    assert other[0].numAttrs == 1
 
 
 def _prmt_b32(a: np.ndarray, b: np.ndarray, sel: int) -> np.ndarray:

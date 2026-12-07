@@ -159,6 +159,34 @@ __device__ __forceinline__ void st_global_cg_f4(float* ptr, float4 v) {
     );
 }
 
+// PTX release/acquire GPU-scope atomics & store for opt-in inline split-K (_sk_p).
+__device__ __forceinline__ uint32_t atomic_inc_acq_rel_gpu(uint32_t* addr) {
+    uint32_t old;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    asm volatile(
+        "atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;\n"
+        : "=r"(old)
+        : "l"(addr)
+        : "memory"
+    );
+#else
+    old = atomicAdd(addr, 1u);
+#endif
+    return old;
+}
+
+__device__ __forceinline__ void store_zero_release_gpu(uint32_t* addr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    asm volatile(
+        "st.release.gpu.global.u32 [%0], 0;\n"
+        :: "l"(addr)
+        : "memory"
+    );
+#else
+    *addr = 0u;
+#endif
+}
+
 // SM90+/SM120 Programmatic Dependent Launch (PDL) barriers (no-op on SM89).
 __device__ __forceinline__ void exlr8_pdl_wait() {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
@@ -607,17 +635,13 @@ __device__ __forceinline__ void exlr8_f16x4_to_e4m3x8(
     );
 }
 
-// ZERO-SHFL SMEM tile decoder -> native P16 E4M3 (e_lo, e_hi)!
-// Bank-free on sm_wraw (0 shuffles, 0 byte_perms; single-word shf.r.wrap.b32 for K=2!).
+// ZERO-SHFL register-word tile decoders (enables k16+1 LDS software pipelining!)
 template <int K, int CB = CB_MUL1>
-__device__ __forceinline__ void exlr8_decode_b_e4m3_p16_smem(
-    const uint32_t* __restrict__ tile_smem,
-    uint32_t ia, uint32_t ib, uint32_t s2,
+__device__ __forceinline__ void exlr8_decode_b_e4m3_p16_words(
+    uint32_t a, uint32_t b, uint32_t s2,
     uint32_t& e_lo, uint32_t& e_hi
 ) {
     static_assert(K == 2 || K == 3, "EXLR8/EXL3 supports K=2 and K=3");
-    const uint32_t a = tile_smem[ia];
-    const uint32_t b = tile_smem[ib];
     if constexpr (K == 2) {
         const uint32_t win_a = exlr8_shf_r_wrap(b, a, s2);
         if constexpr (CB == CB_MUL1) {
@@ -641,24 +665,32 @@ __device__ __forceinline__ void exlr8_decode_b_e4m3_p16_smem(
     }
 }
 
-// ZERO-SHFL SMEM tile decoder -> exact FP16 m16n8k16 B-fragment!
+// ZERO-SHFL SMEM tile decoder -> native P16 E4M3 (e_lo, e_hi)!
+// Bank-free on sm_wraw (0 shuffles, 0 byte_perms; single-word shf.r.wrap.b32 for K=2!).
 template <int K, int CB = CB_MUL1>
-__device__ __forceinline__ void exlr8_decode_b_fp16_smem(
+__device__ __forceinline__ void exlr8_decode_b_e4m3_p16_smem(
     const uint32_t* __restrict__ tile_smem,
     uint32_t ia, uint32_t ib, uint32_t s2,
+    uint32_t& e_lo, uint32_t& e_hi
+) {
+    exlr8_decode_b_e4m3_p16_words<K, CB>(tile_smem[ia], tile_smem[ib], s2, e_lo, e_hi);
+}
+
+// ZERO-SHFL register-word tile decoder -> exact FP16 m16n8k16 B-fragment!
+template <int K, int CB = CB_MUL1>
+__device__ __forceinline__ void exlr8_decode_b_fp16_words(
+    uint32_t a, uint32_t b, uint32_t s2,
     uint32_t& b0_lo, uint32_t& b1_lo, uint32_t& b0_hi, uint32_t& b1_hi
 ) {
     static_assert(K == 2 || K == 3, "EXLR8/EXL3 supports K=2 and K=3");
     if constexpr (CB == CB_MUL1) {
         uint32_t e_lo, e_hi;
-        exlr8_decode_b_e4m3_p16_smem<K, CB_MUL1>(tile_smem, ia, ib, s2, e_lo, e_hi);
+        exlr8_decode_b_e4m3_p16_words<K, CB_MUL1>(a, b, s2, e_lo, e_hi);
         b0_lo = e4m3x2_to_f16x2(static_cast<uint16_t>(e_lo));
         b1_lo = e4m3x2_to_f16x2(static_cast<uint16_t>(e_lo >> 16));
         b0_hi = e4m3x2_to_f16x2(static_cast<uint16_t>(e_hi));
         b1_hi = e4m3x2_to_f16x2(static_cast<uint16_t>(e_hi >> 16));
     } else {
-        const uint32_t a = tile_smem[ia];
-        const uint32_t b = tile_smem[ib];
         if constexpr (K == 2) {
             const uint32_t win_a = exlr8_shf_r_wrap(b, a, s2);
             exlr8_mcg_f16x4_core_k2(win_a, b0_lo, b1_lo, b0_hi, b1_hi);
@@ -669,6 +701,16 @@ __device__ __forceinline__ void exlr8_decode_b_fp16_smem(
             exlr8_mcg_f16x4_core_k3(win_a, win_b, b0_lo, b1_lo, b0_hi, b1_hi);
         }
     }
+}
+
+// ZERO-SHFL SMEM tile decoder -> exact FP16 m16n8k16 B-fragment!
+template <int K, int CB = CB_MUL1>
+__device__ __forceinline__ void exlr8_decode_b_fp16_smem(
+    const uint32_t* __restrict__ tile_smem,
+    uint32_t ia, uint32_t ib, uint32_t s2,
+    uint32_t& b0_lo, uint32_t& b1_lo, uint32_t& b0_hi, uint32_t& b1_hi
+) {
+    exlr8_decode_b_fp16_words<K, CB>(tile_smem[ia], tile_smem[ib], s2, b0_lo, b1_lo, b0_hi, b1_hi);
 }
 
 // Helper to stage one 128x128 weight block (4 KiB K2 / 6 KiB K3) using 128 threads.
@@ -827,6 +869,7 @@ __device__ __forceinline__ void exlr8_route_group_impl(
     __shared__ uint32_t s_warp_c[4];
     __shared__ uint32_t s_warp_t[4];
 
+    const uint32_t R_max = max_tokens * top_k;
     if (tid < 128u) {
         s_cnt[tid] = 0u;
         s_off[tid] = 0u;
@@ -850,7 +893,6 @@ __device__ __forceinline__ void exlr8_route_group_impl(
         if (as < 0) as = 0;
         if (static_cast<uint32_t>(as) < eff_slots) eff_slots = static_cast<uint32_t>(as);
     }
-    const uint32_t R_max = max_tokens * top_k;
     const uint32_t R_valid = n_tok * top_k;
 
     if (E_local > 128u) {
@@ -1047,11 +1089,16 @@ extern "C" __global__ __launch_bounds__(256, 4) void exlr8_up_prep_fp16(
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t bc = blockIdx.x * 8u + warp;
     const uint32_t col = bc * 128u + lane * 4u;
-    exlr8_pdl_wait();
     if (tok >= max_tokens || bc >= n_bc) {
         exlr8_pdl_launch_dependents();
         return;
     }
+    const uint32_t s4 = *reinterpret_cast<const uint32_t*>(signs_in + col);
+    const float s0 = static_cast<float>(static_cast<int8_t>(s4 & 0xFFu));
+    const float s1 = static_cast<float>(static_cast<int8_t>((s4 >> 8) & 0xFFu));
+    const float s2 = static_cast<float>(static_cast<int8_t>((s4 >> 16) & 0xFFu));
+    const float s3 = static_cast<float>(static_cast<int8_t>((s4 >> 24) & 0xFFu));
+    exlr8_pdl_wait();
     if (valid_tokens_ptr != nullptr) {
         int32_t vt = valid_tokens_ptr[0];
         if (vt < 0) vt = 0;
@@ -1061,11 +1108,6 @@ extern "C" __global__ __launch_bounds__(256, 4) void exlr8_up_prep_fp16(
         }
     }
     const uint2 xu2 = *reinterpret_cast<const uint2*>(X_bf16 + static_cast<uint64_t>(tok) * H + col);
-    const uint32_t s4 = *reinterpret_cast<const uint32_t*>(signs_in + col);
-    const float s0 = static_cast<float>(static_cast<int8_t>(s4 & 0xFFu));
-    const float s1 = static_cast<float>(static_cast<int8_t>((s4 >> 8) & 0xFFu));
-    const float s2 = static_cast<float>(static_cast<int8_t>((s4 >> 16) & 0xFFu));
-    const float s3 = static_cast<float>(static_cast<int8_t>((s4 >> 24) & 0xFFu));
 
     float4 v = make_float4(
         bf16_lo_to_f32(xu2.x) * s0,
@@ -1104,11 +1146,16 @@ extern "C" __global__ __launch_bounds__(256, 4) void exlr8_up_prep_fp8(
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t bc = blockIdx.x * 8u + warp;
     const uint32_t col = bc * 128u + lane * 4u;
-    exlr8_pdl_wait();
     if (tok >= max_tokens || bc >= n_bc) {
         exlr8_pdl_launch_dependents();
         return;
     }
+    const uint32_t s4 = *reinterpret_cast<const uint32_t*>(signs_in + col);
+    const float s0 = static_cast<float>(static_cast<int8_t>(s4 & 0xFFu));
+    const float s1 = static_cast<float>(static_cast<int8_t>((s4 >> 8) & 0xFFu));
+    const float s2 = static_cast<float>(static_cast<int8_t>((s4 >> 16) & 0xFFu));
+    const float s3 = static_cast<float>(static_cast<int8_t>((s4 >> 24) & 0xFFu));
+    exlr8_pdl_wait();
     if (valid_tokens_ptr != nullptr) {
         int32_t vt = valid_tokens_ptr[0];
         if (vt < 0) vt = 0;
@@ -1118,11 +1165,6 @@ extern "C" __global__ __launch_bounds__(256, 4) void exlr8_up_prep_fp8(
         }
     }
     const uint2 xu2 = *reinterpret_cast<const uint2*>(X_bf16 + static_cast<uint64_t>(tok) * H + col);
-    const uint32_t s4 = *reinterpret_cast<const uint32_t*>(signs_in + col);
-    const float s0 = static_cast<float>(static_cast<int8_t>(s4 & 0xFFu));
-    const float s1 = static_cast<float>(static_cast<int8_t>((s4 >> 8) & 0xFFu));
-    const float s2 = static_cast<float>(static_cast<int8_t>((s4 >> 16) & 0xFFu));
-    const float s3 = static_cast<float>(static_cast<int8_t>((s4 >> 24) & 0xFFu));
 
     float4 v = make_float4(
         bf16_lo_to_f32(xu2.x) * s0,
@@ -1161,11 +1203,14 @@ extern "C" __global__ __launch_bounds__(256, 4) void exlr8_up_prep_f16suh_fp16(
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t bc = blockIdx.x * 8u + warp;
     const uint32_t col = bc * 128u + lane * 4u;
-    exlr8_pdl_wait();
     if (tok >= max_tokens || bc >= n_bc) {
         exlr8_pdl_launch_dependents();
         return;
     }
+    const uint2 su2 = __ldg(reinterpret_cast<const uint2*>(suh_in + col));
+    const float2 s01 = __half22float2(u32_to_h2(su2.x));
+    const float2 s23 = __half22float2(u32_to_h2(su2.y));
+    exlr8_pdl_wait();
     if (valid_tokens_ptr != nullptr) {
         int32_t vt = valid_tokens_ptr[0];
         if (vt < 0) vt = 0;
@@ -1175,9 +1220,6 @@ extern "C" __global__ __launch_bounds__(256, 4) void exlr8_up_prep_f16suh_fp16(
         }
     }
     const uint2 xu2 = *reinterpret_cast<const uint2*>(X_bf16 + static_cast<uint64_t>(tok) * H + col);
-    const uint2 su2 = __ldg(reinterpret_cast<const uint2*>(suh_in + col));
-    const float2 s01 = __half22float2(u32_to_h2(su2.x));
-    const float2 s23 = __half22float2(u32_to_h2(su2.y));
 
     float4 v = make_float4(
         bf16_lo_to_f32(xu2.x) * s01.x,
@@ -1214,11 +1256,14 @@ extern "C" __global__ __launch_bounds__(256, 4) void exlr8_up_prep_f16suh_fp8(
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t bc = blockIdx.x * 8u + warp;
     const uint32_t col = bc * 128u + lane * 4u;
-    exlr8_pdl_wait();
     if (tok >= max_tokens || bc >= n_bc) {
         exlr8_pdl_launch_dependents();
         return;
     }
+    const uint2 su2 = __ldg(reinterpret_cast<const uint2*>(suh_in + col));
+    const float2 s01 = __half22float2(u32_to_h2(su2.x));
+    const float2 s23 = __half22float2(u32_to_h2(su2.y));
+    exlr8_pdl_wait();
     if (valid_tokens_ptr != nullptr) {
         int32_t vt = valid_tokens_ptr[0];
         if (vt < 0) vt = 0;
@@ -1228,9 +1273,6 @@ extern "C" __global__ __launch_bounds__(256, 4) void exlr8_up_prep_f16suh_fp8(
         }
     }
     const uint2 xu2 = *reinterpret_cast<const uint2*>(X_bf16 + static_cast<uint64_t>(tok) * H + col);
-    const uint2 su2 = __ldg(reinterpret_cast<const uint2*>(suh_in + col));
-    const float2 s01 = __half22float2(u32_to_h2(su2.x));
-    const float2 s23 = __half22float2(u32_to_h2(su2.y));
 
     float4 v = make_float4(
         bf16_lo_to_f32(xu2.x) * s01.x,
@@ -1317,15 +1359,13 @@ __device__ __forceinline__ void exlr8_dec_fp16_impl(
     constexpr uint32_t BLK_BYTES = BLK_WORDS * 4u;
     constexpr uint32_t POOL_BYTES = 2u * BLK_BYTES + 2u * 4096u;
 
-    exlr8_pdl_wait();
-    const uint32_t actual_tasks = num_tasks[0];
     const uint32_t n_br = N >> 7;
     const uint32_t n_bc = K_dim >> 7;
     const uint32_t n_br_grps = (n_br + BR_PER_CTA - 1u) / BR_PER_CTA;
     const uint32_t ks = USE_SK ? ksplit : 1u;
 
     if constexpr (!PERSISTENT) {
-        if (blockIdx.y >= actual_tasks || blockIdx.x >= n_br_grps * ks) {
+        if (blockIdx.x >= n_br_grps * ks) {
             exlr8_pdl_launch_dependents();
             return;
         }
@@ -1361,7 +1401,6 @@ __device__ __forceinline__ void exlr8_dec_fp16_impl(
     const uint32_t a_swz_off = ld_r * 256u + (ld_c ^ (ld_r & 7u)) * 16u;
     const uint32_t a_row = lane & 15u;
 
-    const uint32_t total_tiles = PERSISTENT ? (actual_tasks * n_br_grps * ks) : 1u;
     const uint32_t tile_start  = PERSISTENT ? blockIdx.x : 0u;
     const uint32_t tile_stride = PERSISTENT ? gridDim.x  : 1u;
     const uint32_t ks_mask = ks - 1u;
@@ -1370,6 +1409,16 @@ __device__ __forceinline__ void exlr8_dec_fp16_impl(
     const uint32_t nbg_mask = n_br_grps - 1u;
     const bool nbg_pow2 = (n_br_grps & nbg_mask) == 0u;
     const uint32_t nbg_sh = nbg_pow2 ? (static_cast<uint32_t>(__ffs(static_cast<int>(n_br_grps))) - 1u) : 0u;
+
+    exlr8_pdl_wait();
+    const uint32_t actual_tasks = num_tasks[0];
+    if constexpr (!PERSISTENT) {
+        if (blockIdx.y >= actual_tasks) {
+            exlr8_pdl_launch_dependents();
+            return;
+        }
+    }
+    const uint32_t total_tiles = PERSISTENT ? (actual_tasks * n_br_grps * ks) : 1u;
 
     for (uint32_t tile = tile_start; tile < total_tiles; tile += tile_stride) {
         uint32_t split_id, br_grp, task_idx;
@@ -1658,20 +1707,26 @@ __device__ __forceinline__ void exlr8_dec_fp16_impl(
                 float* sk_dst = (sk_buf != nullptr) ? sk_buf : reinterpret_cast<float*>(out_void);
                 for (uint32_t r = warp; r < nb; r += 8u) {
                     float* dst = sk_dst + (static_cast<uint64_t>(start + r) * ksplit + split_id) * N + r0;
-                    *reinterpret_cast<float4*>(dst + lane * 4u) =
-                        *reinterpret_cast<const float4*>(src_out + r * 128u + lane * 4u);
+                    if constexpr (PERSISTENT) {
+                        st_global_cg_f4(
+                            dst + lane * 4u,
+                            *reinterpret_cast<const float4*>(src_out + r * 128u + lane * 4u));
+                    } else {
+                        *reinterpret_cast<float4*>(dst + lane * 4u) =
+                            *reinterpret_cast<const float4*>(src_out + r * 128u + lane * 4u);
+                    }
                 }
                 if constexpr (PERSISTENT) {
                     if (sk_done != nullptr) {
                         __threadfence();
                         __syncthreads();
                         if (tid == 0u) {
-                            const uint32_t old = atomicAdd(&sk_done[task_idx * n_br + br], 1u);
+                            const uint32_t old = atomic_inc_acq_rel_gpu(&sk_done[task_idx * n_br + br]);
                             sm_is_last = (old + 1u == ksplit) ? 1u : 0u;
                         }
                         __syncthreads();
                         if (sm_is_last) {
-                            if (tid == 0u) sk_done[task_idx * n_br + br] = 0u;
+                            if (tid == 0u) store_zero_release_gpu(&sk_done[task_idx * n_br + br]);
                             const uint2 sv_u2 = __ldg(reinterpret_cast<const uint2*>(sv_w + static_cast<uint64_t>(eid) * N + r0 + 4u * lane));
                             const float2 sv01 = __half22float2(u32_to_h2(sv_u2.x));
                             const float2 sv23 = __half22float2(u32_to_h2(sv_u2.y));
@@ -1764,27 +1819,30 @@ __device__ __forceinline__ void exlr8_dec_fp16_128_impl(
     // K=3: 2*6144 + 4096 = 16384 B (exact 16 KiB -> 6 CTAs/SM on SM120!)
     constexpr uint32_t POOL_BYTES = (K == 2) ? (3u * BLK_BYTES + 512u) : (2u * BLK_BYTES + 4096u);
 
-    exlr8_pdl_wait();
     const uint32_t task_idx = blockIdx.y;
     const uint32_t n_br = N >> 7;
+    const uint32_t n_bc = K_dim >> 7;
     const uint32_t ks = USE_SK ? ksplit : 1u;
-    if (task_idx >= num_tasks[0] || blockIdx.x >= n_br * ks) {
+    if (blockIdx.x >= n_br * ks) {
         exlr8_pdl_launch_dependents();
         return;
     }
 
-    const uint32_t n_bc = K_dim >> 7;
-    const uint32_t split_id = USE_SK ? (blockIdx.x % ksplit) : 0u;
-    const uint32_t br       = USE_SK ? (blockIdx.x / ksplit) : blockIdx.x;
+    uint32_t split_id = 0u;
+    uint32_t br = blockIdx.x;
+    uint32_t bc_per_sk = n_bc;
+    if constexpr (USE_SK) {
+        const uint32_t ks_mask = ksplit - 1u;
+        const bool ks_pow2 = (ksplit & ks_mask) == 0u;
+        const uint32_t ks_sh = ks_pow2 ? (static_cast<uint32_t>(__ffs(static_cast<int>(ksplit))) - 1u) : 0u;
+        split_id  = ks_pow2 ? (blockIdx.x & ks_mask) : (blockIdx.x % ksplit);
+        br        = ks_pow2 ? (blockIdx.x >> ks_sh)  : (blockIdx.x / ksplit);
+        bc_per_sk = ks_pow2 ? ((n_bc + ks_mask) >> ks_sh) : ((n_bc + ksplit - 1u) / ksplit);
+    }
     if (br >= n_br) {
         exlr8_pdl_launch_dependents();
         return;
     }
-
-    const Exlr8TaskDesc task = tasks[task_idx];
-    const uint32_t eid = task.expert_id;
-    const uint32_t start = task.start;
-    const uint32_t nb = task.count;
 
     const uint32_t tid = threadIdx.x;
     const uint32_t warp = tid >> 5;
@@ -1795,18 +1853,29 @@ __device__ __forceinline__ void exlr8_dec_fp16_128_impl(
     uint32_t ia, ib, s2;
     exlr8_lane_geom<K>(lane, ia, ib, s2);
 
-    const uint32_t bc_per_sk = USE_SK ? ((n_bc + ksplit - 1u) / ksplit) : n_bc;
     const uint32_t bc_start  = USE_SK ? (split_id * bc_per_sk) : 0u;
     const uint32_t bc_end    = USE_SK ? ((bc_start + bc_per_sk < n_bc) ? (bc_start + bc_per_sk) : n_bc) : n_bc;
     const uint32_t n_steps   = (bc_start < bc_end) ? (bc_end - bc_start) : 0u;
 
     const uint64_t exp_words = static_cast<uint64_t>(n_br) * n_bc * BLK_WORDS;
-    const uint32_t* W_exp = exlr8_resolve_w_exp(W_packed, W_stage, W_host, eid, task.slot, exp_words, slab_words, mat_offset_words);
-    const __half* su_row = (!IS_DOWN && up_su_block != nullptr) ? (up_su_block + static_cast<uint64_t>(eid) * n_bc) : nullptr;
 
     __shared__ __align__(16) uint8_t sm_pool[POOL_BYTES];
     const uint32_t sw_base = smem_u32addr(sm_pool);
     float* sm_out = reinterpret_cast<float*>(sm_pool);
+
+    exlr8_pdl_wait();
+    if (task_idx >= num_tasks[0]) {
+        exlr8_pdl_launch_dependents();
+        return;
+    }
+
+    const Exlr8TaskDesc task = tasks[task_idx];
+    const uint32_t eid = task.expert_id;
+    const uint32_t start = task.start;
+    const uint32_t nb = task.count;
+
+    const uint32_t* W_exp = exlr8_resolve_w_exp(W_packed, W_stage, W_host, eid, task.slot, exp_words, slab_words, mat_offset_words);
+    const __half* su_row = (!IS_DOWN && up_su_block != nullptr) ? (up_su_block + static_cast<uint64_t>(eid) * n_bc) : nullptr;
 
     if (nb == 1u) {
         const uint32_t row0 = IS_DOWN ? start : (static_cast<uint32_t>(sorted_ridx[start]) / top_k);
@@ -2135,15 +2204,13 @@ __device__ __forceinline__ void exlr8_dec_fp8_impl(
     constexpr uint32_t BLK_BYTES = BLK_WORDS * 4u;
     constexpr uint32_t POOL_BYTES = 2u * BLK_BYTES + 2048u;
 
-    exlr8_pdl_wait();
-    const uint32_t actual_tasks = num_tasks[0];
     const uint32_t n_br = N >> 7;
     const uint32_t n_bc = K_dim >> 7;
     const uint32_t n_br_grps = (n_br + BR_PER_CTA - 1u) / BR_PER_CTA;
     const uint32_t ks = USE_SK ? ksplit : 1u;
 
     if constexpr (!PERSISTENT) {
-        if (blockIdx.y >= actual_tasks || blockIdx.x >= n_br_grps * ks) {
+        if (blockIdx.x >= n_br_grps * ks) {
             exlr8_pdl_launch_dependents();
             return;
         }
@@ -2177,7 +2244,6 @@ __device__ __forceinline__ void exlr8_dec_fp8_impl(
     const uint32_t a_swz_off = ld_r * 128u + (ld_c ^ (ld_r & 7u)) * 16u;
     const uint32_t a_row = lane & 15u;
 
-    const uint32_t total_tiles = PERSISTENT ? (actual_tasks * n_br_grps * ks) : 1u;
     const uint32_t tile_start  = PERSISTENT ? blockIdx.x : 0u;
     const uint32_t tile_stride = PERSISTENT ? gridDim.x  : 1u;
     const uint32_t ks_mask = ks - 1u;
@@ -2186,6 +2252,16 @@ __device__ __forceinline__ void exlr8_dec_fp8_impl(
     const uint32_t nbg_mask = n_br_grps - 1u;
     const bool nbg_pow2 = (n_br_grps & nbg_mask) == 0u;
     const uint32_t nbg_sh = nbg_pow2 ? (static_cast<uint32_t>(__ffs(static_cast<int>(n_br_grps))) - 1u) : 0u;
+
+    exlr8_pdl_wait();
+    const uint32_t actual_tasks = num_tasks[0];
+    if constexpr (!PERSISTENT) {
+        if (blockIdx.y >= actual_tasks) {
+            exlr8_pdl_launch_dependents();
+            return;
+        }
+    }
+    const uint32_t total_tiles = PERSISTENT ? (actual_tasks * n_br_grps * ks) : 1u;
 
     for (uint32_t tile = tile_start; tile < total_tiles; tile += tile_stride) {
         uint32_t split_id, br_grp, task_idx;
@@ -2339,20 +2415,26 @@ __device__ __forceinline__ void exlr8_dec_fp8_impl(
                 float* sk_dst = (sk_buf != nullptr) ? sk_buf : reinterpret_cast<float*>(out_void);
                 for (uint32_t r = warp; r < nb; r += 8u) {
                     float* dst = sk_dst + (static_cast<uint64_t>(start + r) * ksplit + split_id) * N + r0;
-                    *reinterpret_cast<float4*>(dst + lane * 4u) =
-                        *reinterpret_cast<const float4*>(sm_out + r * 128u + lane * 4u);
+                    if constexpr (PERSISTENT) {
+                        st_global_cg_f4(
+                            dst + lane * 4u,
+                            *reinterpret_cast<const float4*>(sm_out + r * 128u + lane * 4u));
+                    } else {
+                        *reinterpret_cast<float4*>(dst + lane * 4u) =
+                            *reinterpret_cast<const float4*>(sm_out + r * 128u + lane * 4u);
+                    }
                 }
                 if constexpr (PERSISTENT) {
                     if (sk_done != nullptr) {
                         __threadfence();
                         __syncthreads();
                         if (tid == 0u) {
-                            const uint32_t old = atomicAdd(&sk_done[task_idx * n_br + br], 1u);
+                            const uint32_t old = atomic_inc_acq_rel_gpu(&sk_done[task_idx * n_br + br]);
                             sm_is_last = (old + 1u == ksplit) ? 1u : 0u;
                         }
                         __syncthreads();
                         if (sm_is_last) {
-                            if (tid == 0u) sk_done[task_idx * n_br + br] = 0u;
+                            if (tid == 0u) store_zero_release_gpu(&sk_done[task_idx * n_br + br]);
                             const uint2 sv_u2 = __ldg(reinterpret_cast<const uint2*>(sv_w + static_cast<uint64_t>(eid) * N + r0 + 4u * lane));
                             const float2 sv01 = __half22float2(u32_to_h2(sv_u2.x));
                             const float2 sv23 = __half22float2(u32_to_h2(sv_u2.y));
@@ -2444,27 +2526,30 @@ __device__ __forceinline__ void exlr8_dec_fp8_128_impl(
     constexpr uint32_t A_BUFS = (STAGES == 3u) ? 2u : 1u;
     constexpr uint32_t POOL_BYTES = STAGES * BLK_BYTES + A_BUFS * 2048u;
 
-    exlr8_pdl_wait();
     const uint32_t task_idx = blockIdx.y;
     const uint32_t n_br = N >> 7;
+    const uint32_t n_bc = K_dim >> 7;
     const uint32_t ks = USE_SK ? ksplit : 1u;
-    if (task_idx >= num_tasks[0] || blockIdx.x >= n_br * ks) {
+    if (blockIdx.x >= n_br * ks) {
         exlr8_pdl_launch_dependents();
         return;
     }
 
-    const uint32_t n_bc = K_dim >> 7;
-    const uint32_t split_id = USE_SK ? (blockIdx.x % ksplit) : 0u;
-    const uint32_t br       = USE_SK ? (blockIdx.x / ksplit) : blockIdx.x;
+    uint32_t split_id = 0u;
+    uint32_t br = blockIdx.x;
+    uint32_t bc_per_sk = n_bc;
+    if constexpr (USE_SK) {
+        const uint32_t ks_mask = ksplit - 1u;
+        const bool ks_pow2 = (ksplit & ks_mask) == 0u;
+        const uint32_t ks_sh = ks_pow2 ? (static_cast<uint32_t>(__ffs(static_cast<int>(ksplit))) - 1u) : 0u;
+        split_id  = ks_pow2 ? (blockIdx.x & ks_mask) : (blockIdx.x % ksplit);
+        br        = ks_pow2 ? (blockIdx.x >> ks_sh)  : (blockIdx.x / ksplit);
+        bc_per_sk = ks_pow2 ? ((n_bc + ks_mask) >> ks_sh) : ((n_bc + ksplit - 1u) / ksplit);
+    }
     if (br >= n_br) {
         exlr8_pdl_launch_dependents();
         return;
     }
-
-    const Exlr8TaskDesc task = tasks[task_idx];
-    const uint32_t eid = task.expert_id;
-    const uint32_t start = task.start;
-    const uint32_t nb = task.count;
 
     const uint32_t tid = threadIdx.x;
     const uint32_t warp = tid >> 5;
@@ -2475,7 +2560,6 @@ __device__ __forceinline__ void exlr8_dec_fp8_128_impl(
     uint32_t ia, ib, s2;
     exlr8_lane_geom<K>(lane, ia, ib, s2);
 
-    const uint32_t bc_per_sk = USE_SK ? ((n_bc + ksplit - 1u) / ksplit) : n_bc;
     const uint32_t bc_start  = USE_SK ? (split_id * bc_per_sk) : 0u;
     const uint32_t bc_end    = USE_SK ? ((bc_start + bc_per_sk < n_bc) ? (bc_start + bc_per_sk) : n_bc) : n_bc;
     const uint32_t n_steps   = (bc_start < bc_end) ? (bc_end - bc_start) : 0u;
@@ -2484,6 +2568,24 @@ __device__ __forceinline__ void exlr8_dec_fp8_128_impl(
     const uint32_t ld_c = tid & 7u;
     const uint32_t a_swz_off = ld_r * 128u + (ld_c ^ (ld_r & 7u)) * 16u;
     const uint32_t a_row = lane & 15u;
+
+    const uint64_t exp_words = static_cast<uint64_t>(n_br) * n_bc * BLK_WORDS;
+
+    __shared__ __align__(16) uint8_t sm_pool[POOL_BYTES];
+    const uint32_t sw_base = smem_u32addr(sm_pool);
+    const uint32_t sa_base = sw_base + STAGES * BLK_BYTES;
+    float* sm_out = reinterpret_cast<float*>(sm_pool);
+
+    exlr8_pdl_wait();
+    if (task_idx >= num_tasks[0]) {
+        exlr8_pdl_launch_dependents();
+        return;
+    }
+
+    const Exlr8TaskDesc task = tasks[task_idx];
+    const uint32_t eid = task.expert_id;
+    const uint32_t start = task.start;
+    const uint32_t nb = task.count;
 
     const uint32_t my_r = (ld_r < nb)
         ? (IS_DOWN ? (start + ld_r) : (static_cast<uint32_t>(sorted_ridx[start + ld_r]) / top_k))
@@ -2495,14 +2597,8 @@ __device__ __forceinline__ void exlr8_dec_fp8_128_impl(
         ? (IS_DOWN ? (start + g + 8u) : (static_cast<uint32_t>(sorted_ridx[start + g + 8u]) / top_k))
         : 0u;
 
-    const uint64_t exp_words = static_cast<uint64_t>(n_br) * n_bc * BLK_WORDS;
     const uint32_t* W_exp = exlr8_resolve_w_exp(W_packed, W_stage, W_host, eid, task.slot, exp_words, slab_words, mat_offset_words);
     const __half* su_row = (!IS_DOWN && up_su_block != nullptr) ? (up_su_block + static_cast<uint64_t>(eid) * n_bc) : nullptr;
-
-    __shared__ __align__(16) uint8_t sm_pool[POOL_BYTES];
-    const uint32_t sw_base = smem_u32addr(sm_pool);
-    const uint32_t sa_base = sw_base + STAGES * BLK_BYTES;
-    float* sm_out = reinterpret_cast<float*>(sm_pool);
 
     float acc0[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     float acc1[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
@@ -2707,23 +2803,28 @@ __device__ __forceinline__ void exlr8_sk_epilogue_impl(
     uint32_t ksplit,
     float quant_cap
 ) {
-    exlr8_pdl_wait();
     const uint32_t task_idx = blockIdx.y;
     const uint32_t n_br = N >> 7;
     const uint32_t warp = threadIdx.x >> 5;
     const uint32_t warps_per_cta = blockDim.x >> 5;
     const uint32_t br = blockIdx.x * warps_per_cta + warp;
-    if (task_idx >= num_tasks[0] || br >= n_br) {
+    if (br >= n_br) {
         exlr8_pdl_launch_dependents();
         return;
     }
     const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t r0 = br * 128u;
+
+    exlr8_pdl_wait();
+    if (task_idx >= num_tasks[0]) {
+        exlr8_pdl_launch_dependents();
+        return;
+    }
 
     const Exlr8TaskDesc task = tasks[task_idx];
     const uint32_t eid = task.expert_id;
     const uint32_t start = task.start;
     const uint32_t nb = task.count;
-    const uint32_t r0 = br * 128u;
 
     const uint2 sv_u2 = __ldg(reinterpret_cast<const uint2*>(sv_w + static_cast<uint64_t>(eid) * N + r0 + 4u * lane));
     const float2 sv01 = __half22float2(u32_to_h2(sv_u2.x));
@@ -2968,9 +3069,9 @@ extern "C" __global__ __launch_bounds__(512, 1) void exlr8_ep8_local_finalize_fa
     const uint32_t v4_begin = h_split * vec4_per_split;
     const uint32_t v4_end = (v4_begin + vec4_per_split < total_vec4) ? (v4_begin + vec4_per_split) : total_vec4;
     const uint32_t n_iters = (v4_end > v4_begin) ? ((v4_end - v4_begin + bdim - 1u) / bdim) : 0u;
+    if (tok >= max_tokens || v4_begin >= v4_end) return;
 
     exlr8_pdl_wait();
-    if (tok >= max_tokens || v4_begin >= v4_end) return;
 
     uint32_t n_tok = max_tokens;
     if (valid_tokens_ptr != nullptr) {
@@ -3176,10 +3277,11 @@ extern "C" __global__ __launch_bounds__(256, 2) void exlr8_ep8_local_finalize_bf
     const uint32_t tid = threadIdx.x;
     const uint32_t warp = tid >> 5;
     const uint32_t lane = tid & 31u;
+    const uint32_t n_bi = H >> 10;
     __shared__ float s_warp_sq[2][8];
+    if (tok >= max_tokens) return;
 
     exlr8_pdl_wait();
-    if (tok >= max_tokens) return;
     uint32_t n_tok = max_tokens;
     if (valid_tokens_ptr != nullptr) {
         int32_t vt = valid_tokens_ptr[0];
@@ -3187,7 +3289,6 @@ extern "C" __global__ __launch_bounds__(256, 2) void exlr8_ep8_local_finalize_bf
         if (static_cast<uint32_t>(vt) < n_tok) n_tok = static_cast<uint32_t>(vt);
     }
 
-    const uint32_t n_bi = H >> 10;
     float4 acc[8];
     #pragma unroll
     for (uint32_t bi = 0u; bi < 8u; ++bi) acc[bi] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -3329,7 +3430,12 @@ __device__ __forceinline__ void exlr8_prefill_impl(
 
     const uint32_t task_idx = blockIdx.y;
     const uint32_t br = blockIdx.x;
+    const uint32_t n_br = N >> 7;
     const uint32_t n_bc = K_dim >> 7;
+    if (br >= n_br) {
+        exlr8_pdl_launch_dependents();
+        return;
+    }
 
     const uint32_t tid = threadIdx.x;
     const uint32_t warp = tid >> 5;
@@ -3339,17 +3445,6 @@ __device__ __forceinline__ void exlr8_prefill_impl(
     const uint32_t g = lane >> 2;
     const uint32_t t = lane & 3u;
 
-    exlr8_pdl_wait();
-    if (task_idx >= num_tasks[0] || br >= (N >> 7)) {
-        exlr8_pdl_launch_dependents();
-        return;
-    }
-
-    const Exlr8TaskDesc task = tasks[task_idx];
-    const uint32_t eid = task.expert_id;
-    const uint32_t start = task.start;
-    const uint32_t nb = task.count;
-
     extern __shared__ uint8_t sm_dyn[];
     uint32_t* sm_tok  = reinterpret_cast<uint32_t*>(sm_dyn);
     float*    sm_asc  = reinterpret_cast<float*>(sm_dyn + BM * 4u);
@@ -3358,6 +3453,19 @@ __device__ __forceinline__ void exlr8_prefill_impl(
     uint32_t* sm_wraw = reinterpret_cast<uint32_t*>(sm_dyn + WRAW_OFF);
     uint8_t*  sm_b    = sm_dyn + WRAW_OFF + WRAW_BUFS * BLK_BYTES;
     float*    sm_out  = reinterpret_cast<float*>(sm_b);
+    const uint32_t sm_b_base = smem_u32addr(sm_b);
+    const uint64_t exp_words = static_cast<uint64_t>(n_br) * n_bc * BLK_WORDS;
+
+    exlr8_pdl_wait();
+    if (task_idx >= num_tasks[0]) {
+        exlr8_pdl_launch_dependents();
+        return;
+    }
+
+    const Exlr8TaskDesc task = tasks[task_idx];
+    const uint32_t eid = task.expert_id;
+    const uint32_t start = task.start;
+    const uint32_t nb = task.count;
 
     if (tid < BM) {
         if (tid < nb) {
@@ -3377,7 +3485,6 @@ __device__ __forceinline__ void exlr8_prefill_impl(
     __shared__ uint32_t        sm_ep_start;
     __shared__ float           sm_fsc;
     if (tid == 0u) {
-        const uint64_t exp_words = static_cast<uint64_t>(N >> 7) * n_bc * BLK_WORDS;
         sm_w_exp = exlr8_resolve_w_exp(W_packed, W_stage, W_host, eid, task.slot, exp_words, slab_words, mat_offset_words);
         sm_ep_eid = eid;
         sm_ep_start = start;
@@ -3386,8 +3493,6 @@ __device__ __forceinline__ void exlr8_prefill_impl(
     const __half* su_row = (!IS_DOWN && !USE_SM_FSC && up_su_block != nullptr)
         ? (up_su_block + static_cast<uint64_t>(eid) * n_bc)
         : nullptr;
-
-    const uint32_t sm_b_base = smem_u32addr(sm_b);
 
     auto issue_prefill_a = [&](uint32_t sm_a_dst, float* asc_dst, uint32_t bc_i) {
         if (tid < BM) {
@@ -3862,7 +3967,6 @@ __device__ __forceinline__ void exlr8_prefill_impl(
 
     const uint32_t eid_ep = sm_ep_eid;
     const uint32_t start_ep = sm_ep_start;
-    const uint32_t n_br = N >> 7;
     const uint32_t r0 = br * 128u;
     const uint2 sv_u2 = __ldg(reinterpret_cast<const uint2*>(sv_w + static_cast<uint64_t>(eid_ep) * N + r0 + 4u * lane));
     const float2 sv01 = __half22float2(u32_to_h2(sv_u2.x));

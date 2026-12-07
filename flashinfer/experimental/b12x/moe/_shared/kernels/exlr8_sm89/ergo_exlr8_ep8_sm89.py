@@ -495,6 +495,10 @@ def _finalize_grid_block(max_tokens: int, hidden: int, sm_count: int | None) -> 
     return h_splits, bdim
 
 
+_LAUNCH_TLS = threading.local()
+_VOID_P_ARRAY_TYPES: dict[int, Any] = {}
+
+
 def _get_pdl_attrs() -> list[Any]:
     global _PDL_ATTR_LIST
     if _PDL_ATTR_LIST is None:
@@ -503,6 +507,29 @@ def _get_pdl_attrs() -> list[Any]:
         attr.value.programmaticStreamSerializationAllowed = 1
         _PDL_ATTR_LIST = [attr]
     return _PDL_ATTR_LIST
+
+
+def _get_thread_pdl_config() -> Any:
+    cfg = getattr(_LAUNCH_TLS, "pdl_cfg", None)
+    if cfg is None:
+        cfg = cu.CUlaunchConfig()
+        attrs = _get_pdl_attrs()
+        cfg.attrs = attrs
+        cfg.numAttrs = len(attrs)
+        cfg.gridDimZ = 1
+        cfg.blockDimY = 1
+        cfg.blockDimZ = 1
+        _LAUNCH_TLS.pdl_cfg = cfg
+        _LAUNCH_TLS.pdl_attrs = attrs
+    return cfg
+
+
+def _get_thread_cu_stream(stream_ptr: int) -> Any:
+    key = int(stream_ptr)
+    if getattr(_LAUNCH_TLS, "stream_key", None) != key:
+        _LAUNCH_TLS.stream_key = key
+        _LAUNCH_TLS.cu_stream = cu.CUstream(key)
+    return _LAUNCH_TLS.cu_stream
 
 
 def _launch(
@@ -515,20 +542,26 @@ def _launch(
     smem_bytes: int = 0,
     use_pdl: bool = False,
 ) -> None:
-    arr = (ctypes.c_void_p * len(c_args))(*(ctypes.addressof(a) for a in c_args))
+    n_args = len(c_args)
+    arr_t = _VOID_P_ARRAY_TYPES.get(n_args)
+    if arr_t is None:
+        arr_t = ctypes.c_void_p * n_args
+        _VOID_P_ARRAY_TYPES[n_args] = arr_t
+    arr = arr_t(*(ctypes.addressof(a) for a in c_args))
+    cu_stream = _get_thread_cu_stream(stream_ptr)
     if use_pdl:
-        cfg = cu.CUlaunchConfig()
+        cfg = _get_thread_pdl_config()
         cfg.gridDimX = int(grid[0])
         cfg.gridDimY = int(grid[1])
-        cfg.gridDimZ = int(grid[2])
+        if grid[2] != cfg.gridDimZ:
+            cfg.gridDimZ = int(grid[2])
         cfg.blockDimX = int(block[0])
-        cfg.blockDimY = int(block[1])
-        cfg.blockDimZ = int(block[2])
+        if block[1] != cfg.blockDimY:
+            cfg.blockDimY = int(block[1])
+        if block[2] != cfg.blockDimZ:
+            cfg.blockDimZ = int(block[2])
         cfg.sharedMemBytes = int(smem_bytes)
-        cfg.hStream = cu.CUstream(int(stream_ptr))
-        attrs = _get_pdl_attrs()
-        cfg.attrs = attrs
-        cfg.numAttrs = len(attrs)
+        cfg.hStream = cu_stream
         res = cu.cuLaunchKernelEx(cfg, fn, ctypes.cast(arr, ctypes.c_void_p).value, 0)
         _check_cu(res, "cuLaunchKernelEx(PDL)")
         return
@@ -541,7 +574,7 @@ def _launch(
         int(block[1]),
         int(block[2]),
         int(smem_bytes),
-        cu.CUstream(int(stream_ptr)),
+        cu_stream,
         ctypes.cast(arr, ctypes.c_void_p).value,
         0,
     )
@@ -746,30 +779,34 @@ def select_default_plan(
     use_sm120_ep4 = (int(ep_size) == 4) or (sm_count is not None and int(sm_count) >= 160)
     if use_sm120_ep4:
         prefill_mode_sm120 = "prefill_f16acc" if acc_env == "f16acc" else "prefill_f32acc"
-        if max_tokens <= 2:
-            mode = "dec_fp8" if dec_env == "fp8" else "dec_fp16"
-            return {"mode": mode, "bm": 16, "br": 1, "ksplit_up": 16, "ksplit_dn": 8, "quant_cap": 64.0}
-        if max_tokens <= 9:
+        if max_tokens <= 4:
+            # Wave 2.1 CUDA-Graph L2-cold ablation: 8/4 beats 16/8 by -6.1 us/L (+10.3%) at M=1
+            # and -3.2 us/L at M=2 while halving sk_buf VRAM.
             mode = "dec_fp8" if dec_env == "fp8" else "dec_fp16"
             return {"mode": mode, "bm": 16, "br": 1, "ksplit_up": 8, "ksplit_dn": 4, "quant_cap": 64.0}
         if max_tokens <= 16:
+            # 4/4 ties 8/4 at M=9 (315.5 us) with half the up sk_buf traffic and beats 4/2 at M=9 (-10 us) & M=16 (-7 us).
             mode = "dec_fp8" if dec_env == "fp8" else "dec_fp16"
-            return {"mode": mode, "bm": 16, "br": 1, "ksplit_up": 4, "ksplit_dn": 2, "quant_cap": 64.0}
+            return {"mode": mode, "bm": 16, "br": 1, "ksplit_up": 4, "ksplit_dn": 4, "quant_cap": 64.0}
         if max_tokens <= 36:
-            # Lossless dec_fp16 (cos=1.000000) matches dec_fp8 on 128-thread S=3/S=2 up to B4 W9 (M=36)
+            # Lossless dec_fp16 (cos=1.000000) beats 4/1 & 4/2 on 128-thread S=3/S=2 up to B4 W9 (M=36).
             mode = "dec_fp8" if dec_env == "fp8" else "dec_fp16"
             return {"mode": mode, "bm": 16, "br": 1, "ksplit_up": 2, "ksplit_dn": 1, "quant_cap": 64.0}
-        if max_tokens <= 128:
-            # 128-thread S=3 K2 dec_fp8 with ks=2/1 beats 1/1 (-21.5 us at M=128) and dec_fp16 (-14..218 us)
+        if max_tokens <= 64:
+            # 128-thread S=3 K2 dec_fp8 with ks=2/1 beats 1/1 (-3..6 us) and dec_fp16 (-43 us) at M=64.
             mode = "dec_fp16" if dec_env == "fp16" else "dec_fp8"
             return {"mode": mode, "bm": 16, "br": 1, "ksplit_up": 2, "ksplit_dn": 1, "quant_cap": 64.0}
+        if max_tokens <= 128:
+            # Wave 2.1 CUDA-Graph L2-cold ablation: 1/1 beats 2/1 at M=128 (-3..7 us/L) and eliminates sk_epilogue_up.
+            mode = "dec_fp16" if dec_env == "fp16" else "dec_fp8"
+            return {"mode": mode, "bm": 16, "br": 1, "ksplit_up": 1, "ksplit_dn": 1, "quant_cap": 64.0}
         if max_tokens <= 512:
             return {"mode": "dec_fp8", "bm": 16, "br": 2, "ksplit_up": 1, "ksplit_dn": 1, "quant_cap": 64.0}
         if max_tokens <= 1024:
             return {"mode": prefill_mode_sm120, "bm": 64, "br": 1, "ksplit_up": 1, "ksplit_dn": 1, "quant_cap": 64.0}
         if max_tokens <= 2048:
             return {"mode": prefill_mode_sm120, "bm": 128, "br": 1, "ksplit_up": 1, "ksplit_dn": 1, "quant_cap": 64.0}
-        # M > 2048 (incl. 4096 prefill chunks): DBUF_A bm=256 beats bm=128 by -48 ms/63L (+14%)
+        # M > 2048 (incl. 4096 prefill chunks): DBUF_A bm=256 beats bm=128 by -42..48 ms/63L (+12..14%)
         return {"mode": prefill_mode_sm120, "bm": 256, "br": 1, "ksplit_up": 1, "ksplit_dn": 1, "quant_cap": 64.0}
 
     prefill_mode = "prefill_f32acc" if acc_env == "f32acc" else "prefill_f16acc"
