@@ -217,6 +217,8 @@ def test_cubin_arch_dynamic_sm_count_and_planning_mode(
     assert _hx8_use_fused_m8(8, 2048, 12352, 48) is True
     assert _hx8_use_fused_m8(4, 4096, 2048, 48) is True
     assert _hx8_use_fused_m8(8, 4096, 2048, 48) is False
+    assert _hx8_use_fused_m8(1, 2048, 1024, 48) is True
+    assert _hx8_use_fused_m8(4, 2048, 1024, 48) is False
     assert _hx8_use_m32n64(64, 2048, 12352, 48) is False
     assert _hx8_use_m32n64(32, 2048, 1024, 48) is True
     assert _hx6_decode_fc1_ksplit(1, 2048, 512, 256, 8, 48) == 1
@@ -235,6 +237,13 @@ def test_cubin_arch_dynamic_sm_count_and_planning_mode(
     ws_lin = hx8_linear_workspace_bytes(4096, 2048, 12352)
     ws_moe = hx6_moe_workspace_bytes(4096, 2048, 512, 256, 8)
     assert ws_lin > 0 and ws_moe > 0
+
+    # P1-3: SM120 (RTX PRO 6000 Blackwell) default SM count = 188
+    monkeypatch.setenv("CUTE_DSL_ARCH", "sm_120a")
+    prog_120 = prepare_sm89_hexint_program()
+    assert prog_120.arch == "sm_120a"
+    assert _device_sm_count() == 188
+    assert _device_sm_count(SimpleNamespace(compute_capability=(12, 0))) == 188
 
     monkeypatch.setenv("CUTE_DSL_ARCH", "sm_89")
     prog_89 = prepare_sm89_hexint_program()
@@ -436,6 +445,52 @@ def test_hx8_linear_all_shapes_and_regimes(shape: tuple[int, int]) -> None:
             assert cos_a8 > 0.99998 and rel_a8 < 0.006, (
                 f"HX8 W8A8 ({n},{k}) M={m}: cos_a8={cos_a8:.7f}, rel_a8={rel_a8:.6f}"
             )
+
+
+def test_hx8_m8_fused_odd_m_chunk_kb_no_deadlock() -> None:
+    """P0-2 regression: odd M*chunk_kb (e.g. M=1,K=128 and M=3,K=384) must not deadlock."""
+    import ctypes
+    from b12x.quantization.hexint._sm89_hexint import _launch
+
+    dev = _require_hexint_gpu()
+    fns = load_sm89_hexint_functions(dev)
+    stream_ptr = int(torch.cuda.current_stream(dev).cuda_stream)
+
+    for m, n, k in ((1, 512, 128), (3, 512, 384), (5, 512, 128), (7, 512, 384), (1, 1024, 640), (3, 2048, 896)):
+        w_i8, s_f16, w_p, s_p, sign_bits = _make_hx8_fixture(n, k, dev, seed=450 + m + k)
+        ws = torch.empty((hx8_linear_workspace_bytes(m, k, n, device=dev),), dtype=torch.uint8, device=dev)
+        gen = torch.Generator(device="cpu").manual_seed(460 + m + k)
+        x = (torch.randn((m, k), generator=gen) * 0.5).to(torch.bfloat16).to(dev)
+        ref = hx8_linear_reference(x, w_i8, s_f16, sign_bits, quantize_activations=False)
+
+        # Direct launch of hx8_decode_tc_m8_fused_sm89 (exercises odd M*chunk_kb half-warp path directly)
+        out_fused = torch.full((m, n), float("nan"), dtype=torch.bfloat16, device=dev)
+        _launch(
+            fns["hx8_decode_tc_m8_fused_sm89"],
+            (n // 16, 1, 1),
+            (256, 1, 1),
+            stream_ptr,
+            [
+                ctypes.c_uint64(x.data_ptr()),
+                ctypes.c_uint64(sign_bits.data_ptr()),
+                ctypes.c_uint64(w_p.data_ptr()),
+                ctypes.c_uint64(s_p.data_ptr()),
+                ctypes.c_uint64(out_fused.data_ptr()),
+                ctypes.c_int32(m),
+                ctypes.c_int32(n),
+                ctypes.c_int32(k),
+            ],
+        )
+        torch.cuda.synchronize()
+        cos_f, rel_f = _cosine_and_rel_err(out_fused, ref)
+        assert cos_f > 0.99998 and rel_f < 0.006, f"fused ({m},{n},{k}): cos={cos_f:.7f}, rel={rel_f:.6f}"
+
+        # Public hx8_linear_out path
+        out_pub = torch.full((m, n), float("nan"), dtype=torch.bfloat16, device=dev)
+        hx8_linear_out(x, w_p, s_p, sign_bits, out_pub, ws)
+        torch.cuda.synchronize()
+        cos_p, rel_p = _cosine_and_rel_err(out_pub, ref)
+        assert cos_p > 0.99998 and rel_p < 0.006, f"public ({m},{n},{k}): cos={cos_p:.7f}, rel={rel_p:.6f}"
 
 
 def test_hx8_linear_m0_and_3d_and_zero_input() -> None:

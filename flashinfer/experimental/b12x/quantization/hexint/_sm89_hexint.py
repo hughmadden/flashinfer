@@ -33,6 +33,7 @@ _SM_COUNT_CACHE: dict[int, int] = {}
 
 _ALIGN = 256
 _DEFAULT_SM_COUNT_SM89 = 114  # RTX 4090 D (AD102)
+_DEFAULT_SM_COUNT_SM120 = 188  # RTX PRO 6000 Blackwell (GB202)
 _DEFAULT_SM_COUNT_SM121 = 48  # NVIDIA GB10 (DGX Spark)
 _MAX_MOE_EXPERTS = 1024
 _DEFAULT_MOE_PREFILL_THRESHOLD = 128
@@ -288,6 +289,8 @@ def _device_sm_count(device: object = None) -> int:
     cap = _target_hexint_capability(device)
     if cap == (12, 1):
         return _DEFAULT_SM_COUNT_SM121
+    if cap == (12, 0):
+        return _DEFAULT_SM_COUNT_SM120
     return _DEFAULT_SM_COUNT_SM89
 
 
@@ -662,8 +665,13 @@ def _hx8_use_fused_m8(
     if sm_count <= 64:
         # On GB10 (48 SMs, 273 GB/s), the generalized arbitrary-K single-launch fused RHT-128
         # kernel eliminates standalone hx_prep_rht128_f16 launch overhead for small K (<= 512),
-        # wide N (>= 8192 for M<=8), and medium-wide N (>= 2048 for M<=4).
-        return num_kb <= 4 or n >= 8192 or (n >= 2048 and m <= 4)
+        # wide N (>= 8192 for M<=8), medium-wide N (>= 2048 for M<=4), and N>=1024 at M==1.
+        return (
+            num_kb <= 4
+            or n >= 8192
+            or (n >= 2048 and m <= 4)
+            or (n >= 1024 and m == 1)
+        )
     # Single-launch 16-row/CTA cooperative SMEM RHT-128 + Swap-AB FP16 TC-GEMV for small K <= 512
     # (eliminates prep launch + 2-wave stragglers on shared_expert.down_proj 2048x256!).
     return num_kb <= 4

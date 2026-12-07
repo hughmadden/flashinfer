@@ -435,6 +435,24 @@ __device__ __forceinline__ void swizzle_cta_mn(
     bn_idx = rem / gm;
 }
 
+__device__ __forceinline__ void swizzle_cta_mn_dyn(
+    int& bm_idx, int& bn_idx, int grid_m, int grid_n, int group_m
+) {
+    const int linear = blockIdx.y * grid_n + blockIdx.x;
+    if (group_m >= grid_m) {
+        bn_idx = linear / grid_m;
+        bm_idx = linear - bn_idx * grid_m;
+        return;
+    }
+    const int group_size = group_m * grid_n;
+    const int group_id = linear / group_size;
+    const int first_m = group_id * group_m;
+    const int rem = linear - group_id * group_size;
+    const int gm = min(group_m, grid_m - first_m);
+    bm_idx = first_m + (rem % gm);
+    bn_idx = rem / gm;
+}
+
 // ============================================================================
 // 1. Weight Repack Kernels (HX8 & HX6 -> Unified SoA MMA-Aligned Layout)
 // ============================================================================
@@ -1084,11 +1102,12 @@ extern "C" __global__ __launch_bounds__(256, 4) void hx8_decode_tc_m8_fused_sm89
             __align__(16) uint16_t sx[8][4 * 128]; // 8,192 B (covers M<=8, chunk_kb<=4)
             float sxs[8][4];                       //   128 B
         } x;
-        float red[8][8][16];                       // 4,096 B
+        float red[8][8][20];                       // 5,120 B (padded -> 0-way bank conflicts, 0 B union cost)
     } smem;
 
     const int hw_global = warp * 2 + (lane >> 4);
     const uint32_t h = lane & 15u;
+    const uint32_t hw_mask = (lane < 16u) ? 0x0000FFFFu : 0xFFFF0000u;
     float facc[4] = {0.f, 0.f, 0.f, 0.f};
 
     for (int kb_base = 0; kb_base < num_kb; kb_base += 4) {
@@ -1107,6 +1126,8 @@ extern "C" __global__ __launch_bounds__(256, 4) void hx8_decode_tc_m8_fused_sm89
         }
 
         const int total_blks = M * chunk_kb;
+        // Loop bound is uniform per 16-lane half-warp (hw_global identical across all 16 lanes);
+        // hw_mask guarantees ITS-safe shuffles even when total_blks is odd (e.g. M=1, K=128).
         for (int blk = hw_global; blk < total_blks; blk += 16) {
             const int m = blk / chunk_kb;
             const int kb_loc = blk - m * chunk_kb;
@@ -1131,7 +1152,7 @@ extern "C" __global__ __launch_bounds__(256, 4) void hx8_decode_tc_m8_fused_sm89
             for (int j = 0; j < 8; ++j) amax = fmaxf(amax, fabsf(v[j]));
             #pragma unroll
             for (uint32_t mask = 8u; mask >= 1u; mask >>= 1)
-                amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, mask));
+                amax = fmaxf(amax, __shfl_xor_sync(hw_mask, amax, mask));
 
             float sc = 1.0f, inv = 1.0f;
             if (amax <= 1e-30f) {
@@ -1363,7 +1384,7 @@ extern "C" __global__ __launch_bounds__(128, 6) void hx8_decode_tc_w8a16_sm89(
     }
 
     // Reduce 4 warps in tiny SMEM [4][8][16] (2 KiB)
-    __shared__ float s_red[4][8][16];
+    __shared__ float s_red[4][8][20]; // 2.5 KiB (padded -> 0-way bank conflicts)
     if (m0 < M) {
         s_red[warp][m0][grp] = facc[0];
         s_red[warp][m0][grp + 8] = facc[2];
@@ -1584,7 +1605,7 @@ extern "C" __global__ __launch_bounds__(128, 4) void hx8_decode_tc_w8a16_m16_sm8
         }
     }
 
-    __shared__ float s_red[4][16][16]; // 4 KiB
+    __shared__ float s_red[4][16][20]; // 5 KiB (padded -> 0-way bank conflicts)
     if (m0_lo < M) {
         s_red[warp][m0_lo][grp] = facc0[0];
         s_red[warp][m0_lo][grp + 8] = facc0[2];
@@ -2223,7 +2244,12 @@ extern "C" __global__ __launch_bounds__(256, 2) void hx8_gemm_w8a8_m64n128_sm89(
     } smem;
 
     int bm_idx, bn_idx;
-    swizzle_cta_mn<8>(bm_idx, bn_idx, gridDim.y, gridDim.x);
+    const size_t a_bytes = static_cast<size_t>(M) * static_cast<size_t>(K);
+    const size_t w_bytes = static_cast<size_t>(N) * static_cast<size_t>(K);
+    const int group_m = (w_bytes > (14ull << 20) && a_bytes <= (12ull << 20))
+        ? static_cast<int>(gridDim.y)
+        : 8;
+    swizzle_cta_mn_dyn(bm_idx, bn_idx, gridDim.y, gridDim.x, group_m);
     const int bm = bm_idx * BM;
     const int bn = bn_idx * BN;
     const int bn16 = bn >> 4;
@@ -2495,7 +2521,12 @@ extern "C" __global__ __launch_bounds__(128, 3) void hx8_gemm_w8a8_m64n64_sm89(
     } smem;
 
     int bm_idx, bn_idx;
-    swizzle_cta_mn<8>(bm_idx, bn_idx, gridDim.y, gridDim.x);
+    const size_t a_bytes = static_cast<size_t>(M) * static_cast<size_t>(K);
+    const size_t w_bytes = static_cast<size_t>(N) * static_cast<size_t>(K);
+    const int group_m = (w_bytes > (14ull << 20) && a_bytes <= (12ull << 20))
+        ? static_cast<int>(gridDim.y)
+        : 8;
+    swizzle_cta_mn_dyn(bm_idx, bn_idx, gridDim.y, gridDim.x, group_m);
     const int bm = bm_idx * BM;
     const int bn = bn_idx * BN;
     const int bn16 = bn >> 4;
