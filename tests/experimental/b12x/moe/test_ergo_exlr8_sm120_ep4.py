@@ -1,4 +1,4 @@
-"""CPU-runnable Wave 1 verification tests for SM120/SM89 EP4/EP8 EXLR8/EXL3 & Fused Sigmoid Router."""
+"""Wave 1 + Wave 2 verification tests for SM120/SM89 EP4/EP8 EXLR8/EXL3 & Fused Sigmoid Router."""
 
 from __future__ import annotations
 
@@ -204,16 +204,19 @@ def test_select_default_plan_sm120_ep4_and_sm89_preservation(monkeypatch: pytest
         (10,    ("dec_fp16",       16,  1,  4, 2)),
         (16,    ("dec_fp16",       16,  1,  4, 2)),
         (17,    ("dec_fp16",       16,  1,  2, 1)),
-        (64,    ("dec_fp16",       16,  1,  2, 1)),
-        (65,    ("dec_fp8",        16,  1,  1, 1)),
-        (128,   ("dec_fp8",        16,  1,  1, 1)),
+        (36,    ("dec_fp16",       16,  1,  2, 1)),
+        (37,    ("dec_fp8",        16,  1,  2, 1)),
+        (64,    ("dec_fp8",        16,  1,  2, 1)),
+        (65,    ("dec_fp8",        16,  1,  2, 1)),
+        (128,   ("dec_fp8",        16,  1,  2, 1)),
         (129,   ("dec_fp8",        16,  2,  1, 1)),
         (512,   ("dec_fp8",        16,  2,  1, 1)),
         (513,   ("prefill_f32acc", 64,  1,  1, 1)),
         (1024,  ("prefill_f32acc", 64,  1,  1, 1)),
         (1025,  ("prefill_f32acc", 128, 1,  1, 1)),
-        (4096,  ("prefill_f32acc", 128, 1,  1, 1)),
-        (4097,  ("prefill_f32acc", 256, 1,  1, 1)),
+        (2048,  ("prefill_f32acc", 128, 1,  1, 1)),
+        (2049,  ("prefill_f32acc", 256, 1,  1, 1)),
+        (4096,  ("prefill_f32acc", 256, 1,  1, 1)),
         (16384, ("prefill_f32acc", 256, 1,  1, 1)),
     ]
     for kwargs in (
@@ -323,7 +326,7 @@ def test_k2_single_word_shf_r_wrap_bit_exact_all_lanes() -> None:
             win_a_2w & np.uint32(0xFFFF),
         ]
 
-        # 2. Single-word shf.r.wrap.b32(lo=b, hi=a, shift=s2) + exact PTX ops
+        # 2. Single-word shf.r.wrap.b32(lo=b, hi=a, shift=s2) + exact PTX ops (shift & 11-op prmt variants)
         win_a_1w = (((a.astype(np.uint64) << np.uint64(32)) | b.astype(np.uint64)) >> np.uint64(s2 & 31))
         win_a_1w = (win_a_1w & np.uint64(0xFFFFFFFF)).astype(np.uint32)
         w_1w = [
@@ -336,10 +339,25 @@ def test_k2_single_word_shf_r_wrap_bit_exact_all_lanes() -> None:
             (win_a_1w << np.uint32(14)) >> np.uint32(16),          # w6: shl 14; shr.u32 16
             _prmt_b32(win_a_1w, zeros, 0x4410),                    # w7: prmt 0x4410
         ]
+        # 11-op prmt variant (exlr8_mcg_f16x4_core_k2_prmt)
+        w2 = win_a_1w >> np.uint32(2)
+        w4 = win_a_1w >> np.uint32(4)
+        w6 = win_a_1w >> np.uint32(6)
+        w_1w_prmt = [
+            _prmt_b32(w6, zeros, 0x4421),
+            _prmt_b32(w4, zeros, 0x4421),
+            _prmt_b32(w2, zeros, 0x4421),
+            _prmt_b32(win_a_1w, zeros, 0x4421),
+            _prmt_b32(w6, zeros, 0x4410),
+            _prmt_b32(w4, zeros, 0x4410),
+            _prmt_b32(w2, zeros, 0x4410),
+            _prmt_b32(win_a_1w, zeros, 0x4410),
+        ]
 
         for w_idx in range(8):
-            # Bit-exact vs 2-word extractor
+            # Bit-exact vs 2-word extractor (both shift and 11-op prmt cores)
             assert np.array_equal(w_1w[w_idx], w_2w[w_idx]), f"2-word mismatch lane={lane} w={w_idx}"
+            assert np.array_equal(w_1w_prmt[w_idx], w_2w[w_idx]), f"11-op prmt mismatch lane={lane} w={w_idx}"
 
             # Bit-exact vs ground-truth ring law (_decode_tiles_ref)
             end_bit = (lane * 8 + w_idx + 257) * K
@@ -512,3 +530,288 @@ def test_route_group_parallel_prefix_sum_model(e_local: int, bm: int) -> None:
 
     assert np.array_equal(par_off, ref_off)
     assert np.array_equal(par_toff, ref_toff)
+
+
+# ============================================================================
+# Wave 2 GPU Verification Tests (skipped on CPU-only environments)
+# ============================================================================
+
+def _cos_sim(a: torch.Tensor, b: torch.Tensor) -> float:
+    af = a.float().reshape(-1)
+    bf = b.float().reshape(-1)
+    na = float(af.norm())
+    nb = float(bf.norm())
+    if na == 0.0 and nb == 0.0:
+        return 1.0
+    if na == 0.0 or nb == 0.0:
+        return 0.0
+    return float(torch.dot(af, bf) / (na * nb))
+
+
+def _make_synthetic_ep4_layer(
+    *,
+    e_local: int = 8,
+    n_global: int = 32,
+    hidden: int = 1024,
+    inter: int = 512,
+    bits_up: int = 2,
+    bits_dn: int = 3,
+    codebook: str = "mcg",
+    seed: int = 20261207,
+) -> dict[str, torch.Tensor | int | str | None]:
+    gen = torch.Generator(device="cuda").manual_seed(seed)
+    up_bytes = (inter * hidden * bits_up) // 8
+    dn_bytes = (hidden * inter * bits_dn) // 8
+    w_up = torch.randint(0, 256, (e_local, up_bytes), dtype=torch.uint8, device="cuda", generator=gen)
+    w_dn = torch.randint(0, 256, (e_local, dn_bytes), dtype=torch.uint8, device="cuda", generator=gen)
+    svh_up = (torch.randn((e_local, inter), dtype=torch.float32, device="cuda", generator=gen) * 0.25 + 0.5).to(torch.float16)
+    suh_dn = (torch.randn((e_local, inter), dtype=torch.float32, device="cuda", generator=gen) * 0.25 + 0.5).to(torch.float16)
+    svh_dn = (torch.randn((e_local, hidden), dtype=torch.float32, device="cuda", generator=gen) * 0.25 + 0.5).to(torch.float16)
+    out_norm = (torch.randn((e_local, hidden), dtype=torch.float32, device="cuda", generator=gen) * 0.2 + 1.0).contiguous()
+    g2l = torch.full((n_global,), -1, dtype=torch.int32, device="cuda")
+    g2l[:e_local] = torch.arange(e_local, dtype=torch.int32, device="cuda")
+    if codebook == "mcg":
+        suh_in = (torch.randn((hidden,), dtype=torch.float32, device="cuda", generator=gen) * 0.25 + 0.5).to(torch.float16)
+        signs_in = None
+        up_su_block = None
+    else:
+        suh_in = None
+        signs_in = torch.where(
+            torch.randint(0, 2, (hidden,), device="cuda", generator=gen) == 0,
+            torch.tensor(-1, dtype=torch.int8, device="cuda"),
+            torch.tensor(1, dtype=torch.int8, device="cuda"),
+        )
+        up_su_block = torch.ones((e_local, hidden // 128), dtype=torch.float16, device="cuda")
+    return {
+        "w_up": w_up,
+        "w_dn": w_dn,
+        "signs_in": signs_in,
+        "up_su_block": up_su_block,
+        "suh_in": suh_in,
+        "svh_up": svh_up,
+        "suh_dn": suh_dn,
+        "svh_dn": svh_dn,
+        "out_norm": out_norm,
+        "global_to_local": g2l,
+        "bits": bits_up,
+        "bits_up": bits_up,
+        "bits_dn": bits_dn,
+        "codebook": codebook,
+        "ep_size": n_global // e_local,
+    }
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA GPU required for Wave 2 kernel tests")
+@pytest.mark.parametrize("codebook", ["mcg", "mul1"])
+@pytest.mark.parametrize("mode", ["dec_fp16", "dec_fp8"])
+@pytest.mark.parametrize(
+    "max_tokens,ks_up,ks_dn",
+    [(1, 8, 4), (9, 4, 2), (16, 4, 2), (36, 2, 2)],
+)
+def test_wave2_inline_sk_sk_done_zero_and_parity(
+    monkeypatch: pytest.MonkeyPatch,
+    codebook: str,
+    mode: str,
+    max_tokens: int,
+    ks_up: int,
+    ks_dn: int,
+) -> None:
+    """Verify persistent inline L2-atomic split-K resets sk_done==0 and matches 2D default parity."""
+    from flashinfer.experimental.b12x.moe._shared.kernels.exlr8_sm89 import run_exlr8_ep8_moe
+
+    H, I, E, top_k = 1024, 512, 8, 4
+    layer = _make_synthetic_ep4_layer(e_local=E, n_global=16, hidden=H, inter=I, codebook=codebook)
+    gen = torch.Generator(device="cuda").manual_seed(100 + max_tokens)
+    hidden = (torch.randn((max_tokens, H), dtype=torch.float32, device="cuda", generator=gen) * 0.5).to(torch.bfloat16)
+    topk_ids = torch.randint(0, 16, (max_tokens, top_k), dtype=torch.int32, device="cuda", generator=gen)
+    topk_weights = torch.softmax(
+        torch.randn((max_tokens, top_k), dtype=torch.float32, device="cuda", generator=gen), dim=-1
+    )
+
+    ws = Exlr8Ep8Workspace(
+        device=torch.device("cuda"), max_tokens=max_tokens, top_k=top_k, hidden=H, inter=I, e_local=E, max_ksplit=max(ks_up, ks_dn)
+    )
+    assert ws.sk_done is not None and int(ws.sk_done.abs().sum().item()) == 0
+
+    # Reference: default 128-thread 2D path
+    monkeypatch.setenv("FLARE_ERGO_EXLR8_PERSISTENT", "0")
+    monkeypatch.setenv("FLARE_ERGO_EXLR8_INLINE_SK", "0")
+    out_ref = run_exlr8_ep8_moe(
+        hidden, topk_ids, topk_weights, **layer, workspace=ws, mode=mode, ksplit_up=ks_up, ksplit_dn=ks_dn
+    ).clone()
+
+    # Inline L2-atomic split-K path: full tokens, partial valid_tokens, and zero valid_tokens
+    monkeypatch.setenv("FLARE_ERGO_EXLR8_PERSISTENT", "1")
+    monkeypatch.setenv("FLARE_ERGO_EXLR8_INLINE_SK", "1")
+    out_inline = run_exlr8_ep8_moe(
+        hidden, topk_ids, topk_weights, **layer, workspace=ws, mode=mode, ksplit_up=ks_up, ksplit_dn=ks_dn
+    ).clone()
+    torch.cuda.synchronize()
+    assert int(ws.sk_done.abs().sum().item()) == 0, "sk_done must self-reset to all zeros after inline split-K!"
+    cos = _cos_sim(out_ref, out_inline)
+    assert cos >= 0.99995, f"inline split-K parity failed ({codebook}/{mode}/M={max_tokens}): cos={cos}"
+
+    for vt_val in (0, max(1, max_tokens // 2)):
+        vt = torch.tensor([vt_val], dtype=torch.int32, device="cuda")
+        out_vt = run_exlr8_ep8_moe(
+            hidden, topk_ids, topk_weights, **layer, workspace=ws, valid_tokens=vt, mode=mode, ksplit_up=ks_up, ksplit_dn=ks_dn
+        ).clone()
+        torch.cuda.synchronize()
+        assert int(ws.sk_done.abs().sum().item()) == 0, f"sk_done non-zero after valid_tokens={vt_val}"
+        if vt_val < max_tokens:
+            assert float(out_vt[vt_val:].abs().max().item()) == 0.0
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA GPU required for Wave 2 CUDA Graph test")
+@pytest.mark.parametrize("persistent_inline", [False, True])
+@pytest.mark.parametrize("mode", ["dec_fp16", "dec_fp8"])
+def test_wave2_cudagraph_pdl_and_inline_sk_multi_replay(
+    monkeypatch: pytest.MonkeyPatch,
+    persistent_inline: bool,
+    mode: str,
+) -> None:
+    """Capture a CUDA Graph with PDL + fast_finalize (+ optional persistent inline-SK) and replay 10x with mutated inputs."""
+    from flashinfer.experimental.b12x.moe._shared.kernels.exlr8_sm89 import (
+        load_exlr8_ep8_functions,
+        run_exlr8_ep8_moe,
+    )
+
+    monkeypatch.setenv("FLARE_ERGO_EXLR8_PDL", "1")
+    monkeypatch.setenv("FLARE_ERGO_EXLR8_FAST_FINALIZE", "1")
+    monkeypatch.setenv("FLARE_ERGO_EXLR8_PERSISTENT", "1" if persistent_inline else "0")
+    monkeypatch.setenv("FLARE_ERGO_EXLR8_INLINE_SK", "1" if persistent_inline else "0")
+
+    H, I, E, M, top_k = 1024, 512, 8, 9, 4
+    layer = _make_synthetic_ep4_layer(e_local=E, n_global=16, hidden=H, inter=I, codebook="mcg")
+    load_exlr8_ep8_functions(0)
+    ws = Exlr8Ep8Workspace(device=torch.device("cuda"), max_tokens=M, top_k=top_k, hidden=H, inter=I, e_local=E, max_ksplit=4)
+
+    hidden = torch.randn((M, H), dtype=torch.bfloat16, device="cuda") * 0.5
+    topk_ids = torch.randint(0, 16, (M, top_k), dtype=torch.int32, device="cuda")
+    topk_weights = torch.softmax(torch.randn((M, top_k), dtype=torch.float32, device="cuda"), dim=-1)
+    valid_tokens = torch.tensor([M], dtype=torch.int32, device="cuda")
+    out_buf = torch.empty((M, H), dtype=torch.bfloat16, device="cuda")
+
+    # Warmup on capture stream
+    s = torch.cuda.Stream()
+    with torch.cuda.stream(s):
+        for _ in range(3):
+            run_exlr8_ep8_moe(
+                hidden, topk_ids, topk_weights, **layer,
+                workspace=ws, valid_tokens=valid_tokens, out_bf16=out_buf,
+                mode=mode, ksplit_up=4, ksplit_dn=2,
+            )
+    torch.cuda.synchronize()
+
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g, stream=s):
+        run_exlr8_ep8_moe(
+            hidden, topk_ids, topk_weights, **layer,
+            workspace=ws, valid_tokens=valid_tokens, out_bf16=out_buf,
+            mode=mode, ksplit_up=4, ksplit_dn=2,
+        )
+    torch.cuda.synchronize()
+
+    vt_seq = [9, 5, 0, 1, 9, 3, 7, 2, 0, 9]
+    for step, vt_val in enumerate(vt_seq):
+        gen = torch.Generator(device="cuda").manual_seed(500 + step)
+        hidden.copy_((torch.randn((M, H), dtype=torch.float32, device="cuda", generator=gen) * 0.5).to(torch.bfloat16))
+        topk_ids.copy_(torch.randint(0, 16, (M, top_k), dtype=torch.int32, device="cuda", generator=gen))
+        topk_weights.copy_(torch.softmax(torch.randn((M, top_k), dtype=torch.float32, device="cuda", generator=gen), dim=-1))
+        valid_tokens.fill_(vt_val)
+
+        g.replay()
+        torch.cuda.synchronize()
+        graph_out = out_buf.clone()
+        assert ws.sk_done is not None and int(ws.sk_done.abs().sum().item()) == 0
+
+        eager_out = run_exlr8_ep8_moe(
+            hidden, topk_ids, topk_weights, **layer,
+            workspace=ws, valid_tokens=valid_tokens, out_bf16=torch.empty_like(out_buf),
+            mode=mode, ksplit_up=4, ksplit_dn=2,
+        )
+        torch.cuda.synchronize()
+        assert ws.sk_done is not None and int(ws.sk_done.abs().sum().item()) == 0
+        max_diff = float((graph_out.float() - eager_out.float()).abs().max().item())
+        assert max_diff == 0.0, f"CUDA Graph replay {step} (vt={vt_val}) diverged from eager: max_diff={max_diff}"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA GPU required for Wave 2 finalize test")
+@pytest.mark.parametrize("max_tokens,mode", [(1, "dec_fp16"), (9, "dec_fp16"), (36, "dec_fp16"), (128, "dec_fp8")])
+def test_wave2_fast_finalize_parity_and_determinism(
+    monkeypatch: pytest.MonkeyPatch,
+    max_tokens: int,
+    mode: str,
+) -> None:
+    """Verify zero-barrier split-H local_finalize_fast_bf16 matches legacy finalize & is bit-exact deterministic."""
+    from flashinfer.experimental.b12x.moe._shared.kernels.exlr8_sm89 import run_exlr8_ep8_moe
+
+    H, I, E, top_k = 1024, 512, 8, 4
+    layer = _make_synthetic_ep4_layer(e_local=E, n_global=16, hidden=H, inter=I, codebook="mcg")
+    gen = torch.Generator(device="cuda").manual_seed(777 + max_tokens)
+    hidden = (torch.randn((max_tokens, H), dtype=torch.float32, device="cuda", generator=gen) * 0.5).to(torch.bfloat16)
+    topk_ids = torch.randint(0, 16, (max_tokens, top_k), dtype=torch.int32, device="cuda", generator=gen)
+    topk_weights = torch.softmax(torch.randn((max_tokens, top_k), dtype=torch.float32, device="cuda", generator=gen), dim=-1)
+    shared_partial = (torch.randn((max_tokens, H), dtype=torch.float32, device="cuda", generator=gen) * 0.25).to(torch.bfloat16)
+
+    monkeypatch.setenv("FLARE_ERGO_EXLR8_PERSISTENT", "0")
+    # Legacy finalize
+    monkeypatch.setenv("FLARE_ERGO_EXLR8_FAST_FINALIZE", "0")
+    out_legacy = run_exlr8_ep8_moe(
+        hidden, topk_ids, topk_weights, **layer, shared_partial=shared_partial, mode=mode, ksplit_up=2, ksplit_dn=1
+    ).clone()
+
+    # Fast zero-barrier split-H finalize (2 runs to check bit-exact determinism)
+    monkeypatch.setenv("FLARE_ERGO_EXLR8_FAST_FINALIZE", "1")
+    out_fast_1 = run_exlr8_ep8_moe(
+        hidden, topk_ids, topk_weights, **layer, shared_partial=shared_partial, mode=mode, ksplit_up=2, ksplit_dn=1
+    ).clone()
+    out_fast_2 = run_exlr8_ep8_moe(
+        hidden, topk_ids, topk_weights, **layer, shared_partial=shared_partial, mode=mode, ksplit_up=2, ksplit_dn=1
+    ).clone()
+    torch.cuda.synchronize()
+    assert torch.equal(out_fast_1, out_fast_2), "fast finalize must be bit-exact deterministic!"
+    cos = _cos_sim(out_legacy, out_fast_1)
+    assert cos >= 0.999999, f"fast finalize parity vs legacy failed (M={max_tokens}, {mode}): cos={cos}"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA GPU required for 128-thread ring-buffer edge test")
+@pytest.mark.parametrize("mode", ["dec_fp16", "dec_fp8"])
+@pytest.mark.parametrize("n_bc_h,ks_up", [(1, 1), (2, 1), (3, 1), (4, 1), (8, 4), (8, 2)])
+def test_wave2_128th_ring_buffer_edge_cases(
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+    n_bc_h: int,
+    ks_up: int,
+) -> None:
+    """Exercise 128-thread S=3 (K=2) & S=2 (K=3) ring buffers on n_steps=1,2,3,4 and nb=1..16 vs 256-thread _p path."""
+    from flashinfer.experimental.b12x.moe._shared.kernels.exlr8_sm89 import run_exlr8_ep8_moe
+
+    H = n_bc_h * 128
+    I = max(256, n_bc_h * 128)
+    E, top_k = 4, 2
+    layer = _make_synthetic_ep4_layer(e_local=E, n_global=4, hidden=H, inter=I, codebook="mcg")
+    # Force diverse nb values across experts: e0 gets nb=1, e1 gets nb=2, e2 gets nb=9, e3 gets nb=16 -> 28 routes -> M=14
+    routes = [0] * 1 + [1] * 2 + [2] * 9 + [3] * 16
+    M = len(routes) // top_k
+    topk_ids = torch.tensor(routes, dtype=torch.int32, device="cuda").reshape(M, top_k)
+    gen = torch.Generator(device="cuda").manual_seed(900 + n_bc_h * 10 + ks_up)
+    hidden = (torch.randn((M, H), dtype=torch.float32, device="cuda", generator=gen) * 0.5).to(torch.bfloat16)
+    topk_weights = torch.softmax(torch.randn((M, top_k), dtype=torch.float32, device="cuda", generator=gen), dim=-1)
+
+    # 128-thread 2D path (S=3 K2, S=2 K3)
+    monkeypatch.setenv("FLARE_ERGO_EXLR8_PERSISTENT", "0")
+    out_128 = run_exlr8_ep8_moe(
+        hidden, topk_ids, topk_weights, **layer, mode=mode, ksplit_up=ks_up, ksplit_dn=1
+    ).clone()
+
+    # 256-thread _p path (S=2 baseline)
+    monkeypatch.setenv("FLARE_ERGO_EXLR8_PERSISTENT", "1")
+    monkeypatch.setenv("FLARE_ERGO_EXLR8_INLINE_SK", "0")
+    out_256 = run_exlr8_ep8_moe(
+        hidden, topk_ids, topk_weights, **layer, mode=mode, ksplit_up=ks_up, ksplit_dn=1
+    ).clone()
+    torch.cuda.synchronize()
+    cos = _cos_sim(out_128, out_256)
+    assert cos >= 0.99995, f"128-thread ring edge mismatch ({mode}, n_bc={n_bc_h}, ks={ks_up}): cos={cos}"
+

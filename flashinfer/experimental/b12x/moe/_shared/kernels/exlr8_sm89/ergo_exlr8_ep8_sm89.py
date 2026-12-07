@@ -45,6 +45,8 @@ _SOURCE = Path(__file__).with_name("ergo_exlr8_ep8_sm89.cu")
 _CUBIN_CACHE: dict[tuple[int, int], bytes] = {}
 _MODULES: dict[int, tuple[object, dict[str, object]]] = {}
 _SM_COUNTS: dict[int, int] = {}
+_CAPS: dict[int, tuple[int, int]] = {}
+_PDL_ATTR_LIST: list[Any] | None = None
 _SHARED_WORKSPACES: dict[tuple[int, int, int, int, int, int, int, bool], "Exlr8Ep8Workspace"] = {}
 
 MAX_LOCAL_EXPERTS = 128
@@ -103,6 +105,23 @@ _KERNELS: tuple[str, ...] = (
     "exlr8_dec_down_mcg_k3_fp16_br1",
     "exlr8_dec_down_mcg_k3_fp16_br1_sk",
     "exlr8_dec_down_mcg_k3_fp16_br2",
+    # Decode FP16 persistent + inline L2-atomic split-K (mul1 & mcg)
+    "exlr8_dec_up_k2_fp16_br1_p",
+    "exlr8_dec_up_k2_fp16_br1_sk_p",
+    "exlr8_dec_down_k2_fp16_br1_p",
+    "exlr8_dec_down_k2_fp16_br1_sk_p",
+    "exlr8_dec_up_k3_fp16_br1_p",
+    "exlr8_dec_up_k3_fp16_br1_sk_p",
+    "exlr8_dec_down_k3_fp16_br1_p",
+    "exlr8_dec_down_k3_fp16_br1_sk_p",
+    "exlr8_dec_up_mcg_k2_fp16_br1_p",
+    "exlr8_dec_up_mcg_k2_fp16_br1_sk_p",
+    "exlr8_dec_down_mcg_k2_fp16_br1_p",
+    "exlr8_dec_down_mcg_k2_fp16_br1_sk_p",
+    "exlr8_dec_up_mcg_k3_fp16_br1_p",
+    "exlr8_dec_up_mcg_k3_fp16_br1_sk_p",
+    "exlr8_dec_down_mcg_k3_fp16_br1_p",
+    "exlr8_dec_down_mcg_k3_fp16_br1_sk_p",
     # Decode FP8 P16 zero-SHFL (mul1)
     "exlr8_dec_up_k2_fp8_br1",
     "exlr8_dec_up_k2_fp8_br1_sk",
@@ -129,7 +148,25 @@ _KERNELS: tuple[str, ...] = (
     "exlr8_dec_down_mcg_k3_fp8_br1",
     "exlr8_dec_down_mcg_k3_fp8_br1_sk",
     "exlr8_dec_down_mcg_k3_fp8_br2",
-    # EP8 Local finalize
+    # Decode FP8 persistent + inline L2-atomic split-K (mul1 & mcg)
+    "exlr8_dec_up_k2_fp8_br1_p",
+    "exlr8_dec_up_k2_fp8_br1_sk_p",
+    "exlr8_dec_down_k2_fp8_br1_p",
+    "exlr8_dec_down_k2_fp8_br1_sk_p",
+    "exlr8_dec_up_k3_fp8_br1_p",
+    "exlr8_dec_up_k3_fp8_br1_sk_p",
+    "exlr8_dec_down_k3_fp8_br1_p",
+    "exlr8_dec_down_k3_fp8_br1_sk_p",
+    "exlr8_dec_up_mcg_k2_fp8_br1_p",
+    "exlr8_dec_up_mcg_k2_fp8_br1_sk_p",
+    "exlr8_dec_down_mcg_k2_fp8_br1_p",
+    "exlr8_dec_down_mcg_k2_fp8_br1_sk_p",
+    "exlr8_dec_up_mcg_k3_fp8_br1_p",
+    "exlr8_dec_up_mcg_k3_fp8_br1_sk_p",
+    "exlr8_dec_down_mcg_k3_fp8_br1_p",
+    "exlr8_dec_down_mcg_k3_fp8_br1_sk_p",
+    # EP4/EP8 Local finalize (fast zero-barrier split-H & legacy fallback)
+    "exlr8_ep8_local_finalize_fast_bf16",
     "exlr8_ep8_local_finalize_bf16",
     # Prefill (mul1 & mcg, K=2 & K=3)
     *(
@@ -146,6 +183,10 @@ _KERNELS: tuple[str, ...] = (
 def prefill_dyn_smem_bytes(bits: int, bm: int) -> int:
     """Exact dynamic shared-memory size in bytes for exlr8_prefill_* kernels."""
     blk_bytes = 64 * (8 * bits) * 4  # 4096 (K2) or 6144 (K3)
+    if bm <= 256:
+        # sm_tok[bm] + sm_asc[2][bm] + sm_wraw[2] + sm_b (16 KiB) + sm_a[2]
+        return bm * 12 + 2 * blk_bytes + 16384 + 2 * bm * 128
+    # BM=320: sm_tok[bm] + sm_asc[bm] + sm_wraw[1] + sm_b (16 KiB) + sm_a[1] (66 KiB <= 99 KiB)
     return bm * 8 + blk_bytes + 16384 + bm * 128
 
 
@@ -353,6 +394,117 @@ def load_exlr8_ep8_functions(device: torch.device | int, *, force: bool = False)
         return fns
 
 
+def _device_capability(device: torch.device | int) -> tuple[int, int] | None:
+    if not torch.cuda.is_available():
+        return None
+    ordinal = device.index if isinstance(device, torch.device) else int(device)
+    if ordinal is None:
+        ordinal = torch.cuda.current_device()
+    cached = _CAPS.get(ordinal)
+    if cached is not None:
+        return cached
+    cap = tuple(int(x) for x in torch.cuda.get_device_capability(ordinal))
+    _CAPS[ordinal] = cap
+    return cap
+
+
+def _env_flag(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == "":
+        return default
+    val = raw.strip().lower()
+    if val in ("0", "false", "no", "off"):
+        return False
+    if val in ("1", "true", "yes", "on"):
+        return True
+    return default
+
+
+def _pdl_enabled(device: torch.device | int) -> bool:
+    if not hasattr(cu, "cuLaunchKernelEx") or not hasattr(cu, "CUlaunchConfig"):
+        return False
+    cap = _device_capability(device)
+    if cap is None or cap < (9, 0):
+        return False
+    return _env_flag("FLARE_ERGO_EXLR8_PDL", default=(cap >= (12, 0)))
+
+
+def _persistent_enabled(sm_count: int | None) -> bool:
+    # Blackwell GigaThread 2D grid has 0.0 us early-exit overhead and beats persistent
+    # loops by 14-33 us across M=1..128; dedicated _p persistent + inline-SK kernels
+    # remain opt-in via FLARE_ERGO_EXLR8_PERSISTENT=1.
+    _ = sm_count
+    return _env_flag("FLARE_ERGO_EXLR8_PERSISTENT", default=False)
+
+
+def _persistent_cta_count(sm_count: int | None) -> int:
+    raw = os.environ.get("FLARE_ERGO_EXLR8_PERSISTENT_CTAS", "").strip()
+    if raw:
+        val = int(raw)
+        if val > 0:
+            return val
+    return max(1, int(sm_count or 188) * 6)
+
+
+def _inline_sk_enabled(max_tokens: int) -> bool:
+    # Single-wave small-M decode (M<=4) wins with inline L2-atomic split-K (eliminates
+    # both dummy CTAs and sk_epilogue launches with zero multi-wave __threadfence stalls);
+    # multi-wave decode keeps persistent 1D exact-work dispatch with separate sk_epilogue.
+    return _env_flag("FLARE_ERGO_EXLR8_INLINE_SK", default=(max_tokens <= 4))
+
+
+def _fast_finalize_enabled(max_tokens: int) -> bool:
+    # Zero-barrier split-H finalize wins 1.6-3.2x for M<512; at M>=512 (prefill)
+    # 1 CTA/token already saturates 188 SMs without extra route_sq_blocks traffic.
+    return _env_flag("FLARE_ERGO_EXLR8_FAST_FINALIZE", default=(max_tokens < 512))
+
+
+def _finalize_grid_block(max_tokens: int, hidden: int, sm_count: int | None) -> tuple[int, int]:
+    """Select (h_splits, block_threads) for zero-barrier split-H local_finalize_fast_bf16."""
+    n_br = hidden // 128
+    total_vec4 = hidden // 4
+    raw = os.environ.get("FLARE_ERGO_EXLR8_FINALIZE_HSPLITS", "").strip()
+    if raw:
+        want_splits = max(1, int(raw))
+    elif max_tokens <= 16:
+        want_splits = 16
+    elif max_tokens <= 64:
+        want_splits = 8
+    elif max_tokens <= 128:
+        want_splits = 2
+    else:
+        want_splits = 1
+
+    # Ensure h_splits divides total_vec4 cleanly and keeps n_iters <= 4
+    h_splits = min(want_splits, max(1, n_br))
+    while h_splits > 1 and (total_vec4 % h_splits != 0):
+        h_splits -= 1
+    vec4_per_split = (total_vec4 + h_splits - 1) // h_splits
+    if vec4_per_split <= 128:
+        bdim = 128
+    elif vec4_per_split <= 256:
+        bdim = 256
+    elif vec4_per_split <= 1024 and h_splits >= 2:
+        bdim = 256
+    else:
+        bdim = 512
+    # Guarantee n_iters = ceil(vec4_per_split / bdim) <= 4
+    while (vec4_per_split + bdim - 1) // bdim > 4 and h_splits < total_vec4:
+        h_splits *= 2
+        vec4_per_split = (total_vec4 + h_splits - 1) // h_splits
+    return h_splits, bdim
+
+
+def _get_pdl_attrs() -> list[Any]:
+    global _PDL_ATTR_LIST
+    if _PDL_ATTR_LIST is None:
+        attr = cu.CUlaunchAttribute()
+        attr.id = cu.CUlaunchAttributeID.CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION
+        attr.value.programmaticStreamSerializationAllowed = 1
+        _PDL_ATTR_LIST = [attr]
+    return _PDL_ATTR_LIST
+
+
 def _launch(
     fn: object,
     grid: tuple[int, int, int],
@@ -361,8 +513,25 @@ def _launch(
     c_args: list,
     *,
     smem_bytes: int = 0,
+    use_pdl: bool = False,
 ) -> None:
     arr = (ctypes.c_void_p * len(c_args))(*(ctypes.addressof(a) for a in c_args))
+    if use_pdl:
+        cfg = cu.CUlaunchConfig()
+        cfg.gridDimX = int(grid[0])
+        cfg.gridDimY = int(grid[1])
+        cfg.gridDimZ = int(grid[2])
+        cfg.blockDimX = int(block[0])
+        cfg.blockDimY = int(block[1])
+        cfg.blockDimZ = int(block[2])
+        cfg.sharedMemBytes = int(smem_bytes)
+        cfg.hStream = cu.CUstream(int(stream_ptr))
+        attrs = _get_pdl_attrs()
+        cfg.attrs = attrs
+        cfg.numAttrs = len(attrs)
+        res = cu.cuLaunchKernelEx(cfg, fn, ctypes.cast(arr, ctypes.c_void_p).value, 0)
+        _check_cu(res, "cuLaunchKernelEx(PDL)")
+        return
     res = cu.cuLaunchKernel(
         fn,
         int(grid[0]),
@@ -495,13 +664,19 @@ class Exlr8Ep8Workspace:
         self.act_sc = torch.empty((self.r_cap, n_bc_i), dtype=torch.float32, device=device)
 
         self.down_out_bf16 = torch.empty((self.r_cap, hidden), dtype=torch.bfloat16, device=device)
+        self.route_sq_blocks = torch.empty((self.r_cap, n_bc_h), dtype=torch.float32, device=device)
 
         if max_ksplit > 1 and max_tokens <= 128:
             self.sk_buf: torch.Tensor | None = torch.empty(
                 (self.r_cap * max_ksplit, max(hidden, inter)), dtype=torch.float32, device=device
             )
+            # Zero-initialized inline L2-atomic split-K arrival counters (self-resetting to 0, CUDA Graph safe!)
+            self.sk_done: torch.Tensor | None = torch.zeros(
+                (max_tasks * max(n_bc_h, n_bc_i),), dtype=torch.int32, device=device
+            )
         else:
             self.sk_buf = None
+            self.sk_done = None
 
         self.out_bf16 = torch.empty((max_tokens, hidden), dtype=torch.bfloat16, device=device)
 
@@ -580,18 +755,21 @@ def select_default_plan(
         if max_tokens <= 16:
             mode = "dec_fp8" if dec_env == "fp8" else "dec_fp16"
             return {"mode": mode, "bm": 16, "br": 1, "ksplit_up": 4, "ksplit_dn": 2, "quant_cap": 64.0}
-        if max_tokens <= 64:
+        if max_tokens <= 36:
+            # Lossless dec_fp16 (cos=1.000000) matches dec_fp8 on 128-thread S=3/S=2 up to B4 W9 (M=36)
             mode = "dec_fp8" if dec_env == "fp8" else "dec_fp16"
             return {"mode": mode, "bm": 16, "br": 1, "ksplit_up": 2, "ksplit_dn": 1, "quant_cap": 64.0}
         if max_tokens <= 128:
+            # 128-thread S=3 K2 dec_fp8 with ks=2/1 beats 1/1 (-21.5 us at M=128) and dec_fp16 (-14..218 us)
             mode = "dec_fp16" if dec_env == "fp16" else "dec_fp8"
-            return {"mode": mode, "bm": 16, "br": 1, "ksplit_up": 1, "ksplit_dn": 1, "quant_cap": 64.0}
+            return {"mode": mode, "bm": 16, "br": 1, "ksplit_up": 2, "ksplit_dn": 1, "quant_cap": 64.0}
         if max_tokens <= 512:
             return {"mode": "dec_fp8", "bm": 16, "br": 2, "ksplit_up": 1, "ksplit_dn": 1, "quant_cap": 64.0}
         if max_tokens <= 1024:
             return {"mode": prefill_mode_sm120, "bm": 64, "br": 1, "ksplit_up": 1, "ksplit_dn": 1, "quant_cap": 64.0}
-        if max_tokens <= 4096:
+        if max_tokens <= 2048:
             return {"mode": prefill_mode_sm120, "bm": 128, "br": 1, "ksplit_up": 1, "ksplit_dn": 1, "quant_cap": 64.0}
+        # M > 2048 (incl. 4096 prefill chunks): DBUF_A bm=256 beats bm=128 by -48 ms/63L (+14%)
         return {"mode": prefill_mode_sm120, "bm": 256, "br": 1, "ksplit_up": 1, "ksplit_dn": 1, "quant_cap": 64.0}
 
     prefill_mode = "prefill_f32acc" if acc_env == "f32acc" else "prefill_f16acc"
@@ -791,7 +969,28 @@ def run_exlr8_ep8_moe(
     ws_tasks_cap = int(workspace.tasks.shape[0])
     max_tasks = min(ws_tasks_cap, max_tasks_bound(max_tokens, top_k, e_local, eff_bm, r_cap=r_cap))
     overflow_cnt = getattr(workspace, "overflow_cnt", None)
+    route_sq_blocks = getattr(workspace, "route_sq_blocks", None)
+    sk_done = getattr(workspace, "sk_done", None)
     cb_tag = "_mcg" if codebook == "mcg" else ""
+    use_pdl = _pdl_enabled(dev)
+    use_persistent = _persistent_enabled(eff_sm_count)
+    p_ctas = _persistent_cta_count(eff_sm_count) if use_persistent else 0
+    use_fast_finalize = _fast_finalize_enabled(max_tokens) and (route_sq_blocks is not None) and (H % 128 == 0)
+    dn_sq_out = route_sq_blocks if use_fast_finalize else None
+    sk_epi_warps = 2 if (eff_sm_count is not None and int(eff_sm_count) >= 160) else 8
+    allow_inline_sk = use_persistent and _inline_sk_enabled(max_tokens)
+    use_inline_sk_up = (
+        allow_inline_sk
+        and (eff_ku > 1)
+        and (sk_done is not None)
+        and (int(sk_done.numel()) >= max_tasks * n_br_up)
+    )
+    use_inline_sk_dn = (
+        allow_inline_sk
+        and (eff_kd > 1)
+        and (sk_done is not None)
+        and (int(sk_done.numel()) >= max_tasks * n_br_dn)
+    )
 
     # 1. Route grouping (All-VRAM or Elastic VMM v2, E-01 bounds-guarded)
     use_elastic_rg = (expert_to_slot is not None) or (active_slots is not None) or (d_counts is not None)
@@ -821,6 +1020,7 @@ def run_exlr8_ep8_moe(
                 ctypes.c_uint32(max_tasks),
                 _ptr(overflow_cnt),
             ],
+            use_pdl=use_pdl,
         )
     else:
         _launch(
@@ -844,6 +1044,7 @@ def run_exlr8_ep8_moe(
                 ctypes.c_uint32(max_tasks),
                 _ptr(overflow_cnt),
             ],
+            use_pdl=use_pdl,
         )
 
     # 2. Shared-input per-token prep (shared F16 suh_in for Mia-AiLab EXL3, or shared int8 signs_in for EXLR8)
@@ -866,6 +1067,7 @@ def run_exlr8_ep8_moe(
                 ctypes.c_uint32(max_tokens),
                 ctypes.c_uint32(H),
             ],
+            use_pdl=use_pdl,
         )
     else:
         prep_name = "exlr8_up_prep_f16suh_fp8" if use_f16suh else "exlr8_up_prep_fp8"
@@ -884,6 +1086,7 @@ def run_exlr8_ep8_moe(
                 ctypes.c_uint32(H),
                 ctypes.c_float(float(quant_cap)),
             ],
+            use_pdl=use_pdl,
         )
 
     eff_up_stage = w_stage if w_slab is not None else w_up_stage
@@ -907,53 +1110,96 @@ def run_exlr8_ep8_moe(
     if eff_mode == "dec_fp16":
         if eff_ku > 1:
             assert workspace.sk_buf is not None, "workspace.sk_buf required for ksplit > 1"
-            _launch(
-                fns[f"exlr8_dec_up{cb_tag}_k{eff_bits_up}_fp16_br1_sk"],
-                (n_br_up * eff_ku, max_tasks, 1),
-                (256, 1, 1),
-                stream_ptr,
-                [
-                    _ptr(w_up_buf),
-                    _ptr(eff_up_su_block),
-                    _ptr(svh_up),
-                    _ptr(suh_dn),
-                    _ptr(workspace.x_rot_buf),
-                    _ptr(workspace.x_sc),
-                    _ptr(workspace.sorted_ridx),
-                    _ptr(workspace.tasks),
-                    _ptr(workspace.num_tasks),
-                    _ptr(workspace.sk_buf),
-                    ctypes.c_uint64(0),
-                    ctypes.c_uint32(I),
-                    ctypes.c_uint32(H),
-                    ctypes.c_uint32(top_k),
-                    ctypes.c_uint32(eff_ku),
-                    *up_elastic_tail,
-                ],
-            )
-            _launch(
-                fns["exlr8_sk_epilogue_up_fp16"],
-                ((n_br_up + 7) // 8, max_tasks, 1),
-                (256, 1, 1),
-                stream_ptr,
-                [
-                    _ptr(workspace.sk_buf),
-                    _ptr(svh_up),
-                    _ptr(suh_dn),
-                    _ptr(workspace.tasks),
-                    _ptr(workspace.num_tasks),
-                    _ptr(workspace.act_rot_buf),
-                    _ptr(workspace.act_sc),
-                    ctypes.c_uint32(I),
-                    ctypes.c_uint32(eff_ku),
-                ],
-            )
+            if use_inline_sk_up:
+                up_grid = (min(max_tasks * n_br_up * eff_ku, p_ctas), 1, 1)
+                _launch(
+                    fns[f"exlr8_dec_up{cb_tag}_k{eff_bits_up}_fp16_br1_sk_p"],
+                    up_grid,
+                    (256, 1, 1),
+                    stream_ptr,
+                    [
+                        _ptr(w_up_buf),
+                        _ptr(eff_up_su_block),
+                        _ptr(svh_up),
+                        _ptr(suh_dn),
+                        _ptr(workspace.x_rot_buf),
+                        _ptr(workspace.x_sc),
+                        _ptr(workspace.sorted_ridx),
+                        _ptr(workspace.tasks),
+                        _ptr(workspace.num_tasks),
+                        _ptr(workspace.act_rot_buf),
+                        _ptr(workspace.act_sc),
+                        ctypes.c_uint32(I),
+                        ctypes.c_uint32(H),
+                        ctypes.c_uint32(top_k),
+                        ctypes.c_uint32(eff_ku),
+                        *up_elastic_tail,
+                        _ptr(workspace.sk_buf),
+                        _ptr(sk_done),
+                        ctypes.c_uint32(1),
+                    ],
+                    use_pdl=use_pdl,
+                )
+            else:
+                up_sfx = "_p" if use_persistent else ""
+                up_grid = (min(max_tasks * n_br_up * eff_ku, p_ctas), 1, 1) if use_persistent else (n_br_up * eff_ku, max_tasks, 1)
+                up_block = (256, 1, 1) if use_persistent else (128, 1, 1)
+                _launch(
+                    fns[f"exlr8_dec_up{cb_tag}_k{eff_bits_up}_fp16_br1_sk{up_sfx}"],
+                    up_grid,
+                    up_block,
+                    stream_ptr,
+                    [
+                        _ptr(w_up_buf),
+                        _ptr(eff_up_su_block),
+                        _ptr(svh_up),
+                        _ptr(suh_dn),
+                        _ptr(workspace.x_rot_buf),
+                        _ptr(workspace.x_sc),
+                        _ptr(workspace.sorted_ridx),
+                        _ptr(workspace.tasks),
+                        _ptr(workspace.num_tasks),
+                        _ptr(workspace.sk_buf),
+                        ctypes.c_uint64(0),
+                        ctypes.c_uint32(I),
+                        ctypes.c_uint32(H),
+                        ctypes.c_uint32(top_k),
+                        ctypes.c_uint32(eff_ku),
+                        *up_elastic_tail,
+                        _ptr(workspace.sk_buf),
+                        ctypes.c_uint64(0),
+                        ctypes.c_uint32(1 if use_persistent else 0),
+                    ],
+                    use_pdl=use_pdl,
+                )
+                _launch(
+                    fns["exlr8_sk_epilogue_up_fp16"],
+                    ((n_br_up + sk_epi_warps - 1) // sk_epi_warps, max_tasks, 1),
+                    (sk_epi_warps * 32, 1, 1),
+                    stream_ptr,
+                    [
+                        _ptr(workspace.sk_buf),
+                        _ptr(svh_up),
+                        _ptr(suh_dn),
+                        _ptr(workspace.tasks),
+                        _ptr(workspace.num_tasks),
+                        _ptr(workspace.act_rot_buf),
+                        _ptr(workspace.act_sc),
+                        ctypes.c_uint32(I),
+                        ctypes.c_uint32(eff_ku),
+                    ],
+                    use_pdl=use_pdl,
+                )
         else:
             up_grps = (n_br_up + eff_br - 1) // eff_br
+            up_p = use_persistent and (eff_br == 1)
+            up_sfx = "_p" if up_p else ""
+            up_grid = (min(max_tasks * up_grps, p_ctas), 1, 1) if up_p else (up_grps, max_tasks, 1)
+            up_block = (128, 1, 1) if (eff_br == 1 and not up_p) else (256, 1, 1)
             _launch(
-                fns[f"exlr8_dec_up{cb_tag}_k{eff_bits_up}_fp16_br{eff_br}"],
-                (up_grps, max_tasks, 1),
-                (256, 1, 1),
+                fns[f"exlr8_dec_up{cb_tag}_k{eff_bits_up}_fp16_br{eff_br}{up_sfx}"],
+                up_grid,
+                up_block,
                 stream_ptr,
                 [
                     _ptr(w_up_buf),
@@ -972,56 +1218,104 @@ def run_exlr8_ep8_moe(
                     ctypes.c_uint32(top_k),
                     ctypes.c_uint32(1),
                     *up_elastic_tail,
+                    ctypes.c_uint64(0),
+                    ctypes.c_uint64(0),
+                    ctypes.c_uint32(1 if up_p else 0),
                 ],
+                use_pdl=use_pdl,
             )
 
         if eff_kd > 1:
             assert workspace.sk_buf is not None, "workspace.sk_buf required for ksplit > 1"
-            _launch(
-                fns[f"exlr8_dec_down{cb_tag}_k{eff_bits_dn}_fp16_br1_sk"],
-                (n_br_dn * eff_kd, max_tasks, 1),
-                (256, 1, 1),
-                stream_ptr,
-                [
-                    _ptr(w_dn_buf),
-                    ctypes.c_uint64(0),
-                    _ptr(svh_dn),
-                    ctypes.c_uint64(0),
-                    _ptr(workspace.act_rot_buf),
-                    _ptr(workspace.act_sc),
-                    _ptr(workspace.sorted_ridx),
-                    _ptr(workspace.tasks),
-                    _ptr(workspace.num_tasks),
-                    _ptr(workspace.sk_buf),
-                    ctypes.c_uint64(0),
-                    ctypes.c_uint32(H),
-                    ctypes.c_uint32(I),
-                    ctypes.c_uint32(top_k),
-                    ctypes.c_uint32(eff_kd),
-                    *dn_elastic_tail,
-                ],
-            )
-            _launch(
-                fns["exlr8_sk_epilogue_down"],
-                ((n_br_dn + 7) // 8, max_tasks, 1),
-                (256, 1, 1),
-                stream_ptr,
-                [
-                    _ptr(workspace.sk_buf),
-                    _ptr(svh_dn),
-                    _ptr(workspace.tasks),
-                    _ptr(workspace.num_tasks),
-                    _ptr(workspace.down_out_bf16),
-                    ctypes.c_uint32(H),
-                    ctypes.c_uint32(eff_kd),
-                ],
-            )
+            if use_inline_sk_dn:
+                dn_grid = (min(max_tasks * n_br_dn * eff_kd, p_ctas), 1, 1)
+                _launch(
+                    fns[f"exlr8_dec_down{cb_tag}_k{eff_bits_dn}_fp16_br1_sk_p"],
+                    dn_grid,
+                    (256, 1, 1),
+                    stream_ptr,
+                    [
+                        _ptr(w_dn_buf),
+                        ctypes.c_uint64(0),
+                        _ptr(svh_dn),
+                        ctypes.c_uint64(0),
+                        _ptr(workspace.act_rot_buf),
+                        _ptr(workspace.act_sc),
+                        _ptr(workspace.sorted_ridx),
+                        _ptr(workspace.tasks),
+                        _ptr(workspace.num_tasks),
+                        _ptr(workspace.down_out_bf16),
+                        _ptr(dn_sq_out),
+                        ctypes.c_uint32(H),
+                        ctypes.c_uint32(I),
+                        ctypes.c_uint32(top_k),
+                        ctypes.c_uint32(eff_kd),
+                        *dn_elastic_tail,
+                        _ptr(workspace.sk_buf),
+                        _ptr(sk_done),
+                        ctypes.c_uint32(1),
+                    ],
+                    use_pdl=use_pdl,
+                )
+            else:
+                dn_sfx = "_p" if use_persistent else ""
+                dn_grid = (min(max_tasks * n_br_dn * eff_kd, p_ctas), 1, 1) if use_persistent else (n_br_dn * eff_kd, max_tasks, 1)
+                dn_block = (256, 1, 1) if use_persistent else (128, 1, 1)
+                _launch(
+                    fns[f"exlr8_dec_down{cb_tag}_k{eff_bits_dn}_fp16_br1_sk{dn_sfx}"],
+                    dn_grid,
+                    dn_block,
+                    stream_ptr,
+                    [
+                        _ptr(w_dn_buf),
+                        ctypes.c_uint64(0),
+                        _ptr(svh_dn),
+                        ctypes.c_uint64(0),
+                        _ptr(workspace.act_rot_buf),
+                        _ptr(workspace.act_sc),
+                        _ptr(workspace.sorted_ridx),
+                        _ptr(workspace.tasks),
+                        _ptr(workspace.num_tasks),
+                        _ptr(workspace.sk_buf),
+                        ctypes.c_uint64(0),
+                        ctypes.c_uint32(H),
+                        ctypes.c_uint32(I),
+                        ctypes.c_uint32(top_k),
+                        ctypes.c_uint32(eff_kd),
+                        *dn_elastic_tail,
+                        _ptr(workspace.sk_buf),
+                        ctypes.c_uint64(0),
+                        ctypes.c_uint32(1 if use_persistent else 0),
+                    ],
+                    use_pdl=use_pdl,
+                )
+                _launch(
+                    fns["exlr8_sk_epilogue_down"],
+                    ((n_br_dn + sk_epi_warps - 1) // sk_epi_warps, max_tasks, 1),
+                    (sk_epi_warps * 32, 1, 1),
+                    stream_ptr,
+                    [
+                        _ptr(workspace.sk_buf),
+                        _ptr(svh_dn),
+                        _ptr(workspace.tasks),
+                        _ptr(workspace.num_tasks),
+                        _ptr(workspace.down_out_bf16),
+                        _ptr(dn_sq_out),
+                        ctypes.c_uint32(H),
+                        ctypes.c_uint32(eff_kd),
+                    ],
+                    use_pdl=use_pdl,
+                )
         else:
             dn_grps = (n_br_dn + eff_br - 1) // eff_br
+            dn_p = use_persistent and (eff_br == 1)
+            dn_sfx = "_p" if dn_p else ""
+            dn_grid = (min(max_tasks * dn_grps, p_ctas), 1, 1) if dn_p else (dn_grps, max_tasks, 1)
+            dn_block = (128, 1, 1) if (eff_br == 1 and not dn_p) else (256, 1, 1)
             _launch(
-                fns[f"exlr8_dec_down{cb_tag}_k{eff_bits_dn}_fp16_br{eff_br}"],
-                (dn_grps, max_tasks, 1),
-                (256, 1, 1),
+                fns[f"exlr8_dec_down{cb_tag}_k{eff_bits_dn}_fp16_br{eff_br}{dn_sfx}"],
+                dn_grid,
+                dn_block,
                 stream_ptr,
                 [
                     _ptr(w_dn_buf),
@@ -1034,67 +1328,115 @@ def run_exlr8_ep8_moe(
                     _ptr(workspace.tasks),
                     _ptr(workspace.num_tasks),
                     _ptr(workspace.down_out_bf16),
-                    ctypes.c_uint64(0),
+                    _ptr(dn_sq_out),
                     ctypes.c_uint32(H),
                     ctypes.c_uint32(I),
                     ctypes.c_uint32(top_k),
                     ctypes.c_uint32(1),
                     *dn_elastic_tail,
+                    ctypes.c_uint64(0),
+                    ctypes.c_uint64(0),
+                    ctypes.c_uint32(1 if dn_p else 0),
                 ],
+                use_pdl=use_pdl,
             )
 
     elif eff_mode == "dec_fp8":
         if eff_ku > 1:
             assert workspace.sk_buf is not None
-            _launch(
-                fns[f"exlr8_dec_up{cb_tag}_k{eff_bits_up}_fp8_br1_sk"],
-                (n_br_up * eff_ku, max_tasks, 1),
-                (256, 1, 1),
-                stream_ptr,
-                [
-                    _ptr(w_up_buf),
-                    _ptr(eff_up_su_block),
-                    _ptr(svh_up),
-                    _ptr(suh_dn),
-                    _ptr(workspace.x_rot_buf),
-                    _ptr(workspace.x_sc),
-                    _ptr(workspace.sorted_ridx),
-                    _ptr(workspace.tasks),
-                    _ptr(workspace.num_tasks),
-                    _ptr(workspace.sk_buf),
-                    ctypes.c_uint64(0),
-                    ctypes.c_uint32(I),
-                    ctypes.c_uint32(H),
-                    ctypes.c_uint32(top_k),
-                    ctypes.c_uint32(eff_ku),
-                    ctypes.c_float(float(quant_cap)),
-                    *up_elastic_tail,
-                ],
-            )
-            _launch(
-                fns["exlr8_sk_epilogue_up_fp8"],
-                ((n_br_up + 7) // 8, max_tasks, 1),
-                (256, 1, 1),
-                stream_ptr,
-                [
-                    _ptr(workspace.sk_buf),
-                    _ptr(svh_up),
-                    _ptr(suh_dn),
-                    _ptr(workspace.tasks),
-                    _ptr(workspace.num_tasks),
-                    _ptr(workspace.act_rot_buf),
-                    _ptr(workspace.act_sc),
-                    ctypes.c_uint32(I),
-                    ctypes.c_uint32(eff_ku),
-                    ctypes.c_float(float(quant_cap)),
-                ],
-            )
+            if use_inline_sk_up:
+                up_grid = (min(max_tasks * n_br_up * eff_ku, p_ctas), 1, 1)
+                _launch(
+                    fns[f"exlr8_dec_up{cb_tag}_k{eff_bits_up}_fp8_br1_sk_p"],
+                    up_grid,
+                    (256, 1, 1),
+                    stream_ptr,
+                    [
+                        _ptr(w_up_buf),
+                        _ptr(eff_up_su_block),
+                        _ptr(svh_up),
+                        _ptr(suh_dn),
+                        _ptr(workspace.x_rot_buf),
+                        _ptr(workspace.x_sc),
+                        _ptr(workspace.sorted_ridx),
+                        _ptr(workspace.tasks),
+                        _ptr(workspace.num_tasks),
+                        _ptr(workspace.act_rot_buf),
+                        _ptr(workspace.act_sc),
+                        ctypes.c_uint32(I),
+                        ctypes.c_uint32(H),
+                        ctypes.c_uint32(top_k),
+                        ctypes.c_uint32(eff_ku),
+                        ctypes.c_float(float(quant_cap)),
+                        *up_elastic_tail,
+                        _ptr(workspace.sk_buf),
+                        _ptr(sk_done),
+                        ctypes.c_uint32(1),
+                    ],
+                    use_pdl=use_pdl,
+                )
+            else:
+                up_sfx = "_p" if use_persistent else ""
+                up_grid = (min(max_tasks * n_br_up * eff_ku, p_ctas), 1, 1) if use_persistent else (n_br_up * eff_ku, max_tasks, 1)
+                up_block = (256, 1, 1) if use_persistent else (128, 1, 1)
+                _launch(
+                    fns[f"exlr8_dec_up{cb_tag}_k{eff_bits_up}_fp8_br1_sk{up_sfx}"],
+                    up_grid,
+                    up_block,
+                    stream_ptr,
+                    [
+                        _ptr(w_up_buf),
+                        _ptr(eff_up_su_block),
+                        _ptr(svh_up),
+                        _ptr(suh_dn),
+                        _ptr(workspace.x_rot_buf),
+                        _ptr(workspace.x_sc),
+                        _ptr(workspace.sorted_ridx),
+                        _ptr(workspace.tasks),
+                        _ptr(workspace.num_tasks),
+                        _ptr(workspace.sk_buf),
+                        ctypes.c_uint64(0),
+                        ctypes.c_uint32(I),
+                        ctypes.c_uint32(H),
+                        ctypes.c_uint32(top_k),
+                        ctypes.c_uint32(eff_ku),
+                        ctypes.c_float(float(quant_cap)),
+                        *up_elastic_tail,
+                        _ptr(workspace.sk_buf),
+                        ctypes.c_uint64(0),
+                        ctypes.c_uint32(1 if use_persistent else 0),
+                    ],
+                    use_pdl=use_pdl,
+                )
+                _launch(
+                    fns["exlr8_sk_epilogue_up_fp8"],
+                    ((n_br_up + sk_epi_warps - 1) // sk_epi_warps, max_tasks, 1),
+                    (sk_epi_warps * 32, 1, 1),
+                    stream_ptr,
+                    [
+                        _ptr(workspace.sk_buf),
+                        _ptr(svh_up),
+                        _ptr(suh_dn),
+                        _ptr(workspace.tasks),
+                        _ptr(workspace.num_tasks),
+                        _ptr(workspace.act_rot_buf),
+                        _ptr(workspace.act_sc),
+                        ctypes.c_uint32(I),
+                        ctypes.c_uint32(eff_ku),
+                        ctypes.c_float(float(quant_cap)),
+                    ],
+                    use_pdl=use_pdl,
+                )
         else:
             up_grps = (n_br_up + eff_br - 1) // eff_br
+            up_p = use_persistent and (eff_br == 1)
+            up_sfx = "_p" if up_p else ""
+            up_grid = (min(max_tasks * up_grps, p_ctas), 1, 1) if up_p else (up_grps, max_tasks, 1)
+            up_block = (128, 1, 1) if (eff_br == 1 and not up_p) else (256, 1, 1)
             _launch(
-                fns[f"exlr8_dec_up{cb_tag}_k{eff_bits_up}_fp8_br{eff_br}"],
-                (up_grps, max_tasks, 1),
-                (256, 1, 1),
+                fns[f"exlr8_dec_up{cb_tag}_k{eff_bits_up}_fp8_br{eff_br}{up_sfx}"],
+                up_grid,
+                up_block,
                 stream_ptr,
                 [
                     _ptr(w_up_buf),
@@ -1114,57 +1456,106 @@ def run_exlr8_ep8_moe(
                     ctypes.c_uint32(1),
                     ctypes.c_float(float(quant_cap)),
                     *up_elastic_tail,
+                    ctypes.c_uint64(0),
+                    ctypes.c_uint64(0),
+                    ctypes.c_uint32(1 if up_p else 0),
                 ],
+                use_pdl=use_pdl,
             )
 
         if eff_kd > 1:
             assert workspace.sk_buf is not None
-            _launch(
-                fns[f"exlr8_dec_down{cb_tag}_k{eff_bits_dn}_fp8_br1_sk"],
-                (n_br_dn * eff_kd, max_tasks, 1),
-                (256, 1, 1),
-                stream_ptr,
-                [
-                    _ptr(w_dn_buf),
-                    ctypes.c_uint64(0),
-                    _ptr(svh_dn),
-                    ctypes.c_uint64(0),
-                    _ptr(workspace.act_rot_buf),
-                    _ptr(workspace.act_sc),
-                    _ptr(workspace.sorted_ridx),
-                    _ptr(workspace.tasks),
-                    _ptr(workspace.num_tasks),
-                    _ptr(workspace.sk_buf),
-                    ctypes.c_uint64(0),
-                    ctypes.c_uint32(H),
-                    ctypes.c_uint32(I),
-                    ctypes.c_uint32(top_k),
-                    ctypes.c_uint32(eff_kd),
-                    ctypes.c_float(float(quant_cap)),
-                    *dn_elastic_tail,
-                ],
-            )
-            _launch(
-                fns["exlr8_sk_epilogue_down"],
-                ((n_br_dn + 7) // 8, max_tasks, 1),
-                (256, 1, 1),
-                stream_ptr,
-                [
-                    _ptr(workspace.sk_buf),
-                    _ptr(svh_dn),
-                    _ptr(workspace.tasks),
-                    _ptr(workspace.num_tasks),
-                    _ptr(workspace.down_out_bf16),
-                    ctypes.c_uint32(H),
-                    ctypes.c_uint32(eff_kd),
-                ],
-            )
+            if use_inline_sk_dn:
+                dn_grid = (min(max_tasks * n_br_dn * eff_kd, p_ctas), 1, 1)
+                _launch(
+                    fns[f"exlr8_dec_down{cb_tag}_k{eff_bits_dn}_fp8_br1_sk_p"],
+                    dn_grid,
+                    (256, 1, 1),
+                    stream_ptr,
+                    [
+                        _ptr(w_dn_buf),
+                        ctypes.c_uint64(0),
+                        _ptr(svh_dn),
+                        ctypes.c_uint64(0),
+                        _ptr(workspace.act_rot_buf),
+                        _ptr(workspace.act_sc),
+                        _ptr(workspace.sorted_ridx),
+                        _ptr(workspace.tasks),
+                        _ptr(workspace.num_tasks),
+                        _ptr(workspace.down_out_bf16),
+                        _ptr(dn_sq_out),
+                        ctypes.c_uint32(H),
+                        ctypes.c_uint32(I),
+                        ctypes.c_uint32(top_k),
+                        ctypes.c_uint32(eff_kd),
+                        ctypes.c_float(float(quant_cap)),
+                        *dn_elastic_tail,
+                        _ptr(workspace.sk_buf),
+                        _ptr(sk_done),
+                        ctypes.c_uint32(1),
+                    ],
+                    use_pdl=use_pdl,
+                )
+            else:
+                dn_sfx = "_p" if use_persistent else ""
+                dn_grid = (min(max_tasks * n_br_dn * eff_kd, p_ctas), 1, 1) if use_persistent else (n_br_dn * eff_kd, max_tasks, 1)
+                dn_block = (256, 1, 1) if use_persistent else (128, 1, 1)
+                _launch(
+                    fns[f"exlr8_dec_down{cb_tag}_k{eff_bits_dn}_fp8_br1_sk{dn_sfx}"],
+                    dn_grid,
+                    dn_block,
+                    stream_ptr,
+                    [
+                        _ptr(w_dn_buf),
+                        ctypes.c_uint64(0),
+                        _ptr(svh_dn),
+                        ctypes.c_uint64(0),
+                        _ptr(workspace.act_rot_buf),
+                        _ptr(workspace.act_sc),
+                        _ptr(workspace.sorted_ridx),
+                        _ptr(workspace.tasks),
+                        _ptr(workspace.num_tasks),
+                        _ptr(workspace.sk_buf),
+                        ctypes.c_uint64(0),
+                        ctypes.c_uint32(H),
+                        ctypes.c_uint32(I),
+                        ctypes.c_uint32(top_k),
+                        ctypes.c_uint32(eff_kd),
+                        ctypes.c_float(float(quant_cap)),
+                        *dn_elastic_tail,
+                        _ptr(workspace.sk_buf),
+                        ctypes.c_uint64(0),
+                        ctypes.c_uint32(1 if use_persistent else 0),
+                    ],
+                    use_pdl=use_pdl,
+                )
+                _launch(
+                    fns["exlr8_sk_epilogue_down"],
+                    ((n_br_dn + sk_epi_warps - 1) // sk_epi_warps, max_tasks, 1),
+                    (sk_epi_warps * 32, 1, 1),
+                    stream_ptr,
+                    [
+                        _ptr(workspace.sk_buf),
+                        _ptr(svh_dn),
+                        _ptr(workspace.tasks),
+                        _ptr(workspace.num_tasks),
+                        _ptr(workspace.down_out_bf16),
+                        _ptr(dn_sq_out),
+                        ctypes.c_uint32(H),
+                        ctypes.c_uint32(eff_kd),
+                    ],
+                    use_pdl=use_pdl,
+                )
         else:
             dn_grps = (n_br_dn + eff_br - 1) // eff_br
+            dn_p = use_persistent and (eff_br == 1)
+            dn_sfx = "_p" if dn_p else ""
+            dn_grid = (min(max_tasks * dn_grps, p_ctas), 1, 1) if dn_p else (dn_grps, max_tasks, 1)
+            dn_block = (128, 1, 1) if (eff_br == 1 and not dn_p) else (256, 1, 1)
             _launch(
-                fns[f"exlr8_dec_down{cb_tag}_k{eff_bits_dn}_fp8_br{eff_br}"],
-                (dn_grps, max_tasks, 1),
-                (256, 1, 1),
+                fns[f"exlr8_dec_down{cb_tag}_k{eff_bits_dn}_fp8_br{eff_br}{dn_sfx}"],
+                dn_grid,
+                dn_block,
                 stream_ptr,
                 [
                     _ptr(w_dn_buf),
@@ -1177,14 +1568,18 @@ def run_exlr8_ep8_moe(
                     _ptr(workspace.tasks),
                     _ptr(workspace.num_tasks),
                     _ptr(workspace.down_out_bf16),
-                    ctypes.c_uint64(0),
+                    _ptr(dn_sq_out),
                     ctypes.c_uint32(H),
                     ctypes.c_uint32(I),
                     ctypes.c_uint32(top_k),
                     ctypes.c_uint32(1),
                     ctypes.c_float(float(quant_cap)),
                     *dn_elastic_tail,
+                    ctypes.c_uint64(0),
+                    ctypes.c_uint64(0),
+                    ctypes.c_uint32(1 if dn_p else 0),
                 ],
+                use_pdl=use_pdl,
             )
 
     else:
@@ -1214,6 +1609,7 @@ def run_exlr8_ep8_moe(
                 *up_elastic_tail,
             ],
             smem_bytes=smem_up,
+            use_pdl=use_pdl,
         )
         _launch(
             fns[f"exlr8_prefill_down{cb_tag}_k{eff_bits_dn}_bm{eff_bm}_{acc_tag}"],
@@ -1231,39 +1627,69 @@ def run_exlr8_ep8_moe(
                 _ptr(workspace.tasks),
                 _ptr(workspace.num_tasks),
                 _ptr(workspace.down_out_bf16),
-                ctypes.c_uint64(0),
+                _ptr(dn_sq_out),
                 ctypes.c_uint32(H),
                 ctypes.c_uint32(I),
                 ctypes.c_uint32(top_k),
                 *dn_elastic_tail,
             ],
             smem_bytes=smem_dn,
+            use_pdl=use_pdl,
         )
 
-    # 4. EP8 Local Finalize (exact full-H FP32 RMSNorm + BF16 round + topk_weights)
-    _launch(
-        fns["exlr8_ep8_local_finalize_bf16"],
-        (max_tokens, 1, 1),
-        (256, 1, 1),
-        stream_ptr,
-        [
-            _ptr(workspace.down_out_bf16),
-            _ptr(out_norm),
-            _ptr(topk_weights),
-            _ptr(topk_ids),
-            _ptr(global_to_local),
-            _ptr(workspace.route_to_pos),
-            _ptr(valid_tokens),
-            _ptr(shared_partial),
-            _ptr(out_bf16),
-            ctypes.c_uint32(max_tokens),
-            ctypes.c_uint32(top_k),
-            ctypes.c_uint32(H),
-            ctypes.c_float(float(eps)),
-            ctypes.c_float(float(extra_scale)),
-            _ptr(overflow_cnt),
-        ],
-    )
+    # 4. EP4/EP8 Local Finalize (zero-barrier split-H fast path when route_sq_blocks available)
+    if use_fast_finalize:
+        h_splits, fin_bdim = _finalize_grid_block(max_tokens, H, eff_sm_count)
+        _launch(
+            fns["exlr8_ep8_local_finalize_fast_bf16"],
+            (max_tokens, h_splits, 1),
+            (fin_bdim, 1, 1),
+            stream_ptr,
+            [
+                _ptr(workspace.down_out_bf16),
+                _ptr(route_sq_blocks),
+                _ptr(out_norm),
+                _ptr(topk_weights),
+                _ptr(topk_ids),
+                _ptr(global_to_local),
+                _ptr(workspace.route_to_pos),
+                _ptr(valid_tokens),
+                _ptr(shared_partial),
+                _ptr(out_bf16),
+                ctypes.c_uint32(max_tokens),
+                ctypes.c_uint32(top_k),
+                ctypes.c_uint32(H),
+                ctypes.c_float(float(eps)),
+                ctypes.c_float(float(extra_scale)),
+                _ptr(overflow_cnt),
+            ],
+            use_pdl=use_pdl,
+        )
+    else:
+        _launch(
+            fns["exlr8_ep8_local_finalize_bf16"],
+            (max_tokens, 1, 1),
+            (256, 1, 1),
+            stream_ptr,
+            [
+                _ptr(workspace.down_out_bf16),
+                _ptr(out_norm),
+                _ptr(topk_weights),
+                _ptr(topk_ids),
+                _ptr(global_to_local),
+                _ptr(workspace.route_to_pos),
+                _ptr(valid_tokens),
+                _ptr(shared_partial),
+                _ptr(out_bf16),
+                ctypes.c_uint32(max_tokens),
+                ctypes.c_uint32(top_k),
+                ctypes.c_uint32(H),
+                ctypes.c_float(float(eps)),
+                ctypes.c_float(float(extra_scale)),
+                _ptr(overflow_cnt),
+            ],
+            use_pdl=use_pdl,
+        )
     return out_bf16
 
 
@@ -1385,6 +1811,11 @@ def run_exlr8_shared_mlp(
         ctypes.c_uint64(0),
         ctypes.c_uint64(0),
     ]
+    no_persist_tail = [
+        ctypes.c_uint64(0),
+        ctypes.c_uint64(0),
+        ctypes.c_uint32(0),
+    ]
 
     # 2. Up + relu2 + Down -> out_bf16 directly
     if mode == "dec_fp16":
@@ -1393,14 +1824,14 @@ def run_exlr8_shared_mlp(
             _launch(
                 fns[f"exlr8_dec_up_k{bits}_fp16_br1_sk"],
                 (n_br_up * ksplit_up, n_tasks, 1),
-                (256, 1, 1),
+                (128, 1, 1),
                 stream_ptr,
                 [
                     _ptr(w_up), _ptr(up_su_block), _ptr(svh_up), _ptr(suh_dn),
                     _ptr(x_rot_buf), _ptr(x_sc), _ptr(sorted_ridx),
                     _ptr(tasks), _ptr(num_tasks), _ptr(sk_buf), ctypes.c_uint64(0),
                     ctypes.c_uint32(I), ctypes.c_uint32(H), ctypes.c_uint32(1), ctypes.c_uint32(ksplit_up),
-                    *no_elastic_tail,
+                    *no_elastic_tail, _ptr(sk_buf), ctypes.c_uint64(0), ctypes.c_uint32(0),
                 ],
             )
             _launch(
@@ -1417,14 +1848,14 @@ def run_exlr8_shared_mlp(
             _launch(
                 fns[f"exlr8_dec_up_k{bits}_fp16_br{br}"],
                 ((n_br_up + br - 1) // br, n_tasks, 1),
-                (256, 1, 1),
+                (128, 1, 1) if br == 1 else (256, 1, 1),
                 stream_ptr,
                 [
                     _ptr(w_up), _ptr(up_su_block), _ptr(svh_up), _ptr(suh_dn),
                     _ptr(x_rot_buf), _ptr(x_sc), _ptr(sorted_ridx),
                     _ptr(tasks), _ptr(num_tasks), _ptr(act_rot_buf), _ptr(act_sc),
                     ctypes.c_uint32(I), ctypes.c_uint32(H), ctypes.c_uint32(1), ctypes.c_uint32(1),
-                    *no_elastic_tail,
+                    *no_elastic_tail, *no_persist_tail,
                 ],
             )
         if ksplit_dn > 1:
@@ -1432,14 +1863,14 @@ def run_exlr8_shared_mlp(
             _launch(
                 fns[f"exlr8_dec_down_k{bits}_fp16_br1_sk"],
                 (n_br_dn * ksplit_dn, n_tasks, 1),
-                (256, 1, 1),
+                (128, 1, 1),
                 stream_ptr,
                 [
                     _ptr(w_dn), ctypes.c_uint64(0), _ptr(svh_dn), ctypes.c_uint64(0),
                     _ptr(act_rot_buf), _ptr(act_sc), _ptr(sorted_ridx),
                     _ptr(tasks), _ptr(num_tasks), _ptr(sk_buf), ctypes.c_uint64(0),
                     ctypes.c_uint32(H), ctypes.c_uint32(I), ctypes.c_uint32(1), ctypes.c_uint32(ksplit_dn),
-                    *no_elastic_tail,
+                    *no_elastic_tail, _ptr(sk_buf), ctypes.c_uint64(0), ctypes.c_uint32(0),
                 ],
             )
             _launch(
@@ -1449,21 +1880,21 @@ def run_exlr8_shared_mlp(
                 stream_ptr,
                 [
                     _ptr(sk_buf), _ptr(svh_dn), _ptr(tasks), _ptr(num_tasks),
-                    _ptr(out_bf16), ctypes.c_uint32(H), ctypes.c_uint32(ksplit_dn),
+                    _ptr(out_bf16), ctypes.c_uint64(0), ctypes.c_uint32(H), ctypes.c_uint32(ksplit_dn),
                 ],
             )
         else:
             _launch(
                 fns[f"exlr8_dec_down_k{bits}_fp16_br{br}"],
                 ((n_br_dn + br - 1) // br, n_tasks, 1),
-                (256, 1, 1),
+                (128, 1, 1) if br == 1 else (256, 1, 1),
                 stream_ptr,
                 [
                     _ptr(w_dn), ctypes.c_uint64(0), _ptr(svh_dn), ctypes.c_uint64(0),
                     _ptr(act_rot_buf), _ptr(act_sc), _ptr(sorted_ridx),
                     _ptr(tasks), _ptr(num_tasks), _ptr(out_bf16), ctypes.c_uint64(0),
                     ctypes.c_uint32(H), ctypes.c_uint32(I), ctypes.c_uint32(1), ctypes.c_uint32(1),
-                    *no_elastic_tail,
+                    *no_elastic_tail, *no_persist_tail,
                 ],
             )
     elif mode == "dec_fp8":
@@ -1472,7 +1903,7 @@ def run_exlr8_shared_mlp(
             _launch(
                 fns[f"exlr8_dec_up_k{bits}_fp8_br1_sk"],
                 (n_br_up * ksplit_up, n_tasks, 1),
-                (256, 1, 1),
+                (128, 1, 1),
                 stream_ptr,
                 [
                     _ptr(w_up), _ptr(up_su_block), _ptr(svh_up), _ptr(suh_dn),
@@ -1480,7 +1911,7 @@ def run_exlr8_shared_mlp(
                     _ptr(tasks), _ptr(num_tasks), _ptr(sk_buf), ctypes.c_uint64(0),
                     ctypes.c_uint32(I), ctypes.c_uint32(H), ctypes.c_uint32(1), ctypes.c_uint32(ksplit_up),
                     ctypes.c_float(float(quant_cap)),
-                    *no_elastic_tail,
+                    *no_elastic_tail, _ptr(sk_buf), ctypes.c_uint64(0), ctypes.c_uint32(0),
                 ],
             )
             _launch(
@@ -1498,7 +1929,7 @@ def run_exlr8_shared_mlp(
             _launch(
                 fns[f"exlr8_dec_up_k{bits}_fp8_br{br}"],
                 ((n_br_up + br - 1) // br, n_tasks, 1),
-                (256, 1, 1),
+                (128, 1, 1) if br == 1 else (256, 1, 1),
                 stream_ptr,
                 [
                     _ptr(w_up), _ptr(up_su_block), _ptr(svh_up), _ptr(suh_dn),
@@ -1506,7 +1937,7 @@ def run_exlr8_shared_mlp(
                     _ptr(tasks), _ptr(num_tasks), _ptr(act_rot_buf), _ptr(act_sc),
                     ctypes.c_uint32(I), ctypes.c_uint32(H), ctypes.c_uint32(1), ctypes.c_uint32(1),
                     ctypes.c_float(float(quant_cap)),
-                    *no_elastic_tail,
+                    *no_elastic_tail, *no_persist_tail,
                 ],
             )
         if ksplit_dn > 1:
@@ -1514,7 +1945,7 @@ def run_exlr8_shared_mlp(
             _launch(
                 fns[f"exlr8_dec_down_k{bits}_fp8_br1_sk"],
                 (n_br_dn * ksplit_dn, n_tasks, 1),
-                (256, 1, 1),
+                (128, 1, 1),
                 stream_ptr,
                 [
                     _ptr(w_dn), ctypes.c_uint64(0), _ptr(svh_dn), ctypes.c_uint64(0),
@@ -1522,7 +1953,7 @@ def run_exlr8_shared_mlp(
                     _ptr(tasks), _ptr(num_tasks), _ptr(sk_buf), ctypes.c_uint64(0),
                     ctypes.c_uint32(H), ctypes.c_uint32(I), ctypes.c_uint32(1), ctypes.c_uint32(ksplit_dn),
                     ctypes.c_float(float(quant_cap)),
-                    *no_elastic_tail,
+                    *no_elastic_tail, _ptr(sk_buf), ctypes.c_uint64(0), ctypes.c_uint32(0),
                 ],
             )
             _launch(
@@ -1532,14 +1963,14 @@ def run_exlr8_shared_mlp(
                 stream_ptr,
                 [
                     _ptr(sk_buf), _ptr(svh_dn), _ptr(tasks), _ptr(num_tasks),
-                    _ptr(out_bf16), ctypes.c_uint32(H), ctypes.c_uint32(ksplit_dn),
+                    _ptr(out_bf16), ctypes.c_uint64(0), ctypes.c_uint32(H), ctypes.c_uint32(ksplit_dn),
                 ],
             )
         else:
             _launch(
                 fns[f"exlr8_dec_down_k{bits}_fp8_br{br}"],
                 ((n_br_dn + br - 1) // br, n_tasks, 1),
-                (256, 1, 1),
+                (128, 1, 1) if br == 1 else (256, 1, 1),
                 stream_ptr,
                 [
                     _ptr(w_dn), ctypes.c_uint64(0), _ptr(svh_dn), ctypes.c_uint64(0),
@@ -1547,7 +1978,7 @@ def run_exlr8_shared_mlp(
                     _ptr(tasks), _ptr(num_tasks), _ptr(out_bf16), ctypes.c_uint64(0),
                     ctypes.c_uint32(H), ctypes.c_uint32(I), ctypes.c_uint32(1), ctypes.c_uint32(1),
                     ctypes.c_float(float(quant_cap)),
-                    *no_elastic_tail,
+                    *no_elastic_tail, *no_persist_tail,
                 ],
             )
     else:
