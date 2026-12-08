@@ -122,9 +122,15 @@ def _sqnr_db(ref: torch.Tensor, hat: torch.Tensor) -> float:
 
 
 def _load_quantizer_module():
-    tools_dir = Path("/workspace/hyperflare-recipes/tools")
-    if not tools_dir.is_dir():
-        tools_dir = Path(__file__).resolve().parents[5] / "hyperflare-recipes" / "tools"
+    for cand in (
+        Path("/workspace/hyperflare-recipes/tools"),
+        Path(__file__).resolve().parents[4] / "hyperflare-recipes" / "tools",
+    ):
+        if cand.is_dir():
+            tools_dir = cand
+            break
+    else:
+        tools_dir = Path(__file__).resolve().parents[4] / "hyperflare-recipes" / "tools"
     if str(tools_dir) not in sys.path:
         sys.path.insert(0, str(tools_dir))
     import quantize_qwen4_hx6  # type: ignore

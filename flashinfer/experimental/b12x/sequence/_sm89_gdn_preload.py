@@ -417,12 +417,10 @@ def plan_sm89_gdn_preload(
     device = conv_state.device
 
     def compile_jobs(_config, _detected_device):
-        return (
-            CompileJob.create(
-                "b12x.sequence._sm89_gdn_preload:_compile_sm89_gdn_preload",
-                CompileJob.DEVICE_ORDINAL,
-            ),
-        )
+        # nvcc cubin compilation is synchronous and disk-cached inside materialize();
+        # Sm89CubinProgram is a raw ELF carrier rather than a b12x __b12x_programs__
+        # CompilePool carrier.
+        return ()
 
     def materialize(_selection, detected_device):
         dev = torch.device("cuda", detected_device.ordinal)
