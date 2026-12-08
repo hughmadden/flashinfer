@@ -211,9 +211,9 @@ def _launch(
         int(block[1]),
         int(block[2]),
         0,
-        cu.CUstream(stream_ptr),
-        arr,
-        None,
+        cu.CUstream(int(stream_ptr)),
+        ctypes.addressof(arr),
+        0,
     )
     _check_cu(res, "cuLaunchKernel(hexint_hc_fusion_sm89)")
 
