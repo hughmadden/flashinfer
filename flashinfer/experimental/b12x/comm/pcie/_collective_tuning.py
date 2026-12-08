@@ -370,7 +370,7 @@ def _efficient_sm89_tp2_all_reduce(query, device, value):
         device is None
         or device.vendor != "nvidia"
         or device.compute_capability != (8, 9)
-        or query.world_size != 2
+        or query.world_size not in (2, 4)
         or query.operation != "all_reduce"
     ):
         return True
@@ -386,6 +386,21 @@ def _efficient_sm89_tp2_all_reduce(query, device, value):
     impl = value["implementation"]
     threads = int(value["threads"])
     blocks = int(value["blocks"])
+    if query.world_size == 4:
+        # Measured across 14 SM89 TP4 shapes (4 KiB .. 16 MiB): remote_push_full + remote_push_rsag
+        # strictly dominate pull and twoshot across <= 2 MiB (size_packs <= 131072).
+        if size_packs > 131072:
+            return True
+        if impl not in ("remote_push_full", "remote_push_rsag"):
+            return False
+        if size_packs <= 1024 and impl == "remote_push_rsag" and size_packs < 256:
+            return False
+        if size_packs > 8192 and impl == "remote_push_full":
+            return False
+        if threads not in (64, 128, 256):
+            return False
+        ceil_blk = min(64, max(1, -(-size_packs // threads)))
+        return blocks in (1, 2, 4, 8, 12, 16, 24, 32, 48, 64, ceil_blk)
     if size_packs <= 64:
         return (
             impl in ("tp2_remote_push", "remote_push_full")

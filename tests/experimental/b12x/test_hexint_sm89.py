@@ -1,6 +1,7 @@
 """Comprehensive correctness, zero-spill, and CUDA-graph tests for SM89 HX8 & HX6."""
 
 from __future__ import annotations
+from b12x.quantization.hexint._sm89_hexint import _moe_prefill_threshold
 
 import os
 import re
@@ -430,7 +431,7 @@ def test_hx6_moe_tp1_i512_and_bf16_weights_and_i64_ids() -> None:
         assert cos > 0.99995, f"TP1 I=512 T={t_tok}: cos={cos:.6f}, rel={rel:.5f}"
 
 
-@pytest.mark.parametrize("t_tok", [8, 64, 192])
+@pytest.mark.parametrize("t_tok", [8, 64, 192, 320])
 def test_hx6_moe_padding_invalid_routes_skew_and_duplicates(t_tok: int) -> None:
     """Verify num_valid_tokens < T, n_valid == 0, router_ids == -1, duplicate & skewed routing."""
     dev = _require_sm89()
@@ -469,7 +470,7 @@ def test_hx6_moe_padding_invalid_routes_skew_and_duplicates(t_tok: int) -> None:
 
     ref = hx6_moe_reference(
         x, w13_u, s13, w2_u, s2, sgu, sdn, ids, weights, num_valid_tokens=nvt,
-        quantize_activations=(t_tok > 128),
+        quantize_activations=(t_tok > _moe_prefill_threshold(i)),
     )
     cos, rel = _cosine_and_rel_err(out[:n_valid], ref[:n_valid])
     assert cos > 0.99995, f"skew/pad T={t_tok}: cos={cos:.6f}, rel={rel:.5f}"
@@ -606,7 +607,7 @@ def test_hx6_moe_cuda_graph_capture_and_replay_with_dynamic_nvt(t_tok: int) -> N
     check_n = min(n_live, 32)
     ref = hx6_moe_reference(
         x_new[:check_n], w13_u, s13, w2_u, s2, sgu, sdn, ids_new[:check_n], wts_new[:check_n],
-        quantize_activations=(t_tok > 128),
+        quantize_activations=(t_tok > _moe_prefill_threshold(i)),
     )
     cos, _ = _cosine_and_rel_err(res1[:check_n], ref)
     assert cos > 0.99995
@@ -746,3 +747,95 @@ def test_p0_2_cross_cta_barrier_200_iter_cuda_graph_stress() -> None:
                 os.environ.pop("B12X_HX6_MOE_PREFILL_BM", None)
             else:
                 os.environ["B12X_HX6_MOE_PREFILL_BM"] = prev_bm
+
+
+@pytest.mark.parametrize("rows_t", [1, 15, 16, 17, 31, 32, 33, 47, 48, 49, 63, 64, 129])
+@pytest.mark.parametrize("rw_dtype", [torch.float32, torch.bfloat16])
+def test_hx6_moe_prefill_fc2_n512_i128_quarter_boundaries(rows_t, rw_dtype, monkeypatch):
+    """TP4 (I=128) multi-N-tile FC2 kernel must match fc2_sm89 across all 4-quarter boundaries."""
+    device = torch.device("cuda:0")
+    H, I, E, top_k = 2048, 128, 32, 8
+    torch.manual_seed(2026 + rows_t)
+    w13_u32 = torch.randint(0, 2**31 - 1, (E, 2 * I, (H // 16) * 3), dtype=torch.int32, device=device).view(torch.uint32)
+    s13 = torch.rand((E, 2 * I, H // 128), dtype=torch.float16, device=device) * 0.02 + 0.005
+    w2_u32 = torch.randint(0, 2**31 - 1, (E, H, (I // 16) * 3), dtype=torch.int32, device=device).view(torch.uint32)
+    s2 = torch.rand((E, H, I // 128), dtype=torch.float16, device=device) * 0.02 + 0.005
+    sign_gu = torch.randint(0, 2**31 - 1, (H // 32,), dtype=torch.int32, device=device).view(torch.uint32)
+    sign_dn = torch.randint(0, 2**31 - 1, (I // 32,), dtype=torch.int32, device=device).view(torch.uint32)
+    w13_p, s13_p, w2_p, s2_p, sgu, sdn = prepare_hx6_moe_weights(w13_u32, s13, w2_u32, s2, sign_gu, sign_dn)
+
+    monkeypatch.setenv("B12X_HX6_MOE_PREFILL_THRESHOLD", "0")
+    monkeypatch.setenv("B12X_HX6_MOE_PREFILL_BM", "64")
+    ws = torch.empty(hx6_moe_workspace_bytes(rows_t, H, I, E, top_k) + 4096, dtype=torch.uint8, device=device)
+    x = torch.randn((rows_t, H), dtype=torch.bfloat16, device=device)
+    rids = torch.arange(top_k, dtype=torch.int32, device=device).unsqueeze(0).expand(rows_t, top_k).contiguous()
+    rws = torch.softmax(torch.randn((rows_t, top_k), dtype=torch.float32, device=device), dim=-1).to(rw_dtype).contiguous()
+    out_ref = torch.empty((rows_t, H), dtype=torch.bfloat16, device=device)
+    out_new = torch.empty((rows_t, H), dtype=torch.bfloat16, device=device)
+
+    monkeypatch.setenv("B12X_HX6_MOE_FC2_N512", "0")
+    hx6_moe_out(x, w13_p, s13_p, w2_p, s2_p, sgu, sdn, rids, rws, out_ref, ws)
+    monkeypatch.setenv("B12X_HX6_MOE_FC2_N512", "1")
+    hx6_moe_out(x, w13_p, s13_p, w2_p, s2_p, sgu, sdn, rids, rws, out_new, ws)
+    torch.cuda.synchronize()
+    assert torch.isfinite(out_new).all()
+    rel = float((out_ref.float() - out_new.float()).abs().sum() / (out_ref.float().abs().sum() + 1e-8))
+    assert rel < 1e-3, f"n512_i128 parity failure at rows={rows_t}: rel={rel}"
+
+
+def test_hx6_moe_prefill_fc2_n512_i128_zero_valid_and_threshold(monkeypatch):
+    """Verify active_groups==0 exact zeroing and geometry-aware auto prefill threshold (256 for I=128, 128 for I=256)."""
+    from b12x.quantization.hexint._sm89_hexint import _moe_prefill_threshold
+
+    monkeypatch.delenv("B12X_HX6_MOE_PREFILL_THRESHOLD", raising=False)
+    assert _moe_prefill_threshold(128) == 256
+    assert _moe_prefill_threshold(256) == 128
+    monkeypatch.setenv("B12X_HX6_MOE_PREFILL_THRESHOLD", "auto")
+    assert _moe_prefill_threshold(128) == 256
+    assert _moe_prefill_threshold(256) == 128
+    monkeypatch.setenv("B12X_HX6_MOE_PREFILL_THRESHOLD", "64")
+    assert _moe_prefill_threshold(128) == 64
+
+    device = torch.device("cuda:0")
+    H, I, E, top_k, T = 2048, 128, 32, 8, 256
+    w13_u32 = torch.zeros((E, 2 * I, (H // 16) * 3), dtype=torch.int32, device=device).view(torch.uint32)
+    s13 = torch.ones((E, 2 * I, H // 128), dtype=torch.float16, device=device)
+    w2_u32 = torch.zeros((E, H, (I // 16) * 3), dtype=torch.int32, device=device).view(torch.uint32)
+    s2 = torch.ones((E, H, I // 128), dtype=torch.float16, device=device)
+    sign_gu = torch.zeros((H // 32,), dtype=torch.int32, device=device).view(torch.uint32)
+    sign_dn = torch.zeros((I // 32,), dtype=torch.int32, device=device).view(torch.uint32)
+    w13_p, s13_p, w2_p, s2_p, sgu, sdn = prepare_hx6_moe_weights(w13_u32, s13, w2_u32, s2, sign_gu, sign_dn)
+    monkeypatch.setenv("B12X_HX6_MOE_PREFILL_THRESHOLD", "0")
+    monkeypatch.setenv("B12X_HX6_MOE_FC2_N512", "1")
+    ws = torch.empty(hx6_moe_workspace_bytes(T, H, I, E, top_k) + 4096, dtype=torch.uint8, device=device)
+    x = torch.randn((T, H), dtype=torch.bfloat16, device=device)
+    rids = torch.zeros((T, top_k), dtype=torch.int32, device=device)
+    rws = torch.ones((T, top_k), dtype=torch.float32, device=device)
+    out = torch.full((T, H), 9.0, dtype=torch.bfloat16, device=device)
+    nvt0 = torch.zeros((1,), dtype=torch.int32, device=device)
+    hx6_moe_out(x, w13_p, s13_p, w2_p, s2_p, sgu, sdn, rids, rws, out, ws, num_valid_tokens=nvt0)
+    torch.cuda.synchronize()
+    assert float(out.abs().max()) == 0.0
+
+
+def test_hx8_linear_odd_m_k128_halfwarp_no_deadlock():
+    """Regression test: odd M * num_kb (e.g. M=3,5,7 at TP4 K=128) must not deadlock half-warp FWHT/amax shuffles."""
+    import torch
+    from b12x.quantization.hexint._sm89_hexint import (
+        prepare_hx8_linear_weight, hx8_linear_out, hx8_linear_workspace_bytes,
+    )
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 8 or torch.cuda.get_device_capability()[1] != 9:
+        pytest.skip("SM89 CUDA required")
+    dev = torch.device("cuda:0")
+    N, K = 2048, 128
+    w_i8 = torch.randint(-127, 128, (N, K), dtype=torch.int8, device=dev)
+    s_f16 = torch.ones((N, K // 128), dtype=torch.float16, device=dev) * 0.01
+    sb = torch.zeros((K // 32,), dtype=torch.uint32, device=dev)
+    wp, sp, sb = prepare_hx8_linear_weight(w_i8, s_f16, sb)
+    ws = torch.empty((hx8_linear_workspace_bytes(16, K, N) + 65536,), dtype=torch.uint8, device=dev)
+    for M in (1, 2, 3, 4, 5, 6, 7, 8, 9):
+        x = torch.randn((M, K), dtype=torch.bfloat16, device=dev)
+        out = torch.empty((M, N), dtype=torch.bfloat16, device=dev)
+        hx8_linear_out(x, wp, sp, sb, out, ws)
+        torch.cuda.synchronize()
+        assert torch.isfinite(out).all(), f"Non-finite output at M={M}, K=128"

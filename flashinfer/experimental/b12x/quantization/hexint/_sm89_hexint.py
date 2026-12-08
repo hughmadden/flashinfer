@@ -34,6 +34,7 @@ _ALIGN = 256
 _DEFAULT_SM_COUNT_SM89 = 114  # RTX 4090 D (AD102)
 _MAX_MOE_EXPERTS = 1024
 _DEFAULT_MOE_PREFILL_THRESHOLD = 128
+_DEFAULT_MOE_PREFILL_THRESHOLD_I128 = 256
 _DEFAULT_HX8_W8A16_MAX_M = 8
 _DEFAULT_HX8_MID_MAX_M = 256
 
@@ -68,20 +69,23 @@ _KERNELS = (
     "hx6_moe_prefill_fc1_bm128_sm89",
     "hx6_moe_prefill_fc2_sm89",
     "hx6_moe_prefill_fc2_n512_nofinal_sm89",
+    "hx6_moe_prefill_fc2_n512_i128_nofinal_sm89",
     "hx6_moe_prefill_fc2_bm128_sm89",
     "hx6_accum_to_bf16_sm89",
 )
 
 
-def _moe_prefill_threshold() -> int:
+def _moe_prefill_threshold(intermediate_size: int | None = None) -> int:
     """Shared threshold helper so workspace sizing and dispatch stay strictly aligned."""
-    raw = os.environ.get(
-        "B12X_HX6_MOE_PREFILL_THRESHOLD", str(_DEFAULT_MOE_PREFILL_THRESHOLD)
-    )
-    val = int(raw)
-    if val < 0:
-        raise ValueError(f"B12X_HX6_MOE_PREFILL_THRESHOLD must be >= 0, got {val}")
-    return val
+    raw = os.environ.get("B12X_HX6_MOE_PREFILL_THRESHOLD", "").strip().lower()
+    if raw and raw != "auto":
+        val = int(raw)
+        if val < 0:
+            raise ValueError(f"B12X_HX6_MOE_PREFILL_THRESHOLD must be >= 0, got {val}")
+        return val
+    if intermediate_size is not None and int(intermediate_size) <= 128:
+        return _DEFAULT_MOE_PREFILL_THRESHOLD_I128
+    return _DEFAULT_MOE_PREFILL_THRESHOLD
 
 
 def _align_up(value: int, alignment: int = _ALIGN) -> int:
@@ -214,9 +218,22 @@ def load_sm89_hexint_functions(device: torch.device | int) -> dict[str, object]:
         res, mod = cu.cuModuleLoadData(cubin)
         _check_cu(res, "cuModuleLoadData(hexint_sm89)")
         fns = {}
+        _carveout_100 = frozenset({
+            "hx6_moe_prefill_fc1_sm89",
+            "hx6_moe_prefill_fc2_sm89",
+            "hx6_moe_prefill_fc2_n512_nofinal_sm89",
+            "hx6_moe_prefill_fc2_n512_i128_nofinal_sm89",
+        })
         for name in _KERNELS:
             r2, fn = cu.cuModuleGetFunction(mod, name.encode("ascii"))
             _check_cu(r2, f"cuModuleGetFunction({name})")
+            if name in _carveout_100:
+                r3 = cu.cuFuncSetAttribute(
+                    fn,
+                    cu.CUfunction_attribute.CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT,
+                    100,
+                )
+                _check_cu(r3, f"cuFuncSetAttribute(CARVEOUT=100, {name})")
             fns[name] = fn
         _MODULES[ordinal] = (mod, fns)
         return fns
@@ -898,7 +915,13 @@ def _hx6_decode_fc1_ksplit(
 ) -> int:
     num_kb = int(hidden_size) // 128
     blocks_i128 = int(intermediate_size) // 128
-    est_groups = min(int(num_experts), max(1, int(num_tokens) * int(top_k)))
+    e_int = int(num_experts)
+    t_int = int(num_tokens)
+    tk_int = int(top_k)
+    if tk_int < e_int and t_int > 1:
+        est_groups = max(1, int(e_int * (1.0 - ((e_int - tk_int) / e_int) ** t_int)))
+    else:
+        est_groups = min(e_int, max(1, t_int * tk_int))
     base_ctas = est_groups * blocks_i128
     if base_ctas >= _DEFAULT_SM_COUNT_SM89:
         return 1
@@ -991,7 +1014,7 @@ def hx6_moe_workspace_bytes(
             f"HX6 MoE supports 1 <= num_experts <= {_MAX_MOE_EXPERTS}, got {e}"
         )
 
-    prefill_thresh = _moe_prefill_threshold()
+    prefill_thresh = _moe_prefill_threshold(i)
     t_dec = min(mt, prefill_thresh)
     req = 0
     if t_dec > 0:
@@ -1092,7 +1115,7 @@ def hx6_moe_out(
     num_kb_h = h // 128
     num_kb_i = i_size // 128
 
-    prefill_thresh = _moe_prefill_threshold()
+    prefill_thresh = _moe_prefill_threshold(i_size)
     use_prefill = t_tok > prefill_thresh
 
     with torch.cuda.device(source.device):
@@ -1306,17 +1329,14 @@ def hx6_moe_out(
 
         use_multi_route = routes > 1024
         n512_env = os.environ.get("B12X_HX6_MOE_FC2_N512")
+        n512_shape_ok = (not use_bm128) and (i_size in (128, 256)) and ((h % 512) == 0)
         if n512_env == "0":
             use_fc2_n512 = False
         elif n512_env == "1":
-            use_fc2_n512 = (not use_bm128) and (i_size == 256) and ((h % 512) == 0)
+            use_fc2_n512 = n512_shape_ok
         else:
-            use_fc2_n512 = (
-                (not use_bm128)
-                and (i_size == 256)
-                and ((h % 512) == 0)
-                and (t_tok > 1024)
-            )
+            n512_min_t = 64 if i_size == 128 else 1025
+            use_fc2_n512 = n512_shape_ok and (t_tok >= n512_min_t)
         fuse_zero_in_prep = t_tok < 1024
 
         x_q_ptr = take(t_tok * h)
@@ -1504,7 +1524,7 @@ def hx6_moe_out(
         # 5. Grouped FC2 W6A8 + weighted FP32 atomicAdd (+ 114-SM FP32->BF16 cast at large T!)
         if use_fc2_n512:
             _launch(
-                fns["hx6_moe_prefill_fc2_n512_nofinal_sm89"],
+                fns["hx6_moe_prefill_fc2_n512_i128_nofinal_sm89" if i_size == 128 else "hx6_moe_prefill_fc2_n512_nofinal_sm89"],
                 (h // 512, max_g, 1),
                 (256, 1, 1),
                 stream_ptr,
