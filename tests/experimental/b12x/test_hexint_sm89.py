@@ -1,7 +1,15 @@
 """Comprehensive correctness, zero-spill, and CUDA-graph tests for SM89 HX8 & HX6."""
 
 from __future__ import annotations
-from b12x.quantization.hexint._sm89_hexint import _moe_prefill_threshold
+from b12x.quantization.hexint._sm89_hexint import (
+    _hx6_decode_workspace_for_t,
+    _hx6_moe_regime,
+    _hx6_prefill_workspace_for_t,
+    _hx6_verify_w6a8_workspace_for_t,
+    _hx8_use_m32n64,
+    _moe_prefill_threshold,
+    _moe_w6a8_verify_min_m,
+)
 
 import os
 import re
@@ -392,7 +400,8 @@ def test_hx6_moe_qwen4_tp2_all_regimes() -> None:
         cos_a16, rel_a16 = _cosine_and_rel_err(out[:check_t], ref_a16)
         assert cos_a16 > 0.9999, f"HX6 MoE T={t_tok}: cos_a16={cos_a16:.6f}, rel={rel_a16:.5f}"
 
-        if t_tok <= 128:
+        regime = _hx6_moe_regime(t_tok, i)
+        if regime == "decode":
             assert cos_a16 > 0.99998 and rel_a16 < 0.008, (
                 f"HX6 MoE W6A16 T={t_tok}: cos={cos_a16:.7f}, rel={rel_a16:.6f}"
             )
@@ -403,7 +412,7 @@ def test_hx6_moe_qwen4_tp2_all_regimes() -> None:
             )
             cos_a8, rel_a8 = _cosine_and_rel_err(out[:check_t], ref_a8)
             assert cos_a8 > 0.99997 and rel_a8 < 0.009, (
-                f"HX6 MoE W6A8 T={t_tok}: cos_a8={cos_a8:.7f}, rel_a8={rel_a8:.6f}"
+                f"HX6 MoE {regime} T={t_tok}: cos_a8={cos_a8:.7f}, rel_a8={rel_a8:.6f}"
             )
 
 
@@ -425,7 +434,8 @@ def test_hx6_moe_tp1_i512_and_bf16_weights_and_i64_ids() -> None:
         hx6_moe_out(x, w13_p, s13_p, w2_p, s2_p, sgu, sdn, ids, weights, out, ws)
         torch.cuda.synchronize()
         ref = hx6_moe_reference(
-            x, w13_u, s13, w2_u, s2, sgu, sdn, ids, weights, quantize_activations=(t_tok > 128)
+            x, w13_u, s13, w2_u, s2, sgu, sdn, ids, weights,
+            quantize_activations=(_hx6_moe_regime(t_tok, i) != "decode"),
         )
         cos, rel = _cosine_and_rel_err(out, ref)
         assert cos > 0.99995, f"TP1 I=512 T={t_tok}: cos={cos:.6f}, rel={rel:.5f}"
@@ -470,7 +480,7 @@ def test_hx6_moe_padding_invalid_routes_skew_and_duplicates(t_tok: int) -> None:
 
     ref = hx6_moe_reference(
         x, w13_u, s13, w2_u, s2, sgu, sdn, ids, weights, num_valid_tokens=nvt,
-        quantize_activations=(t_tok > _moe_prefill_threshold(i)),
+        quantize_activations=(_hx6_moe_regime(t_tok, i) != "decode"),
     )
     cos, rel = _cosine_and_rel_err(out[:n_valid], ref[:n_valid])
     assert cos > 0.99995, f"skew/pad T={t_tok}: cos={cos:.6f}, rel={rel:.5f}"
@@ -597,7 +607,7 @@ def test_hx6_moe_cuda_graph_capture_and_replay_with_dynamic_nvt(t_tok: int) -> N
     out_buf.fill_(float("nan"))
     g.replay()
     torch.cuda.synchronize()
-    if t_tok <= 128:
+    if _hx6_moe_regime(t_tok, i) == "decode":
         # Decode reduction is strictly ascending-slot bitwise deterministic!
         assert torch.equal(out_buf, res1), f"HX6 decode graph replay non-deterministic at T={t_tok}"
     else:
@@ -607,7 +617,7 @@ def test_hx6_moe_cuda_graph_capture_and_replay_with_dynamic_nvt(t_tok: int) -> N
     check_n = min(n_live, 32)
     ref = hx6_moe_reference(
         x_new[:check_n], w13_u, s13, w2_u, s2, sgu, sdn, ids_new[:check_n], wts_new[:check_n],
-        quantize_activations=(t_tok > _moe_prefill_threshold(i)),
+        quantize_activations=(_hx6_moe_regime(t_tok, i) != "decode"),
     )
     cos, _ = _cosine_and_rel_err(res1[:check_n], ref)
     assert cos > 0.99995
@@ -619,6 +629,7 @@ def test_hx6_moe_prefill_threshold_override_workspace_parity(
     """P0-3: B12X_HX6_MOE_PREFILL_THRESHOLD=256 must size decode workspace for T=256 cleanly."""
     dev = _require_sm89()
     monkeypatch.setenv("B12X_HX6_MOE_PREFILL_THRESHOLD", "256")
+    monkeypatch.setenv("B12X_HX6_MOE_W6A8_VERIFY_MIN_M", "off")
     e, top_k, h, i, t_tok = 64, 8, 1024, 256, 256
     w13_u, s13, w2_u, s2, w13_p, s13_p, w2_p, s2_p, sgu, sdn = _make_hx6_moe_fixture(
         e, h, i, dev, seed=811
@@ -709,7 +720,7 @@ def test_p0_2_cross_cta_barrier_200_iter_cuda_graph_stress() -> None:
     e, top_k, h, i = 64, 8, 1024, 256
     _, _, _, _, w13_p, s13_p, w2_p, s2_p, sgu, sdn = _make_hx6_moe_fixture(e, h, i, dev, seed=955)
     ws = torch.empty((hx6_moe_workspace_bytes(1536, h, i, e, top_k),), dtype=torch.uint8, device=dev)
-    for t_tok, bm_env in ((1, None), (256, None), (1536, None), (1536, "128")):
+    for t_tok, bm_env in ((1, None), (64, None), (256, None), (1536, None), (1536, "128")):
         prev_bm = os.environ.get("B12X_HX6_MOE_PREFILL_BM")
         if bm_env is not None:
             os.environ["B12X_HX6_MOE_PREFILL_BM"] = bm_env
@@ -735,12 +746,12 @@ def test_p0_2_cross_cta_barrier_200_iter_cuda_graph_stress() -> None:
                 g.replay()
                 torch.cuda.synchronize()
                 assert torch.isfinite(out).all(), f"P0-2 HX6 T={t_tok} bm={bm_env} NaN on iter {it}"
-                if t_tok <= 128:
+                if _hx6_moe_regime(t_tok, i) == "decode":
                     assert torch.equal(out, baseline), f"P0-2 HX6 T={t_tok} mismatch on iter {it}"
                 else:
                     cos_rep, rel_rep = _cosine_and_rel_err(out, baseline)
                     assert cos_rep > 0.999999 and rel_rep < 2e-3, (
-                        f"P0-2 HX6 prefill T={t_tok} bm={bm_env} iter {it}: cos={cos_rep:.7f}, rel={rel_rep:.6f}"
+                        f"P0-2 HX6 W6A8 T={t_tok} bm={bm_env} iter {it}: cos={cos_rep:.7f}, rel={rel_rep:.6f}"
                     )
         finally:
             if prev_bm is None:
@@ -753,7 +764,7 @@ def test_p0_2_cross_cta_barrier_200_iter_cuda_graph_stress() -> None:
 @pytest.mark.parametrize("rw_dtype", [torch.float32, torch.bfloat16])
 def test_hx6_moe_prefill_fc2_n512_i128_quarter_boundaries(rows_t, rw_dtype, monkeypatch):
     """TP4 (I=128) multi-N-tile FC2 kernel must match fc2_sm89 across all 4-quarter boundaries."""
-    device = torch.device("cuda:0")
+    device = _require_sm89()
     H, I, E, top_k = 2048, 128, 32, 8
     torch.manual_seed(2026 + rows_t)
     w13_u32 = torch.randint(0, 2**31 - 1, (E, 2 * I, (H // 16) * 3), dtype=torch.int32, device=device).view(torch.uint32)
@@ -785,8 +796,6 @@ def test_hx6_moe_prefill_fc2_n512_i128_quarter_boundaries(rows_t, rw_dtype, monk
 
 def test_hx6_moe_prefill_fc2_n512_i128_zero_valid_and_threshold(monkeypatch):
     """Verify active_groups==0 exact zeroing and geometry-aware auto prefill threshold (256 for I=128, 128 for I=256)."""
-    from b12x.quantization.hexint._sm89_hexint import _moe_prefill_threshold
-
     monkeypatch.delenv("B12X_HX6_MOE_PREFILL_THRESHOLD", raising=False)
     assert _moe_prefill_threshold(128) == 256
     assert _moe_prefill_threshold(256) == 128
@@ -796,7 +805,7 @@ def test_hx6_moe_prefill_fc2_n512_i128_zero_valid_and_threshold(monkeypatch):
     monkeypatch.setenv("B12X_HX6_MOE_PREFILL_THRESHOLD", "64")
     assert _moe_prefill_threshold(128) == 64
 
-    device = torch.device("cuda:0")
+    device = _require_sm89()
     H, I, E, top_k, T = 2048, 128, 32, 8, 256
     w13_u32 = torch.zeros((E, 2 * I, (H // 16) * 3), dtype=torch.int32, device=device).view(torch.uint32)
     s13 = torch.ones((E, 2 * I, H // 128), dtype=torch.float16, device=device)
@@ -839,3 +848,246 @@ def test_hx8_linear_odd_m_k128_halfwarp_no_deadlock():
         hx8_linear_out(x, wp, sp, sb, out, ws)
         torch.cuda.synchronize()
         assert torch.isfinite(out).all(), f"Non-finite output at M={M}, K=128"
+
+
+# ---------------------------------------------------------------------------
+# 6. Wave 3 Item 6: Mid-Batch W6A8 Verify (M >= 16) & HX8 Mid-M Audit (TP2 & TP4)
+# ---------------------------------------------------------------------------
+
+
+def test_hexint_sm89_source_preserves_halfwarp_hw_mask() -> None:
+    """Static audit: all half-warp FWHT/amax reductions use isolated hw_mask (never 0xFFFFFFFFu)."""
+    src = _SOURCE.read_text()
+    hw_mask_expr = "(lane < 16u) ? 0x0000FFFFu : 0xFFFF0000u"
+    hw_mask_expr_u = "(lane_u < 16u) ? 0x0000FFFFu : 0xFFFF0000u"
+    assert src.count(hw_mask_expr) >= 3, "Wave 2 half-warp hw_mask fixes must stay intact"
+    assert hw_mask_expr_u in src, "New hx6_moe_verify_fc1_bm16_sm89 must use isolated hw_mask"
+    assert "void hx6_moe_verify_fc1_bm16_sm89" in src
+    assert "void hx6_moe_verify_fc2_bm16_sm89" in src
+    assert "const bool has_ms1 = (bm + 16 < M);" in src
+
+
+def test_hx6_moe_w6a8_verify_threshold_and_regime_dispatch_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify B12X_HX6_MOE_W6A8_VERIFY_MIN_M parsing, precedence, and TP2/TP4 regime boundaries."""
+    monkeypatch.delenv("B12X_HX6_MOE_PREFILL_THRESHOLD", raising=False)
+    monkeypatch.delenv("B12X_HX6_MOE_W6A8_VERIFY_MIN_M", raising=False)
+
+    assert _moe_w6a8_verify_min_m(256) == 32
+    assert _moe_w6a8_verify_min_m(128) == 32
+
+    # Default auto: TP2 (I=256) decode 1..31, verify_w6a8 32..128, prefill >=129
+    assert _hx6_moe_regime(1, 256) == "decode"
+    assert _hx6_moe_regime(16, 256) == "decode"
+    assert _hx6_moe_regime(31, 256) == "decode"
+    assert _hx6_moe_regime(32, 256) == "verify_w6a8"
+    assert _hx6_moe_regime(64, 256) == "verify_w6a8"
+    assert _hx6_moe_regime(128, 256) == "verify_w6a8"
+    assert _hx6_moe_regime(129, 256) == "prefill"
+    assert _hx6_moe_regime(512, 256) == "prefill"
+
+    # Default auto: TP4 (I=128) decode 1..31, verify_w6a8 32..256, prefill >=257
+    assert _hx6_moe_regime(1, 128) == "decode"
+    assert _hx6_moe_regime(31, 128) == "decode"
+    assert _hx6_moe_regime(32, 128) == "verify_w6a8"
+    assert _hx6_moe_regime(128, 128) == "verify_w6a8"
+    assert _hx6_moe_regime(256, 128) == "verify_w6a8"
+    assert _hx6_moe_regime(257, 128) == "prefill"
+    assert _hx6_moe_regime(512, 128) == "prefill"
+
+    # Explicit verify min M=16 (e.g. C=2 W=8 or C=4 W=4)
+    monkeypatch.setenv("B12X_HX6_MOE_W6A8_VERIFY_MIN_M", "16")
+    assert _moe_w6a8_verify_min_m(256) == 16
+    assert _hx6_moe_regime(15, 256) == "decode"
+    assert _hx6_moe_regime(16, 256) == "verify_w6a8"
+    assert _hx6_moe_regime(15, 128) == "decode"
+    assert _hx6_moe_regime(16, 128) == "verify_w6a8"
+
+    # I > 512 safely falls back to decode below prefill threshold
+    assert _hx6_moe_regime(64, 640) == "decode"
+    assert _hx6_moe_regime(256, 640) == "prefill"
+
+    # Prefill threshold takes strict precedence over verify_min_m
+    monkeypatch.setenv("B12X_HX6_MOE_PREFILL_THRESHOLD", "0")
+    assert _hx6_moe_regime(1, 256) == "prefill"
+    assert _hx6_moe_regime(32, 128) == "prefill"
+    monkeypatch.delenv("B12X_HX6_MOE_PREFILL_THRESHOLD", raising=False)
+
+    # Off / disabled switches cleanly back to W6A16 decode
+    for token in ("off", "none", "disabled", "false", "OFF"):
+        monkeypatch.setenv("B12X_HX6_MOE_W6A8_VERIFY_MIN_M", token)
+        assert _moe_w6a8_verify_min_m(256) is None
+        assert _hx6_moe_regime(64, 256) == "decode"
+        assert _hx6_moe_regime(128, 128) == "decode"
+        assert _hx6_moe_regime(257, 128) == "prefill"
+
+    # Invalid values raise ValueError
+    for bad in ("0", "-1"):
+        monkeypatch.setenv("B12X_HX6_MOE_W6A8_VERIFY_MIN_M", bad)
+        with pytest.raises(ValueError, match="B12X_HX6_MOE_W6A8_VERIFY_MIN_M"):
+            _moe_w6a8_verify_min_m(256)
+
+
+@pytest.mark.parametrize("i_size", [256, 128, 512])
+@pytest.mark.parametrize("verify_env", ["auto", "16", "64", "off"])
+def test_hx6_moe_workspace_monotonic_tp2_and_tp4_all_modes_cpu(
+    i_size: int, verify_env: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """hx6_moe_workspace_bytes must be monotonic over M=1..512 and cover every active regime."""
+    monkeypatch.delenv("B12X_HX6_MOE_PREFILL_THRESHOLD", raising=False)
+    monkeypatch.setenv("B12X_HX6_MOE_W6A8_VERIFY_MIN_M", verify_env)
+
+    h, e, top_k = 2048, 256, 8
+    ms = (1, 2, 8, 15, 16, 17, 31, 32, 33, 48, 64, 96, 128, 129, 192, 255, 256, 257, 512)
+    prev = 0
+    for m in ms:
+        ws = hx6_moe_workspace_bytes(m, h, i_size, e, top_k)
+        assert ws >= prev, f"non-monotonic workspace at I={i_size} env={verify_env} M={m}: {ws} < {prev}"
+        assert (ws % 256) == 0
+        regime = _hx6_moe_regime(m, i_size)
+        if regime == "decode":
+            need = _hx6_decode_workspace_for_t(m, h, i_size, e, top_k)
+        elif regime == "verify_w6a8":
+            need = _hx6_verify_w6a8_workspace_for_t(m, h, i_size, e, top_k)
+        else:
+            need = _hx6_prefill_workspace_for_t(m, h, i_size, e, top_k)
+        assert ws >= need, (
+            f"workspace under-allocated for I={i_size} env={verify_env} M={m} ({regime}): {ws} < {need}"
+        )
+        prev = ws
+
+
+_QWEN4_TP2_AND_TP4_DENSE_SHAPES = (
+    # TP2 (2x RTX 4090 D)
+    (6176, 2048),  # GDN in_proj_qkvzba
+    (6144, 2048),  # GDN in_proj_qkvz
+    (32, 2048),    # GDN in_proj_ba (narrow-N exact W8A16)
+    (2048, 2048),  # GDN out_proj / QSA o_proj
+    (5120, 2048),  # QSA qkv_proj
+    (512, 2048),   # shared_expert gate_up_proj
+    (2048, 256),   # shared_expert down_proj
+    # TP4 (8x RTX 4090 D DP2xTP4)
+    (3088, 2048),  # GDN in_proj_qkvzba
+    (3072, 2048),  # GDN in_proj_qkvz
+    (16, 2048),    # GDN in_proj_ba (narrow-N exact W8A16)
+    (2048, 1024),  # GDN out_proj / QSA o_proj
+    (2560, 2048),  # QSA qkv_proj
+    (256, 2048),   # shared_expert gate_up_proj
+    (2048, 128),   # shared_expert down_proj (K=128 single RHT block!)
+)
+
+
+@pytest.mark.parametrize("shape", _QWEN4_TP2_AND_TP4_DENSE_SHAPES)
+def test_hx8_mid_all_tp2_and_tp4_dense_shapes_workspace_and_policy_cpu(
+    shape: tuple[int, int],
+) -> None:
+    """Verify monotonic HX8 workspace and W8A8 mid-M dispatch across all 7 TP2 + 7 TP4 shapes."""
+    n, k = shape
+    prev = 0
+    for m in (1, 3, 8, 9, 15, 16, 17, 31, 32, 33, 48, 64, 65, 128, 192, 256, 512):
+        ws = hx8_linear_workspace_bytes(m, k, n)
+        assert ws >= prev, f"non-monotonic HX8 workspace ({n},{k}) M={m}: {ws} < {prev}"
+        assert (ws % 256) == 0
+        prev = ws
+
+    # Audit fix: TP2 shared_expert.gate_up_proj (512, 2048) at M=256 uses m32n64+split_k
+    # (4*8 == 32 tiles <= 32) instead of falling through to 32-CTA m64n64.
+    if n == 512:
+        assert _hx8_use_m32n64(256, 512) is True
+    if n == 256:
+        assert _hx8_use_m32n64(256, 256) is True
+    if n > 64:
+        for m in (9, 16, 17, 32, 48, 64):
+            assert _hx8_use_m32n64(m, n) is True
+
+
+@pytest.mark.parametrize("i_size,verify_min", [(256, "auto"), (256, "16"), (128, "auto"), (128, "16")])
+def test_hx6_moe_verify_w6a8_bm16_tp2_and_tp4_m1_to_512(
+    i_size: int, verify_min: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """SM89 CUDA parity for mid-batch W6A8 (BM=16) MoE verify across M=1..512 for TP2 (I=256) & TP4 (I=128)."""
+    dev = _require_sm89()
+    monkeypatch.delenv("B12X_HX6_MOE_PREFILL_THRESHOLD", raising=False)
+    monkeypatch.setenv("B12X_HX6_MOE_W6A8_VERIFY_MIN_M", verify_min)
+
+    e, top_k, h = 64, 8, 2048
+    w13_u, s13, w2_u, s2, w13_p, s13_p, w2_p, s2_p, sgu, sdn = _make_hx6_moe_fixture(
+        e, h, i_size, dev, seed=9400 + i_size + (16 if verify_min == "16" else 32)
+    )
+    ws = torch.empty((hx6_moe_workspace_bytes(512, h, i_size, e, top_k),), dtype=torch.uint8, device=dev)
+    gen = torch.Generator(device="cpu").manual_seed(9500 + i_size)
+
+    for t_tok in (1, 8, 15, 16, 17, 31, 32, 48, 64, 96, 128, 192, 256, 512):
+        x = (torch.randn((t_tok, h), generator=gen) * 0.4).to(torch.bfloat16).to(dev)
+        logits = torch.randn((t_tok, e), generator=gen)
+        vals, ids = torch.topk(logits, top_k, dim=-1)
+        # Force hot-expert skew (>16 routes) on expert 0 to exercise multi-group BM=16 splitting
+        if t_tok >= 16:
+            ids[:, 0] = 0
+        weights = torch.softmax(vals, dim=-1).to(torch.float32).to(dev)
+        ids = ids.to(torch.int32).to(dev)
+
+        out = torch.full((t_tok, h), float("nan"), dtype=torch.bfloat16, device=dev)
+        hx6_moe_out(x, w13_p, s13_p, w2_p, s2_p, sgu, sdn, ids, weights, out, ws)
+        torch.cuda.synchronize()
+        assert torch.isfinite(out).all(), f"NaN/Inf in HX6 MoE I={i_size} min={verify_min} M={t_tok}"
+
+        regime = _hx6_moe_regime(t_tok, i_size)
+        check_t = min(t_tok, 64)
+        ref = hx6_moe_reference(
+            x[:check_t], w13_u, s13, w2_u, s2, sgu, sdn, ids[:check_t], weights[:check_t],
+            quantize_activations=(regime != "decode"),
+        )
+        cos, rel = _cosine_and_rel_err(out[:check_t], ref)
+        assert cos > 0.99997 and rel < 0.009, (
+            f"HX6 MoE {regime} I={i_size} min={verify_min} M={t_tok}: cos={cos:.7f}, rel={rel:.6f}"
+        )
+
+    # Edge cases inside verify_w6a8: n_valid < T, n_valid == 0, and all -1 routes
+    t_edge = 32 if verify_min == "auto" else 16
+    assert _hx6_moe_regime(t_edge, i_size) == "verify_w6a8"
+    x_e = (torch.randn((t_edge, h), generator=gen) * 0.4).to(torch.bfloat16).to(dev)
+    ids_e = torch.randint(0, e, (t_edge, top_k), generator=gen, dtype=torch.int32)
+    ids_e[1, :] = -1
+    ids_e = ids_e.to(dev)
+    wts_e = torch.softmax(torch.randn((t_edge, top_k), generator=gen), dim=-1).to(torch.bfloat16).to(dev)
+
+    nvt_half = torch.tensor([t_edge // 2], dtype=torch.int32, device=dev)
+    out_e = torch.full((t_edge, h), float("nan"), dtype=torch.bfloat16, device=dev)
+    hx6_moe_out(x_e, w13_p, s13_p, w2_p, s2_p, sgu, sdn, ids_e, wts_e, out_e, ws, num_valid_tokens=nvt_half)
+    torch.cuda.synchronize()
+    assert torch.isfinite(out_e).all()
+    assert torch.all(out_e[1] == 0), "all -1 routes must zero output in verify_w6a8"
+    assert torch.all(out_e[t_edge // 2 :] == 0), "padded rows must zero output in verify_w6a8"
+
+    nvt0 = torch.tensor([0], dtype=torch.int32, device=dev)
+    out_z = torch.full((t_edge, h), 7.0, dtype=torch.bfloat16, device=dev)
+    hx6_moe_out(x_e, w13_p, s13_p, w2_p, s2_p, sgu, sdn, ids_e, wts_e, out_z, ws, num_valid_tokens=nvt0)
+    torch.cuda.synchronize()
+    assert torch.all(out_z == 0), "n_valid==0 must zero output in verify_w6a8"
+
+
+@pytest.mark.parametrize(
+    "shape",
+    [(3088, 2048), (3072, 2048), (16, 2048), (2048, 1024), (2560, 2048), (256, 2048), (2048, 128)],
+)
+def test_hx8_mid_all_tp4_dense_shapes_odd_m_and_m32_tile_skip(shape: tuple[int, int]) -> None:
+    """Verify W8A8 m32n64 has_ms1 skip & K=128 odd-M correctness across all 7 TP4 dense shapes."""
+    dev = _require_sm89()
+    n, k = shape
+    w_i8, s_f16, w_p, s_p, sign_bits = _make_hx8_fixture(n, k, dev, seed=9600 + n + k)
+    ws = torch.empty((hx8_linear_workspace_bytes(256, k, n),), dtype=torch.uint8, device=dev)
+    gen = torch.Generator(device="cpu").manual_seed(9700 + n)
+
+    for m in (9, 13, 16, 17, 31, 32, 33, 47, 48, 64, 128, 256):
+        x = (torch.randn((m, k), generator=gen) * 0.5).to(torch.bfloat16).to(dev)
+        out = torch.full((m, n), float("nan"), dtype=torch.bfloat16, device=dev)
+        hx8_linear_out(x, w_p, s_p, sign_bits, out, ws)
+        torch.cuda.synchronize()
+        assert torch.isfinite(out).all(), f"NaN/Inf in TP4 HX8 ({n},{k}) M={m}"
+        ref = hx8_linear_reference(x, w_i8, s_f16, sign_bits, quantize_activations=(n > 64))
+        cos, rel = _cosine_and_rel_err(out, ref)
+        assert cos > 0.99998 and rel < 0.006, (
+            f"TP4 HX8 ({n},{k}) M={m}: cos={cos:.7f}, rel={rel:.6f}"
+        )
