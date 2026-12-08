@@ -35,6 +35,7 @@ _DEFAULT_SM_COUNT_SM89 = 114  # RTX 4090 D (AD102)
 _MAX_MOE_EXPERTS = 1024
 _DEFAULT_MOE_PREFILL_THRESHOLD = 128
 _DEFAULT_MOE_PREFILL_THRESHOLD_I128 = 256
+_DEFAULT_MOE_W6A8_VERIFY_MIN_M = 32
 _DEFAULT_HX8_W8A16_MAX_M = 8
 _DEFAULT_HX8_MID_MAX_M = 256
 
@@ -65,6 +66,8 @@ _KERNELS = (
     "hx6_moe_decode_fc2_bn128_fr_sm89",
     "hx6_moe_decode_fc2_bn128_nf_sm89",
     "hx6_topk_reduce_sm89",
+    "hx6_moe_verify_fc1_bm16_sm89",
+    "hx6_moe_verify_fc2_bm16_sm89",
     "hx6_moe_prefill_fc1_sm89",
     "hx6_moe_prefill_fc1_bm128_sm89",
     "hx6_moe_prefill_fc2_sm89",
@@ -86,6 +89,41 @@ def _moe_prefill_threshold(intermediate_size: int | None = None) -> int:
     if intermediate_size is not None and int(intermediate_size) <= 128:
         return _DEFAULT_MOE_PREFILL_THRESHOLD_I128
     return _DEFAULT_MOE_PREFILL_THRESHOLD
+
+
+def _moe_w6a8_verify_min_m(intermediate_size: int | None = None) -> int | None:
+    """Inclusive minimum ``M`` for the mid-batch ``W6A8`` (``BM=16``, ``mma.m16n8k32``) MoE verify path.
+
+    Controlled by ``B12X_HX6_MOE_W6A8_VERIFY_MIN_M``:
+      - unset / ``auto``: ``32`` (engages for ``C=4..16`` on TP2 ``I=256`` and ``C=4..32`` on TP4 ``I=128``
+        at ``W=8``, keeping ``C=1..2`` on exact ``W6A16`` decode)
+      - ``off`` / ``none`` / ``disabled`` / ``false``: disable mid-batch ``W6A8`` verify
+      - integer >= 1: inclusive minimum ``M`` (subject to ``M <= _moe_prefill_threshold(I)`` and ``I <= 512``)
+    """
+    del intermediate_size
+    raw = os.environ.get("B12X_HX6_MOE_W6A8_VERIFY_MIN_M", "").strip().lower()
+    if not raw or raw == "auto":
+        return _DEFAULT_MOE_W6A8_VERIFY_MIN_M
+    if raw in ("off", "none", "disabled", "false"):
+        return None
+    val = int(raw)
+    if val < 1:
+        raise ValueError(
+            f"B12X_HX6_MOE_W6A8_VERIFY_MIN_M must be >= 1 or 'auto'/'off', got {val}"
+        )
+    return val
+
+
+def _hx6_moe_regime(num_tokens: int, intermediate_size: int) -> str:
+    """Return active SM89 HX6 MoE execution regime: ``'prefill'``, ``'verify_w6a8'``, or ``'decode'``."""
+    t_int = int(num_tokens)
+    i_int = int(intermediate_size)
+    if t_int > _moe_prefill_threshold(i_int):
+        return "prefill"
+    verify_min = _moe_w6a8_verify_min_m(i_int)
+    if verify_min is not None and t_int >= verify_min and (i_int // 128) <= 4:
+        return "verify_w6a8"
+    return "decode"
 
 
 def _align_up(value: int, alignment: int = _ALIGN) -> int:
@@ -507,7 +545,7 @@ def _hx8_bf16_n32_split_k(m: int, k: int, n: int) -> int:
 def _hx8_use_m32n64(m: int, n: int) -> bool:
     if m <= 64:
         return True
-    if m <= _DEFAULT_HX8_MID_MAX_M and (_cdiv(m, 64) * _cdiv(n, 64) < 32):
+    if m <= _DEFAULT_HX8_MID_MAX_M and (_cdiv(m, 64) * _cdiv(n, 64) <= 32):
         return True
     return False
 
@@ -972,6 +1010,25 @@ def _hx6_decode_workspace_for_t(
     return total
 
 
+def _hx6_verify_w6a8_workspace_for_t(
+    t: int, h: int, i: int, e: int, top_k: int
+) -> int:
+    routes = t * top_k
+    max_g = _hx6_max_groups(t, top_k, e, 16)
+    use_multi_route = routes > 1024
+    total = 0
+    total += _align_up(t * h)                              # x_q8
+    total += _align_up(t * (h // 128) * 4)                 # x_s
+    total += _align_up(max_g * 16)                         # group_meta
+    total += _align_up(routes * 4)                         # sorted_slots
+    total += _align_up((max(routes, 32 * e) if use_multi_route else routes) * 4)  # valid_slot / cta_hist
+    total += _align_up(16)                                 # active_out
+    total += _align_up(routes * i)                         # mid_q8 (fused SwiGLU+RHT-128+INT8)
+    total += _align_up(routes * (i // 128) * 4)            # mid_s
+    total += _align_up(t * h * 4)                          # accum_f32
+    return total
+
+
 def _hx6_prefill_workspace_for_t(
     t: int, h: int, i: int, e: int, top_k: int
 ) -> int:
@@ -1015,7 +1072,10 @@ def hx6_moe_workspace_bytes(
         )
 
     prefill_thresh = _moe_prefill_threshold(i)
-    t_dec = min(mt, prefill_thresh)
+    verify_min = _moe_w6a8_verify_min_m(i)
+    verify_capable = (verify_min is not None) and ((i // 128) <= 4)
+
+    t_dec = min(mt, prefill_thresh, verify_min - 1) if verify_capable else min(mt, prefill_thresh)
     req = 0
     if t_dec > 0:
         scan_hi = min(t_dec, 512)
@@ -1023,6 +1083,10 @@ def hx6_moe_workspace_bytes(
             req = max(req, _hx6_decode_workspace_for_t(cand, h, i, e, tk))
         if t_dec > scan_hi:
             req = max(req, _hx6_decode_workspace_for_t(t_dec, h, i, e, tk))
+    if verify_capable:
+        t_ver_hi = min(mt, prefill_thresh)
+        if t_ver_hi >= verify_min:
+            req = max(req, _hx6_verify_w6a8_workspace_for_t(t_ver_hi, h, i, e, tk))
     if mt > prefill_thresh:
         req = max(req, _hx6_prefill_workspace_for_t(mt, h, i, e, tk))
     return _align_up(max(req, _ALIGN))
@@ -1115,14 +1179,13 @@ def hx6_moe_out(
     num_kb_h = h // 128
     num_kb_i = i_size // 128
 
-    prefill_thresh = _moe_prefill_threshold(i_size)
-    use_prefill = t_tok > prefill_thresh
+    regime = _hx6_moe_regime(t_tok, i_size)
 
     with torch.cuda.device(source.device):
         stream_ptr = int(torch.cuda.current_stream(source.device).cuda_stream)
 
-        if not use_prefill:
-            # ---------------------- DECODE / VERIFY (W6A16) ----------------------
+        if regime == "decode":
+            # ---------------------- DECODE (W6A16) ----------------------
             group_m = 8
             max_g = _hx6_max_groups(t_tok, top_k, e, group_m)
             ks = _hx6_decode_fc1_ksplit(t_tok, h, i_size, e, top_k)
@@ -1312,6 +1375,191 @@ def hx6_moe_out(
                         ctypes.c_int32(top_k),
                     ],
                 )
+            return
+
+        if regime == "verify_w6a8":
+            # ---------------------- MID-BATCH VERIFY (W6A8 BM=16 m16n8k32) ----------------------
+            group_m = 16
+            max_g = _hx6_max_groups(t_tok, top_k, e, group_m)
+            use_multi_route = routes > 1024
+            fuse_zero_in_prep = t_tok < 1024
+
+            x_q_ptr = take(t_tok * h)
+            x_s_ptr = take(t_tok * num_kb_h * 4)
+            meta_ptr = take(max_g * 16)
+            sorted_ptr = take(routes * 4)
+            route_scratch_ptr = take(
+                (max(routes, 32 * e) if use_multi_route else routes) * 4
+            )
+            active_ptr = take(16)
+            mid_q8_ptr = take(routes * i_size)
+            mid_s_ptr = take(routes * num_kb_i * 4)
+            accum_ptr = take(t_tok * h * 4)
+
+            # 1. RHT-128(sign_gu) -> INT8 + FP32 scale (fuses accum_f32 zeroing!)
+            total_f32 = t_tok * h
+            prep1_blocks = _cdiv(t_tok * num_kb_h, 16)
+            _launch(
+                fns["hx_prep_rht128_int8_sm89"],
+                (prep1_blocks, 1, 1),
+                (256, 1, 1),
+                stream_ptr,
+                [
+                    ctypes.c_uint64(source.data_ptr()),
+                    ctypes.c_uint64(sign_gu.data_ptr()),
+                    ctypes.c_uint64(x_q_ptr),
+                    ctypes.c_uint64(x_s_ptr),
+                    ctypes.c_uint64(nvt_ptr),
+                    ctypes.c_int32(nvt_is_i64),
+                    ctypes.c_uint64(0),
+                    ctypes.c_int32(0),
+                    ctypes.c_uint64(accum_ptr if fuse_zero_in_prep else 0),
+                    ctypes.c_int64(total_f32 if fuse_zero_in_prep else 0),
+                    ctypes.c_int32(t_tok),
+                    ctypes.c_int32(h),
+                ],
+            )
+
+            # 2. Route grouping with group_m=16 (32-CTA parallel when routes > 1024)
+            if use_multi_route:
+                _launch(
+                    fns["hx6_route_hist_multi_sm89"],
+                    (32, 1, 1),
+                    (256, 1, 1),
+                    stream_ptr,
+                    [
+                        ctypes.c_uint64(router_ids.data_ptr()),
+                        ctypes.c_int32(ids_is_i64),
+                        ctypes.c_uint64(nvt_ptr),
+                        ctypes.c_int32(nvt_is_i64),
+                        ctypes.c_uint64(route_scratch_ptr),
+                        ctypes.c_uint64(0),
+                        ctypes.c_int32(0),
+                        ctypes.c_int32(t_tok),
+                        ctypes.c_int32(top_k),
+                        ctypes.c_int32(e),
+                    ],
+                )
+                _launch(
+                    fns["hx6_route_scatter_multi_sm89"],
+                    (32, 1, 1),
+                    (256, 1, 1),
+                    stream_ptr,
+                    [
+                        ctypes.c_uint64(router_ids.data_ptr()),
+                        ctypes.c_int32(ids_is_i64),
+                        ctypes.c_uint64(nvt_ptr),
+                        ctypes.c_int32(nvt_is_i64),
+                        ctypes.c_uint64(route_scratch_ptr),
+                        ctypes.c_uint64(meta_ptr),
+                        ctypes.c_uint64(sorted_ptr),
+                        ctypes.c_uint64(active_ptr),
+                        ctypes.c_int32(t_tok),
+                        ctypes.c_int32(top_k),
+                        ctypes.c_int32(e),
+                        ctypes.c_int32(group_m),
+                    ],
+                )
+            else:
+                _launch(
+                    fns["hx6_route_group_sm89"],
+                    (1, 1, 1),
+                    (512, 1, 1),
+                    stream_ptr,
+                    [
+                        ctypes.c_uint64(router_ids.data_ptr()),
+                        ctypes.c_int32(ids_is_i64),
+                        ctypes.c_uint64(nvt_ptr),
+                        ctypes.c_int32(nvt_is_i64),
+                        ctypes.c_uint64(meta_ptr),
+                        ctypes.c_uint64(sorted_ptr),
+                        ctypes.c_uint64(route_scratch_ptr),
+                        ctypes.c_uint64(active_ptr),
+                        ctypes.c_uint64(0),
+                        ctypes.c_int32(0),
+                        ctypes.c_uint64(0),
+                        ctypes.c_int32(0),
+                        ctypes.c_int32(t_tok),
+                        ctypes.c_int32(top_k),
+                        ctypes.c_int32(e),
+                        ctypes.c_int32(group_m),
+                    ],
+                )
+
+            if not fuse_zero_in_prep:
+                zero_blocks = min(4096, _cdiv(total_f32 // 4, 256))
+                _launch(
+                    fns["hx_zero_f32_sm89"],
+                    (max(1, zero_blocks), 1, 1),
+                    (256, 1, 1),
+                    stream_ptr,
+                    [
+                        ctypes.c_uint64(accum_ptr),
+                        ctypes.c_int64(total_f32),
+                    ],
+                )
+
+            # 3. Grouped FC1 W6A8 (BM=16) + fused FP32 SwiGLU + RHT-128(sign_dn) + INT8 quant!
+            _launch(
+                fns["hx6_moe_verify_fc1_bm16_sm89"],
+                (num_kb_i, max_g, 1),
+                (256, 1, 1),
+                stream_ptr,
+                [
+                    ctypes.c_uint64(x_q_ptr),
+                    ctypes.c_uint64(x_s_ptr),
+                    ctypes.c_uint64(w13_packed.data_ptr()),
+                    ctypes.c_uint64(s13_packed.data_ptr()),
+                    ctypes.c_uint64(sign_dn.data_ptr()),
+                    ctypes.c_uint64(meta_ptr),
+                    ctypes.c_uint64(sorted_ptr),
+                    ctypes.c_uint64(active_ptr),
+                    ctypes.c_uint64(mid_q8_ptr),
+                    ctypes.c_uint64(mid_s_ptr),
+                    ctypes.c_int32(h),
+                    ctypes.c_int32(i_size),
+                    ctypes.c_int32(top_k),
+                ],
+            )
+
+            # 4. Pinned-SMEM multi-N-tile FC2 W6A8 (BM=16) + coalesced FP32 atomicAdd
+            sub_tiles = 4 if (h % 512) == 0 else (2 if (h % 256) == 0 else 1)
+            _launch(
+                fns["hx6_moe_verify_fc2_bm16_sm89"],
+                (h // (128 * sub_tiles), max_g, 1),
+                (256, 1, 1),
+                stream_ptr,
+                [
+                    ctypes.c_uint64(mid_q8_ptr),
+                    ctypes.c_uint64(mid_s_ptr),
+                    ctypes.c_uint64(w2_packed.data_ptr()),
+                    ctypes.c_uint64(s2_packed.data_ptr()),
+                    ctypes.c_uint64(meta_ptr),
+                    ctypes.c_uint64(sorted_ptr),
+                    ctypes.c_uint64(router_weights.data_ptr()),
+                    ctypes.c_int32(rw_is_bf16),
+                    ctypes.c_uint64(active_ptr),
+                    ctypes.c_uint64(accum_ptr),
+                    ctypes.c_int32(h),
+                    ctypes.c_int32(i_size),
+                    ctypes.c_int32(top_k),
+                    ctypes.c_int32(sub_tiles),
+                ],
+            )
+
+            # 5. Full-GPU FP32 -> BF16 cast (also writes exact zeros when active_groups == 0)
+            conv_blocks = _cdiv(total_f32 // 4, 256)
+            _launch(
+                fns["hx6_accum_to_bf16_sm89"],
+                (max(1, conv_blocks), 1, 1),
+                (256, 1, 1),
+                stream_ptr,
+                [
+                    ctypes.c_uint64(accum_ptr),
+                    ctypes.c_uint64(output.data_ptr()),
+                    ctypes.c_int64(total_f32),
+                ],
+            )
             return
 
         # ---------------------- PREFILL (W6A8 m16n8k32) ----------------------
