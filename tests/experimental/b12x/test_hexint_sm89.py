@@ -874,23 +874,27 @@ def test_hx6_moe_w6a8_verify_threshold_and_regime_dispatch_cpu(
     monkeypatch.delenv("B12X_HX6_MOE_PREFILL_THRESHOLD", raising=False)
     monkeypatch.delenv("B12X_HX6_MOE_W6A8_VERIFY_MIN_M", raising=False)
 
-    assert _moe_w6a8_verify_min_m(256) == 32
-    assert _moe_w6a8_verify_min_m(128) == 32
+    assert _moe_w6a8_verify_min_m(256) == 64
+    assert _moe_w6a8_verify_min_m(128) == 96
+    assert _moe_w6a8_verify_min_m(None) == 64
 
-    # Default auto: TP2 (I=256) decode 1..31, verify_w6a8 32..128, prefill >=129
+    # Default auto: TP2 (I=256) decode 1..63, verify_w6a8 64..128, prefill >=129
     assert _hx6_moe_regime(1, 256) == "decode"
     assert _hx6_moe_regime(16, 256) == "decode"
-    assert _hx6_moe_regime(31, 256) == "decode"
-    assert _hx6_moe_regime(32, 256) == "verify_w6a8"
+    assert _hx6_moe_regime(32, 256) == "decode"
+    assert _hx6_moe_regime(63, 256) == "decode"
     assert _hx6_moe_regime(64, 256) == "verify_w6a8"
+    assert _hx6_moe_regime(96, 256) == "verify_w6a8"
     assert _hx6_moe_regime(128, 256) == "verify_w6a8"
     assert _hx6_moe_regime(129, 256) == "prefill"
     assert _hx6_moe_regime(512, 256) == "prefill"
 
-    # Default auto: TP4 (I=128) decode 1..31, verify_w6a8 32..256, prefill >=257
+    # Default auto: TP4 (I=128) decode 1..95, verify_w6a8 96..256, prefill >=257
     assert _hx6_moe_regime(1, 128) == "decode"
-    assert _hx6_moe_regime(31, 128) == "decode"
-    assert _hx6_moe_regime(32, 128) == "verify_w6a8"
+    assert _hx6_moe_regime(32, 128) == "decode"
+    assert _hx6_moe_regime(64, 128) == "decode"
+    assert _hx6_moe_regime(95, 128) == "decode"
+    assert _hx6_moe_regime(96, 128) == "verify_w6a8"
     assert _hx6_moe_regime(128, 128) == "verify_w6a8"
     assert _hx6_moe_regime(256, 128) == "verify_w6a8"
     assert _hx6_moe_regime(257, 128) == "prefill"
@@ -1045,7 +1049,7 @@ def test_hx6_moe_verify_w6a8_bm16_tp2_and_tp4_m1_to_512(
         )
 
     # Edge cases inside verify_w6a8: n_valid < T, n_valid == 0, and all -1 routes
-    t_edge = 32 if verify_min == "auto" else 16
+    t_edge = (96 if i_size <= 128 else 64) if verify_min == "auto" else 16
     assert _hx6_moe_regime(t_edge, i_size) == "verify_w6a8"
     x_e = (torch.randn((t_edge, h), generator=gen) * 0.4).to(torch.bfloat16).to(dev)
     ids_e = torch.randint(0, e, (t_edge, top_k), generator=gen, dtype=torch.int32)

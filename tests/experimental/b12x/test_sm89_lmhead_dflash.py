@@ -123,8 +123,8 @@ def _sqnr_db(ref: torch.Tensor, hat: torch.Tensor) -> float:
 
 def _load_quantizer_module():
     for cand in (
-        Path("/workspace/hyperflare-recipes/tools"),
         Path(__file__).resolve().parents[4] / "hyperflare-recipes" / "tools",
+        Path("/workspace/hyperflare-recipes/tools"),
     ):
         if cand.is_dir():
             tools_dir = cand

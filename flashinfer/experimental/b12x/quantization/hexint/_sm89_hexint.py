@@ -35,7 +35,8 @@ _DEFAULT_SM_COUNT_SM89 = 114  # RTX 4090 D (AD102)
 _MAX_MOE_EXPERTS = 1024
 _DEFAULT_MOE_PREFILL_THRESHOLD = 128
 _DEFAULT_MOE_PREFILL_THRESHOLD_I128 = 256
-_DEFAULT_MOE_W6A8_VERIFY_MIN_M = 32
+_DEFAULT_MOE_W6A8_VERIFY_MIN_M = 64
+_DEFAULT_MOE_W6A8_VERIFY_MIN_M_I128 = 96
 _DEFAULT_HX8_W8A16_MAX_M = 8
 _DEFAULT_HX8_MID_MAX_M = 256
 
@@ -95,14 +96,16 @@ def _moe_w6a8_verify_min_m(intermediate_size: int | None = None) -> int | None:
     """Inclusive minimum ``M`` for the mid-batch ``W6A8`` (``BM=16``, ``mma.m16n8k32``) MoE verify path.
 
     Controlled by ``B12X_HX6_MOE_W6A8_VERIFY_MIN_M``:
-      - unset / ``auto``: ``32`` (engages for ``C=4..16`` on TP2 ``I=256`` and ``C=4..32`` on TP4 ``I=128``
-        at ``W=8``, keeping ``C=1..2`` on exact ``W6A16`` decode)
+      - unset / ``auto``: ``64`` when ``intermediate_size > 128`` (TP2 ``I=256``) and
+        ``96`` when ``intermediate_size <= 128`` (TP4 ``I=128``), keeping smaller
+        verify batches on exact ``W6A16`` decode where W6A16 stays faster
       - ``off`` / ``none`` / ``disabled`` / ``false``: disable mid-batch ``W6A8`` verify
       - integer >= 1: inclusive minimum ``M`` (subject to ``M <= _moe_prefill_threshold(I)`` and ``I <= 512``)
     """
-    del intermediate_size
     raw = os.environ.get("B12X_HX6_MOE_W6A8_VERIFY_MIN_M", "").strip().lower()
     if not raw or raw == "auto":
+        if intermediate_size is not None and int(intermediate_size) <= 128:
+            return _DEFAULT_MOE_W6A8_VERIFY_MIN_M_I128
         return _DEFAULT_MOE_W6A8_VERIFY_MIN_M
     if raw in ("off", "none", "disabled", "false"):
         return None
