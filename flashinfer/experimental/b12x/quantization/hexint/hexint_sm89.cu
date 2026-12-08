@@ -225,6 +225,19 @@ __device__ __forceinline__ float a8_magic_promote(float acc, int32_t magic_bits,
     return out;
 }
 
+__device__ __forceinline__ float a8_magic_scale(int32_t magic_bits, float scale) {
+    float out;
+    asm("{\n\t"
+        ".reg .f32 t;\n\t"
+        "mov.b32 t, %1;\n\t"
+        "sub.rn.f32 t, t, 0f4B400000;\n\t"
+        "mul.rn.f32 %0, t, %2;\n\t"
+        "}"
+        : "=f"(out)
+        : "r"(magic_bits), "f"(scale));
+    return out;
+}
+
 // Pack 4 floats -> int8x4 via 0x4B400000 magic-add rounding
 __device__ __forceinline__ uint32_t f32x4_to_s8x4_magic(
     float v0, float v1, float v2, float v3, float inv_scale
@@ -356,13 +369,14 @@ __device__ __forceinline__ void fwht8_local(float v[8]) {
 
 // Half-warp Sylvester FWHT-128 (16 lanes x 8 contiguous floats = 128)
 __device__ __forceinline__ void fwht128_halfwarp8_contig(float v[8], uint32_t lane) {
+    const uint32_t hw_mask = (lane < 16u) ? 0x0000FFFFu : 0xFFFF0000u;
     fwht8_local(v);
     #pragma unroll
     for (uint32_t mask = 1u; mask <= 8u; mask <<= 1) {
         bool hi = (lane & mask) != 0u;
         #pragma unroll
         for (int j = 0; j < 8; ++j) {
-            float p = __shfl_xor_sync(0xFFFFFFFFu, v[j], mask);
+            float p = __shfl_xor_sync(hw_mask, v[j], mask);
             v[j] = hi ? (p - v[j]) : (v[j] + p);
         }
     }
@@ -727,9 +741,10 @@ extern "C" __global__ __launch_bounds__(256, 4) void hx_prep_rht128_int8_sm89(
     float amax = 0.0f;
     #pragma unroll
     for (int j = 0; j < 8; ++j) amax = fmaxf(amax, fabsf(v[j]));
+    const uint32_t hw_mask = (lane < 16u) ? 0x0000FFFFu : 0xFFFF0000u;
     #pragma unroll
     for (uint32_t mask = 8u; mask >= 1u; mask >>= 1)
-        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, mask));
+        amax = fmaxf(amax, __shfl_xor_sync(hw_mask, amax, mask));
 
     if (active) {
         const float sc = (amax > 1e-30f) ? (amax * (1.0f / 127.0f)) : 0.0f;
@@ -1012,9 +1027,10 @@ extern "C" __global__ __launch_bounds__(256, 4) void hx8_decode_tc_m8_fused_sm89
         float amax = 0.0f;
         #pragma unroll
         for (int j = 0; j < 8; ++j) amax = fmaxf(amax, fabsf(v[j]));
+        const uint32_t hw_mask = (lane < 16u) ? 0x0000FFFFu : 0xFFFF0000u;
         #pragma unroll
         for (uint32_t mask = 8u; mask >= 1u; mask >>= 1)
-            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, mask));
+            amax = fmaxf(amax, __shfl_xor_sync(hw_mask, amax, mask));
 
         float sc = 1.0f, inv = 1.0f;
         if (amax <= 1e-30f) {
@@ -4367,6 +4383,242 @@ extern "C" __global__ __launch_bounds__(256, 2) void hx6_moe_prefill_fc2_n512_no
         }
 
         if (sub + 1 < 4) {
+            __syncthreads();
+        }
+    }
+}
+
+// High-Throughput Multi-N-Tile Prefill FC2 for TP4 I == 128 (num_kb == 1) & H % 512 == 0:
+// Pins ALL 8 KiB of mid_q8 + 256 B mid_s in SMEM ONCE across 4 consecutive 128-col tiles
+// (512 cols/CTA -> 4x less mid_q8 reads, 4x fewer CTAs, ZERO cross-CTA fences/barriers!).
+// Separate 8,448 B 4-quarter drain buffer (42,496 B <= 48 KiB static SMEM) allows full
+// 2-stage cp.async double-buffering of sub+1 weights overlapped behind sub MMA + atomicAdd!
+// Single-kb direct iacc->scale->rw drain cuts 32 accumulator regs/thread (ZERO PTX spills!).
+extern "C" __global__ __launch_bounds__(256, 2) void hx6_moe_prefill_fc2_n512_i128_nofinal_sm89(
+    const int8_t* __restrict__ mid_q8,
+    const float* __restrict__ mid_s,
+    const uint32_t* __restrict__ w2_packed,
+    const uint16_t* __restrict__ s2_packed,
+    const int4* __restrict__ group_meta,
+    const int32_t* __restrict__ sorted_slots,
+    const void* __restrict__ router_weights,
+    int32_t rw_is_bf16,
+    const int32_t* __restrict__ active_out,
+    float* __restrict__ accum_f32,
+    int32_t H,
+    int32_t I,
+    int32_t top_k
+) {
+    const int bh_group = blockIdx.x;
+    const int g = blockIdx.y;
+    const int active_groups = active_out[0];
+    if (g >= active_groups) return;
+
+    const int4 meta = group_meta[g];
+    const int expert = meta.x;
+    const int slot_start = meta.y;
+    const int rows = meta.z; // 1..64
+
+    const bool use_evict = !((g + 1 < active_groups) && (group_meta[g + 1].x == expert));
+    const uint64_t policy = make_evict_first_policy();
+
+    __shared__ int32_t s_tok[64];                       //    256 B
+    __shared__ float s_rw[64];                          //    256 B
+    __shared__ __align__(16) int8_t s_a[64 * 128];      //  8,192 B (pinned!)
+    __shared__ __align__(16) float s_sa[64];            //    256 B (pinned!)
+    __shared__ __align__(16) uint32_t s_bp[2][8][4][3][32]; // 24,576 B (2-stage across sub!)
+    __shared__ __align__(16) uint16_t s_sb[2][128];     //    512 B (2-stage across sub!)
+    __shared__ __align__(16) float s_out[16][136];      //  8,704 B (0-bank-conflict 4-quarter drain)
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int wm_idx = warp >> 2; // 0: rows 0..31, 1: rows 32..63
+    const int wm = wm_idx * 32;
+    const int wn_nt = (warp & 3) * 2;
+    const int grp = lane >> 2;
+    const int t = lane & 3;
+
+    const int h16 = H >> 4;
+    const int64_t exp_w_base = static_cast<int64_t>(expert) * h16 * 384; // num_kb == 1
+    const int64_t exp_s_base = static_cast<int64_t>(expert) * h16 * 16;  // num_kb == 1
+
+    const int ldm_a_row = (lane & 7) + ((lane >> 3) & 1) * 8;
+    const int ldm_a_c16_sub = (lane >> 4);
+
+    auto issue_w = [&](int buf, int bh16) {
+        {
+            const int nt = bh16 + warp;
+            const uint32_t* src = w2_packed + exp_w_base + static_cast<int64_t>(nt) * 384;
+            uint32_t* dst = &s_bp[buf][warp][0][0][0];
+            if (use_evict) {
+                #pragma unroll
+                for (int i = 0; i < 3; ++i) {
+                    const int u4 = lane + i * 32;
+                    cp_async_cg_16_evict(cvta_smem_u32(dst + u4 * 4), src + u4 * 4, policy);
+                }
+            } else {
+                #pragma unroll
+                for (int i = 0; i < 3; ++i) {
+                    const int u4 = lane + i * 32;
+                    cp_async_cg_16(cvta_smem_u32(dst + u4 * 4), src + u4 * 4);
+                }
+            }
+        }
+        if (tid < 16) {
+            const int w_nt = tid >> 1;
+            const int h8 = (tid & 1) << 3;
+            const int nt = bh16 + w_nt;
+            cp_async_cg_16(
+                cvta_smem_u32(&s_sb[buf][w_nt * 16 + h8]),
+                &s2_packed[exp_s_base + static_cast<int64_t>(nt) * 16 + h8]);
+        }
+    };
+
+    // Prologue: load ALL mid_q8 + mid_s + sub=0 weights in ONE cp.async batch,
+    // overlapped with s_tok / s_rw metadata loads!
+    #pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const int idx = tid + i * 256;
+        const int r = idx >> 3;
+        const int c16 = idx & 7;
+        const int c16_phys = c16 ^ (r & 7);
+        const int live = (r < rows) ? 1 : 0;
+        const int safe_slot = live ? (slot_start + r) : 0;
+        cp_async_cg_16_zfill(
+            cvta_smem_u32(&s_a[r * 128 + (c16_phys << 4)]),
+            &mid_q8[static_cast<int64_t>(safe_slot) * I + (c16 << 4)],
+            live);
+    }
+    if (tid < 64) {
+        const int live = (tid < rows) ? 1 : 0;
+        const int safe_slot = live ? (slot_start + tid) : 0;
+        cp_async_ca_4_zfill(
+            cvta_smem_u32(&s_sa[tid]),
+            &mid_s[safe_slot],
+            live);
+    }
+    issue_w(0, bh_group * 32);
+    cp_async_commit();
+
+    if (tid < 64) {
+        if (tid < rows) {
+            const int orig_r = sorted_slots[slot_start + tid];
+            s_tok[tid] = orig_r / top_k;
+            s_rw[tid] = load_router_weight(router_weights, rw_is_bf16, orig_r);
+        } else {
+            s_tok[tid] = -1;
+            s_rw[tid] = 0.0f;
+        }
+    }
+    cp_async_wait<0>();
+    __syncthreads();
+
+    const int c_tid = tid & 127;
+    const int r_init = tid >> 7; // 0 or 1
+
+    #pragma unroll 1
+    for (int sub = 0; sub < 4; ++sub) {
+        const int cur = sub & 1;
+        const int nxt = cur ^ 1;
+        const int bh = bh_group * 4 + sub;
+        const int col_base = bh * 128;
+
+        // Overlap sub+1 weight & scale fetch behind sub MMA + 4-quarter drain!
+        if (sub + 1 < 4) {
+            issue_w(nxt, (bh + 1) * 8);
+            cp_async_commit();
+        }
+
+        int32_t iacc[2][4][4];
+        #pragma unroll
+        for (int ms = 0; ms < 2; ++ms)
+            #pragma unroll
+            for (int ns = 0; ns < 4; ++ns) {
+                iacc[ms][ns][0] = static_cast<int32_t>(MAGIC_I32_BITS);
+                iacc[ms][ns][1] = static_cast<int32_t>(MAGIC_I32_BITS);
+                iacc[ms][ns][2] = static_cast<int32_t>(MAGIC_I32_BITS);
+                iacc[ms][ns][3] = static_cast<int32_t>(MAGIC_I32_BITS);
+            }
+
+        #pragma unroll
+        for (int ks = 0; ks < 4; ++ks) {
+            const int c16 = ks * 2 + ldm_a_c16_sub;
+            uint32_t a0[2], a1[2], a2[2], a3[2];
+            #pragma unroll
+            for (int ms = 0; ms < 2; ++ms) {
+                const int r = wm + ms * 16 + ldm_a_row;
+                const int c16_phys = c16 ^ (r & 7);
+                ldmatrix_x4(a0[ms], a1[ms], a2[ms], a3[ms],
+                            cvta_smem_u32(&s_a[r * 128 + (c16_phys << 4)]));
+            }
+            #pragma unroll
+            for (int nt_loc = 0; nt_loc < 2; ++nt_loc) {
+                const uint32_t p0 = s_bp[cur][wn_nt + nt_loc][ks][0][lane];
+                const uint32_t p1 = s_bp[cur][wn_nt + nt_loc][ks][1][lane];
+                const uint32_t p2 = s_bp[cur][wn_nt + nt_loc][ks][2][lane];
+                uint32_t b00, b01, b10, b11;
+                unpack_16x6b_to_s8x4x4(p0, p1, p2, b00, b01, b10, b11);
+                #pragma unroll
+                for (int ms = 0; ms < 2; ++ms) {
+                    mma_int8_s32_m16n8k32(
+                        iacc[ms][nt_loc * 2 + 0][0], iacc[ms][nt_loc * 2 + 0][1],
+                        iacc[ms][nt_loc * 2 + 0][2], iacc[ms][nt_loc * 2 + 0][3],
+                        a0[ms], a1[ms], a2[ms], a3[ms], b00, b01,
+                        iacc[ms][nt_loc * 2 + 0][0], iacc[ms][nt_loc * 2 + 0][1],
+                        iacc[ms][nt_loc * 2 + 0][2], iacc[ms][nt_loc * 2 + 0][3]);
+                    mma_int8_s32_m16n8k32(
+                        iacc[ms][nt_loc * 2 + 1][0], iacc[ms][nt_loc * 2 + 1][1],
+                        iacc[ms][nt_loc * 2 + 1][2], iacc[ms][nt_loc * 2 + 1][3],
+                        a0[ms], a1[ms], a2[ms], a3[ms], b10, b11,
+                        iacc[ms][nt_loc * 2 + 1][0], iacc[ms][nt_loc * 2 + 1][1],
+                        iacc[ms][nt_loc * 2 + 1][2], iacc[ms][nt_loc * 2 + 1][3]);
+                }
+            }
+        }
+
+        // Direct iacc -> (sa * rw * sb) -> coalesced 16-row s_out -> atomicAdd
+        auto drain_quarter = [&](int target_wm_idx, int ms_idx, int base_row) {
+            if (wm_idx == target_wm_idx) {
+                const float sa0_rw = s_sa[base_row + grp] * s_rw[base_row + grp];
+                const float sa1_rw = s_sa[base_row + grp + 8] * s_rw[base_row + grp + 8];
+                #pragma unroll
+                for (int ns = 0; ns < 4; ++ns) {
+                    const int lc0 = wn_nt * 16 + ns * 8 + 2 * t;
+                    const float2 sb2 = __half22float2(
+                        *reinterpret_cast<const __half2*>(&s_sb[cur][lc0]));
+                    s_out[grp][lc0 + 0]     = a8_magic_scale(iacc[ms_idx][ns][0], sa0_rw * sb2.x);
+                    s_out[grp][lc0 + 1]     = a8_magic_scale(iacc[ms_idx][ns][1], sa0_rw * sb2.y);
+                    s_out[grp + 8][lc0 + 0] = a8_magic_scale(iacc[ms_idx][ns][2], sa1_rw * sb2.x);
+                    s_out[grp + 8][lc0 + 1] = a8_magic_scale(iacc[ms_idx][ns][3], sa1_rw * sb2.y);
+                }
+            }
+            __syncthreads();
+            const int rem = rows - base_row;
+            const int q_rows = (rem < 16) ? rem : 16;
+            for (int rr = r_init; rr < q_rows; rr += 2) {
+                const int tok = s_tok[base_row + rr];
+                atomicAdd(&accum_f32[static_cast<int64_t>(tok) * H + col_base + c_tid], s_out[rr][c_tid]);
+            }
+        };
+
+        // Quarter 0: rows 0..15 (always runs for active group since rows >= 1)
+        drain_quarter(0, 0, 0);
+        if (rows > 16) {
+            __syncthreads();
+            drain_quarter(0, 1, 16);
+        }
+        if (rows > 32) {
+            __syncthreads();
+            drain_quarter(1, 0, 32);
+        }
+        if (rows > 48) {
+            __syncthreads();
+            drain_quarter(1, 1, 48);
+        }
+
+        if (sub + 1 < 4) {
+            cp_async_wait<0>();
             __syncthreads();
         }
     }
