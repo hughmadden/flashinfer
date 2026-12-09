@@ -116,6 +116,10 @@ def _moe_w6a8_verify_min_m(intermediate_size: int | None = None) -> int | None:
     if not raw or raw == "auto":
         if intermediate_size is not None and int(intermediate_size) <= 128:
             return _DEFAULT_MOE_W6A8_VERIFY_MIN_M_I128
+        if intermediate_size is not None and int(intermediate_size) >= 512:
+            # TP=1 GB10 (I=512, 273 GB/s UMA): bandwidth-bound through M<=128 (2.25ms at M=64, 1.00x);
+            # keep exact deterministic W6A16 decode across C=1..16 unless explicitly overridden.
+            return None
         return _DEFAULT_MOE_W6A8_VERIFY_MIN_M
     if raw in ("off", "none", "disabled", "false"):
         return None
@@ -1632,8 +1636,8 @@ def hx8_gated_rmsnorm_rht128_int8_out(
     norm_before_gate: bool = True,
 ) -> None:
     """Fused GDN ``GatedRMSNorm -> RHT-128 -> INT8 + FP32 scale`` (head_dim=128)."""
-    if hidden.ndim != 3 or hidden.dtype != torch.bfloat16 or not hidden.is_contiguous():
-        raise ValueError("hidden must be contiguous BF16 [M, H, 128]")
+    if hidden.ndim != 3 or hidden.dtype != torch.bfloat16 or not hidden.is_contiguous() or (hidden.data_ptr() % 16) != 0:
+        raise ValueError("hidden must be 16-byte aligned contiguous BF16 [M, H, 128]")
     m, heads, dim = int(hidden.shape[0]), int(hidden.shape[1]), int(hidden.shape[2])
     if dim != 128:
         raise ValueError(f"hx8_gated_rmsnorm_rht128_int8_out requires head_dim=128, got {dim}")
@@ -1643,8 +1647,9 @@ def hx8_gated_rmsnorm_rht128_int8_out(
         or gate.dtype != torch.bfloat16
         or gate.stride()[1:] != (128, 1)
         or (int(gate.stride(0)) % 8) != 0
+        or (gate.data_ptr() % 16) != 0
     ):
-        raise ValueError("gate must be BF16 [M, H, 128] with 8-aligned row stride and contiguous heads")
+        raise ValueError("gate must be 16-byte aligned BF16 [M, H, 128] with 8-aligned row stride and contiguous heads")
     if weight.shape not in ((128,), (heads, 128)) or not weight.is_contiguous() or weight.dtype not in (torch.bfloat16, torch.float32):
         raise ValueError("weight must be contiguous BF16/FP32 [128] or [H, 128]")
     if activation not in ("silu", "sigmoid"):
@@ -1712,8 +1717,8 @@ def hx8_gated_rmsnorm_down_out(
     norm_before_gate: bool = True,
 ) -> None:
     """Execute fused ``GatedRMSNorm + RHT-128 + INT8 -> HX8 W8A8 out_proj`` directly into ``output``."""
-    if hidden.ndim != 3 or hidden.dtype != torch.bfloat16 or not hidden.is_contiguous():
-        raise ValueError("hidden must be contiguous BF16 [M, H, 128]")
+    if hidden.ndim != 3 or hidden.dtype != torch.bfloat16 or not hidden.is_contiguous() or (hidden.data_ptr() % 16) != 0:
+        raise ValueError("hidden must be 16-byte aligned contiguous BF16 [M, H, 128]")
     m, heads, dim = int(hidden.shape[0]), int(hidden.shape[1]), int(hidden.shape[2])
     if dim != 128:
         raise ValueError(f"hx8_gated_rmsnorm_down_out requires head_dim=128, got {dim}")
@@ -1729,8 +1734,9 @@ def hx8_gated_rmsnorm_down_out(
         or gate.dtype != torch.bfloat16
         or gate.stride()[1:] != (128, 1)
         or (int(gate.stride(0)) % 8) != 0
+        or (gate.data_ptr() % 16) != 0
     ):
-        raise ValueError("gate must be BF16 [M, H, 128] with 8-aligned row stride and contiguous heads")
+        raise ValueError("gate must be 16-byte aligned BF16 [M, H, 128] with 8-aligned row stride and contiguous heads")
     if weight.shape not in ((128,), (heads, 128)) or not weight.is_contiguous() or weight.dtype not in (torch.bfloat16, torch.float32):
         raise ValueError("weight must be contiguous BF16/FP32 [128] or [H, 128]")
     if activation not in ("silu", "sigmoid"):
@@ -1839,14 +1845,16 @@ def hx8_qsa_gate_rht128_int8_out(
         attended.stride(2) != 1
         or (int(attended.stride(0)) % 8) != 0
         or (int(attended.stride(1)) % 8) != 0
+        or (attended.data_ptr() % 16) != 0
         or projected_qkv.ndim != 2
         or projected_qkv.dtype != torch.bfloat16
         or int(projected_qkv.shape[0]) != m
         or int(projected_qkv.shape[1]) < q_heads * 512
         or projected_qkv.stride(1) != 1
         or (int(projected_qkv.stride(0)) % 8) != 0
+        or (projected_qkv.data_ptr() % 16) != 0
     ):
-        raise ValueError("attended and projected_qkv must have 8-aligned strides and BF16 dtype")
+        raise ValueError("attended and projected_qkv must be 16-byte aligned BF16 with 8-aligned strides")
     if request_ids.ndim != 1 or int(request_ids.shape[0]) != m or not request_ids.is_contiguous() or request_ids.dtype not in (torch.int32, torch.int64):
         raise ValueError("request_ids must be contiguous int32/int64 [M]")
     if x_q.dtype != torch.int8 or not x_q.is_contiguous() or int(x_q.numel()) != m * k:
@@ -1909,14 +1917,16 @@ def hx8_qsa_gate_o_proj_out(
         attended.stride(2) != 1
         or (int(attended.stride(0)) % 8) != 0
         or (int(attended.stride(1)) % 8) != 0
+        or (attended.data_ptr() % 16) != 0
         or projected_qkv.ndim != 2
         or projected_qkv.dtype != torch.bfloat16
         or int(projected_qkv.shape[0]) != m
         or int(projected_qkv.shape[1]) < q_heads * 512
         or projected_qkv.stride(1) != 1
         or (int(projected_qkv.stride(0)) % 8) != 0
+        or (projected_qkv.data_ptr() % 16) != 0
     ):
-        raise ValueError("attended and projected_qkv must have 8-aligned strides and BF16 dtype")
+        raise ValueError("attended and projected_qkv must be 16-byte aligned BF16 with 8-aligned strides")
     if request_ids.ndim != 1 or int(request_ids.shape[0]) != m or not request_ids.is_contiguous() or request_ids.dtype not in (torch.int32, torch.int64):
         raise ValueError("request_ids must be contiguous int32/int64 [M]")
     if int(output.shape[-1]) != n or int(output.numel() // n) != m or output.dtype != torch.bfloat16 or not output.is_contiguous():
