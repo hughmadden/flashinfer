@@ -2,13 +2,20 @@
 
 from __future__ import annotations
 from b12x.quantization.hexint._sm89_hexint import (
+    _cubin_arch_for_capability,
     _hx6_decode_workspace_for_t,
     _hx6_moe_regime,
     _hx6_prefill_workspace_for_t,
     _hx6_verify_w6a8_workspace_for_t,
+    _hx8_prefill_bm128_enabled,
+    _hx8_prefill_kernel_spec,
     _hx8_use_m32n64,
     _moe_prefill_threshold,
     _moe_w6a8_verify_min_m,
+    hx8_linear_prequant_out,
+    hx8_prep_rht128_int8_out,
+    hx8_swiglu_down_out,
+    hx8_swiglu_rht128_int8_out,
 )
 
 import os
@@ -1095,3 +1102,248 @@ def test_hx8_mid_all_tp4_dense_shapes_odd_m_and_m32_tile_skip(shape: tuple[int, 
         assert cos > 0.99998 and rel < 0.006, (
             f"TP4 HX8 ({n},{k}) M={m}: cos={cos:.7f}, rel={rel:.6f}"
         )
+
+
+# ---------------------------------------------------------------------------
+# 7. Wave 4 Upgrade P1: BM=128 2-Stage W8A8 HX8 Prefill & SwiGLU+RHT-128 Fusion
+# ---------------------------------------------------------------------------
+
+
+def test_zero_register_spills_all_kernels_sm121a() -> None:
+    """Prove 0 stack frame and 0 register spills across all kernels on sm_121a too."""
+    nvcc = _find_nvcc()
+    with tempfile.TemporaryDirectory() as td:
+        out_cubin = Path(td) / "hexint_sm121a.cubin"
+        proc = subprocess.run(
+            [
+                nvcc,
+                "-O3",
+                "--use_fast_math",
+                "-std=c++17",
+                "--ptxas-options=-v",
+                "--cubin",
+                "-arch=sm_121a",
+                "-o",
+                str(out_cubin),
+                str(_SOURCE),
+            ],
+            capture_output=True,
+            text=True,
+        )
+        if proc.returncode != 0 and "Unsupported gpu architecture" in (proc.stderr + proc.stdout):
+            pytest.skip("nvcc does not support sm_121a")
+        assert proc.returncode == 0, f"sm_121a nvcc failed:\n{proc.stderr}\n{proc.stdout}"
+        assert out_cubin.is_file() and out_cubin.read_bytes().startswith(b"\x7fELF")
+
+    log = proc.stderr + "\n" + proc.stdout
+    entries = re.findall(
+        r"Function properties for (\w+)\s*\n\s*(\d+) bytes stack frame, (\d+) bytes spill stores, (\d+) bytes spill loads",
+        log,
+    )
+    found = {name: (int(st), int(ss), int(sl)) for name, st, ss, sl in entries}
+    for kname in _KERNELS:
+        assert kname in found, f"kernel {kname!r} missing from sm_121a ptxas report"
+        stack, spill_st, spill_ld = found[kname]
+        assert stack == 0 and spill_st == 0 and spill_ld == 0, (
+            f"sm_121a kernel {kname} spilled: stack={stack}, stores={spill_st}, loads={spill_ld}"
+        )
+
+
+def test_p1_hx8_prefill_bm128_env_and_dispatch_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify Wave 4 P1 cubin arch routing, env toggle, and BM=128/BN=128 vs BM=128/BN=64 selection."""
+    assert _cubin_arch_for_capability((8, 9)) == "sm_89"
+    assert _cubin_arch_for_capability((12, 0)) == "sm_120a"
+    assert _cubin_arch_for_capability((12, 1)) == "sm_121a"
+
+    monkeypatch.delenv("B12X_HX8_PREFILL_BM128", raising=False)
+    assert _hx8_prefill_bm128_enabled() is True
+    for val in ("1", "true", "ON", "yes"):
+        monkeypatch.setenv("B12X_HX8_PREFILL_BM128", val)
+        assert _hx8_prefill_bm128_enabled() is True
+    for val in ("0", "false", "off", "NO"):
+        monkeypatch.setenv("B12X_HX8_PREFILL_BM128", val)
+        assert _hx8_prefill_bm128_enabled() is False
+
+    monkeypatch.setenv("B12X_HX8_PREFILL_BM128", "1")
+    # Wide prefill (M=4096) on RTX 4090 D (114 SMs) -> BM=128, BN=128
+    for n in (2048, 2560, 3088, 5120, 6176):
+        assert _hx8_prefill_kernel_spec(4096, n, sm_count=114) == (
+            "hx8_gemm_w8a8_m128n128_sm89", 128, 128, 512
+        )
+    # Narrow TP4/TP2 shards -> BM=128, BN=64 (2 CTAs/SM occupancy)
+    assert _hx8_prefill_kernel_spec(4096, 256, sm_count=114) == (
+        "hx8_gemm_w8a8_m128n64_sm89", 128, 64, 256
+    )
+    assert _hx8_prefill_kernel_spec(1024, 512, sm_count=114) == (
+        "hx8_gemm_w8a8_m128n64_sm89", 128, 64, 256
+    )
+    assert _hx8_prefill_kernel_spec(256, 6176, sm_count=114) == (
+        "hx8_gemm_w8a8_m128n64_sm89", 128, 64, 256
+    )
+    assert _hx8_prefill_kernel_spec(512, 6176, sm_count=114) == (
+        "hx8_gemm_w8a8_m128n128_sm89", 128, 128, 512
+    )
+    # GB10 Spark (48 SMs) selection
+    assert _hx8_prefill_kernel_spec(1024, 2048, sm_count=48) == (
+        "hx8_gemm_w8a8_m128n128_sm89", 128, 128, 512
+    )
+    assert _hx8_prefill_kernel_spec(512, 512, sm_count=48) == (
+        "hx8_gemm_w8a8_m128n64_sm89", 128, 64, 256
+    )
+    # M < 256 stays on BM=64
+    assert _hx8_prefill_kernel_spec(128, 6176, sm_count=114)[1] == 64
+
+    # Toggle off cleanly restores BM=64 baseline across all shapes
+    monkeypatch.setenv("B12X_HX8_PREFILL_BM128", "0")
+    for m in (256, 512, 1024, 4096):
+        for n in (256, 512, 2048, 6176):
+            kname, bm, _, _ = _hx8_prefill_kernel_spec(m, n, sm_count=114)
+            assert bm == 64 and kname in ("hx8_gemm_w8a8_m64n64_sm89", "hx8_gemm_w8a8_m64n128_sm89")
+
+
+def test_p1_hx8_prequant_and_swiglu_validation_and_source_cpu() -> None:
+    """Verify P1 source invariants (attribution + hw_mask) and CPU shape/edge validation."""
+    src = _SOURCE.read_text(encoding="utf-8")
+    assert "MiaAI-Lab / TensorFold" in src
+    assert "void hx8_gemm_w8a8_m128n128_sm89" in src
+    assert "void hx8_gemm_w8a8_m128n64_sm89" in src
+    assert "void hx8_swiglu_rht128_int8_sm89" in src
+    assert src.count("(lane < 16u) ? 0x0000FFFFu : 0xFFFF0000u") >= 4
+
+    # M=0 no-ops succeed without touching CUDA
+    sb = torch.zeros((256 // 32,), dtype=torch.uint32)
+    w_p = torch.zeros((2048 // 16, 256 // 128, 4, 4, 32), dtype=torch.uint32)
+    s_p = torch.ones((2048 // 16, 256 // 128, 16), dtype=torch.float16)
+    ws = torch.zeros((4096,), dtype=torch.uint8)
+    hx8_prep_rht128_int8_out(
+        torch.empty((0, 256), dtype=torch.bfloat16), sb,
+        torch.empty((0, 256), dtype=torch.int8), torch.empty((0, 2), dtype=torch.float32),
+    )
+    hx8_swiglu_rht128_int8_out(
+        torch.empty((0, 512), dtype=torch.bfloat16), sb,
+        torch.empty((0, 256), dtype=torch.int8), torch.empty((0, 2), dtype=torch.float32),
+    )
+    hx8_linear_prequant_out(
+        torch.empty((0, 256), dtype=torch.int8), torch.empty((0, 2), dtype=torch.float32),
+        w_p, s_p, torch.empty((0, 2048), dtype=torch.bfloat16), ws,
+    )
+    hx8_swiglu_down_out(
+        torch.empty((0, 512), dtype=torch.bfloat16), w_p, s_p, sb,
+        torch.empty((0, 2048), dtype=torch.bfloat16), ws,
+    )
+
+    # Validation checks fail closed with ValueError
+    with pytest.raises(ValueError, match="K % 128"):
+        hx8_prep_rht128_int8_out(
+            torch.empty((4, 192), dtype=torch.bfloat16), sb,
+            torch.empty((4, 192), dtype=torch.int8), torch.empty((4, 1), dtype=torch.float32),
+        )
+    with pytest.raises(ValueError, match="256"):
+        hx8_swiglu_rht128_int8_out(
+            torch.empty((4, 384), dtype=torch.bfloat16), sb,
+            torch.empty((4, 192), dtype=torch.int8), torch.empty((4, 1), dtype=torch.float32),
+        )
+    w_narrow = torch.zeros((64 // 16, 256 // 128, 4, 4, 32), dtype=torch.uint32)
+    s_narrow = torch.ones((64 // 16, 256 // 128, 16), dtype=torch.float16)
+    with pytest.raises(ValueError, match="N > 64"):
+        hx8_linear_prequant_out(
+            torch.empty((4, 256), dtype=torch.int8), torch.empty((4, 2), dtype=torch.float32),
+            w_narrow, s_narrow, torch.empty((4, 64), dtype=torch.bfloat16), ws,
+        )
+    with pytest.raises(ValueError, match="N > 64"):
+        hx8_swiglu_down_out(
+            torch.empty((4, 512), dtype=torch.bfloat16), w_narrow, s_narrow, sb,
+            torch.empty((4, 64), dtype=torch.bfloat16), ws,
+        )
+
+
+@pytest.mark.parametrize("shape", [(6176, 2048), (3088, 2048), (2048, 2048), (512, 2048), (256, 2048), (2048, 256)])
+def test_p1_hx8_bm128_prefill_parity_and_toggle_cuda(
+    shape: tuple[int, int], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """SM89 CUDA parity for BM=128 2-stage W8A8 HX8 prefill vs BM=64 baseline and FP32 oracle."""
+    dev = _require_sm89()
+    n, k = shape
+    w_i8, s_f16, w_p, s_p, sign_bits = _make_hx8_fixture(n, k, dev, seed=9800 + n + k)
+    ws = torch.empty((hx8_linear_workspace_bytes(4096, k, n),), dtype=torch.uint8, device=dev)
+    gen = torch.Generator(device="cpu").manual_seed(9900 + n)
+
+    for m in (256, 257, 385, 512, 1024, 4096):
+        x = (torch.randn((m, k), generator=gen) * 0.4).to(torch.bfloat16).to(dev)
+        out_bm128 = torch.full((m, n), float("nan"), dtype=torch.bfloat16, device=dev)
+        out_bm64 = torch.full((m, n), float("nan"), dtype=torch.bfloat16, device=dev)
+
+        monkeypatch.setenv("B12X_HX8_PREFILL_BM128", "1")
+        hx8_linear_out(x, w_p, s_p, sign_bits, out_bm128, ws)
+        monkeypatch.setenv("B12X_HX8_PREFILL_BM128", "0")
+        hx8_linear_out(x, w_p, s_p, sign_bits, out_bm64, ws)
+        torch.cuda.synchronize(dev)
+
+        assert torch.isfinite(out_bm128).all()
+        # Identical W8A8 math & INT8 activation quantization -> tight parity vs BM=64 & FP32 W8A8 ref
+        cos_toggle, rel_toggle = _cosine_and_rel_err(out_bm128, out_bm64)
+        assert cos_toggle > 0.999999 and rel_toggle < 1e-3, (
+            f"BM128 vs BM64 drift ({n},{k}) M={m}: cos={cos_toggle:.7f}, rel={rel_toggle:.6f}"
+        )
+        check_m = min(m, 128)
+        ref = hx8_linear_reference(x[:check_m], w_i8, s_f16, sign_bits, quantize_activations=True)
+        cos_ref, rel_ref = _cosine_and_rel_err(out_bm128[:check_m], ref)
+        assert cos_ref > 0.99998 and rel_ref < 0.006, (
+            f"BM128 vs ref ({n},{k}) M={m}: cos={cos_ref:.7f}, rel={rel_ref:.6f}"
+        )
+
+
+@pytest.mark.parametrize("round_silu", [True, False])
+def test_p1_hx8_prequant_and_swiglu_down_cuda_and_graph(round_silu: bool) -> None:
+    """SM89 CUDA parity & deterministic CUDA graph replay for shared pre-quant and fused SwiGLU->HX8 down."""
+    dev = _require_sm89()
+    n, k = 2048, 256
+    w_i8, s_f16, w_p, s_p, sign_bits = _make_hx8_fixture(n, k, dev, seed=9950 + int(round_silu))
+    ws = torch.empty((hx8_linear_workspace_bytes(1024, k, n),), dtype=torch.uint8, device=dev)
+    gen = torch.Generator(device="cpu").manual_seed(9960 + int(round_silu))
+
+    for m in (256, 257, 1024):
+        gate_up = (torch.randn((m, 2 * k), generator=gen) * 0.5).to(torch.bfloat16).to(dev)
+        out_fused = torch.full((m, n), float("nan"), dtype=torch.bfloat16, device=dev)
+        hx8_swiglu_down_out(gate_up, w_p, s_p, sign_bits, out_fused, ws, round_silu=round_silu)
+
+        # Reference: SwiGLU -> BF16 -> prequant -> prequant linear
+        g = gate_up[:, :k].float()
+        u = gate_up[:, k:].float()
+        sg = torch.nn.functional.silu(g)
+        if round_silu:
+            sg = sg.to(torch.bfloat16).float()
+        inter = (sg * u).to(torch.bfloat16).contiguous()
+
+        x_q = torch.empty((m, k), dtype=torch.int8, device=dev)
+        x_s = torch.empty((m, k // 128), dtype=torch.float32, device=dev)
+        hx8_prep_rht128_int8_out(inter, sign_bits, x_q, x_s)
+        out_preq = torch.full((m, n), float("nan"), dtype=torch.bfloat16, device=dev)
+        hx8_linear_prequant_out(x_q, x_s, w_p, s_p, out_preq, ws)
+
+        out_std = torch.full((m, n), float("nan"), dtype=torch.bfloat16, device=dev)
+        hx8_linear_out(inter, w_p, s_p, sign_bits, out_std, ws)
+        torch.cuda.synchronize(dev)
+
+        assert torch.equal(out_preq, out_std), f"prequant path mismatch at M={m}"
+        cos, rel = _cosine_and_rel_err(out_fused, out_std)
+        assert cos > 0.99999 and rel < 2e-3, f"fused SwiGLU->HX8 drift at M={m}: cos={cos:.7f}, rel={rel:.6f}"
+
+    # Deterministic CUDA graph replay for fused SwiGLU->HX8 down
+    m_g = 256
+    gu_buf = (torch.randn((m_g, 2 * k), generator=gen) * 0.4).to(torch.bfloat16).to(dev)
+    out_buf = torch.empty((m_g, n), dtype=torch.bfloat16, device=dev)
+    hx8_swiglu_down_out(gu_buf, w_p, s_p, sign_bits, out_buf, ws, round_silu=round_silu)
+    torch.cuda.synchronize(dev)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        hx8_swiglu_down_out(gu_buf, w_p, s_p, sign_bits, out_buf, ws, round_silu=round_silu)
+    out_buf.fill_(float("nan"))
+    graph.replay()
+    torch.cuda.synchronize(dev)
+    snap = out_buf.clone()
+    assert torch.isfinite(snap).all()
+    out_buf.fill_(float("nan"))
+    graph.replay()
+    torch.cuda.synchronize(dev)
+    assert torch.equal(out_buf, snap)

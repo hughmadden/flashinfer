@@ -16,15 +16,20 @@ from b12x.quantization.hexint._sm89_hc_fusion import (
     _KERNELS,
     _SOURCE,
     Sm89CubinProgram,
+    _cubin_arch_for_capability,
     _find_nvcc,
     hc_down_act_kernel_spec,
     hc_down_act_reference,
+    hc_norm_down_act_reference,
+    hc_prefill_fusion_enabled,
     hx_hc_down_act_flags_count,
     hx_hc_down_act_sm89,
     hx_hc_down_act_workspace_bytes,
+    hx_hc_norm_down_act_sm89,
     hx_moe_mix_hc_writeback_norm_sm89,
     hx_moe_topk_f32_mix_hc_writeback_norm_sm89,
     launch_sm89_hc_down_act,
+    launch_sm89_hc_norm_down_act,
     launch_sm89_moe_mix_hc_writeback_norm,
     load_sm89_hc_fusion_functions,
     moe_mix_hc_writeback_norm_reference,
@@ -249,6 +254,8 @@ def test_custom_ops_registered_and_fake_tensor_safe() -> None:
         "sm89_moe_mix_hc_writeback",
         "sm89_hc_down_act",
         "sm89_hc_down_act_inject",
+        "sm89_hc_norm_down_act",
+        "sm89_hc_norm_down_act_inject",
     ):
         assert hasattr(torch.ops.b12x, op_name)
 
@@ -284,6 +291,28 @@ def test_custom_ops_registered_and_fake_tensor_safe() -> None:
             norm, w_packed[:lowrank], flags, lowrank=lowrank, has_injection=False, streams=s
         )
         assert bn_final.shape == (m, lowrank) and inj_none is None
+
+        # Wave 4 P3 large-M prefill FakeTensor tracing (M=1024 and M=4096)
+        for m_pf in (1024, 4096):
+            res_pf = torch.empty((m_pf, s * h), dtype=torch.bfloat16)
+            w_pf = torch.empty((272, s * h), dtype=torch.bfloat16)
+            flags_pf = torch.empty((256,), dtype=torch.int32)
+            bn_pf, inj_pf = launch_sm89_hc_down_act(
+                res_pf, w_pf, flags_pf, lowrank=256, has_injection=True, streams=s
+            )
+            assert bn_pf.shape == (m_pf, 256) and inj_pf.shape == (m_pf, 4)
+
+            nm_pf, bn_npf, inj_npf = launch_sm89_hc_norm_down_act(
+                res_pf, gain, w_pf, flags_pf, eps=1e-6, lowrank=256, has_injection=True, streams=s
+            )
+            assert nm_pf.shape == (m_pf, s * h)
+            assert bn_npf.shape == (m_pf, 256) and inj_npf.shape == (m_pf, 4)
+
+            nm_pf2, bn_npf2, inj_npf2 = launch_sm89_hc_norm_down_act(
+                res_pf, gain, w_pf[:256], flags_pf, eps=1e-6, lowrank=256, has_injection=False, streams=s
+            )
+            assert nm_pf2.shape == (m_pf, s * h)
+            assert bn_npf2.shape == (m_pf, 256) and inj_npf2 is None
 
 
 # ---------------------------------------------------------------------------
@@ -450,3 +479,248 @@ def test_sm89_hc_fusion_cuda_graph_replay() -> None:
         assert torch.equal(norm_g, norm_w)
         assert torch.equal(bn_g, bn_w)
         assert torch.equal(inj_g, inj_w)
+
+
+# ---------------------------------------------------------------------------
+# 4. Wave 4 Upgrade P3: Large-M (M > 64) BF16 Tensor-Core HC Prefill Fusion
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "arch,fast_math",
+    [("sm_89", True), ("sm_121a", False), ("sm_121a", True)],
+)
+def test_zero_register_spills_hc_fusion_fast_math_and_sm121a(arch: str, fast_math: bool) -> None:
+    """Prove 0 stack frame and 0 register spills on all 7 HC fusion kernels across sm_89/sm_121a."""
+    nvcc = _find_nvcc()
+    cmd = [nvcc, "-O3", "-std=c++17", "--ptxas-options=-v", "--cubin", f"-arch={arch}"]
+    if fast_math:
+        cmd.append("--use_fast_math")
+    with tempfile.TemporaryDirectory() as td:
+        out_cubin = Path(td) / f"hc_fusion_{arch}.cubin"
+        proc = subprocess.run(
+            [*cmd, "-o", str(out_cubin), str(_SOURCE)],
+            capture_output=True,
+            text=True,
+        )
+        if proc.returncode != 0 and "Unsupported gpu architecture" in (proc.stderr + proc.stdout):
+            pytest.skip(f"nvcc does not support {arch}")
+        assert proc.returncode == 0, f"nvcc {arch} failed:\n{proc.stderr}\n{proc.stdout}"
+        assert out_cubin.is_file() and out_cubin.read_bytes().startswith(b"\x7fELF")
+
+    log = proc.stderr + "\n" + proc.stdout
+    entries = re.findall(
+        r"Function properties for (\w+)\s*\n\s*(\d+) bytes stack frame, (\d+) bytes spill stores, (\d+) bytes spill loads",
+        log,
+    )
+    found = {name: (int(st), int(ss), int(sl)) for name, st, ss, sl in entries}
+    for kname in _KERNELS:
+        assert kname in found, f"kernel {kname!r} missing from {arch} ptxas report"
+        stack, spill_st, spill_ld = found[kname]
+        assert stack == 0 and spill_st == 0 and spill_ld == 0, (
+            f"{arch} kernel {kname} spilled: stack={stack}, stores={spill_st}, loads={spill_ld}"
+        )
+
+
+@pytest.mark.parametrize(
+    "k,lowranks",
+    [
+        (8192, (256, 128, 64)),
+        (10240, (320, 160, 80)),
+    ],
+)
+@pytest.mark.parametrize("m", [65, 128, 256, 512, 1024, 2048, 4096, 4352])
+@pytest.mark.parametrize("has_injection", [True, False])
+@pytest.mark.parametrize("fuse_norm", [False, True])
+def test_p3_hc_prefill_kernel_spec_and_workspace_sizing_cpu(
+    k: int, lowranks: tuple[int, ...], m: int, has_injection: bool, fuse_norm: bool
+) -> None:
+    """Verify tiered M > 64 prefill dispatch, single-CTA N<=264 coverage, and split-K sizing."""
+    expected_name = (
+        "hx_hc_norm_down_act_prefill_bf16_sm89"
+        if fuse_norm
+        else "hx_hc_down_act_prefill_bf16_sm89"
+    )
+    for sm_count in (114, 48):
+        for lowrank in lowranks:
+            kname, bm, n_tiles, m_tiles, sk = hc_down_act_kernel_spec(
+                m, k, lowrank, has_injection=has_injection, sm_count=sm_count, fuse_norm=fuse_norm, streams=4
+            )
+            assert kname == expected_name
+            assert bm == 32
+            n_active = lowrank + (4 if has_injection else 0)
+            assert n_tiles == (1 if n_active <= 264 else (n_active + 255) // 256)
+            assert m_tiles == (m + 31) // 32
+            if fuse_norm:
+                assert sk in (1, 2, 4) and (4 % sk) == 0
+            else:
+                assert 1 <= sk <= 16
+            if m >= 4096:
+                assert sk == 1
+            ws = hx_hc_down_act_workspace_bytes(
+                m, k, lowrank, has_injection=has_injection, sm_count=sm_count, fuse_norm=fuse_norm, streams=4
+            )
+            assert ws % 256 == 0
+            assert (ws == 0) == (sk == 1)
+            flags = hx_hc_down_act_flags_count(m, lowrank, has_injection=has_injection, fuse_norm=fuse_norm)
+            assert flags == n_tiles * m_tiles
+
+
+def test_p3_hc_prefill_env_source_and_validation_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify P3 cubin arch routing, env toggle, zero HC_FP8, attribution, and input guards."""
+    assert _cubin_arch_for_capability((8, 9)) == "sm_89"
+    assert _cubin_arch_for_capability((12, 1)) == "sm_121a"
+
+    monkeypatch.delenv("FLARE_HC_PREFILL_FUSION", raising=False)
+    assert hc_prefill_fusion_enabled() is True
+    monkeypatch.setenv("FLARE_HC_PREFILL_FUSION", "0")
+    assert hc_prefill_fusion_enabled() is False
+    monkeypatch.setenv("FLARE_HC_PREFILL_FUSION", "1")
+    assert hc_prefill_fusion_enabled() is True
+
+    src = _SOURCE.read_text(encoding="utf-8")
+    assert "MiaAI-Lab / TensorFold" in src
+    assert "void hx_hc_down_act_prefill_bf16_sm89" in src
+    assert "void hx_hc_norm_down_act_prefill_bf16_sm89" in src
+    # Zero FP8 shortcuts in HyperConnection kernels (strictly BF16 weights!)
+    assert "e4m3" not in src.lower()
+
+    with pytest.raises(ValueError, match="divide streams"):
+        hc_down_act_kernel_spec(256, 8192, 256, fuse_norm=True, streams=4, split_k_override=3)
+    with pytest.raises(ValueError, match="divisible by 32 \\* streams"):
+        hc_down_act_kernel_spec(256, 96, 64, fuse_norm=True, streams=4)
+    with pytest.raises(ValueError, match="M in"):
+        hc_down_act_kernel_spec(20000, 8192, 256)
+
+
+@pytest.mark.parametrize("lowrank", [64, 128, 256])
+@pytest.mark.parametrize("has_injection", [True, False])
+def test_p3_hc_norm_down_act_reference_parity_cpu(lowrank: int, has_injection: bool) -> None:
+    """Verify hc_norm_down_act_reference matches grouped_rmsnorm + hc_down_act_reference bit-for-bit."""
+    gen = torch.Generator().manual_seed(8800 + lowrank + int(has_injection))
+    m, k = 16, 8192
+    x = (torch.randn((m, k), generator=gen) * 0.4).to(torch.bfloat16)
+    raw_w = (torch.randn((k,), generator=gen) * 0.05).float()
+    gain = (1.0 + raw_w).contiguous()
+    n_padded = ((lowrank + (4 if has_injection else 0) + 15) // 16) * 16
+    w_down = (torch.randn((n_padded, k), generator=gen) * 0.02).to(torch.bfloat16)
+
+    nm, bn, inj = hc_norm_down_act_reference(
+        x, gain, w_down, eps=1e-6, lowrank=lowrank, has_injection=has_injection, streams=4
+    )
+    ref_nm = hc_ref.grouped_rmsnorm(x, raw_w, streams=4, eps=1e-6)
+    ref_bn, ref_inj = hc_down_act_reference(
+        ref_nm, w_down, lowrank=lowrank, has_injection=has_injection, streams=4
+    )
+    assert torch.equal(nm, ref_nm)
+    assert torch.equal(bn, ref_bn)
+    if has_injection:
+        assert torch.equal(inj, ref_inj)
+    else:
+        assert inj is None
+
+
+@pytest.mark.parametrize("lowrank", [64, 128, 256, 320])
+@pytest.mark.parametrize("m", [65, 129, 256, 1024, 4096])
+@pytest.mark.parametrize("has_injection", [True, False])
+def test_p3_sm89_hc_prefill_down_act_and_norm_down_act_cuda(
+    lowrank: int, m: int, has_injection: bool
+) -> None:
+    """SM89 CUDA parity for M > 64 BF16 TC prefill hc.down + ScaledSiLU & fused grouped_rmsnorm."""
+    dev = _require_sm89()
+    gen = torch.Generator(device="cpu").manual_seed(8900 + lowrank + m + int(has_injection))
+    k = 10240 if lowrank == 320 else 8192
+    n_padded = ((lowrank + (4 if has_injection else 0) + 15) // 16) * 16
+    x = (torch.randn((m, k), generator=gen) * 0.15).to(torch.bfloat16).to(dev)
+    gain = (1.0 + torch.randn((k,), generator=gen) * 0.05).float().to(dev)
+    w = (torch.randn((n_padded, k), generator=gen) * 0.02).to(torch.bfloat16).to(dev)
+    if has_injection:
+        w[lowrank + 4 :].zero_()
+
+    bn = torch.empty((m, lowrank), dtype=torch.bfloat16, device=dev)
+    inj = torch.empty((m, 4), dtype=torch.bfloat16, device=dev) if has_injection else None
+    flags = torch.zeros(
+        (hx_hc_down_act_flags_count(m, lowrank, has_injection=has_injection, fuse_norm=False),),
+        dtype=torch.int32,
+        device=dev,
+    )
+
+    # 1. Pre-normalized hx_hc_down_act_sm89 (auto split_k + explicit split_k=1)
+    for sk in (None, 1):
+        hx_hc_down_act_sm89(x, w, bn, inj, streams=4, flags=flags, split_k=sk)
+        torch.cuda.synchronize(dev)
+        assert int(flags.abs().sum().item()) == 0
+        check_m = min(m, 128)
+        ref_bn, ref_inj = hc_down_act_reference(
+            x[:check_m], w, lowrank=lowrank, has_injection=has_injection, streams=4
+        )
+        torch.testing.assert_close(bn[:check_m], ref_bn, rtol=2e-2, atol=2e-2)
+        if has_injection:
+            torch.testing.assert_close(inj[:check_m], ref_inj, rtol=2e-2, atol=2e-2)
+
+    # 2. Fused grouped_rmsnorm + hc.down + ScaledSiLU (auto split_k + explicit split_k=2)
+    norm_out = torch.empty_like(x)
+    for sk in (None, 2):
+        hx_hc_norm_down_act_sm89(
+            x, gain, w, norm_out, bn, inj, eps=1e-6, streams=4, flags=flags, split_k=sk
+        )
+        torch.cuda.synchronize(dev)
+        assert int(flags.abs().sum().item()) == 0
+        check_m = min(m, 128)
+        ref_nm, ref_bn, ref_inj = hc_norm_down_act_reference(
+            x[:check_m], gain, w, eps=1e-6, lowrank=lowrank, has_injection=has_injection, streams=4
+        )
+        torch.testing.assert_close(norm_out[:check_m], ref_nm, rtol=2e-2, atol=2e-2)
+        torch.testing.assert_close(bn[:check_m], ref_bn, rtol=2e-2, atol=2e-2)
+        if has_injection:
+            torch.testing.assert_close(inj[:check_m], ref_inj, rtol=2e-2, atol=2e-2)
+
+
+@pytest.mark.parametrize("m", [256, 4096])
+def test_p3_sm89_hc_prefill_cuda_graph_replay(m: int) -> None:
+    """Verify CUDA-graph capture & bit-exact deterministic replay for P3 prefill kernels."""
+    dev = _require_sm89()
+    prepare_sm89_hc_fusion_program(dev)
+    load_sm89_hc_fusion_functions(dev)
+
+    k, lowrank, s = 8192, 256, 4
+    gen = torch.Generator(device="cpu").manual_seed(9100 + m)
+    res = (torch.randn((m, k), generator=gen) * 0.25).to(torch.bfloat16).to(dev)
+    gain = (1.0 + torch.randn((k,), generator=gen) * 0.05).float().to(dev)
+    w = (torch.randn((272, k), generator=gen) * 0.02).to(torch.bfloat16).to(dev)
+    flags = torch.zeros((256,), dtype=torch.int32, device=dev)
+
+    nm_w, bn_w, inj_w = launch_sm89_hc_norm_down_act(
+        res, gain, w, flags, eps=1e-6, lowrank=lowrank, has_injection=True, streams=s
+    )
+    bn2_w, inj2_w = launch_sm89_hc_down_act(
+        nm_w, w, flags, lowrank=lowrank, has_injection=True, streams=s
+    )
+    torch.cuda.synchronize(dev)
+
+    graph = torch.cuda.CUDAGraph()
+    stream = torch.cuda.Stream(device=dev)
+    stream.wait_stream(torch.cuda.current_stream(dev))
+    with torch.cuda.graph(graph, stream=stream):
+        nm_g, bn_g, inj_g = launch_sm89_hc_norm_down_act(
+            res, gain, w, flags, eps=1e-6, lowrank=lowrank, has_injection=True, streams=s
+        )
+        bn2_g, inj2_g = launch_sm89_hc_down_act(
+            nm_g, w, flags, lowrank=lowrank, has_injection=True, streams=s
+        )
+    torch.cuda.current_stream(dev).wait_stream(stream)
+
+    for _ in range(3):
+        nm_g.zero_()
+        bn_g.zero_()
+        inj_g.zero_()
+        bn2_g.zero_()
+        inj2_g.zero_()
+        graph.replay()
+        torch.cuda.synchronize(dev)
+        assert int(flags.abs().sum().item()) == 0
+        assert torch.equal(nm_g, nm_w)
+        assert torch.equal(bn_g, bn_w)
+        assert torch.equal(inj_g, inj_w)
+        assert torch.equal(bn2_g, bn2_w)
+        assert torch.equal(inj2_g, inj2_w)

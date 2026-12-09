@@ -25,6 +25,17 @@
 //      barrier guarantees 100% CUDA graph replay safety with zero extra
 //      zeroing launches.
 //
+//   4. hx_hc_down_act_prefill_bf16_sm89 & hx_hc_norm_down_act_prefill_bf16_sm89
+//      (Wave 4 Upgrade P3, M > 64 prefill, strictly BF16 weights — ZERO HC_FP8):
+//      2-stage cp.async.cg pipelined BF16 Tensor-Core (mma.m16n8k16) tiled
+//      BM=32 full-N (single read of [M, 8192] across all N_active<=264 cols)
+//      split-K hc.down + ScaledSiLU (+ optional fused grouped_rmsnorm input
+//      eliminating the 64 MiB normalized round-trip at M=4096), with reverse-M
+//      L2-warm scheduling and self-clearing GPU-scope split-K arrival barrier.
+//      Attribution: split-K fused Hyper-Connection prefill pipeline inspired by
+//      MiaAI-Lab / TensorFold (Morrowmake flashnext_hcn.cuh), adapted to strict
+//      exact BF16 Tensor Core execution (zero HC_FP8) on sm_89 and sm_121a.
+//
 // Safety invariants:
 //   - ZERO PTX register spills (0 bytes stack, 0 spill stores, 0 spill loads).
 //   - NEVER calls __shfl_xor_sync(0xFFFFFFFFu, ...) inside divergent half-warp
@@ -90,6 +101,57 @@ __device__ __forceinline__ float ldcg_f32(const float* ptr) {
     float v;
     asm volatile("ld.global.cg.f32 %0, [%1];" : "=f"(v) : "l"(ptr));
     return v;
+}
+
+__device__ __forceinline__ float2 ldcg_f32x2(const float2* ptr) {
+    float2 v;
+    asm volatile("ld.global.cg.v2.f32 {%0, %1}, [%2];" : "=f"(v.x), "=f"(v.y) : "l"(ptr));
+    return v;
+}
+
+__device__ __forceinline__ uint32_t cvta_smem_u32(const void* ptr) {
+    return static_cast<uint32_t>(__cvta_generic_to_shared(ptr));
+}
+
+__device__ __forceinline__ void cp_async_cg_16_zfill(
+    uint32_t smem_addr, const void* gmem_ptr, int32_t live
+) {
+    asm volatile(
+        "{\n\t"
+        ".reg .pred p;\n\t"
+        ".reg .u32 n;\n\t"
+        "setp.ne.b32 p, %2, 0;\n\t"
+        "selp.u32 n, 16, 0, p;\n\t"
+        "cp.async.cg.shared.global.L2::128B [%0], [%1], 16, n;\n\t"
+        "}\n"
+        :: "r"(smem_addr), "l"(gmem_ptr), "r"(live));
+}
+
+__device__ __forceinline__ void cp_async_commit() {
+    asm volatile("cp.async.commit_group;\n" :::);
+}
+
+template <int N>
+__device__ __forceinline__ void cp_async_wait() {
+    asm volatile("cp.async.wait_group %0;\n" :: "n"(N));
+}
+
+__device__ __forceinline__ void ldmatrix_x4(
+    uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, uint32_t smem_addr
+) {
+    asm volatile(
+        "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+        : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
+        : "r"(smem_addr));
+}
+
+__device__ __forceinline__ void ldmatrix_x2(
+    uint32_t& r0, uint32_t& r1, uint32_t smem_addr
+) {
+    asm volatile(
+        "ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0, %1}, [%2];\n"
+        : "=r"(r0), "=r"(r1)
+        : "r"(smem_addr));
 }
 
 __device__ __forceinline__ void fence_acq_rel_gpu() {
@@ -741,5 +803,477 @@ extern "C" __global__ __launch_bounds__(128, 2) void hx_hc_down_act_regtc_m32_sm
     hx_hc_down_act_regtc_impl<4>(
         X, W, bottleneck, injection, partials, flags,
         M, K, lowrank, has_injection, streams, split_k
+    );
+}
+
+// ============================================================================
+// Kernel 3: Wave 4 Upgrade P3 — Large-M (M > 64) Tiled BF16 Tensor-Core Fused
+//           hc.down + ScaledSiLU (+ Optional Fused grouped_rmsnorm)
+//
+// Design:
+//   - Strictly exact BF16 weights & BF16 Tensor Cores (mma.m16n8k16.f32.bf16)
+//     with FP32 accumulation — ZERO HC_FP8 precision shortcuts!
+//   - BM=32, BK=32, 256 threads (8 warps = 2M x 4N), 2-stage cp.async.cg,
+//     0-bank-conflict c16 ^ ((r >> 1) & 3) SMEM swizzle (~22.1 KiB SMEM,
+//     fits 2 CTAs/SM in default 48 KiB SMEM with 0 register spills).
+//   - Single CTA covers up to 264 output cols (all of Qwen4 TP1/TP2/TP4
+//     lowrank in {64, 128, 256} + optional 4 injection cols = 260), reading
+//     each [BM, 8192] activation slab ONCE instead of 2-5x!
+//   - Reverse-M CTA scheduling keeps L2-hot tail rows from combine_norm warm
+//     and leaves low-index rows warm for the subsequent HC gate.
+//   - FUSE_NORM=true fuses grouped_rmsnorm directly into the K-loop stream by
+//     stream (split_k divides streams), writing normalized [M, K] once and
+//     feeding BF16 tiles straight into SMEM/Tensor Cores (eliminating the
+//     64 MiB normalized DRAM re-read at M=4096!).
+//   - Attribution: split-K fused Hyper-Connection prefill pipeline inspired by
+//     MiaAI-Lab / TensorFold (Morrowmake flashnext_hcn.cuh).
+// ============================================================================
+
+__device__ __forceinline__ float hc_scaled_silu_f32(float val, float inv_streams) {
+    const float p_bf = __bfloat162float(__float2bfloat16_rn(val));
+    const float s_bf = __bfloat162float(__float2bfloat16_rn(p_bf * inv_streams));
+    return s_bf * fast_sigmoid_f32(s_bf);
+}
+
+__device__ __forceinline__ void hc_down_act_store_pair(
+    float v0,
+    float v1,
+    int gm,
+    int gn,
+    int M,
+    int N_active,
+    int lowrank,
+    float inv_streams,
+    __nv_bfloat16* __restrict__ bottleneck,
+    __nv_bfloat16* __restrict__ injection
+) {
+    if (gm < M && gn < N_active) {
+        if (gn < lowrank) {
+            const float a0 = hc_scaled_silu_f32(v0, inv_streams);
+            const float a1 = hc_scaled_silu_f32(v1, inv_streams);
+            *reinterpret_cast<uint32_t*>(&bottleneck[(size_t)gm * lowrank + gn]) =
+                f32x2_to_bf16x2_u32(a0, a1);
+        } else if (injection != nullptr) {
+            *reinterpret_cast<uint32_t*>(&injection[(size_t)gm * 4 + (gn - lowrank)]) =
+                f32x2_to_bf16x2_u32(v0, v1);
+        }
+    }
+}
+
+template <bool FUSE_NORM>
+__device__ __forceinline__ void hx_hc_down_act_prefill_bf16_impl(
+    const __nv_bfloat16* __restrict__ X,          // [M, K] (normalized if !FUSE_NORM, raw residual if FUSE_NORM)
+    const float* __restrict__ norm_gain,          // optional [K] FP32 (1 + w), used when FUSE_NORM
+    const __nv_bfloat16* __restrict__ W,          // [>= N_active, K] BF16
+    __nv_bfloat16* __restrict__ norm_out,         // optional [M, K] BF16, written when FUSE_NORM
+    __nv_bfloat16* __restrict__ bottleneck,       // [M, lowrank] BF16
+    __nv_bfloat16* __restrict__ injection,        // optional [M, 4] BF16
+    float* __restrict__ partials,                 // optional [tiles, split_k, BM * bn_stride]
+    uint32_t* __restrict__ flags,                 // optional [tiles], self-clearing
+    float eps,
+    int32_t M,
+    int32_t K,
+    int32_t lowrank,
+    int32_t has_injection,
+    int32_t streams,
+    int32_t split_k
+) {
+    constexpr int BM = 32;
+    constexpr int BK = 32;
+    constexpr int SB_ROWS = 136; // 128 regular + 8 padded tail for 4 injection cols
+
+    __shared__ __align__(16) uint16_t sA[2][BM * BK];      //  4,096 B
+    __shared__ __align__(16) uint16_t sB[2][SB_ROWS * BK]; // 17,408 B
+    __shared__ float s_inv_rms[BM];                        //    128 B
+
+    const int tid = threadIdx.x;        // 0..255
+    const int warp = tid >> 5;          // 0..7
+    const int lane = tid & 31;          // 0..31
+    const int warp_m = warp >> 2;       // 0..1
+    const int warp_n = warp & 3;        // 0..3
+    const int wm = warp_m * 16;         // 0, 16
+    const int wn = warp_n * 32;         // 0, 32, 64, 96
+    const int g = lane >> 2;            // 0..7
+    const int t = lane & 3;             // 0..3
+
+    const int n_tile = blockIdx.x;
+    // Reverse-M scheduling consumes L2-hot tail rows from combine_norm first
+    // and leaves low-index rows warm for the subsequent HC gate.
+    const int m_tile = (static_cast<int>(gridDim.y) - 1) - static_cast<int>(blockIdx.y);
+    const int k_slice = blockIdx.z;
+    const int tile_id = m_tile * static_cast<int>(gridDim.x) + n_tile;
+
+    const int m0 = m_tile * BM;
+    const int N_active = lowrank + (has_injection ? 4 : 0);
+    const int bn_cta_max = (N_active <= 264) ? 264 : 256;
+    const int n_cta_start = n_tile * 256;
+    const int n_cta_end = min(N_active, n_cta_start + bn_cta_max);
+    const int n_cta_len = n_cta_end - n_cta_start;
+    if (n_cta_len <= 0 || m0 >= M) {
+        return;
+    }
+
+    const bool has_chunk1 = (n_cta_len > 136);
+    const bool has_tail = has_chunk1 ? (n_cta_len > 256) : (n_cta_len > 128);
+    const int bn_stride = ((min(N_active, bn_cta_max) + 7) & ~7);
+
+    const int ldm_a_row = (lane & 7) + ((lane >> 3) & 1) * 8;
+    const int ldm_a_c16_sub = (lane >> 4);
+    const int ldm_b_row = (lane & 7) + (lane >> 4) * 8;
+    const int ldm_b_c16_sub = (lane >> 3) & 1;
+
+    float c0[4][4];
+    float c1[4][4];
+    float ct[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    #pragma unroll
+    for (int ns = 0; ns < 4; ++ns) {
+        c0[ns][0] = c0[ns][1] = c0[ns][2] = c0[ns][3] = 0.0f;
+        c1[ns][0] = c1[ns][1] = c1[ns][2] = c1[ns][3] = 0.0f;
+    }
+
+    auto issue_a = [&](int buf, int k_off) {
+        if (tid < 128) {
+            const int r = tid >> 2;  // 0..31
+            const int c16 = tid & 3; // 0..3 (8 BF16 = 16 B)
+            const int c16_phys = c16 ^ ((r >> 1) & 3);
+            const int gr = m0 + r;
+            const int live_a = (gr < M) ? 1 : 0;
+            if constexpr (FUSE_NORM) {
+                uint4 nm_v4 = make_uint4(0u, 0u, 0u, 0u);
+                if (live_a) {
+                    const int k_col = k_off + (c16 << 3);
+                    const uint4 rv = ld_global_nc_v4(X + static_cast<size_t>(gr) * K + k_col);
+                    const float inv = s_inv_rms[r];
+                    const float4 g_lo = ld_global_nc_f4(norm_gain + k_col);
+                    const float4 g_hi = ld_global_nc_f4(norm_gain + k_col + 4);
+                    const float2 f0 = bf16x2_u32_to_f32x2(rv.x);
+                    const float2 f1 = bf16x2_u32_to_f32x2(rv.y);
+                    const float2 f2 = bf16x2_u32_to_f32x2(rv.z);
+                    const float2 f3 = bf16x2_u32_to_f32x2(rv.w);
+                    nm_v4.x = f32x2_to_bf16x2_u32(f0.x * inv * g_lo.x, f0.y * inv * g_lo.y);
+                    nm_v4.y = f32x2_to_bf16x2_u32(f1.x * inv * g_lo.z, f1.y * inv * g_lo.w);
+                    nm_v4.z = f32x2_to_bf16x2_u32(f2.x * inv * g_hi.x, f2.y * inv * g_hi.y);
+                    nm_v4.w = f32x2_to_bf16x2_u32(f3.x * inv * g_hi.z, f3.y * inv * g_hi.w);
+                    if (norm_out != nullptr && n_tile == 0) {
+                        st_global_v4(norm_out + static_cast<size_t>(gr) * K + k_col, nm_v4);
+                    }
+                }
+                *reinterpret_cast<uint4*>(&sA[buf][r * BK + (c16_phys << 3)]) = nm_v4;
+            } else {
+                const int safe_r = live_a ? gr : 0;
+                cp_async_cg_16_zfill(
+                    cvta_smem_u32(&sA[buf][r * BK + (c16_phys << 3)]),
+                    X + static_cast<size_t>(safe_r) * K + k_off + (c16 << 3),
+                    live_a);
+            }
+        }
+    };
+
+    auto issue_b = [&](int buf, int k_off, int col_off, bool with_tail) {
+        const int n_base = n_cta_start + col_off;
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int idx = tid + i * 256; // 0..511 -> 128 rows x 4 c16
+            const int r = idx >> 2;
+            const int c16 = idx & 3;
+            const int c16_phys = c16 ^ ((r >> 1) & 3);
+            const int gn = n_base + r;
+            const int live_b = (gn < n_cta_end) ? 1 : 0;
+            const int safe_n = live_b ? gn : 0;
+            cp_async_cg_16_zfill(
+                cvta_smem_u32(&sB[buf][r * BK + (c16_phys << 3)]),
+                W + static_cast<size_t>(safe_n) * K + k_off + (c16 << 3),
+                live_b);
+        }
+        if (with_tail && tid < 32) {
+            const int r = 128 + (tid >> 2); // 128..135 (8 rows x 4 c16 = 32 uint4)
+            const int c16 = tid & 3;
+            const int c16_phys = c16 ^ ((r >> 1) & 3);
+            const int gn = n_base + r;
+            const int live_b = (gn < n_cta_end) ? 1 : 0;
+            const int safe_n = live_b ? gn : 0;
+            cp_async_cg_16_zfill(
+                cvta_smem_u32(&sB[buf][r * BK + (c16_phys << 3)]),
+                W + static_cast<size_t>(safe_n) * K + k_off + (c16 << 3),
+                live_b);
+        }
+    };
+
+    auto compute_chunk = [&](int a_buf, int b_buf, float acc[4][4], bool with_tail) {
+        #pragma unroll
+        for (int ksub = 0; ksub < 2; ++ksub) {
+            const int ra = wm + ldm_a_row;
+            const int ca = (ksub * 2 + ldm_a_c16_sub) ^ ((ra >> 1) & 3);
+            uint32_t a0, a1, a2, a3;
+            ldmatrix_x4(a0, a1, a2, a3, cvta_smem_u32(&sA[a_buf][ra * BK + (ca << 3)]));
+
+            #pragma unroll
+            for (int np = 0; np < 2; ++np) {
+                const int rb = wn + np * 16 + ldm_b_row;
+                const int cb = (ksub * 2 + ldm_b_c16_sub) ^ ((rb >> 1) & 3);
+                uint32_t b00, b01, b10, b11;
+                ldmatrix_x4(b00, b01, b10, b11, cvta_smem_u32(&sB[b_buf][rb * BK + (cb << 3)]));
+                mma_bf16_f32_m16n8k16(
+                    acc[np * 2 + 0][0], acc[np * 2 + 0][1], acc[np * 2 + 0][2], acc[np * 2 + 0][3],
+                    a0, a1, a2, a3, b00, b01,
+                    acc[np * 2 + 0][0], acc[np * 2 + 0][1], acc[np * 2 + 0][2], acc[np * 2 + 0][3]);
+                mma_bf16_f32_m16n8k16(
+                    acc[np * 2 + 1][0], acc[np * 2 + 1][1], acc[np * 2 + 1][2], acc[np * 2 + 1][3],
+                    a0, a1, a2, a3, b10, b11,
+                    acc[np * 2 + 1][0], acc[np * 2 + 1][1], acc[np * 2 + 1][2], acc[np * 2 + 1][3]);
+            }
+
+            if (with_tail && warp_n == 3) {
+                const int rb = 128 + (lane & 7);
+                const int cb = (ksub * 2 + ldm_b_c16_sub) ^ ((rb >> 1) & 3);
+                uint32_t b00, b01;
+                ldmatrix_x2(b00, b01, cvta_smem_u32(&sB[b_buf][rb * BK + (cb << 3)]));
+                mma_bf16_f32_m16n8k16(
+                    ct[0], ct[1], ct[2], ct[3],
+                    a0, a1, a2, a3, b00, b01,
+                    ct[0], ct[1], ct[2], ct[3]);
+            }
+        }
+    };
+
+    auto run_k_range = [&](int kt_start, int kt_end) {
+        if (kt_start >= kt_end) return;
+        if (!has_chunk1) {
+            issue_a(0, kt_start << 5);
+            issue_b(0, kt_start << 5, 0, has_tail);
+            cp_async_commit();
+            cp_async_wait<0>();
+            __syncthreads();
+
+            for (int kt = kt_start; kt < kt_end; ++kt) {
+                const int cur = (kt - kt_start) & 1;
+                const int nxt = cur ^ 1;
+                if (kt + 1 < kt_end) {
+                    const int k_nxt = (kt + 1) << 5;
+                    issue_a(nxt, k_nxt);
+                    issue_b(nxt, k_nxt, 0, has_tail);
+                    cp_async_commit();
+                }
+                compute_chunk(cur, cur, c0, has_tail);
+                if (kt + 1 < kt_end) {
+                    cp_async_wait<0>();
+                    __syncthreads();
+                }
+            }
+        } else {
+            // 2-chunk pipeline: overlap Chunk 1 B-load under Chunk 0 MMA, and next
+            // (A, Chunk 0 B)-load under Chunk 1 MMA -> 100% latency hiding!
+            issue_a(0, kt_start << 5);
+            issue_b(0, kt_start << 5, 0, false);
+            cp_async_commit();
+            issue_b(1, kt_start << 5, 128, has_tail);
+            cp_async_commit();
+            cp_async_wait<1>();
+            __syncthreads();
+
+            for (int kt = kt_start; kt < kt_end; ++kt) {
+                const int cur_a = (kt - kt_start) & 1;
+                const int nxt_a = cur_a ^ 1;
+                compute_chunk(cur_a, 0, c0, false);
+                cp_async_wait<0>();
+                __syncthreads();
+
+                if (kt + 1 < kt_end) {
+                    const int k_nxt = (kt + 1) << 5;
+                    issue_a(nxt_a, k_nxt);
+                    issue_b(0, k_nxt, 0, false);
+                    cp_async_commit();
+                }
+
+                compute_chunk(cur_a, 1, c1, has_tail);
+
+                if (kt + 1 < kt_end) {
+                    cp_async_wait<0>();
+                    __syncthreads();
+                    issue_b(1, (kt + 1) << 5, 128, has_tail);
+                    cp_async_commit();
+                }
+            }
+        }
+    };
+
+    if constexpr (FUSE_NORM) {
+        const int H = K / streams;
+        const int h_kt = H >> 5;
+        const int s_start = (streams * k_slice) / split_k;
+        const int s_end = (streams * (k_slice + 1)) / split_k;
+        const float inv_H = 1.0f / static_cast<float>(H);
+        for (int s = s_start; s < s_end; ++s) {
+            if (s > s_start) {
+                __syncthreads();
+            }
+            // Full-warp RMSNorm variance pass (all 32 lanes active unconditionally)
+            const int s_k0 = s * H;
+            for (int r = warp; r < BM; r += 8) {
+                const int gr = m0 + r;
+                float sq = 0.0f;
+                if (gr < M) {
+                    const __nv_bfloat16* row_ptr = X + static_cast<size_t>(gr) * K + s_k0;
+                    for (int col = lane << 3; col < H; col += 256) {
+                        const uint4 rv = ld_global_nc_v4(row_ptr + col);
+                        const float2 f0 = bf16x2_u32_to_f32x2(rv.x);
+                        const float2 f1 = bf16x2_u32_to_f32x2(rv.y);
+                        const float2 f2 = bf16x2_u32_to_f32x2(rv.z);
+                        const float2 f3 = bf16x2_u32_to_f32x2(rv.w);
+                        sq = fmaf(f0.x, f0.x, fmaf(f0.y, f0.y,
+                             fmaf(f1.x, f1.x, fmaf(f1.y, f1.y,
+                             fmaf(f2.x, f2.x, fmaf(f2.y, f2.y,
+                             fmaf(f3.x, f3.x, fmaf(f3.y, f3.y, sq))))))));
+                    }
+                }
+                sq += __shfl_xor_sync(0xFFFFFFFFu, sq, 16);
+                sq += __shfl_xor_sync(0xFFFFFFFFu, sq, 8);
+                sq += __shfl_xor_sync(0xFFFFFFFFu, sq, 4);
+                sq += __shfl_xor_sync(0xFFFFFFFFu, sq, 2);
+                sq += __shfl_xor_sync(0xFFFFFFFFu, sq, 1);
+                if (lane == 0) {
+                    s_inv_rms[r] = rsqrtf(fmaf(sq, inv_H, eps));
+                }
+            }
+            __syncthreads();
+            run_k_range(s * h_kt, (s + 1) * h_kt);
+        }
+    } else {
+        const int total_kt = K >> 5;
+        const int kt_start = (total_kt * k_slice) / split_k;
+        const int kt_end = (total_kt * (k_slice + 1)) / split_k;
+        run_k_range(kt_start, kt_end);
+    }
+
+    const float inv_streams = 1.0f / static_cast<float>(streams);
+    const int r0 = m0 + wm + g;
+    const int r1 = r0 + 8;
+
+    if (split_k == 1) {
+        auto store_chunk = [&](float acc[4][4], int col_off) {
+            #pragma unroll
+            for (int ns = 0; ns < 4; ++ns) {
+                const int gn = n_cta_start + col_off + wn + ns * 8 + (t << 1);
+                if (gn < n_cta_end) {
+                    hc_down_act_store_pair(
+                        acc[ns][0], acc[ns][1], r0, gn, M, N_active, lowrank, inv_streams, bottleneck, injection);
+                    hc_down_act_store_pair(
+                        acc[ns][2], acc[ns][3], r1, gn, M, N_active, lowrank, inv_streams, bottleneck, injection);
+                }
+            }
+        };
+        store_chunk(c0, 0);
+        if (has_chunk1) {
+            store_chunk(c1, 128);
+        }
+        if (has_tail && warp_n == 3) {
+            const int gn = n_cta_start + (has_chunk1 ? 256 : 128) + (t << 1);
+            if (gn < n_cta_end) {
+                hc_down_act_store_pair(
+                    ct[0], ct[1], r0, gn, M, N_active, lowrank, inv_streams, bottleneck, injection);
+                hc_down_act_store_pair(
+                    ct[2], ct[3], r1, gn, M, N_active, lowrank, inv_streams, bottleneck, injection);
+            }
+        }
+        return;
+    }
+
+    // Multi-CTA split-K partial store + GPU-scope self-clearing arrival barrier
+    const size_t tile_elems = static_cast<size_t>(BM) * static_cast<size_t>(bn_stride);
+    const size_t tile_base = static_cast<size_t>(tile_id) * static_cast<size_t>(split_k) * tile_elems;
+    float* dst_p = partials + tile_base + static_cast<size_t>(k_slice) * tile_elems;
+    const int lr0 = wm + g;
+    const int lr1 = lr0 + 8;
+
+    auto write_partial_chunk = [&](float acc[4][4], int col_off) {
+        #pragma unroll
+        for (int ns = 0; ns < 4; ++ns) {
+            const int lc = col_off + wn + ns * 8 + (t << 1);
+            if (lc < n_cta_len) {
+                *reinterpret_cast<float2*>(&dst_p[lr0 * bn_stride + lc]) = make_float2(acc[ns][0], acc[ns][1]);
+                *reinterpret_cast<float2*>(&dst_p[lr1 * bn_stride + lc]) = make_float2(acc[ns][2], acc[ns][3]);
+            }
+        }
+    };
+    write_partial_chunk(c0, 0);
+    if (has_chunk1) {
+        write_partial_chunk(c1, 128);
+    }
+    if (has_tail && warp_n == 3) {
+        const int lc = (has_chunk1 ? 256 : 128) + (t << 1);
+        if (lc < n_cta_len) {
+            *reinterpret_cast<float2*>(&dst_p[lr0 * bn_stride + lc]) = make_float2(ct[0], ct[1]);
+            *reinterpret_cast<float2*>(&dst_p[lr1 * bn_stride + lc]) = make_float2(ct[2], ct[3]);
+        }
+    }
+
+    __shared__ int s_is_last;
+    if (!cta_arrive_and_reset_if_last(flags + tile_id, static_cast<uint32_t>(split_k), tid, s_is_last)) {
+        return;
+    }
+
+    const int pairs_per_row = bn_stride >> 1;
+    const int total_pairs = BM * pairs_per_row;
+    for (int p = tid; p < total_pairs; p += 256) {
+        const int lr = p / pairs_per_row;
+        const int lc = (p - lr * pairs_per_row) << 1;
+        if (lc < n_cta_len) {
+            const int gm = m0 + lr;
+            const int gn = n_cta_start + lc;
+            if (gm < M && gn < N_active) {
+                float s0 = 0.0f, s1 = 0.0f;
+                for (int ks = 0; ks < split_k; ++ks) {
+                    const float2 v = ldcg_f32x2(reinterpret_cast<const float2*>(
+                        partials + tile_base + static_cast<size_t>(ks) * tile_elems + lr * bn_stride + lc));
+                    s0 += v.x;
+                    s1 += v.y;
+                }
+                hc_down_act_store_pair(
+                    s0, s1, gm, gn, M, N_active, lowrank, inv_streams, bottleneck, injection);
+            }
+        }
+    }
+}
+
+extern "C" __global__ __launch_bounds__(256, 2) void hx_hc_down_act_prefill_bf16_sm89(
+    const __nv_bfloat16* __restrict__ X,
+    const __nv_bfloat16* __restrict__ W,
+    __nv_bfloat16* __restrict__ bottleneck,
+    __nv_bfloat16* __restrict__ injection,
+    float* __restrict__ partials,
+    uint32_t* __restrict__ flags,
+    int32_t M,
+    int32_t K,
+    int32_t lowrank,
+    int32_t has_injection,
+    int32_t streams,
+    int32_t split_k
+) {
+    hx_hc_down_act_prefill_bf16_impl<false>(
+        X, nullptr, W, nullptr, bottleneck, injection, partials, flags,
+        0.0f, M, K, lowrank, has_injection, streams, split_k
+    );
+}
+
+extern "C" __global__ __launch_bounds__(256, 2) void hx_hc_norm_down_act_prefill_bf16_sm89(
+    const __nv_bfloat16* __restrict__ residual,
+    const float* __restrict__ norm_gain,
+    const __nv_bfloat16* __restrict__ W,
+    __nv_bfloat16* __restrict__ norm_out,
+    __nv_bfloat16* __restrict__ bottleneck,
+    __nv_bfloat16* __restrict__ injection,
+    float* __restrict__ partials,
+    uint32_t* __restrict__ flags,
+    float eps,
+    int32_t M,
+    int32_t K,
+    int32_t lowrank,
+    int32_t has_injection,
+    int32_t streams,
+    int32_t split_k
+) {
+    hx_hc_down_act_prefill_bf16_impl<true>(
+        residual, norm_gain, W, norm_out, bottleneck, injection, partials, flags,
+        eps, M, K, lowrank, has_injection, streams, split_k
     );
 }
