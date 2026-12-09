@@ -6,7 +6,7 @@ import cutlass
 import cutlass.cute as cute
 import cutlass.pipeline as pipeline
 from cutlass.cute.nvgpu import warp, warpgroup, cpasync
-from ...utils import get_device_sm_count, _get_cache_buf
+from ...utils import get_device_sm_count
 from .alpha import AlphaProcessor
 from .collective_store_tma import CollectiveStoreTma
 from .custom_compile_cache import (
@@ -2977,7 +2977,12 @@ def delta_rule_prefill_dsl(
     total_checkpoints = state_checkpoints.shape[0] if needs_checkpointing else 1
 
     workspace_size = get_device_sm_count(device) * 128
-    tensormaps_t = _get_cache_buf("gdn_prefill_tensormaps", workspace_size, device)
+    # Per-SM TMA tail descriptors are strictly write-before-read ephemeral scratch
+    # (cpasync.copy_tensormap + tensormap.replace on each tail tile). Allocate from
+    # the active stream/MemPool instead of pinning a process-global _cache_buf
+    # tensor, which would pin transient warmup pools and break CUDA graph capture
+    # under custom pluggable allocators (e.g., Helios CoreStorage).
+    tensormaps_t = torch.empty(workspace_size, dtype=torch.uint8, device=device)
     stream = cuda_driver.CUstream(torch.cuda.current_stream(device).cuda_stream)
 
     delta_rule_kernel = _get_prefill_kernel(
