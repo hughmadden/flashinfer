@@ -316,17 +316,24 @@ def test_gdn_prefill_wy_env_toggle_and_gating(monkeypatch: pytest.MonkeyPatch) -
     with pytest.raises(ValueError):
         arch_for_capability((12, 0))
 
-    # TP1 (16/32), TP2 (8/16), TP4 (4/8), Qwen3.8 (16/48, 8/24, 4/12) supported on both SM89 and SM121
-    for dev in (sm89_dev, sm121_dev):
-        for kh, vh in ((16, 32), (8, 16), (4, 8), (16, 48), (8, 24), (4, 12)):
-            assert is_supported(
-                dev,
-                key_heads=kh,
-                value_heads=vh,
-                state_dtype="float32",
-                state_stride=vh * 128 * 128,
-                state_ptr=256,
-            )
+    # SM89 defaults on; SM121 defaults off (routes to FlashInfer CuTe-DSL chunked GDN) unless 'force'
+    for kh, vh in ((16, 32), (8, 16), (4, 8), (16, 48), (8, 24), (4, 12)):
+        assert is_supported(
+            sm89_dev,
+            key_heads=kh,
+            value_heads=vh,
+            state_dtype="float32",
+            state_stride=vh * 128 * 128,
+            state_ptr=256,
+        )
+        assert not is_supported(
+            sm121_dev,
+            key_heads=kh,
+            value_heads=vh,
+            state_dtype="float32",
+            state_stride=vh * 128 * 128,
+            state_ptr=256,
+        )
 
     # Unsupported archs fall back cleanly
     for dev in (sm120_dev, sm103_dev, sm90_dev, torch.device("cpu")):
@@ -342,7 +349,11 @@ def test_gdn_prefill_wy_env_toggle_and_gating(monkeypatch: pytest.MonkeyPatch) -
     monkeypatch.setenv("B12X_GDN_PREFILL_WY_CS32", "1")
     assert gdn_prefill_wy_cs32_enabled() is True
     assert is_supported(sm89_dev, key_heads=8, value_heads=16)
+    assert not is_supported(sm121_dev, key_heads=16, value_heads=32)
+
+    monkeypatch.setenv("B12X_GDN_PREFILL_WY_CS32", "force")
     assert is_supported(sm121_dev, key_heads=16, value_heads=32)
+    monkeypatch.setenv("B12X_GDN_PREFILL_WY_CS32", "1")
 
     # B12X_GDN_PREFILL_WY_BF16_1P toggles 1-part mode
     monkeypatch.setenv("B12X_GDN_PREFILL_WY_BF16_1P", "1")
@@ -741,10 +752,12 @@ def test_sm89_gdn_prefill_wy_preparation_session_and_cuda_graph() -> None:
             dt_bias_dtype=case.dt_bias.dtype,
             state_indices_dtype=case.initial_state_indices.dtype,
         )
-        session.declare(
-            plan.request(
-                name="test.gdn_prefill_wy",
-                prepare_call=lambda _state: PreparedCall(run=lambda: None),
+        session.prepare(
+            (
+                plan.request(
+                    name="test.gdn_prefill_wy",
+                    prepare_call=lambda _state: PreparedCall(run=lambda: None),
+                ),
             )
         )
         session.freeze()

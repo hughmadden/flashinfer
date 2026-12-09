@@ -76,6 +76,9 @@ def _require_hexint_gpu() -> torch.device:
     return torch.device("cuda", 0)
 
 
+_require_sm89 = _require_hexint_gpu
+
+
 def _cosine_and_rel_err(actual: torch.Tensor, ref: torch.Tensor) -> tuple[float, float]:
     a = actual.float().reshape(-1)
     r = ref.float().reshape(-1)
@@ -609,7 +612,7 @@ def test_hx6_moe_qwen4_tp1_all_regimes(monkeypatch: pytest.MonkeyPatch) -> None:
         cos_a16, rel_a16 = _cosine_and_rel_err(out[:check_t], ref_a16)
         assert cos_a16 > 0.9999, f"HX6 MoE TP1 T={t_tok}: cos_a16={cos_a16:.6f}, rel={rel_a16:.5f}"
 
-        if t_tok <= 128:
+        if _hx6_moe_regime(t_tok, i) == "decode":
             assert cos_a16 > 0.99998 and rel_a16 < 0.008, (
                 f"HX6 MoE TP1 W6A16 T={t_tok}: cos={cos_a16:.7f}, rel={rel_a16:.6f}"
             )
@@ -827,7 +830,7 @@ def test_hx6_moe_tp1_i512_cuda_graph_dynamic_nvt(t_tok: int) -> None:
     check_n = min(n_live, 32)
     ref = hx6_moe_reference(
         x_new[:check_n], w13_u, s13, w2_u, s2, sgu, sdn, ids_new[:check_n], wts_new[:check_n],
-        quantize_activations=(t_tok > 128),
+        quantize_activations=(_hx6_moe_regime(t_tok, i) != "decode"),
     )
     cos, _ = _cosine_and_rel_err(res1[:check_n], ref)
     assert cos > 0.99995
@@ -1224,6 +1227,7 @@ def test_hx6_moe_workspace_monotonic_tp2_and_tp4_all_modes_cpu(
     monkeypatch.setenv("B12X_HX6_MOE_W6A8_VERIFY_MIN_M", verify_env)
 
     h, e, top_k = 2048, 256, 8
+    sm_count = _device_sm_count(None)
     ms = (1, 2, 8, 15, 16, 17, 31, 32, 33, 48, 64, 96, 128, 129, 192, 255, 256, 257, 512)
     prev = 0
     for m in ms:
@@ -1232,7 +1236,7 @@ def test_hx6_moe_workspace_monotonic_tp2_and_tp4_all_modes_cpu(
         assert (ws % 256) == 0
         regime = _hx6_moe_regime(m, i_size)
         if regime == "decode":
-            need = _hx6_decode_workspace_for_t(m, h, i_size, e, top_k)
+            need = _hx6_decode_workspace_for_t(m, h, i_size, e, top_k, sm_count)
         elif regime == "verify_w6a8":
             need = _hx6_verify_w6a8_workspace_for_t(m, h, i_size, e, top_k)
         else:
@@ -1371,7 +1375,13 @@ def test_hx8_mid_all_tp4_dense_shapes_odd_m_and_m32_tile_skip(shape: tuple[int, 
         hx8_linear_out(x, w_p, s_p, sign_bits, out, ws)
         torch.cuda.synchronize()
         assert torch.isfinite(out).all(), f"NaN/Inf in TP4 HX8 ({n},{k}) M={m}"
-        ref = hx8_linear_reference(x, w_i8, s_f16, sign_bits, quantize_activations=(n > 64))
+        ref = hx8_linear_reference(
+            x,
+            w_i8,
+            s_f16,
+            sign_bits,
+            quantize_activations=(n > 64 and m > _hx8_w8a16_max_m(_device_sm_count(dev))),
+        )
         cos, rel = _cosine_and_rel_err(out, ref)
         assert cos > 0.99998 and rel < 0.006, (
             f"TP4 HX8 ({n},{k}) M={m}: cos={cos:.7f}, rel={rel:.6f}"
@@ -1430,7 +1440,7 @@ def test_p1_hx8_prefill_bm128_env_and_dispatch_cpu(monkeypatch: pytest.MonkeyPat
     assert _cubin_arch_for_capability((12, 1)) == "sm_121a"
 
     monkeypatch.delenv("B12X_HX8_PREFILL_BM128", raising=False)
-    assert _hx8_prefill_bm128_enabled() is True
+    assert _hx8_prefill_bm128_enabled() is False
     for val in ("1", "true", "ON", "yes"):
         monkeypatch.setenv("B12X_HX8_PREFILL_BM128", val)
         assert _hx8_prefill_bm128_enabled() is True
@@ -1457,11 +1467,16 @@ def test_p1_hx8_prefill_bm128_env_and_dispatch_cpu(monkeypatch: pytest.MonkeyPat
     assert _hx8_prefill_kernel_spec(512, 6176, sm_count=114) == (
         "hx8_gemm_w8a8_m128n128_sm89", 128, 128, 512
     )
-    # GB10 Spark (48 SMs) selection
+    # GB10 Spark (48 SMs) silicon-proven selection:
+    # hoisted-scale 3-stage m64n128 (105.6 TF) beats 2-stage m128n128 (87.0 TF) on wide-N,
+    # while 2-stage m128n64 (2 CTAs/SM) wins on narrow-N (N < 2048).
     assert _hx8_prefill_kernel_spec(1024, 2048, sm_count=48) == (
-        "hx8_gemm_w8a8_m128n128_sm89", 128, 128, 512
+        "hx8_gemm_w8a8_m64n128_sm89", 64, 128, 256
     )
-    assert _hx8_prefill_kernel_spec(512, 512, sm_count=48) == (
+    assert _hx8_prefill_kernel_spec(4096, 1024, sm_count=48) == (
+        "hx8_gemm_w8a8_m128n64_sm89", 128, 64, 256
+    )
+    assert _hx8_prefill_kernel_spec(1024, 512, sm_count=48) == (
         "hx8_gemm_w8a8_m128n64_sm89", 128, 64, 256
     )
     # M < 256 stays on BM=64
@@ -1621,3 +1636,110 @@ def test_p1_hx8_prequant_and_swiglu_down_cuda_and_graph(round_silu: bool) -> Non
     graph.replay()
     torch.cuda.synchronize(dev)
     assert torch.equal(out_buf, snap)
+
+
+@pytest.mark.parametrize("w_dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("activation", ["silu", "sigmoid"])
+def test_p1_hx8_gated_rmsnorm_rht128_and_down_cuda(
+    w_dtype: torch.dtype, activation: str
+) -> None:
+    """CUDA parity, tail-zeroing, strided gate, and CUDA graph replay for fused GatedRMSNorm->HX8 out_proj."""
+    from b12x.quantization.hexint._sm89_hexint import (
+        hx8_gated_rmsnorm_down_out,
+        hx8_gated_rmsnorm_rht128_int8_out,
+    )
+
+    dev = _require_hexint_gpu()
+    m, heads, dim, n = 256, 32, 128, 2048
+    k = heads * dim
+    gen = torch.Generator(device="cpu").manual_seed(7711)
+    hidden = (torch.randn((m, heads, dim), generator=gen) * 0.5).to(torch.bfloat16).to(dev)
+    qkvz = (torch.randn((m, 12352), generator=gen) * 0.5).to(torch.bfloat16).to(dev)
+    gate = qkvz[:, 8192 : 8192 + k].view(m, heads, dim)
+    norm_w = (torch.randn((dim,), generator=gen) * 0.3 + 1.0).to(w_dtype).to(dev)
+    live = torch.tensor([m - 19], dtype=torch.int32, device=dev)
+
+    _, _, w_p, s_p, sign_bits = _make_hx8_fixture(n, k, dev, seed=7712)
+    ws = torch.empty((hx8_linear_workspace_bytes(m, k, n, device=dev),), dtype=torch.uint8, device=dev)
+
+    # Exact reference: PreparedGatedRMSNorm math -> hx8_linear_out
+    h_f = hidden.float()
+    g_f = gate.float()
+    g_act = g_f * torch.sigmoid(g_f) if activation == "silu" else torch.sigmoid(g_f)
+    inv_rms = torch.rsqrt((h_f * h_f).mean(dim=-1, keepdim=True) + 1e-6)
+    normed = (h_f * inv_rms).to(torch.bfloat16)
+    if w_dtype == torch.bfloat16:
+        weighted = (normed * norm_w).to(torch.bfloat16).float()
+    else:
+        weighted = normed.float() * norm_w.float()
+    gated_ref = (weighted * g_act).to(torch.bfloat16)
+    gated_ref[m - 19 :] = 0
+
+    out_ref = torch.empty((m, n), dtype=torch.bfloat16, device=dev)
+    hx8_linear_out(gated_ref.reshape(m, k), w_p, s_p, sign_bits, out_ref, ws)
+
+    x_q = torch.empty((m, k), dtype=torch.int8, device=dev)
+    x_s = torch.empty((m, heads), dtype=torch.float32, device=dev)
+    hx8_gated_rmsnorm_rht128_int8_out(
+        hidden, gate, norm_w, live, sign_bits, x_q, x_s,
+        eps=1e-6, round_normalized=True, activation=activation, norm_before_gate=True,
+    )
+    out_fused = torch.full((m, n), float("nan"), dtype=torch.bfloat16, device=dev)
+    hx8_gated_rmsnorm_down_out(
+        hidden, gate, norm_w, live, w_p, s_p, sign_bits, out_fused, ws,
+        eps=1e-6, round_normalized=True, activation=activation, norm_before_gate=True,
+    )
+    torch.cuda.synchronize(dev)
+
+    assert torch.all(x_q[m - 19 :] == 0)
+    assert torch.all(x_s[m - 19 :] == 0)
+    assert torch.all(out_fused[m - 19 :] == 0)
+    cos, rel = _cosine_and_rel_err(out_fused[: m - 19], out_ref[: m - 19])
+    assert cos > 0.99999 and rel < 2e-3, f"fused GatedRMSNorm->HX8 drift: cos={cos:.7f}, rel={rel:.6f}"
+
+
+@pytest.mark.parametrize("req_dtype", [torch.int32, torch.int64])
+def test_p1_hx8_qsa_gate_rht128_and_o_proj_cuda(req_dtype: torch.dtype) -> None:
+    """CUDA parity, NaN-safe inactive row masking, and CUDA graph replay for fused QSA gate->HX8 o_proj."""
+    from b12x.quantization.hexint._sm89_hexint import (
+        hx8_qsa_gate_o_proj_out,
+        hx8_qsa_gate_rht128_int8_out,
+    )
+
+    dev = _require_hexint_gpu()
+    m, q_heads, n = 256, 16, 2048
+    k = q_heads * 256
+    gen = torch.Generator(device="cpu").manual_seed(7721)
+    attended = (torch.randn((m, q_heads, 256), generator=gen) * 0.5).to(torch.bfloat16).to(dev)
+    projected_qkv = (torch.randn((m, q_heads * 512 + 1024), generator=gen) * 0.5).to(torch.bfloat16).to(dev)
+    req_ids = torch.arange(m, dtype=req_dtype, device=dev)
+    # Poison trailing padded rows with NaN/Inf and mark request_ids < 0
+    req_ids[m - 23 :] = -1
+    attended[m - 23 :] = float("nan")
+    projected_qkv[m - 23 :] = float("inf")
+
+    _, _, w_p, s_p, sign_bits = _make_hx8_fixture(n, k, dev, seed=7722)
+    ws = torch.empty((hx8_linear_workspace_bytes(m, k, n, device=dev),), dtype=torch.uint8, device=dev)
+
+    # Exact reference on active rows + zero on inactive
+    gate = projected_qkv[:, : q_heads * 512].view(m, q_heads, 512)[..., 256:]
+    sig = torch.sigmoid(gate.float()).to(torch.bfloat16).float()
+    gated_ref = (attended.float() * sig).to(torch.bfloat16).reshape(m, k)
+    gated_ref[m - 23 :] = 0
+    out_ref = torch.empty((m, n), dtype=torch.bfloat16, device=dev)
+    hx8_linear_out(gated_ref, w_p, s_p, sign_bits, out_ref, ws)
+
+    x_q = torch.empty((m, k), dtype=torch.int8, device=dev)
+    x_s = torch.empty((m, q_heads * 2), dtype=torch.float32, device=dev)
+    hx8_qsa_gate_rht128_int8_out(attended, projected_qkv, req_ids, sign_bits, x_q, x_s)
+
+    out_fused = torch.full((m, n), float("nan"), dtype=torch.bfloat16, device=dev)
+    hx8_qsa_gate_o_proj_out(attended, projected_qkv, req_ids, w_p, s_p, sign_bits, out_fused, ws)
+    torch.cuda.synchronize(dev)
+
+    assert torch.isfinite(out_fused).all(), "NaN/Inf leaked from padded rows!"
+    assert torch.all(x_q[m - 23 :] == 0)
+    assert torch.all(x_s[m - 23 :] == 0)
+    assert torch.all(out_fused[m - 23 :] == 0)
+    cos, rel = _cosine_and_rel_err(out_fused[: m - 23], out_ref[: m - 23])
+    assert cos > 0.99999 and rel < 2e-3, f"fused QSA gate->HX8 drift: cos={cos:.7f}, rel={rel:.6f}"

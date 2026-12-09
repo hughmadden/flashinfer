@@ -50,6 +50,8 @@ _KERNELS = (
     "hx_prep_rht128_f16_sm89",
     "hx_prep_rht128_int8_sm89",
     "hx8_swiglu_rht128_int8_sm89",
+    "hx8_gated_rmsnorm_rht128_int8_sm89",
+    "hx8_qsa_gate_rht128_int8_sm89",
     "hx_zero_f32_sm89",
     "hx8_decode_tc_m1_fused_sm89",
     "hx8_decode_tc_m8_fused_sm89",
@@ -708,8 +710,24 @@ def _hx8_bf16_n32_split_k(
 
 
 def _hx8_prefill_bm128_enabled() -> bool:
-    """Toggle for Wave 4 P1 BM=128 dense HX8 prefill & fused SwiGLU+RHT-128 transition (default on)."""
+    """Toggle for Wave 4 P1 BM=128 dense HX8 prefill on AD102 (default off: BM=64 beats BM=128 by 11-19%)."""
     raw = os.environ.get("B12X_HX8_PREFILL_BM128", "").strip().lower()
+    if not raw:
+        return False
+    return raw not in ("0", "false", "off", "no")
+
+
+def hx8_swiglu_fusion_enabled() -> bool:
+    """Toggle for Wave 4 P1b fused SwiGLU+RHT-128+INT8 -> HX8 down transition (default on: 1.95-2.00x faster)."""
+    raw = os.environ.get("B12X_HX8_SWIGLU_FUSION", "").strip().lower()
+    if not raw:
+        return True
+    return raw not in ("0", "false", "off", "no")
+
+
+def hx8_epilogue_fusion_enabled() -> bool:
+    """Toggle for SM121/SM89 fused GatedRMSNorm+RHT-128+INT8 & QSA-gate+RHT-128+INT8 -> HX8 (default on)."""
+    raw = os.environ.get("B12X_HX8_EPILOGUE_FUSION", "").strip().lower()
     if not raw:
         return True
     return raw not in ("0", "false", "off", "no")
@@ -730,22 +748,29 @@ def _hx8_prefill_kernel_spec(
         118 regs, 105.6 TF) beats 2-stage ``m128n128`` (87.0 TF) on wide-N prefill
         (``N >= 2048, M > 256, K > 512``).
       - 2-stage ``hx8_gemm_w8a8_m128n64_sm89`` (256 threads, 2 CTAs/SM) wins on
-        narrow-N shapes (``N < 2048, M >= 256``) when ``B12X_HX8_PREFILL_BM128 != '0'``.
+        narrow-N shapes (``N < 2048, M >= 256``) unless ``B12X_HX8_PREFILL_BM128=0``.
 
-    On SM89 (``sm_count > 64``), ``M >= 256`` with ``B12X_HX8_PREFILL_BM128 != '0'``
-    selects ``m128n128`` for wide N and ``m128n64`` for narrow shards.
+    On SM89 (``sm_count > 64``), ``B12X_HX8_PREFILL_BM128`` defaults to off (BM=64 wins
+    on AD102); setting ``B12X_HX8_PREFILL_BM128=1`` selects ``m128n128`` / ``m128n64``.
     """
     m_int, n_int, k_int = int(m), int(n), int(k)
     sm = max(1, int(sm_count))
-    use_bm128 = _hx8_prefill_bm128_enabled() if allow_bm128 is None else bool(allow_bm128)
     if sm <= 64:
+        raw_bm128 = os.environ.get("B12X_HX8_PREFILL_BM128", "").strip().lower()
+        use_gb10_m128n64 = (
+            (raw_bm128 not in ("0", "false", "off", "no"))
+            if allow_bm128 is None
+            else bool(allow_bm128)
+        )
         grid_m = _cdiv(m_int, 64)
         grid_n128 = _cdiv(n_int, 128)
-        if use_bm128 and m_int >= 256 and n_int < 2048 and (_cdiv(m_int, 128) * _cdiv(n_int, 64) >= sm):
+        if use_gb10_m128n64 and m_int >= 256 and n_int < 2048 and (_cdiv(m_int, 128) * _cdiv(n_int, 64) >= sm):
             return "hx8_gemm_w8a8_m128n64_sm89", 128, 64, 256
         if n_int < 2048 or k_int <= 512 or m_int <= 256 or (grid_m * grid_n128 < 2 * sm):
             return "hx8_gemm_w8a8_m64n64_sm89", 64, 64, 128
         return "hx8_gemm_w8a8_m64n128_sm89", 64, 128, 256
+
+    use_bm128 = _hx8_prefill_bm128_enabled() if allow_bm128 is None else bool(allow_bm128)
 
     if use_bm128 and m_int >= 256:
         grid_m128 = _cdiv(m_int, 128)
@@ -770,21 +795,28 @@ def _hx8_prefill_kernel_spec(
 
 
 def _hx8_use_m32n64(
-    m: int, k: int, n: int, sm_count: int = _DEFAULT_SM_COUNT_SM89
+    m: int,
+    k_or_n: int,
+    n: int | None = None,
+    sm_count: int = _DEFAULT_SM_COUNT_SM89,
 ) -> bool:
+    if n is None:
+        k_val, n_val = 2048, int(k_or_n)
+    else:
+        k_val, n_val = int(k_or_n), int(n)
     if sm_count <= 64:
         # On GB10 (48 SMs), m64n64 beats m32n64 at M=64 (1x vs 2x weight reads) and for
         # small-K or already-saturated tiles at M<=32; use m32n64 split-K only when under-occupied.
-        if k <= 512:
+        if k_val <= 512:
             return False
         if m <= 32:
-            return (_cdiv(m, 32) * _cdiv(n, 64)) < sm_count
-        if m <= _DEFAULT_HX8_MID_MAX_M and (_cdiv(m, 64) * _cdiv(n, 64) < 16):
+            return (_cdiv(m, 32) * _cdiv(n_val, 64)) < sm_count
+        if m <= _DEFAULT_HX8_MID_MAX_M and (_cdiv(m, 64) * _cdiv(n_val, 64) < 16):
             return True
         return False
     if m <= 64:
         return True
-    if m <= _DEFAULT_HX8_MID_MAX_M and (_cdiv(m, 64) * _cdiv(n, 64) <= 32):
+    if m <= _DEFAULT_HX8_MID_MAX_M and (_cdiv(m, 64) * _cdiv(n_val, 64) <= 32):
         return True
     return False
 
@@ -1522,6 +1554,443 @@ def hx8_swiglu_down_out(
                 ctypes.c_int32(n),
                 ctypes.c_int32(k),
             ],
+        )
+
+
+def _launch_hx8_prequant_gemm(
+    fns: dict[str, object],
+    stream_ptr: int,
+    *,
+    x_q_ptr: int,
+    x_s_ptr: int,
+    w_packed: torch.Tensor,
+    s_packed: torch.Tensor,
+    output: torch.Tensor,
+    m: int,
+    n: int,
+    k: int,
+    sm_count: int,
+    use_m32n64: bool,
+    sk: int,
+    part_ptr: int,
+    flags_ptr: int,
+) -> None:
+    if use_m32n64:
+        _launch(
+            fns["hx8_gemm_w8a8_m32n64_sm89"],
+            (_cdiv(n, 64), _cdiv(m, 32), sk),
+            (128, 1, 1),
+            stream_ptr,
+            [
+                ctypes.c_uint64(x_q_ptr),
+                ctypes.c_uint64(x_s_ptr),
+                ctypes.c_uint64(w_packed.data_ptr()),
+                ctypes.c_uint64(s_packed.data_ptr()),
+                ctypes.c_uint64(output.data_ptr()),
+                ctypes.c_uint64(part_ptr),
+                ctypes.c_uint64(flags_ptr),
+                ctypes.c_int32(m),
+                ctypes.c_int32(n),
+                ctypes.c_int32(k),
+                ctypes.c_int32(sk),
+            ],
+        )
+        return
+    kname, bm_tile, bn_tile, threads = _hx8_prefill_kernel_spec(
+        m, n, k=k, sm_count=sm_count
+    )
+    _launch(
+        fns[kname],
+        (_cdiv(n, bn_tile), _cdiv(m, bm_tile), 1),
+        (threads, 1, 1),
+        stream_ptr,
+        [
+            ctypes.c_uint64(x_q_ptr),
+            ctypes.c_uint64(x_s_ptr),
+            ctypes.c_uint64(w_packed.data_ptr()),
+            ctypes.c_uint64(s_packed.data_ptr()),
+            ctypes.c_uint64(output.data_ptr()),
+            ctypes.c_int32(m),
+            ctypes.c_int32(n),
+            ctypes.c_int32(k),
+        ],
+    )
+
+
+def hx8_gated_rmsnorm_rht128_int8_out(
+    hidden: torch.Tensor,
+    gate: torch.Tensor,
+    weight: torch.Tensor,
+    live: torch.Tensor | None,
+    sign_bits: torch.Tensor,
+    x_q: torch.Tensor,
+    x_s: torch.Tensor,
+    *,
+    eps: float = 1e-6,
+    round_normalized: bool = True,
+    activation: str = "silu",
+    norm_before_gate: bool = True,
+) -> None:
+    """Fused GDN ``GatedRMSNorm -> RHT-128 -> INT8 + FP32 scale`` (head_dim=128)."""
+    if hidden.ndim != 3 or hidden.dtype != torch.bfloat16 or not hidden.is_contiguous():
+        raise ValueError("hidden must be contiguous BF16 [M, H, 128]")
+    m, heads, dim = int(hidden.shape[0]), int(hidden.shape[1]), int(hidden.shape[2])
+    if dim != 128:
+        raise ValueError(f"hx8_gated_rmsnorm_rht128_int8_out requires head_dim=128, got {dim}")
+    k = heads * 128
+    if (
+        gate.shape != hidden.shape
+        or gate.dtype != torch.bfloat16
+        or gate.stride()[1:] != (128, 1)
+        or (int(gate.stride(0)) % 8) != 0
+    ):
+        raise ValueError("gate must be BF16 [M, H, 128] with 8-aligned row stride and contiguous heads")
+    if weight.shape not in ((128,), (heads, 128)) or not weight.is_contiguous() or weight.dtype not in (torch.bfloat16, torch.float32):
+        raise ValueError("weight must be contiguous BF16/FP32 [128] or [H, 128]")
+    if activation not in ("silu", "sigmoid"):
+        raise ValueError(f"unsupported activation: {activation!r}")
+    if x_q.dtype != torch.int8 or not x_q.is_contiguous() or int(x_q.numel()) != m * k:
+        raise ValueError(f"x_q must be contiguous int8 with {m * k} elements")
+    if x_s.dtype != torch.float32 or not x_s.is_contiguous() or int(x_s.numel()) != m * heads:
+        raise ValueError(f"x_s must be contiguous float32 with {m * heads} elements")
+    if sign_bits.dtype != torch.uint32 or not sign_bits.is_contiguous() or tuple(sign_bits.shape) != (k // 32,):
+        raise ValueError(f"sign_bits must be contiguous uint32 [{k // 32}]")
+    if live is not None and (live.numel() != 1 or live.dtype not in (torch.int32, torch.int64)):
+        raise ValueError("live must be a 1-element int32 or int64 tensor")
+    if m == 0:
+        return
+    flags = (
+        (1 if round_normalized else 0)
+        | (2 if weight.dtype == torch.bfloat16 else 0)
+        | (4 if activation == "silu" else 0)
+        | (8 if norm_before_gate else 0)
+        | (16 if weight.ndim == 2 else 0)
+        | (32 if live is not None else 0)
+        | (64 if (live is not None and live.dtype == torch.int64) else 0)
+    )
+    fns = load_sm89_hexint_functions(hidden.device)
+    with torch.cuda.device(hidden.device):
+        stream_ptr = int(torch.cuda.current_stream(hidden.device).cuda_stream)
+        _launch(
+            fns["hx8_gated_rmsnorm_rht128_int8_sm89"],
+            (_cdiv(m * heads, 16), 1, 1),
+            (256, 1, 1),
+            stream_ptr,
+            [
+                ctypes.c_uint64(hidden.data_ptr()),
+                ctypes.c_uint64(gate.data_ptr()),
+                ctypes.c_uint64(weight.data_ptr()),
+                ctypes.c_uint64(0 if live is None else live.data_ptr()),
+                ctypes.c_uint64(sign_bits.data_ptr()),
+                ctypes.c_uint64(x_q.data_ptr()),
+                ctypes.c_uint64(x_s.data_ptr()),
+                ctypes.c_uint64(0),
+                ctypes.c_int32(0),
+                ctypes.c_int32(m),
+                ctypes.c_int32(heads),
+                ctypes.c_int64(int(gate.stride(0))),
+                ctypes.c_float(float(eps)),
+                ctypes.c_int32(flags),
+            ],
+        )
+
+
+def hx8_gated_rmsnorm_down_out(
+    hidden: torch.Tensor,
+    gate: torch.Tensor,
+    weight: torch.Tensor,
+    live: torch.Tensor | None,
+    w_packed: torch.Tensor,
+    s_packed: torch.Tensor,
+    sign_bits: torch.Tensor,
+    output: torch.Tensor,
+    workspace: torch.Tensor,
+    *,
+    eps: float = 1e-6,
+    round_normalized: bool = True,
+    activation: str = "silu",
+    norm_before_gate: bool = True,
+) -> None:
+    """Execute fused ``GatedRMSNorm + RHT-128 + INT8 -> HX8 W8A8 out_proj`` directly into ``output``."""
+    if hidden.ndim != 3 or hidden.dtype != torch.bfloat16 or not hidden.is_contiguous():
+        raise ValueError("hidden must be contiguous BF16 [M, H, 128]")
+    m, heads, dim = int(hidden.shape[0]), int(hidden.shape[1]), int(hidden.shape[2])
+    if dim != 128:
+        raise ValueError(f"hx8_gated_rmsnorm_down_out requires head_dim=128, got {dim}")
+    if m == 0:
+        return
+    k = heads * 128
+    n = int(w_packed.shape[0]) * 16
+    num_kb = int(w_packed.shape[1])
+    if num_kb != heads:
+        raise ValueError(f"hidden K={k} does not match w_packed K={num_kb * 128}")
+    if (
+        gate.shape != hidden.shape
+        or gate.dtype != torch.bfloat16
+        or gate.stride()[1:] != (128, 1)
+        or (int(gate.stride(0)) % 8) != 0
+    ):
+        raise ValueError("gate must be BF16 [M, H, 128] with 8-aligned row stride and contiguous heads")
+    if weight.shape not in ((128,), (heads, 128)) or not weight.is_contiguous() or weight.dtype not in (torch.bfloat16, torch.float32):
+        raise ValueError("weight must be contiguous BF16/FP32 [128] or [H, 128]")
+    if activation not in ("silu", "sigmoid"):
+        raise ValueError(f"unsupported activation: {activation!r}")
+    if int(output.shape[-1]) != n or int(output.numel() // n) != m or output.dtype != torch.bfloat16 or not output.is_contiguous():
+        raise ValueError(f"output must be contiguous BF16 ({m}, {n})")
+    if n <= 64:
+        raise ValueError(f"hx8_gated_rmsnorm_down_out requires N > 64 (W8A8 regime), got N={n}")
+    if live is not None and (live.numel() != 1 or live.dtype not in (torch.int32, torch.int64)):
+        raise ValueError("live must be a 1-element int32 or int64 tensor")
+
+    arena = workspace.view(torch.uint8).reshape(-1)
+    arena_bytes = int(arena.numel())
+    base_ptr = int(arena.data_ptr())
+    off = 0
+
+    def take(nbytes: int) -> int:
+        nonlocal off
+        off = _align_up(off)
+        ptr = base_ptr + off
+        off += nbytes
+        if off > arena_bytes:
+            raise RuntimeError(
+                f"hx8_gated_rmsnorm_down_out workspace overflow: needed {off} bytes, got {arena_bytes}"
+            )
+        return ptr
+
+    sm_count = _device_sm_count(hidden.device)
+    fns = load_sm89_hexint_functions(hidden.device)
+    x_q_ptr = take(m * k)
+    x_s_ptr = take(m * heads * 4)
+    use_m32n64 = _hx8_use_m32n64(m, k, n, sm_count=sm_count)
+    sk = _hx8_mid_split_k(m, k, n, sm_count=sm_count) if use_m32n64 else 1
+    tiles = _cdiv(m, 32) * _cdiv(n, 64) if use_m32n64 else 0
+    part_ptr = take(tiles * sk * 32 * 64 * 4) if (use_m32n64 and sk > 1) else 0
+    flags_ptr = take(tiles * 4) if (use_m32n64 and sk > 1) else 0
+    num_flags = tiles if (use_m32n64 and sk > 1) else 0
+
+    flags = (
+        (1 if round_normalized else 0)
+        | (2 if weight.dtype == torch.bfloat16 else 0)
+        | (4 if activation == "silu" else 0)
+        | (8 if norm_before_gate else 0)
+        | (16 if weight.ndim == 2 else 0)
+        | (32 if live is not None else 0)
+        | (64 if (live is not None and live.dtype == torch.int64) else 0)
+    )
+    with torch.cuda.device(hidden.device):
+        stream_ptr = int(torch.cuda.current_stream(hidden.device).cuda_stream)
+        _launch(
+            fns["hx8_gated_rmsnorm_rht128_int8_sm89"],
+            (_cdiv(m * heads, 16), 1, 1),
+            (256, 1, 1),
+            stream_ptr,
+            [
+                ctypes.c_uint64(hidden.data_ptr()),
+                ctypes.c_uint64(gate.data_ptr()),
+                ctypes.c_uint64(weight.data_ptr()),
+                ctypes.c_uint64(0 if live is None else live.data_ptr()),
+                ctypes.c_uint64(sign_bits.data_ptr()),
+                ctypes.c_uint64(x_q_ptr),
+                ctypes.c_uint64(x_s_ptr),
+                ctypes.c_uint64(flags_ptr),
+                ctypes.c_int32(num_flags),
+                ctypes.c_int32(m),
+                ctypes.c_int32(heads),
+                ctypes.c_int64(int(gate.stride(0))),
+                ctypes.c_float(float(eps)),
+                ctypes.c_int32(flags),
+            ],
+        )
+        _launch_hx8_prequant_gemm(
+            fns,
+            stream_ptr,
+            x_q_ptr=x_q_ptr,
+            x_s_ptr=x_s_ptr,
+            w_packed=w_packed,
+            s_packed=s_packed,
+            output=output,
+            m=m,
+            n=n,
+            k=k,
+            sm_count=sm_count,
+            use_m32n64=use_m32n64,
+            sk=sk,
+            part_ptr=part_ptr,
+            flags_ptr=flags_ptr,
+        )
+
+
+def hx8_qsa_gate_rht128_int8_out(
+    attended: torch.Tensor,
+    projected_qkv: torch.Tensor,
+    request_ids: torch.Tensor,
+    sign_bits: torch.Tensor,
+    x_q: torch.Tensor,
+    x_s: torch.Tensor,
+) -> None:
+    """Fused QSA ``attended * sigmoid(gate)`` + inactive-row zeroing + RHT-128 + INT8."""
+    if attended.ndim != 3 or attended.dtype != torch.bfloat16 or int(attended.shape[2]) != 256:
+        raise ValueError("attended must be BF16 [M, q_heads, 256]")
+    m, q_heads = int(attended.shape[0]), int(attended.shape[1])
+    k = q_heads * 256
+    num_kb = q_heads * 2
+    if (
+        attended.stride(2) != 1
+        or (int(attended.stride(0)) % 8) != 0
+        or (int(attended.stride(1)) % 8) != 0
+        or projected_qkv.ndim != 2
+        or projected_qkv.dtype != torch.bfloat16
+        or int(projected_qkv.shape[0]) != m
+        or int(projected_qkv.shape[1]) < q_heads * 512
+        or projected_qkv.stride(1) != 1
+        or (int(projected_qkv.stride(0)) % 8) != 0
+    ):
+        raise ValueError("attended and projected_qkv must have 8-aligned strides and BF16 dtype")
+    if request_ids.ndim != 1 or int(request_ids.shape[0]) != m or not request_ids.is_contiguous() or request_ids.dtype not in (torch.int32, torch.int64):
+        raise ValueError("request_ids must be contiguous int32/int64 [M]")
+    if x_q.dtype != torch.int8 or not x_q.is_contiguous() or int(x_q.numel()) != m * k:
+        raise ValueError(f"x_q must be contiguous int8 with {m * k} elements")
+    if x_s.dtype != torch.float32 or not x_s.is_contiguous() or int(x_s.numel()) != m * num_kb:
+        raise ValueError(f"x_s must be contiguous float32 with {m * num_kb} elements")
+    if sign_bits.dtype != torch.uint32 or not sign_bits.is_contiguous() or tuple(sign_bits.shape) != (k // 32,):
+        raise ValueError(f"sign_bits must be contiguous uint32 [{k // 32}]")
+    if m == 0:
+        return
+    fns = load_sm89_hexint_functions(attended.device)
+    with torch.cuda.device(attended.device):
+        stream_ptr = int(torch.cuda.current_stream(attended.device).cuda_stream)
+        _launch(
+            fns["hx8_qsa_gate_rht128_int8_sm89"],
+            (_cdiv(m * num_kb, 16), 1, 1),
+            (256, 1, 1),
+            stream_ptr,
+            [
+                ctypes.c_uint64(attended.data_ptr()),
+                ctypes.c_uint64(projected_qkv.data_ptr()),
+                ctypes.c_uint64(request_ids.data_ptr()),
+                ctypes.c_int32(1 if request_ids.dtype == torch.int64 else 0),
+                ctypes.c_uint64(sign_bits.data_ptr()),
+                ctypes.c_uint64(x_q.data_ptr()),
+                ctypes.c_uint64(x_s.data_ptr()),
+                ctypes.c_uint64(0),
+                ctypes.c_int32(0),
+                ctypes.c_int32(m),
+                ctypes.c_int32(q_heads),
+                ctypes.c_int64(int(attended.stride(0))),
+                ctypes.c_int64(int(attended.stride(1))),
+                ctypes.c_int64(int(projected_qkv.stride(0))),
+            ],
+        )
+
+
+def hx8_qsa_gate_o_proj_out(
+    attended: torch.Tensor,
+    projected_qkv: torch.Tensor,
+    request_ids: torch.Tensor,
+    w_packed: torch.Tensor,
+    s_packed: torch.Tensor,
+    sign_bits: torch.Tensor,
+    output: torch.Tensor,
+    workspace: torch.Tensor,
+) -> None:
+    """Execute fused QSA ``gate_mask + RHT-128 + INT8 -> HX8 W8A8 o_proj`` directly into ``output``."""
+    if attended.ndim != 3 or attended.dtype != torch.bfloat16 or int(attended.shape[2]) != 256:
+        raise ValueError("attended must be BF16 [M, q_heads, 256]")
+    m, q_heads = int(attended.shape[0]), int(attended.shape[1])
+    if m == 0:
+        return
+    k = q_heads * 256
+    num_kb = q_heads * 2
+    n = int(w_packed.shape[0]) * 16
+    if int(w_packed.shape[1]) != num_kb:
+        raise ValueError(f"attended K={k} does not match w_packed K={int(w_packed.shape[1]) * 128}")
+    if (
+        attended.stride(2) != 1
+        or (int(attended.stride(0)) % 8) != 0
+        or (int(attended.stride(1)) % 8) != 0
+        or projected_qkv.ndim != 2
+        or projected_qkv.dtype != torch.bfloat16
+        or int(projected_qkv.shape[0]) != m
+        or int(projected_qkv.shape[1]) < q_heads * 512
+        or projected_qkv.stride(1) != 1
+        or (int(projected_qkv.stride(0)) % 8) != 0
+    ):
+        raise ValueError("attended and projected_qkv must have 8-aligned strides and BF16 dtype")
+    if request_ids.ndim != 1 or int(request_ids.shape[0]) != m or not request_ids.is_contiguous() or request_ids.dtype not in (torch.int32, torch.int64):
+        raise ValueError("request_ids must be contiguous int32/int64 [M]")
+    if int(output.shape[-1]) != n or int(output.numel() // n) != m or output.dtype != torch.bfloat16 or not output.is_contiguous():
+        raise ValueError(f"output must be contiguous BF16 ({m}, {n})")
+    if n <= 64:
+        raise ValueError(f"hx8_qsa_gate_o_proj_out requires N > 64 (W8A8 regime), got N={n}")
+
+    arena = workspace.view(torch.uint8).reshape(-1)
+    arena_bytes = int(arena.numel())
+    base_ptr = int(arena.data_ptr())
+    off = 0
+
+    def take(nbytes: int) -> int:
+        nonlocal off
+        off = _align_up(off)
+        ptr = base_ptr + off
+        off += nbytes
+        if off > arena_bytes:
+            raise RuntimeError(
+                f"hx8_qsa_gate_o_proj_out workspace overflow: needed {off} bytes, got {arena_bytes}"
+            )
+        return ptr
+
+    sm_count = _device_sm_count(attended.device)
+    fns = load_sm89_hexint_functions(attended.device)
+    x_q_ptr = take(m * k)
+    x_s_ptr = take(m * num_kb * 4)
+    use_m32n64 = _hx8_use_m32n64(m, k, n, sm_count=sm_count)
+    sk = _hx8_mid_split_k(m, k, n, sm_count=sm_count) if use_m32n64 else 1
+    tiles = _cdiv(m, 32) * _cdiv(n, 64) if use_m32n64 else 0
+    part_ptr = take(tiles * sk * 32 * 64 * 4) if (use_m32n64 and sk > 1) else 0
+    flags_ptr = take(tiles * 4) if (use_m32n64 and sk > 1) else 0
+    num_flags = tiles if (use_m32n64 and sk > 1) else 0
+
+    with torch.cuda.device(attended.device):
+        stream_ptr = int(torch.cuda.current_stream(attended.device).cuda_stream)
+        _launch(
+            fns["hx8_qsa_gate_rht128_int8_sm89"],
+            (_cdiv(m * num_kb, 16), 1, 1),
+            (256, 1, 1),
+            stream_ptr,
+            [
+                ctypes.c_uint64(attended.data_ptr()),
+                ctypes.c_uint64(projected_qkv.data_ptr()),
+                ctypes.c_uint64(request_ids.data_ptr()),
+                ctypes.c_int32(1 if request_ids.dtype == torch.int64 else 0),
+                ctypes.c_uint64(sign_bits.data_ptr()),
+                ctypes.c_uint64(x_q_ptr),
+                ctypes.c_uint64(x_s_ptr),
+                ctypes.c_uint64(flags_ptr),
+                ctypes.c_int32(num_flags),
+                ctypes.c_int32(m),
+                ctypes.c_int32(q_heads),
+                ctypes.c_int64(int(attended.stride(0))),
+                ctypes.c_int64(int(attended.stride(1))),
+                ctypes.c_int64(int(projected_qkv.stride(0))),
+            ],
+        )
+        _launch_hx8_prequant_gemm(
+            fns,
+            stream_ptr,
+            x_q_ptr=x_q_ptr,
+            x_s_ptr=x_s_ptr,
+            w_packed=w_packed,
+            s_packed=s_packed,
+            output=output,
+            m=m,
+            n=n,
+            k=k,
+            sm_count=sm_count,
+            use_m32n64=use_m32n64,
+            sk=sk,
+            part_ptr=part_ptr,
+            flags_ptr=flags_ptr,
         )
 
 

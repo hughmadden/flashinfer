@@ -142,7 +142,14 @@ def is_supported(
     """Return True iff the CS=32 WY Tensor-Core GDN prefill kernel supports this geometry."""
     if not gdn_prefill_wy_cs32_enabled():
         return False
-    if not is_sm89_or_sm121_device(device):
+    cap = target_wy_capability(device)
+    if cap not in _SUPPORTED_CAPABILITIES:
+        return False
+    # On SM121 (GB10, 48 SMs), a num_seqs x V launch serializes all chunks on 32/48 SMs
+    # (5.74 ms/L at M=4096 vs 1.62 ms/L b12x sequential_k1 and 0.505 ms/L FlashInfer SM121
+    # CuTe-DSL chunk_gated_delta_rule). Require explicit 'force' on SM121 so GB10 routes to
+    # the 11.3x faster SM121 CuTe-DSL chunked GDN prefill path.
+    if cap == (12, 1) and os.environ.get("B12X_GDN_PREFILL_WY_CS32", "").strip().lower() != "force":
         return False
     if int(head_dim) != _HEAD_DIM:
         return False
