@@ -796,10 +796,13 @@ class _SelectedPositionPagedForwardKernel:
                             Float32(score_mn[m, 0]), Float32(score_mn[m, 1])
                         )
                     else:
+                        # Avoid 3-arg nvvm.fmax (SM100+ only; fails libNVVM on SM89).
                         warp_max = fmax(
                             Float32(softmax.row_max[m]),
-                            Float32(score_mn[m, 0]),
-                            Float32(score_mn[m, 1]),
+                            fmax(
+                                Float32(score_mn[m, 0]),
+                                Float32(score_mn[m, 1]),
+                            ),
                         )
                 else:
                     arch_major, arch_minor = target_arch_major_minor()
