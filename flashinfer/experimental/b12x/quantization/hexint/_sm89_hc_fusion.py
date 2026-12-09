@@ -75,10 +75,10 @@ def _cubin_arch_for_capability(capability: tuple[int, int]) -> str:
 
 
 def hc_prefill_fusion_enabled() -> bool:
-    """Toggle for Wave 4 Upgrade P3 large-M (M > 64) BF16 HC prefill fusion (default on)."""
+    """Toggle for Wave 4 Upgrade P3 large-M (M > 64) BF16 HC prefill fusion (default off on AD102: cuBLAS beats hc_down_act on pre-normalized blocks)."""
     raw = os.environ.get("FLARE_HC_PREFILL_FUSION", "").strip().lower()
     if not raw:
-        return True
+        return False
     return raw not in ("0", "false", "off", "no")
 
 

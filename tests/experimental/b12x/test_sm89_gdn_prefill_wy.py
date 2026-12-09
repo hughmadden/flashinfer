@@ -741,11 +741,14 @@ def test_sm89_gdn_prefill_wy_preparation_session_and_cuda_graph() -> None:
             dt_bias_dtype=case.dt_bias.dtype,
             state_indices_dtype=case.initial_state_indices.dtype,
         )
-        session.declare(
-            plan.request(
-                name="test.gdn_prefill_wy",
-                prepare_call=lambda _state: PreparedCall(run=lambda: None),
-            )
+        session.prepare(
+            (
+                plan.request(
+                    name="test.gdn_prefill_wy",
+                    prepare_call=lambda _state: PreparedCall(run=lambda: None),
+                ),
+            ),
+            autotune=False,
         )
         session.freeze()
         binding = bind(

@@ -568,8 +568,16 @@ def _hx8_bf16_n32_split_k(m: int, k: int, n: int) -> int:
 
 
 def _hx8_prefill_bm128_enabled() -> bool:
-    """Toggle for Wave 4 P1 BM=128 dense HX8 prefill & fused SwiGLU+RHT-128 transition (default on)."""
+    """Toggle for Wave 4 P1 BM=128 dense HX8 prefill (default off on AD102: BM=64 beats BM=128 by 11-19%)."""
     raw = os.environ.get("B12X_HX8_PREFILL_BM128", "").strip().lower()
+    if not raw:
+        return False
+    return raw not in ("0", "false", "off", "no")
+
+
+def hx8_swiglu_fusion_enabled() -> bool:
+    """Toggle for Wave 4 P1b fused SwiGLU+RHT-128+INT8 -> HX8 down transition (default on: 1.95-2.00x faster, bit-exact)."""
+    raw = os.environ.get("B12X_HX8_SWIGLU_FUSION", "").strip().lower()
     if not raw:
         return True
     return raw not in ("0", "false", "off", "no")

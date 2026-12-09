@@ -572,7 +572,7 @@ def test_p3_hc_prefill_env_source_and_validation_cpu(monkeypatch: pytest.MonkeyP
     assert _cubin_arch_for_capability((12, 1)) == "sm_121a"
 
     monkeypatch.delenv("FLARE_HC_PREFILL_FUSION", raising=False)
-    assert hc_prefill_fusion_enabled() is True
+    assert hc_prefill_fusion_enabled() is False
     monkeypatch.setenv("FLARE_HC_PREFILL_FUSION", "0")
     assert hc_prefill_fusion_enabled() is False
     monkeypatch.setenv("FLARE_HC_PREFILL_FUSION", "1")

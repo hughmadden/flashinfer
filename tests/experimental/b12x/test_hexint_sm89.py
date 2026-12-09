@@ -1156,7 +1156,7 @@ def test_p1_hx8_prefill_bm128_env_and_dispatch_cpu(monkeypatch: pytest.MonkeyPat
     assert _cubin_arch_for_capability((12, 1)) == "sm_121a"
 
     monkeypatch.delenv("B12X_HX8_PREFILL_BM128", raising=False)
-    assert _hx8_prefill_bm128_enabled() is True
+    assert _hx8_prefill_bm128_enabled() is False
     for val in ("1", "true", "ON", "yes"):
         monkeypatch.setenv("B12X_HX8_PREFILL_BM128", val)
         assert _hx8_prefill_bm128_enabled() is True
