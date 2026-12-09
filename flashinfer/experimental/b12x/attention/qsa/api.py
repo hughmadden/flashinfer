@@ -46,6 +46,19 @@ from ._stable_select_cute import (
     launch_stable_selection,
 )
 from ._tuning import QsaConfig, QsaQuery
+from .photon_bvh import (
+    PHOTON_BVH_SUMMARY_BYTES_PER_PAGE_BF16,
+    PHOTON_BVH_SUMMARY_BYTES_PER_PAGE_INT8,
+    PHOTON_L2_PAGE_GROUPS,
+    PhotonBvhStats,
+    PhotonL2Summary,
+    build_photon_l2_summary,
+    launch_photon_l2_dual_ub,
+    photon_bvh_select_exact,
+    photon_bvh_select_fixed_budget,
+    score_photon_l2_upper_bound,
+    update_photon_l2_page,
+)
 from b12x.preparation import Plan
 
 __all__ = [
@@ -85,4 +98,15 @@ __all__ = [
     "attend",
     "attend_reuse",
     "is_supported",
+    "PHOTON_BVH_SUMMARY_BYTES_PER_PAGE_BF16",
+    "PHOTON_BVH_SUMMARY_BYTES_PER_PAGE_INT8",
+    "PHOTON_L2_PAGE_GROUPS",
+    "PhotonBvhStats",
+    "PhotonL2Summary",
+    "build_photon_l2_summary",
+    "launch_photon_l2_dual_ub",
+    "photon_bvh_select_exact",
+    "photon_bvh_select_fixed_budget",
+    "score_photon_l2_upper_bound",
+    "update_photon_l2_page",
 ]
