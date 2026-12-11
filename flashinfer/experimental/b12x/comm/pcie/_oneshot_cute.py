@@ -8,6 +8,8 @@ atomic operation.
 
 from __future__ import annotations
 
+from b12x._lib.sm80_pipeline import target_is_pre_hopper
+
 import os
 from collections.abc import Callable
 
@@ -441,7 +443,7 @@ class _OneshotLaunch(_PackedMath):
         self._transport = transport
         self._threads = int(threads)
         self._has_addend = bool(has_addend)
-        self._pdl = bool(use_pdl) and transport in (
+        self._pdl = bool(use_pdl) and not target_is_pre_hopper() and transport in (
             "pull",
             "remote_push_full",
             "remote_push_rsag",
@@ -505,7 +507,7 @@ class _OneshotLaunch(_PackedMath):
         ).launch(
             grid=(grid_x, 1, 1),
             block=[self._threads, 1, 1],
-            cluster=(1, 1, 1),
+            cluster=None if target_is_pre_hopper() else (1, 1, 1),
             stream=stream,
             use_pdl=self._pdl,
         )
@@ -2167,7 +2169,7 @@ class _TrimmedOneshotLaunch(_OneshotLaunch):
         ).launch(
             grid=(grid_x, 1, 1),
             block=[self._threads, 1, 1],
-            cluster=(1, 1, 1),
+            cluster=None if target_is_pre_hopper() else (1, 1, 1),
             stream=stream,
             use_pdl=self._pdl,
         )
@@ -3094,7 +3096,7 @@ class _FusedOneshotLaunch(_PackedMath):
         ).launch(
             grid=(grid_x, 1, 1),
             block=[self._threads, 1, 1],
-            cluster=(1, 1, 1),
+            cluster=None if target_is_pre_hopper() else (1, 1, 1),
             stream=stream,
         )
 
@@ -4051,7 +4053,7 @@ def _oneshot_process_key(
     use_pdl: bool = True,
 ) -> tuple[object, ...]:
     resolved_nanosleep_ns = _validate_wait_nanosleep_ns(wait_nanosleep_ns)
-    resolved_pdl = bool(use_pdl) and transport in _ONESHOT_PDL_TRANSPORTS
+    resolved_pdl = bool(use_pdl) and not target_is_pre_hopper() and transport in _ONESHOT_PDL_TRANSPORTS
     return (
         str(dtype_name),
         int(world_size),
@@ -4474,7 +4476,7 @@ def get_oneshot_launcher(
     use_pdl: bool = True,
 ) -> Callable[..., None]:
     resolved_nanosleep_ns = _validate_wait_nanosleep_ns(wait_nanosleep_ns)
-    resolved_pdl = bool(use_pdl) and transport in _ONESHOT_PDL_TRANSPORTS
+    resolved_pdl = bool(use_pdl) and not target_is_pre_hopper() and transport in _ONESHOT_PDL_TRANSPORTS
     if has_live_rows:
         return _get_trimmed_oneshot_launcher_cached(
             dtype_name,

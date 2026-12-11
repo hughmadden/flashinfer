@@ -24,6 +24,12 @@ from b12x._lib.utils.device import current_cuda_stream
 from b12x._lib.compile_plan import attach_programs, compile_only_launches_enabled
 from b12x._lib.device_constants import allocate_constant, copy_to_device_constant
 from ._controls import paged_control, paged_controls, snapshot_paged_controls
+from ._sm89_paged_decode import (
+    is_sm89_device,
+    load_sm89_functions,
+    prepare_sm89_program,
+    run_sm89_paged_attention,
+)
 
 from .forward_paged import (
     PagedFp8ExtendRawForwardKernel,
@@ -50,7 +56,7 @@ class _PagedLaunchers:
 
     controls: Mapping[str, str | None]
     traits: PagedForwardTraits | None = None
-    route: tuple[bool | int, ...] | None = None
+    route: tuple[bool | int | str, ...] | None = None
     forward_kernel: Any | None = None
     metadata: Mapping[str, Any] | None = None
     forward: Any | None = None
@@ -846,6 +852,7 @@ def paged_attention_forward(
     _compile_only: bool = False,
     _launchers: _PagedLaunchers | None = None,
     _collect_launchers: _PagedLaunchers | None = None,
+    _device_identity: object | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     (
         q,
@@ -1123,6 +1130,50 @@ def paged_attention_forward(
             )
         if not relative_attention_bias.is_contiguous():
             raise ValueError("relative_attention_bias must be contiguous")
+
+    sm89_target = _device_identity if _device_identity is not None else q.device
+    use_sm89 = (
+        (_launchers is not None and _launchers.route == ("sm89",))
+        or (_launchers is None and is_sm89_device(sm89_target))
+    )
+    if use_sm89:
+        if _compile_only:
+            sm89_prog = prepare_sm89_program(
+                sm89_target, name="paged_sm89.forward"
+            )
+            if _collect_launchers is not None:
+                _collect_launchers.route = ("sm89",)
+                _collect_launchers.forward = sm89_prog
+                _collect_launchers.forward_kernel = None
+                _collect_launchers.traits = None
+            if capacity_prefill_graph:
+                active_rows = min(int(q.shape[0]), int(plan.total_q))
+                return (
+                    output.narrow(0, 0, active_rows),
+                    workspace.lse.narrow(1, 0, active_rows).transpose(0, 1),
+                )
+            return output.narrow(0, 0, plan.total_q), workspace.current_lse_view()
+        _capture_decode_graph_replay_metadata_if_needed(
+            workspace,
+            analytic_device_schedule=True,
+        )
+        return run_sm89_paged_attention(
+            q=q,
+            k_cache=k_cache,
+            v_cache=v_cache,
+            workspace=workspace,
+            output=output,
+            q2k_indices=q2k_indices,
+            k_descale=k_descale,
+            v_descale=v_descale,
+            attention_sink_bias=(
+                attention_sink_bias if has_attention_sink_bias > 0 else None
+            ),
+            relative_attention_bias=relative_attention_bias,
+            relative_bias_factors=relative_bias_factors,
+            relative_bias_projection=relative_bias_projection,
+            capacity_prefill_graph=capacity_prefill_graph,
+        )
 
     page_size = int(plan.page_size)
     if _launchers is not None:
@@ -2026,6 +2077,11 @@ def materialize_paged_resources(
     launchers: _PagedLaunchers,
 ) -> Mapping[str, object]:
     """Materialize durable resources from raw K/V storage before scratch binds."""
+    if launchers.route == ("sm89",):
+        # Pre-load the SM89 cubin CUmodule outside CUDA graph capture so
+        # heliopause captures cuModuleLoadData and graph capture only sees
+        # cuLaunchKernel.
+        load_sm89_functions(k_cache.device)
     kernel = launchers.forward_kernel
     plane_tma_descs: tuple[torch.Tensor | None, ...]
     if kernel is not None and (
@@ -2098,7 +2154,10 @@ def install_paged_resources(binding: object, resources: Mapping[str, object]) ->
 
 
 def compile_paged_launchers(
-    binding: object, *, controls: Mapping[str, str]
+    binding: object,
+    *,
+    controls: Mapping[str, str],
+    device_identity: object | None = None,
 ) -> _PagedLaunchers:
     """Compile and retain the exact native paged programs for ``binding``."""
     from b12x._lib.compile_plan import compile_only_launches
@@ -2113,6 +2172,7 @@ def compile_paged_launchers(
             binding=binding,
             _compile_only=True,
             _collect_launchers=launchers,
+            _device_identity=device_identity,
         )
         launchers.metadata = compile_graph_replay(binding)
     if launchers.forward is None:

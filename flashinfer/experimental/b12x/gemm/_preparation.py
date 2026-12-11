@@ -91,7 +91,11 @@ def _lower_query(query, device, constraints):
         c_dtype=query.output_dtype,
         alpha=alpha,
         expected_m=query.expected_m,
-        allow_bf16_atomic_reduction=query.allow_bf16_atomic_reduction,
+        allow_bf16_atomic_reduction=(
+            False
+            if device.compute_capability[0] < 9
+            else query.allow_bf16_atomic_reduction
+        ),
         strided_a=query.strided_a,
         sm_count=query.sm_count if query.sm_count is not None else device.sm_count,
         **constraints,
@@ -573,8 +577,28 @@ def _mxfp8_mm_bases_prepared(
     n = int(b_values_base.shape[0])
     if b_values_base.shape[1] != k:
         raise ValueError("MXFP8 physical-base operands require matching K")
-    sfa = dense_scale_view_from_storage(a_scale_mma_base, m, k)
-    sfb = dense_scale_view_from_storage(b_scale_mma_base, n, k)
+    from b12x._lib.gating import is_sm89
+
+    sm89_dev = is_sm89(a_values_base.device)
+    k_align = 64 if k % 128 else 128
+    if (
+        sm89_dev
+        and a_scale_mma_base.ndim == 3
+        and tuple(a_scale_mma_base.shape) == (1, m, k // 32)
+        and a_scale_mma_base.is_contiguous()
+    ):
+        sfa = a_scale_mma_base.view(torch.float8_e8m0fnu)
+    else:
+        sfa = dense_scale_view_from_storage(a_scale_mma_base, m, k, k_alignment=k_align)
+    if (
+        sm89_dev
+        and b_scale_mma_base.ndim == 3
+        and tuple(b_scale_mma_base.shape) == (1, n, k // 32)
+        and b_scale_mma_base.is_contiguous()
+    ):
+        sfb = b_scale_mma_base.view(torch.float8_e8m0fnu)
+    else:
+        sfb = dense_scale_view_from_storage(b_scale_mma_base, n, k, k_alignment=k_align)
     a_3d = (
         a_values_base.unsqueeze(-1) if query.strided_a else a_values_base.view(m, k, 1)
     )

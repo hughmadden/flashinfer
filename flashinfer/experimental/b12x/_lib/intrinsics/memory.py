@@ -1822,6 +1822,46 @@ def cp_async4_ca_shared_global_pred(
 
 
 @dsl_user_op
+def ld_global_nc_u32_pred(base_ptr: Int64, pred, *, loc=None, ip=None) -> Uint32:
+    """32-bit ``ld.global.nc`` that returns 0, touching no memory, when ``pred`` is false."""
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [
+                Int64(base_ptr).ir_value(loc=loc, ip=ip),
+                Int32(pred).ir_value(loc=loc, ip=ip),
+            ],
+            "{ .reg .pred p; setp.ne.b32 p, $2, 0; mov.u32 $0, 0; "
+            "@p ld.global.nc.u32 $0, [$1]; }",
+            "=r,l,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def ld_shared_u32(addr: Int32, *, loc=None, ip=None) -> Uint32:
+    """Load uint32 from shared memory at a 32-bit byte address."""
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [Int32(addr).ir_value(loc=loc, ip=ip)],
+            "ld.shared.u32 $0, [$1];",
+            "=r,r",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
 def get_ptr_as_int64(tensor: cute.Tensor, offset, *, loc=None, ip=None) -> Int64:
     """Get the memory address of tensor[offset] as Int64."""
     elem_ptr = tensor.iterator + offset

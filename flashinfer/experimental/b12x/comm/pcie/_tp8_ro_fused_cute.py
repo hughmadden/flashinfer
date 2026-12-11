@@ -12,6 +12,7 @@ bit-exact (torch.equal) parity:
 
 from __future__ import annotations
 
+from b12x._lib.sm80_pipeline import target_is_pre_hopper
 from collections.abc import Callable
 
 import cutlass
@@ -365,7 +366,7 @@ class _TP8RoMix7168Launch:
         ).launch(
             grid=(self._ab + self._rows, 1, 1),
             block=(self._threads, 1, 1),
-            cluster=(1, 1, 1),
+            cluster=None if target_is_pre_hopper() else (1, 1, 1),
             stream=stream,
         )
 
@@ -891,7 +892,7 @@ class _TP8RoNorm3584Launch:
         ).launch(
             grid=(self._ab + self._rows, 1, 1),
             block=(self._threads, 1, 1),
-            cluster=(1, 1, 1),
+            cluster=None if target_is_pre_hopper() else (1, 1, 1),
             stream=stream,
         )
 
@@ -1105,7 +1106,7 @@ class _TP8RoResNorm7168Launch:
         ).launch(
             grid=(self._ab + self._rows, 1, 1),
             block=(self._threads, 1, 1),
-            cluster=(1, 1, 1),
+            cluster=None if target_is_pre_hopper() else (1, 1, 1),
             stream=stream,
         )
 

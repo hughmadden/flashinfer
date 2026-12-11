@@ -11,6 +11,8 @@ ordering are part of the collective ABI, not compiler hints.
 
 from __future__ import annotations
 
+from b12x._lib.sm80_pipeline import target_is_pre_hopper
+
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
@@ -634,7 +636,7 @@ class _FlagLaunch:
         self.kernel(_one_tensor(flag_ptr), _one_tensor(counter_ptr)).launch(
             grid=(1, 1, 1),
             block=(1, 1, 1),
-            cluster=(1, 1, 1),
+            cluster=None if target_is_pre_hopper() else (1, 1, 1),
             stream=stream,
         )
 
@@ -673,7 +675,7 @@ class _AddLaunch:
         ).launch(
             grid=(grid_x, 1, 1),
             block=(_THREADS, 1, 1),
-            cluster=(1, 1, 1),
+            cluster=None if target_is_pre_hopper() else (1, 1, 1),
             stream=stream,
         )
 
@@ -771,7 +773,7 @@ class _SmCopyLaunch:
         ).launch(
             grid=(grid_x, 1, 1),
             block=(_THREADS, 1, 1),
-            cluster=(1, 1, 1),
+            cluster=None if target_is_pre_hopper() else (1, 1, 1),
             stream=stream,
         )
 
@@ -820,7 +822,7 @@ class _Add3Launch:
         ).launch(
             grid=(grid_x, 1, 1),
             block=(_THREADS, 1, 1),
-            cluster=(1, 1, 1),
+            cluster=None if target_is_pre_hopper() else (1, 1, 1),
             stream=stream,
         )
 
@@ -900,7 +902,7 @@ class _QuantLaunch:
         ).launch(
             grid=(grid_x, 1, 1),
             block=(_THREADS, 1, 1),
-            cluster=(1, 1, 1),
+            cluster=None if target_is_pre_hopper() else (1, 1, 1),
             stream=stream,
         )
 
@@ -1014,7 +1016,7 @@ class _DequantStoreLaunch:
         ).launch(
             grid=(grid_x, 1, 1),
             block=(_THREADS, 1, 1),
-            cluster=(1, 1, 1),
+            cluster=None if target_is_pre_hopper() else (1, 1, 1),
             stream=stream,
         )
 
@@ -1093,7 +1095,7 @@ class _DequantAccumLaunch:
         ).launch(
             grid=(grid_x, 1, 1),
             block=(_THREADS, 1, 1),
-            cluster=(1, 1, 1),
+            cluster=None if target_is_pre_hopper() else (1, 1, 1),
             stream=stream,
         )
 
@@ -1212,7 +1214,7 @@ class _DequantAccum9Launch:
         ).launch(
             grid=(grid_x, 1, 1),
             block=(_THREADS, 1, 1),
-            cluster=(1, 1, 1),
+            cluster=None if target_is_pre_hopper() else (1, 1, 1),
             stream=stream,
         )
 
@@ -1298,7 +1300,7 @@ class _DequantAddQuantLaunch:
         ).launch(
             grid=(grid_x, 1, 1),
             block=(_THREADS, 1, 1),
-            cluster=(1, 1, 1),
+            cluster=None if target_is_pre_hopper() else (1, 1, 1),
             stream=stream,
         )
 

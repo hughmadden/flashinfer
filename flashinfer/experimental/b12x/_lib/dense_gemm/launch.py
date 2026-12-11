@@ -30,6 +30,7 @@
 
 from typing import Optional
 from b12x._lib.utils.dtypes import cutlass_to_torch_dtype
+from b12x._lib.sm80_pipeline import target_smem_arch
 from b12x._lib.utils.dtypes import get_cutlass_dtype
 import torch
 from b12x._lib.dense_gemm.buffers import _empty_dense_gemm_output
@@ -115,7 +116,7 @@ def _dense_gemm_launch_flat(
         cluster_shape_mn=(cluster_shape_m, cluster_shape_n),
         policy=policy,
         sm_count=sm_count,
-        sm_version="sm_120",
+        sm_version=target_smem_arch(),
         load_path=load_path,
         swap_ab=swap_ab,
         sfb_k_reuse=sfb_k_reuse,

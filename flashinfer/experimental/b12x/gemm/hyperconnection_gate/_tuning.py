@@ -68,7 +68,7 @@ def validate_query(query, device):
 
 
 def _fused_supported(device):
-    return device is None or device.compute_capability in ((12, 0), (12, 1))
+    return device is None or device.compute_capability in ((8, 9), (12, 0), (12, 1))
 
 
 def validate_config(query, config, device):

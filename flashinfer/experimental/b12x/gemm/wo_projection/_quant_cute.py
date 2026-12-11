@@ -26,6 +26,7 @@ from b12x._lib.intrinsics.memory import get_ptr_as_int64, ld_global_nc_u32
 from b12x._lib.runtime_control import (
     raise_if_kernel_resolution_frozen,
 )
+from b12x._lib.sm80_pipeline import target_is_pre_hopper
 from b12x._lib.utils.device import current_cuda_stream
 from b12x._lib.utils.pointers import make_ptr
 
@@ -123,14 +124,23 @@ class _WOQuantCuTeLaunch:
             scale_mma_ptr,
             cute.make_layout((max(512, ((self._groups_k + 3) // 4) * 512),)),
         )
-        self.kernel(
-            source, positions, cos_sin, values_u32, scale_rows, scale_mma, m
-        ).launch(
-            grid=(grid_x, 1, 1),
-            block=[self._threads, 1, 1],
-            cluster=(1, 1, 1),
-            stream=stream,
-        )
+        if cutlass.const_expr(target_is_pre_hopper()):
+            self.kernel(
+                source, positions, cos_sin, values_u32, scale_rows, scale_mma, m
+            ).launch(
+                grid=(grid_x, 1, 1),
+                block=[self._threads, 1, 1],
+                stream=stream,
+            )
+        else:
+            self.kernel(
+                source, positions, cos_sin, values_u32, scale_rows, scale_mma, m
+            ).launch(
+                grid=(grid_x, 1, 1),
+                block=[self._threads, 1, 1],
+                cluster=(1, 1, 1),
+                stream=stream,
+            )
 
     @cute.kernel
     def kernel(

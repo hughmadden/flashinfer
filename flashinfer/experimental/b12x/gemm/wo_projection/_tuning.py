@@ -306,7 +306,7 @@ def _dense_autotune_geometry(query, device):
 def _a16_tc_gemv_eligible(query, device):
     return (
         device is not None
-        and device.compute_capability in ((12, 0), (12, 1))
+        and device.compute_capability in ((8, 9), (12, 0), (12, 1))
         and query.dtype == "bfloat16"
         and not query.wo_a_tiled
         and not query.wo_b_tiled
