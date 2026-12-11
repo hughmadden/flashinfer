@@ -25,6 +25,7 @@ import torch
 from b12x._lib.compile_plan import load_programs
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.device_constants import allocate_constant, copy_to_device_constant
+from b12x._lib.intrinsics.arch import get_sm_version
 from b12x._lib.program_cache import program_cache
 from b12x.preparation import (
     FrozenMapping,
@@ -391,6 +392,10 @@ def segment_plan(
     min_slots = 2 + 4 * caps.max_seqs
     if caps.max_state_slots < min_slots:
         raise ValueError(f"KDA segment prefill requires max_state_slots >= {min_slots}")
+    if caps.device.type == "cuda" and get_sm_version(caps.device) == 89:
+        from ._sm89_triton import make_sm89_segment_plan
+
+        return make_sm89_segment_plan(caps, invocation=invocation, override=override)
     inv = FrozenMapping(invocation)
     if set(inv) - _PARAMETER_FIELDS:
         raise ValueError("unknown delta-prefill invocation metadata")

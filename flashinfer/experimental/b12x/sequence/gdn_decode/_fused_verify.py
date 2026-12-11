@@ -2674,6 +2674,14 @@ def plan_kda_fused_verify(
     cq = conv_plan.query
     block_v = int(block_v)
     if decay_mode == "kda":
+        if (
+            isinstance(conv_state, torch.Tensor)
+            and conv_state.device.type == "cuda"
+            and not device_cluster_launch_supported(conv_state.device)
+        ):
+            raise ValueError(
+                "fused KDA verify requires CTA cluster launch and distributed shared memory (SM90+)"
+            )
         if not query.recover_speculative_state:
             raise ValueError("fused KDA verify requires recover_speculative_state")
         if block_v not in (16, 32) or query.value_heads != query.key_heads:
@@ -3380,6 +3388,10 @@ def prepare(
         isinstance(binding.output, torch.Tensor)
         and binding.output.device.type == "cuda"
     ):
+        if not device_cluster_launch_supported(binding.output.device):
+            raise ValueError(
+                "fused KDA verify requires CTA cluster launch and distributed shared memory (SM90+)"
+            )
         active_sms = get_active_sm_count(binding.output.device)
         if active_sms < tiles:
             raise ValueError(

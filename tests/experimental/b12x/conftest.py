@@ -31,3 +31,11 @@ def _deterministic_seed():
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(42)
     yield
+
+
+def require_kda_device():
+    """Run architecture-independent KDA checks on Ada and consumer Blackwell."""
+    torch = pytest.importorskip("torch")
+    if torch.cuda.is_available() and torch.cuda.get_device_capability() == (8, 9):
+        return torch.device("cuda")
+    return require_b12x()

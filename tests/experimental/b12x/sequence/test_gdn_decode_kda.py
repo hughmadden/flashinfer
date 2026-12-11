@@ -6,6 +6,8 @@ from dataclasses import replace
 import pytest
 import torch
 
+from ..conftest import require_kda_device
+
 from b12x.preparation import PreparationSession, PreparedCall, require_prepared
 from b12x._lib.runtime_control import kernel_resolution_guard
 from b12x.sequence import gdn_decode as gdn
@@ -756,7 +758,7 @@ def test_packed_kda_matches_reference(
     state_dtype: torch.dtype,
     recurrent_block_v: int,
 ) -> None:
-    device = require_sm120()
+    device = require_kda_device()
     binding = _make_case(
         device=device,
         state_dtype=state_dtype,
@@ -866,7 +868,7 @@ def test_live_kda_cuda_graph_replays_bound_capacity(
     index_offset: int,
 ) -> None:
     """Sliced metadata must reuse the prepared kernel and remain graph-safe."""
-    device = require_sm120()
+    device = require_kda_device()
     binding = _make_case(
         device=device,
         query_lengths=(1, 1),
@@ -956,7 +958,7 @@ def test_kda_rejected_draft_restarts_from_accepted_checkpoint() -> None:
 
 
 def test_kda_null_state_sentinel_is_graph_safe_and_immutable() -> None:
-    device = require_sm120()
+    device = require_kda_device()
     binding = _make_case(device=device, null_state_index=0)
     binding.state_indices.zero_()
     binding.state_indices[:, 0].copy_(
@@ -987,7 +989,7 @@ def test_kda_null_state_sentinel_is_graph_safe_and_immutable() -> None:
 
 
 def test_kda_cuda_graph_replay_preserves_addresses() -> None:
-    device = require_sm120()
+    device = require_kda_device()
     binding = _make_case(device=device)
     gdn.run_kda(binding)
     graph = torch.cuda.CUDAGraph()
