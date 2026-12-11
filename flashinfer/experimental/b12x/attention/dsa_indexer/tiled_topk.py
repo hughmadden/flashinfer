@@ -200,6 +200,7 @@ def _emit_global_index_virtual(
     page_size: Int32,
     is_first: cutlass.Constexpr[bool],
     output_physical_slots: cutlass.Constexpr[bool],
+    row_gather: cutlass.Constexpr[bool],
 ) -> Int32:
     """Map a virtual index to its final logical or physical K-index.
 
@@ -216,7 +217,13 @@ def _emit_global_index_virtual(
             gidx = row_start + vidx + output_index_offset
         else:
             gidx = Int32(carry_indices[carry_base + (vidx - chunk_len)])
-    if cutlass.const_expr(output_physical_slots):
+    if cutlass.const_expr(row_gather):
+        # A row gather carries signed candidate IDs, including negative
+        # sentinels. Only real page tables use page-number translation.
+        if gidx >= Int32(0):
+            offset = Int64(row_idx) * Int64(output_page_table_row_stride)
+            gidx = Int32(output_page_table[offset + Int64(gidx)])
+    elif cutlass.const_expr(output_physical_slots):
         physical_idx = Int32(-1)
         if gidx >= Int32(0):
             page_col = gidx // page_size
@@ -1069,6 +1076,7 @@ class DSATiledTopkKernel:
                         output_page_size,
                         self.is_first,
                         self.output_physical_slots,
+                        self.output_physical_slots and not self.is_tiled,
                     )
                     if is_valid
                     else Int32(-1)
@@ -1553,6 +1561,7 @@ class DSATiledTopkKernel:
                     output_page_size,
                     self.is_first,
                     self.output_physical_slots,
+                    self.output_physical_slots and not self.is_tiled,
                 )
             if idx1 < topk_static:
                 selected1 = Int32(s_out[idx1])
@@ -1583,6 +1592,7 @@ class DSATiledTopkKernel:
                     output_page_size,
                     self.is_first,
                     self.output_physical_slots,
+                    self.output_physical_slots and not self.is_tiled,
                 )
             if cutlass.const_expr(self.in_place_carry):
                 cute.arch.sync_threads()
