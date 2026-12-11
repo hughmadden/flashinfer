@@ -16,6 +16,8 @@ from cutlass import Int32, Int64, Uint32
 from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass._mlir.dialects import llvm
 
+from b12x._lib.sm80_pipeline import target_is_pre_hopper
+
 
 _FLAG_STRIDE = 32
 _MAX_RANKS = 16
@@ -71,7 +73,7 @@ def _fence_acquire_sys(*, loc=None, ip=None) -> None:
     llvm.inline_asm(
         None,
         [],
-        "fence.acquire.sys;",
+        "fence.acq_rel.sys;" if target_is_pre_hopper() else "fence.acquire.sys;",
         "~{memory}",
         has_side_effects=True,
         is_align_stack=False,
