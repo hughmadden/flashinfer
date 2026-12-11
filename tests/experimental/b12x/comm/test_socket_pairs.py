@@ -11,7 +11,7 @@ def test_quarter_stripes_cover_once(rows, width):
     packs = rows * width // 8
     blocks, threads = geometry(packs)
     assert 1 <= blocks <= 32
-    assert threads in (128, 256)
+    assert threads in (128, 256, 512, 1024)
     lanes = blocks * threads
     whole, remainder = divmod(packs // 4, lanes)
     assert (

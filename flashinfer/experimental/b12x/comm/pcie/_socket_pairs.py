@@ -13,13 +13,27 @@ import torch
 
 
 def geometry(packs: int) -> tuple[int, int]:
-    """One CTA per quarter stripe, capped by the direct channel SM reservation."""
+    """Balance per-block system fences against outstanding PCIe writes on Ada."""
     if packs <= 0 or packs % 4:
         raise ValueError(
             "each rank group needs four complete quarters of 16-byte packs"
         )
-    threads = 128 if packs <= 4096 else 256
-    return min(32, (packs // 4 + threads - 1) // threads), threads
+    # On the small decode and prefill buckets, fewer independently
+    # signalled stripes reduce the cost of the four phase barriers.
+    stripe = packs // 4
+    if stripe <= 256:
+        return 1, 128 if stripe <= 128 else 256
+    if stripe <= 512:
+        return 2, 128
+    if stripe <= 4096:
+        return 4, 256
+    if stripe <= 16384:
+        return 2, 1024
+    if stripe <= 32768:
+        return 24, 512
+    # Sixteen full blocks reached the highest repeatable bandwidth
+    # across three shuffled sweeps of the large staged payloads.
+    return 16, 1024
 
 
 def check_call(call, world, capacity):
