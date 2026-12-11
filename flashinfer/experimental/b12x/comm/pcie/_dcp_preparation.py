@@ -112,7 +112,7 @@ def query_from_runtime(runtime, *, surface, call) -> PcieQuery:
                 {"capacity": output.shape[1], "bank_bytes": call["bank_bytes"]}
             ),
         )
-    from .pcie_oneshot import _is_sm89_cuda_device
+    from b12x._lib.gating import is_sm89
 
     requested_threads = int(call.get("threads", 256))
     default_blocks = (
@@ -120,7 +120,7 @@ def query_from_runtime(runtime, *, surface, call) -> PcieQuery:
         if (
             surface.endswith("all_gather_heads")
             and runtime.world_size == 8
-            and _is_sm89_cuda_device(runtime.device)
+            and is_sm89(runtime.device)
         )
         else 16
     )
