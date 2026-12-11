@@ -3423,6 +3423,27 @@ class PCIeOneshotAllReduce:
             raise RuntimeError(
                 "oneshot graph resources were not bound during preparation"
             )
+        if call.get("socket_pairs", False):
+            # Both pointer tables belong to one invocation. The kernel uses
+            # separate payload and acknowledgement slots in every block.
+            if (
+                state.eager_tables is None
+                or state.eager_tables[1] - state.eager_tables[0] != _POINTER_TABLE_BYTES
+            ):
+                raise RuntimeError(
+                    "socket pairs require two adjacent eager pointer tables"
+                )
+            with torch.cuda.device(inp.device):
+                launcher(
+                    state.eager_tables[0],
+                    state.signal_table_address,
+                    inp.data_ptr(),
+                    0 if addend is None else addend.data_ptr(),
+                    out.data_ptr(),
+                    call["size_packs"],
+                    state.eager_buffer_bytes // 16,
+                )
+            return
         table_address, _ = self._ext._select_table(state, inp.data_ptr())
         from ._collective_tuning import _PAYLOAD_READY_TRANSPORTS
 

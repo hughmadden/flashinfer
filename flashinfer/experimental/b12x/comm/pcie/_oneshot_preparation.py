@@ -906,10 +906,19 @@ def plan(
     if invocation:
         raise ValueError("oneshot invocation semantics belong in PcieQuery")
 
+    paired = query.call.get("socket_pairs", False)
+
     def materialize(selection, device):
-        launchers = load_programs(
-            compile_oneshot_surface(TUNING.encode_query(query), device.ordinal)
-        )
+        if paired:
+            from ._socket_pairs import SocketPairs, check_call
+
+            shape = check_call(query.call, query.world_size, native.eager_buffer_bytes)
+            op = SocketPairs(device.ordinal, query.rank, shape)
+            launchers = dict.fromkeys(map(tuple, query.setup["variants"]), op)
+        else:
+            launchers = load_programs(
+                compile_oneshot_surface(TUNING.encode_query(query), device.ordinal)
+            )
         return _OneshotExecutionState(query, runtime, MappingProxyType(launchers))
 
     native = _state(runtime)
@@ -924,11 +933,15 @@ def plan(
         invocation=FrozenMapping(invocation),
         override=override,
         _compile_jobs=lambda config, device: (
-            CompileJob.create(
-                "b12x.comm.pcie._oneshot_preparation:compile_oneshot_surface",
-                TUNING.encode_query(query),
-                CompileJob.DEVICE_ORDINAL,
-            ),
+            ()
+            if paired
+            else (
+                CompileJob.create(
+                    "b12x.comm.pcie._oneshot_preparation:compile_oneshot_surface",
+                    TUNING.encode_query(query),
+                    CompileJob.DEVICE_ORDINAL,
+                ),
+            )
         ),
         _memory_requirements=FixedMemoryRequirements(
             MemoryRequirements(

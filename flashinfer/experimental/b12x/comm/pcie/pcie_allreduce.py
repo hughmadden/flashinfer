@@ -167,9 +167,14 @@ class PCIeAllReduce:
             if algorithm_override is None
             else str(algorithm_override)
         )
-        if resolved_override not in ("auto", "hierarchical", "island_rs"):
+        if resolved_override not in (
+            "auto",
+            "hierarchical",
+            "island_rs",
+            "socket_pairs",
+        ):
             raise ValueError(
-                "algorithm_override must be auto, hierarchical or island_rs, "
+                "algorithm_override must be auto, hierarchical, island_rs or socket_pairs, "
                 f"got {resolved_override!r}"
             )
         self._algorithm_override = resolved_override
@@ -201,11 +206,27 @@ class PCIeAllReduce:
             algorithm_override = _algorithm_override()
         else:
             algorithm_override = str(algorithm_override).strip().lower()
-            if algorithm_override not in ("auto", "hierarchical", "island_rs"):
+            if algorithm_override not in (
+                "auto",
+                "hierarchical",
+                "island_rs",
+                "socket_pairs",
+            ):
                 raise ValueError(
-                    "algorithm_override must be auto, hierarchical or island_rs, "
+                    "algorithm_override must be auto, hierarchical, island_rs or socket_pairs, "
                     f"got {algorithm_override!r}"
                 )
+        if algorithm_override == "socket_pairs" and (
+            world_size != 8
+            or not single_channel
+            or max_concurrent_channels != 1
+            or not eager_buffer_bytes
+            or eager_buffer_bytes % 64
+            or torch.cuda.get_device_capability(device) != (8, 9)
+        ):
+            raise ValueError(
+                "socket pairs require an exclusive staged SM89 TP8 channel"
+            )
         qualify_direct = (
             world_size == 10 and single_channel and algorithm_override == "auto"
         )
@@ -280,6 +301,7 @@ class PCIeAllReduce:
             if (
                 algorithm == "oneshot"
                 and single_channel
+                and algorithm_override != "socket_pairs"
                 and max_size >= 16
                 and _bf16_twoshot_supported(
                     exchange_group=exchange_group,
@@ -639,6 +661,17 @@ class PCIeAllReduce:
                 surface=f"OneshotAllReduce.{operation}",
                 call={"inp": inp, **addend_call, **live_rows_call, **call},
             )
+            if self._algorithm_override == "socket_pairs":
+                from dataclasses import replace
+                from ._socket_pairs import check_call
+
+                if operation != "all_reduce" or override is not None:
+                    raise ValueError("socket pairs expose a fixed plain all-reduce")
+                check_call(query.call, self.world_size, target.eager_buffer_bytes)
+                paired = replace(
+                    query, call=FrozenMapping(dict(query.call, socket_pairs=True))
+                )
+                return plan(paired, runtime=target, invocation=invocation)
             if query.call["stage_input"]:
                 alternatives = oneshot_alternatives(query, target)
                 default = query.call[
