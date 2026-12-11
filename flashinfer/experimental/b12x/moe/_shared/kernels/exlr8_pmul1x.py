@@ -162,6 +162,13 @@ def _gate_slices(groups, units, blocks):
     return min(blocks, (384 + tiles - 1) // tiles)
 
 
+def _output_window(pairs, blocks):
+    # 224 MiB holds all 28 blocks for 1024 tokens and sixteen experts.
+    # Keep whole input groups together and reuse the same partial buffer
+    # across independent 128-channel output transforms.
+    return min(blocks, max(1, (224 << 20) // (pairs * 128 * 4)))
+
+
 def pmul1x_workspace(tokens, experts, blocks, units, *, shared=False):
     """Return typed scratch shapes for one invocation, independent of route values."""
     if not (
@@ -181,7 +188,7 @@ def pmul1x_workspace(tokens, experts, blocks, units, *, shared=False):
     # The split reduction finishes before the down projection. Both can
     # occupy the same region, including in captured graphs.
     gate_partial = pairs * units * 2 * slices if slices > 1 else 0
-    down_partial = 1 if shared else pairs * blocks
+    down_partial = 1 if shared else pairs * _output_window(pairs, blocks)
     return (
         rows,
         groups,
@@ -288,39 +295,45 @@ def pmul1x_moe_out(x, codes, outer, inner, signs, ids, weights, out, scratch):
                 experts,
                 slices,
             )
-        _launch(
-            f"pmul_down_{bits}_{rows}",
-            blocks,
-            ng,
-            256,
-            dev,
-            intermediate,
-            codes,
-            outer,
-            signs,
-            groups,
-            slots,
-            partial,
-            out,
-            tokens,
-            experts,
-            blocks,
-            units,
-        )
-        if not shared:
+        window = blocks if shared else _output_window(tokens * 16, blocks)
+        for first in range(0, blocks, window):
+            width = min(window, blocks - first)
             _launch(
-                "pmul_sum",
-                n,
-                1,
+                f"pmul_down_{bits}_{rows}",
+                width,
+                ng,
                 256,
                 dev,
-                partial,
+                intermediate,
+                codes,
+                outer,
                 signs,
-                ids,
-                weights,
+                groups,
+                slots,
+                partial,
                 out,
                 tokens,
                 experts,
                 blocks,
+                units,
+                first,
             )
+            if not shared:
+                _launch(
+                    "pmul_sum",
+                    (tokens * width + 7) // 8,
+                    1,
+                    256,
+                    dev,
+                    partial,
+                    signs,
+                    ids,
+                    weights,
+                    out,
+                    tokens,
+                    experts,
+                    blocks,
+                    first,
+                    width,
+                )
     return out

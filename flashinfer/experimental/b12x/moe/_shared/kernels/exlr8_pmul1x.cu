@@ -251,12 +251,12 @@ template<int Bits, int Rows>
 __device__ __forceinline__ void fc2(const half* intermediate, const U* code, const half* outer,
                                    const int8_t* signs, const int* groups, const int* slots,
                                    float* partial, BF* output, int tokens, int experts,
-                                   int blocks, int units) {
+                                   int blocks, int units, int first) {
     constexpr bool shared = Bits == 4;
     __shared__ Tile<Bits, Rows> s;
     Group g = assignment<Rows, shared>(groups, slots, tokens, s.slots);
     if (!g.size) return;
-    int lane = threadIdx.x % 32, warp = threadIdx.x / 32, ob = blockIdx.x;
+    int lane = threadIdx.x % 32, warp = threadIdx.x / 32, ob = first + blockIdx.x;
     Ring<Bits> ring(lane);
     float acc[Rows / 8][4] = {};
     const U* down = code + (size_t(2 * experts + g.expert) * blocks + ob) * units * s.words;
@@ -287,7 +287,8 @@ __device__ __forceinline__ void fc2(const half* intermediate, const U* code, con
                 output[p] = __float2bfloat16(v[i] * mag * float(signs[blocks * 128 + col + i]));
             } else {
                 // All routes use the same sign vector. Apply the inverse WHT once after summation.
-                partial[p] = s.out[0][row][lane * 4 + i] * mag;
+                int dst = (s.slots[row] * gridDim.x + blockIdx.x) * 128 + lane * 4 + i;
+                partial[dst] = s.out[0][row][lane * 4 + i] * mag;
             }
         }
     }
@@ -372,16 +373,17 @@ void pmul_input(const BF* x, const int8_t* signs, float* prepared, int tokens, i
 
 extern "C" __global__ __launch_bounds__(256)
 void pmul_sum(const float* partial, const int8_t* signs, const int* ids, const float* weights,
-              BF* output, int tokens, int experts, int blocks) {
+              BF* output, int tokens, int experts, int blocks, int first, int width) {
     int i = blockIdx.x * 8 + threadIdx.x / 32;
-    if (i >= tokens * blocks) return;
-    int row = i / blocks, col = (i % blocks) * 128 + (threadIdx.x & 31) * 4;
+    if (i >= tokens * width) return;
+    int row = i / width, local = (i % width) * 128 + (threadIdx.x & 31) * 4;
+    int col = first * 128 + local;
     float v[4] = {};
     #pragma unroll
     for (int k = 0; k < 16; ++k) {
         int p = row * 16 + k;
         if (unsigned(ids[p]) < unsigned(experts)) {
-            float4 x = *reinterpret_cast<const float4*>(partial + p * blocks * 128 + col);
+            float4 x = *reinterpret_cast<const float4*>(partial + p * width * 128 + local);
             float w = weights[p];
             v[0] += x.x * w; v[1] += x.y * w; v[2] += x.z * w; v[3] += x.w * w;
         }
@@ -419,8 +421,8 @@ void pmul_split_##B##_##R(const float* x, const U* c, const half* o, const half*
 } \
 extern "C" __global__ __launch_bounds__(256, 3) \
 void pmul_down_##B##_##R(const half* x, const U* c, const half* o, const int8_t* s, \
-    const int* groups, const int* slots, float* p, BF* y, int t, int e, int b, int u) { \
-    fc2<B, R>(x, c, o, s, groups, slots, p, y, t, e, b, u); \
+    const int* groups, const int* slots, float* p, BF* y, int t, int e, int b, int u, int first) { \
+    fc2<B, R>(x, c, o, s, groups, slots, p, y, t, e, b, u, first); \
 }
 INSTANTIATE(3, 8)
 INSTANTIATE(3, 16)
