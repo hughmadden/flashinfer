@@ -1,9 +1,9 @@
-"""Native Triton chunked KDA prefill fallback for pre-Hopper (SM89) GPUs.
+"""Recurrent KDA prefill for Ada GPUs.
 
 The CuTe DSL delta-prefill pipeline in ``sequence._shared.delta_prefill`` uses
 Hopper/Blackwell TMA bulk transfers and SM90+ mbarrier/wgmma facilities. On
 Ada (SM89) devices, this module implements the identical planned ``kda_prefill``
-and ``kda_prefill.segment`` contracts using a chunked WY Triton kernel with
+and ``kda_prefill.segment`` contracts using a register-resident FP32 recurrence with
 static-grid, capture-safe launches and ``PreparationSession`` precompilation.
 """
 
@@ -34,8 +34,7 @@ from .._shared.kda_math import KDA_HEAD_DIM
 from . import _impl, _tuning
 
 _LOG2E = tl.constexpr(1.4426950408889634)
-_CHUNK_TOKENS = 16
-_BV = 32
+_BV = 4
 _NUM_V_TILES = KDA_HEAD_DIM // _BV
 _PARAMETER_FIELDS = frozenset(("a_log_dtype", "dt_bias_dtype", "state_indices_dtype"))
 
@@ -172,113 +171,36 @@ def _kda_prefill_sm89_kernel(
     rate = tl.exp(a_log)
     bias = tl.load(dt_bias_ptr + head_i64 * 128 + k_offs_i64).to(tl.float32)
 
-    c_offs = tl.arange(0, 16)
-    strict_lower = c_offs[:, None] > c_offs[None, :]
-    lower_eq = c_offs[:, None] >= c_offs[None, :]
-    eye = tl.where(c_offs[:, None] == c_offs[None, :], 1.0, 0.0).to(tl.float32)
-
-    num_chunks = (length + 15) // 16
-    for chunk_idx in range(0, num_chunks):
-        chunk_start = chunk_idx * 16
-        local_pos = chunk_start + c_offs
-        valid = local_pos < length
-        tok = (seq_start + local_pos).to(tl.int64)
-        valid_2d = valid[:, None]
-
-        k_c = tl.load(
-            k_ptr + tok[:, None] * k_stride_t + head_i64 * 128 + k_offs_i64[None, :],
-            mask=valid_2d,
-            other=0.0,
+    # Each warp owns complete 128-channel state rows. Advancing by one
+    # token keeps the recurrence identical across ragged checkpoint cuts.
+    # The segmented transfer uses zero values and only writes the state.
+    cols = head_i64 * 128 + k_offs_i64
+    vals = head_i64 * 128 + v_offs_i64
+    for position in tl.range(0, length, num_stages=2):
+        tok = (seq_start + position).to(tl.int64)
+        k = tl.load(k_ptr + tok * k_stride_t + cols).to(tl.float32)
+        g = tl.load(g_ptr + tok * g_stride_t + cols).to(tl.float32)
+        logit = tl.load(
+            beta_ptr + tok * beta_stride_t + head_i64 * beta_stride_h
         ).to(tl.float32)
-        g_raw = tl.load(
-            g_ptr + tok[:, None] * g_stride_t + head_i64 * 128 + k_offs_i64[None, :],
-            mask=valid_2d,
-            other=0.0,
-        ).to(tl.float32)
-        beta_raw = tl.load(
-            beta_ptr + tok * beta_stride_t + head_i64 * beta_stride_h,
-            mask=valid,
-            other=0.0,
-        ).to(tl.float32)
-
-        g_log2 = gate_scale * tl.sigmoid(rate * (g_raw + bias[None, :]))
-        g_log2 = tl.where(valid_2d, g_log2, 0.0)
-        g_cum = tl.cumsum(g_log2, axis=0)
-        g_last = tl.sum(g_log2, axis=0)
-        beta = tl.where(valid, tl.sigmoid(beta_raw), 0.0)
-
         if QK_L2NORM:
-            k_c = k_c * tl.rsqrt(tl.sum(k_c * k_c, axis=1)[:, None] + ep)
-            k_c = tl.where(valid_2d, k_c, 0.0)
-
-        lam = tl.exp2(g_cum)
-        lam_inv = tl.exp2(-g_cum)
-        lam_c = tl.exp2(g_last)
-        lam_r = tl.exp2(g_last[None, :] - g_cum)
-
-        k_tilde = k_c * lam
-        k_inv = k_c * lam_inv
-        k_r = k_c * lam_r
-
-        kk = tl.dot(k_tilde, tl.trans(k_inv), input_precision="ieee")
-        L = tl.where(strict_lower, kk, 0.0) * beta[:, None]
-
-        # Exact inverse of (I + L) for strictly lower-triangular 16x16 L (L^16 = 0).
-        P = eye - L
-        L2 = tl.dot(L, L, input_precision="ieee")
-        P = P + tl.dot(L2, P, input_precision="ieee")
-        L4 = tl.dot(L2, L2, input_precision="ieee")
-        P = P + tl.dot(L4, P, input_precision="ieee")
-        L8 = tl.dot(L4, L4, input_precision="ieee")
-        INV = P + tl.dot(L8, P, input_precision="ieee")
-
+            k = k * tl.rsqrt(tl.sum(k * k, axis=0) + ep)
+        decay = tl.exp2(gate_scale * tl.sigmoid(rate * (g + bias)))
+        state = state * decay[None, :]
         if ZERO_V:
-            v_c = tl.zeros((16, BV), dtype=tl.float32)
+            value = tl.zeros((BV,), dtype=tl.float32)
         else:
-            v_c = tl.load(
-                v_ptr
-                + tok[:, None] * v_stride_t
-                + head_i64 * 128
-                + v_offs_i64[None, :],
-                mask=valid_2d,
-                other=0.0,
-            ).to(tl.float32)
-
-        kS = tl.dot(k_tilde, tl.trans(state), input_precision="ieee")
-        v_prime = (v_c - kS) * beta[:, None]
-        U = tl.dot(INV, v_prime, input_precision="ieee")
-
+            value = tl.load(v_ptr + tok * v_stride_t + vals).to(tl.float32)
+        delta = (value - tl.sum(state * k[None, :], axis=1)) * tl.sigmoid(logit)
+        state = state + delta[:, None] * k[None, :]
         if WRITE_OUT:
-            q_c = tl.load(
-                q_ptr
-                + tok[:, None] * q_stride_t
-                + head_i64 * 128
-                + k_offs_i64[None, :],
-                mask=valid_2d,
-                other=0.0,
-            ).to(tl.float32)
+            q = tl.load(q_ptr + tok * q_stride_t + cols).to(tl.float32)
             if QK_L2NORM:
-                q_c = q_c * tl.rsqrt(tl.sum(q_c * q_c, axis=1)[:, None] + ep)
-                q_c = tl.where(valid_2d, q_c, 0.0)
-            q_tilde = q_c * lam * sc
-            qS = tl.dot(q_tilde, tl.trans(state), input_precision="ieee")
-            qk = tl.dot(q_tilde, tl.trans(k_inv), input_precision="ieee")
-            Mqk = tl.where(lower_eq, qk, 0.0)
-            out_c = qS + tl.dot(Mqk, U, input_precision="ieee")
-            tl.store(
-                out_ptr
-                + tok[:, None] * o_stride_t
-                + head_i64 * 128
-                + v_offs_i64[None, :],
-                out_c.to(tl.bfloat16),
-                mask=valid_2d,
-            )
-
-        state = state * lam_c[None, :] + tl.dot(tl.trans(U), k_r, input_precision="ieee")
-
-        chunk_end = chunk_start + 16
+                q = q * tl.rsqrt(tl.sum(q * q, axis=0) + ep)
+            y = tl.sum(state * q[None, :], axis=1) * sc
+            tl.store(out_ptr + tok * o_stride_t + vals, y.to(tl.bfloat16))
         if CHECKPOINT_EXPORT:
-            if (ckpt_offset > 0) & (chunk_end == ckpt_offset) & (ckpt_offset <= length):
+            if position + 1 == ckpt_offset:
                 if HAS_NULL_SLOT:
                     if ckpt_slot != NULL_STATE_INDEX:
                         tl.store(
@@ -366,7 +288,7 @@ def _warmup_kda_kernel(
         ZERO_V=bool(zero_v),
         WRITE_OUT=bool(write_out),
         READ_SCALARS_FROM_PTR=bool(read_scalars_from_ptr),
-        num_warps=4,
+        num_warps=1,
         num_stages=2,
         grid=(query.heads * _NUM_V_TILES, query.max_seqs, 1),
     )

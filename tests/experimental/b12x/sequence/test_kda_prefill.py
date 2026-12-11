@@ -1701,3 +1701,44 @@ def test_sm89_kda_uneven_sequences() -> None:
     _run(binding, inputs)
     torch.cuda.synchronize(device)
     _assert_op_matches_oracle(binding, tensors, inputs)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (8, 9),
+    reason="requires SM89",
+)
+@pytest.mark.parametrize("cut,length", [(18, 28), (127, 257), (512, 1025)])
+def test_sm89_kda_uneven_prefix_replay(cut, length):
+    """An evicted prefix may be recomputed without the original checkpoint cut."""
+    device = require_ada_or_b12x()
+    data = make_inputs(
+        lengths=[length],
+        heads=12,
+        seed=146,
+        device=device,
+        initial=[0],
+        final=[1],
+        null_state_index=0,
+    )
+    binding, tensors = make_binding(data, max_tokens=2048, max_seqs=4)
+    _run(binding, data)
+    reference = tensors["output"][:length].clone()
+    state = tensors["recurrent_state"]
+    expected_state = state[1].clone()
+
+    def run_part(start, end):
+        part = data.copy()
+        for name in ("q", "k", "v", "raw_g", "raw_beta"):
+            part[name] = data[name][start:end]
+        part["cu_seqlens"] = data["cu_seqlens"].new_tensor([0, end - start])
+        part["num_tokens"] = end - start
+        part["initial"] = data["initial"].new_tensor([int(start > 0)])
+        local, buffers = make_binding(
+            part, max_tokens=2048, max_seqs=4, recurrent_state=state
+        )
+        _run(local, part)
+        return buffers["output"][: end - start]
+
+    joined = torch.cat([run_part(0, cut), run_part(cut, length)])
+    torch.testing.assert_close(joined, reference, rtol=0, atol=0)
+    torch.testing.assert_close(state[1], expected_state, rtol=0, atol=0)
