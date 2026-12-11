@@ -38,7 +38,12 @@ from b12x._lib.intrinsics.memory import (
     st_shared_v4_u32,
 )
 from b12x._lib.intrinsics.packed import frag_layout_swizzle_16b_to_8b
-from b12x._lib.intrinsics.mma import mxfp8_mma_m16n8k32_f32_e4m3
+from b12x._lib.intrinsics.conversion import cvt_e4m3x2_to_f16x2_pair
+from b12x._lib.intrinsics.mma import (
+    f16_mma_m16n8k16_f32,
+    mxfp8_mma_m16n8k32_f32_e4m3,
+)
+from b12x._lib.sm80_pipeline import target_is_pre_hopper
 from cutlass import Int64
 from b12x._lib.utils.device import current_cuda_stream, effective_cooperative_sms
 
@@ -534,6 +539,52 @@ def _reduce_quad_max(value: Float32) -> Float32:
 
 
 @cute.jit
+def _fp8_mma_m16n8k32_f32_e4m3(
+    c0: Float32,
+    c1: Float32,
+    c2: Float32,
+    c3: Float32,
+    a0: Uint32,
+    a1: Uint32,
+    a2: Uint32,
+    a3: Uint32,
+    b0: Uint32,
+    b1: Uint32,
+):
+    if cutlass.const_expr(target_is_pre_hopper()):
+        # Native Ada FP8 accumulation can move a candidate across the top-k
+        # boundary. Expand E4M3 exactly and accumulate two half tiles in FP32.
+        # The matching permutation of the inner dimension keeps both operands
+        # local to the lane and avoids a cross-warp transpose.
+        a00, a01 = cvt_e4m3x2_to_f16x2_pair(a0)
+        a10, a11 = cvt_e4m3x2_to_f16x2_pair(a1)
+        b00, b01 = cvt_e4m3x2_to_f16x2_pair(b0)
+        d0, d1, d2, d3 = f16_mma_m16n8k16_f32(
+            c0, c1, c2, c3, a00, a10, a01, a11, b00, b01
+        )
+        a20, a21 = cvt_e4m3x2_to_f16x2_pair(a2)
+        a30, a31 = cvt_e4m3x2_to_f16x2_pair(a3)
+        b10, b11 = cvt_e4m3x2_to_f16x2_pair(b1)
+        return f16_mma_m16n8k16_f32(
+            d0, d1, d2, d3, a20, a30, a21, a31, b10, b11
+        )
+    return mxfp8_mma_m16n8k32_f32_e4m3(
+        c0,
+        c1,
+        c2,
+        c3,
+        a0,
+        a1,
+        a2,
+        a3,
+        b0,
+        b1,
+        Uint32(0x7F7F7F7F),
+        Uint32(0x7F7F7F7F),
+    )
+
+
+@cute.jit
 def _compute_mxfp8_tile_partials(
     s_q_bytes: cute.Tensor,
     s_w: cute.Tensor,
@@ -586,7 +637,7 @@ def _compute_mxfp8_tile_partials(
             Int32(16),
             Int32(_INDEX_HEAD_DIM // 16),
         )
-        d0, d1, d2, d3 = mxfp8_mma_m16n8k32_f32_e4m3(
+        d0, d1, d2, d3 = _fp8_mma_m16n8k32_f32_e4m3(
             q0_acc,
             q1_acc,
             q2_acc,
@@ -597,8 +648,6 @@ def _compute_mxfp8_tile_partials(
             q3,
             b0_k0,
             b0_k1,
-            Uint32(0x7F7F7F7F),
-            Uint32(0x7F7F7F7F),
         )
         q0_acc = d0
         q1_acc = d1
@@ -688,7 +737,7 @@ def _compute_mxfp8_tile_head_token_max(
             Int32(16),
             Int32(_INDEX_HEAD_DIM // 16),
         )
-        d0, d1, d2, d3 = mxfp8_mma_m16n8k32_f32_e4m3(
+        d0, d1, d2, d3 = _fp8_mma_m16n8k32_f32_e4m3(
             q0_acc,
             q1_acc,
             q2_acc,
@@ -699,8 +748,6 @@ def _compute_mxfp8_tile_head_token_max(
             q3,
             b0_k0,
             b0_k1,
-            Uint32(0x7F7F7F7F),
-            Uint32(0x7F7F7F7F),
         )
         q0_acc = d0
         q1_acc = d1
@@ -817,16 +864,20 @@ class DSAPagedLogitsKernel:
         logits_out: cute.Tensor,
         stream: cuda.CUstream,
     ):
-        k_tma_source = _make_paged_index_k_tma_source(k_quant_bytes)
-        tma_atom_k, tma_tensor_k = cpasync.make_tiled_tma_atom(
-            cpasync.CopyBulkTensorTileG2SOp(),
-            k_tma_source,
-            cute.make_layout(
-                (_PAGE_SIZE, _INDEX_HEAD_DIM), stride=(_INDEX_HEAD_DIM, 1)
-            ),
-            (_PAGE_SIZE, _INDEX_HEAD_DIM),
-            1,
-        )
+        if cutlass.const_expr(target_is_pre_hopper()):
+            tma_atom_k = None
+            tma_tensor_k = None
+        else:
+            k_tma_source = _make_paged_index_k_tma_source(k_quant_bytes)
+            tma_atom_k, tma_tensor_k = cpasync.make_tiled_tma_atom(
+                cpasync.CopyBulkTensorTileG2SOp(),
+                k_tma_source,
+                cute.make_layout(
+                    (_PAGE_SIZE, _INDEX_HEAD_DIM), stride=(_INDEX_HEAD_DIM, 1)
+                ),
+                (_PAGE_SIZE, _INDEX_HEAD_DIM),
+                1,
+            )
         self.kernel(
             q_bytes,
             weights,
@@ -858,7 +909,7 @@ class DSAPagedLogitsKernel:
         q_bytes: cute.Tensor,
         weights: cute.Tensor,
         k_quant_bytes: cute.Tensor,
-        k_tma_tensor: cute.Tensor,
+        k_tma_tensor: cute.Tensor | None,
         k_tma_desc_ptrs: cute.Tensor,
         use_scalar_k_load: cute.Tensor,
         k_scales: cute.Tensor,
@@ -868,7 +919,7 @@ class DSAPagedLogitsKernel:
         source_page_offset: Int32,
         output_width_tokens: Int32,
         logits_out: cute.Tensor,
-        tma_atom_k: cute.CopyAtom,
+        tma_atom_k: cute.CopyAtom | None,
     ):
         tx, _, _ = cute.arch.thread_idx()
         q_idx, cta_idx, _ = cute.arch.block_idx()
@@ -939,20 +990,24 @@ class DSAPagedLogitsKernel:
                 stride=(self.num_q_head_tiles, 1),
             )
         )
-        load_k_tma, _, _ = cute_copy.tma_get_copy_fn(
-            tma_atom_k,
-            0,
-            cute.make_layout(1),
-            cute.local_tile(k_tma_tensor, (_PAGE_SIZE, _INDEX_HEAD_DIM), (0, 0, None)),
-            s_k_page_stage,
-        )
+        if cutlass.const_expr(not target_is_pre_hopper()):
+            load_k_tma, _, _ = cute_copy.tma_get_copy_fn(
+                tma_atom_k,
+                0,
+                cute.make_layout(1),
+                cute.local_tile(
+                    k_tma_tensor, (_PAGE_SIZE, _INDEX_HEAD_DIM), (0, 0, None)
+                ),
+                s_k_page_stage,
+            )
         use_scalar_k_load_flag = Int32(use_scalar_k_load[Int32(0)])
         if cta_idx < total_work:
-            if tx == 0:
-                cute.arch.mbarrier_init(mbar_ptr_k, Int32(1))
-            cute.arch.mbarrier_init_fence()
-            if (warp_idx == Int32(0)) & (use_scalar_k_load_flag == Int32(0)):
-                cpasync.prefetch_descriptor(tma_atom_k)
+            if cutlass.const_expr(not target_is_pre_hopper()):
+                if tx == 0:
+                    cute.arch.mbarrier_init(mbar_ptr_k, Int32(1))
+                cute.arch.mbarrier_init_fence()
+                if (warp_idx == Int32(0)) & (use_scalar_k_load_flag == Int32(0)):
+                    cpasync.prefetch_descriptor(tma_atom_k)
 
             num_heads = Int32(self.num_heads_static)
             q_linear = tx
@@ -991,37 +1046,58 @@ class DSAPagedLogitsKernel:
                 ):
                     page_id = Int32(real_page_table[q_idx, source_page_col])
                     if page_id >= Int32(0):
-                        if use_scalar_k_load_flag != Int32(0):
+                        if cutlass.const_expr(target_is_pre_hopper()):
                             _load_index_k_page_scalar(
                                 k_quant_bytes,
                                 page_id,
                                 s_k_page_stage,
                                 tx,
                             )
-                        else:
-                            if warp_idx == Int32(0):
-                                _issue_index_k_tma_copy(
-                                    load_k_tma,
-                                    producer_state,
-                                    mbar_ptr_k,
-                                    Int32(_PAGE_SIZE * _INDEX_HEAD_DIM),
-                                    page_id,
+                            scale_idx = tx
+                            while scale_idx < Int32(_PAGE_SIZE):
+                                s_scale[scale_idx] = Float32(
+                                    k_scales[page_id, scale_idx]
                                 )
-                        scale_idx = tx
-                        while scale_idx < Int32(_PAGE_SIZE):
-                            s_scale[scale_idx] = Float32(k_scales[page_id, scale_idx])
-                            scale_idx += Int32(_PAGED_THREADS_PER_CTA)
-                        if use_scalar_k_load_flag == Int32(0):
-                            cute.arch.mbarrier_wait(
-                                mbar_ptr_k + consumer_state.index,
-                                phase=consumer_state.phase,
+                                scale_idx += Int32(_PAGED_THREADS_PER_CTA)
+                            cute.arch.sync_threads()
+                            _repack_k_page_to_permuted(
+                                k_page_base_addr, k_page_perm_base_addr, tx
                             )
-                        cute.arch.sync_threads()
-                        _repack_k_page_to_permuted(
-                            k_page_base_addr, k_page_perm_base_addr, tx
-                        )
-                        cute.arch.fence_view_async_shared()
-                        cute.arch.sync_threads()
+                            cute.arch.sync_threads()
+                        else:
+                            if use_scalar_k_load_flag != Int32(0):
+                                _load_index_k_page_scalar(
+                                    k_quant_bytes,
+                                    page_id,
+                                    s_k_page_stage,
+                                    tx,
+                                )
+                            else:
+                                if warp_idx == Int32(0):
+                                    _issue_index_k_tma_copy(
+                                        load_k_tma,
+                                        producer_state,
+                                        mbar_ptr_k,
+                                        Int32(_PAGE_SIZE * _INDEX_HEAD_DIM),
+                                        page_id,
+                                    )
+                            scale_idx = tx
+                            while scale_idx < Int32(_PAGE_SIZE):
+                                s_scale[scale_idx] = Float32(
+                                    k_scales[page_id, scale_idx]
+                                )
+                                scale_idx += Int32(_PAGED_THREADS_PER_CTA)
+                            if use_scalar_k_load_flag == Int32(0):
+                                cute.arch.mbarrier_wait(
+                                    mbar_ptr_k + consumer_state.index,
+                                    phase=consumer_state.phase,
+                                )
+                            cute.arch.sync_threads()
+                            _repack_k_page_to_permuted(
+                                k_page_base_addr, k_page_perm_base_addr, tx
+                            )
+                            cute.arch.fence_view_async_shared()
+                            cute.arch.sync_threads()
 
                         valid_slots = seq_len - page_base
                         if valid_slots > Int32(_PAGE_SIZE):
@@ -1141,16 +1217,20 @@ class DSAPagedSupertileLogitsKernel(DSAPagedLogitsKernel):
         logits_out: cute.Tensor,
         stream: cuda.CUstream,
     ):
-        k_tma_source = _make_paged_index_k_tma_source(k_quant_bytes)
-        tma_atom_k, tma_tensor_k = cpasync.make_tiled_tma_atom(
-            cpasync.CopyBulkTensorTileG2SOp(),
-            k_tma_source,
-            cute.make_layout(
-                (_PAGE_SIZE, _INDEX_HEAD_DIM), stride=(_INDEX_HEAD_DIM, 1)
-            ),
-            (_PAGE_SIZE, _INDEX_HEAD_DIM),
-            1,
-        )
+        if cutlass.const_expr(target_is_pre_hopper()):
+            tma_atom_k = None
+            tma_tensor_k = None
+        else:
+            k_tma_source = _make_paged_index_k_tma_source(k_quant_bytes)
+            tma_atom_k, tma_tensor_k = cpasync.make_tiled_tma_atom(
+                cpasync.CopyBulkTensorTileG2SOp(),
+                k_tma_source,
+                cute.make_layout(
+                    (_PAGE_SIZE, _INDEX_HEAD_DIM), stride=(_INDEX_HEAD_DIM, 1)
+                ),
+                (_PAGE_SIZE, _INDEX_HEAD_DIM),
+                1,
+            )
         self.kernel(
             q_bytes,
             weights,
@@ -1261,16 +1341,20 @@ class DSAScheduledSingleRowLogitsKernel:
         logits_out: cute.Tensor,
         stream: cuda.CUstream,
     ):
-        k_tma_source = _make_paged_index_k_tma_source(k_quant_bytes)
-        tma_atom_k, tma_tensor_k = cpasync.make_tiled_tma_atom(
-            cpasync.CopyBulkTensorTileG2SOp(),
-            k_tma_source,
-            cute.make_layout(
-                (_PAGE_SIZE, _INDEX_HEAD_DIM), stride=(_INDEX_HEAD_DIM, 1)
-            ),
-            (_PAGE_SIZE, _INDEX_HEAD_DIM),
-            1,
-        )
+        if cutlass.const_expr(target_is_pre_hopper()):
+            tma_atom_k = None
+            tma_tensor_k = None
+        else:
+            k_tma_source = _make_paged_index_k_tma_source(k_quant_bytes)
+            tma_atom_k, tma_tensor_k = cpasync.make_tiled_tma_atom(
+                cpasync.CopyBulkTensorTileG2SOp(),
+                k_tma_source,
+                cute.make_layout(
+                    (_PAGE_SIZE, _INDEX_HEAD_DIM), stride=(_INDEX_HEAD_DIM, 1)
+                ),
+                (_PAGE_SIZE, _INDEX_HEAD_DIM),
+                1,
+            )
         self.kernel(
             q_bytes,
             weights,
@@ -1301,7 +1385,7 @@ class DSAScheduledSingleRowLogitsKernel:
         q_bytes: cute.Tensor,
         weights: cute.Tensor,
         k_quant_bytes: cute.Tensor,
-        k_tma_tensor: cute.Tensor,
+        k_tma_tensor: cute.Tensor | None,
         k_tma_desc_ptrs: cute.Tensor,
         use_scalar_k_load: cute.Tensor,
         k_scales: cute.Tensor,
@@ -1310,7 +1394,7 @@ class DSAScheduledSingleRowLogitsKernel:
         schedule_metadata: cute.Tensor,
         active_width: cute.Tensor | None,
         logits_out: cute.Tensor,
-        tma_atom_k: cute.CopyAtom,
+        tma_atom_k: cute.CopyAtom | None,
     ):
         tx, _, _ = cute.arch.thread_idx()
         interval_idx, cta_lane_idx, _ = cute.arch.block_idx()
@@ -1376,13 +1460,16 @@ class DSAScheduledSingleRowLogitsKernel:
                 stride=(_PAGED_Q_HEAD_TILE, 1),
             )
         )
-        load_k_tma, _, _ = cute_copy.tma_get_copy_fn(
-            tma_atom_k,
-            0,
-            cute.make_layout(1),
-            cute.local_tile(k_tma_tensor, (_PAGE_SIZE, _INDEX_HEAD_DIM), (0, 0, None)),
-            s_k_page_stage,
-        )
+        if cutlass.const_expr(not target_is_pre_hopper()):
+            load_k_tma, _, _ = cute_copy.tma_get_copy_fn(
+                tma_atom_k,
+                0,
+                cute.make_layout(1),
+                cute.local_tile(
+                    k_tma_tensor, (_PAGE_SIZE, _INDEX_HEAD_DIM), (0, 0, None)
+                ),
+                s_k_page_stage,
+            )
         use_scalar_k_load_flag = Int32(use_scalar_k_load[Int32(0)])
         PAGE_HEAD_MAX = cutlass.const_expr(
             self.output_mode == IndexerOutputMode.PAGE_HEAD_MAX
@@ -1393,11 +1480,12 @@ class DSAScheduledSingleRowLogitsKernel:
             & (interval_page_start < interval_page_end)
             & (cta_lane_idx < Int32(self.parallel_ctas))
         ):
-            if tx == 0:
-                cute.arch.mbarrier_init(mbar_ptr_k, Int32(1))
-            cute.arch.mbarrier_init_fence()
-            if (warp_idx == Int32(0)) & (use_scalar_k_load_flag == Int32(0)):
-                cpasync.prefetch_descriptor(tma_atom_k)
+            if cutlass.const_expr(not target_is_pre_hopper()):
+                if tx == 0:
+                    cute.arch.mbarrier_init(mbar_ptr_k, Int32(1))
+                cute.arch.mbarrier_init_fence()
+                if (warp_idx == Int32(0)) & (use_scalar_k_load_flag == Int32(0)):
+                    cpasync.prefetch_descriptor(tma_atom_k)
 
             num_heads = Int32(self.num_heads_static)
             q_linear = tx
@@ -1432,37 +1520,58 @@ class DSAScheduledSingleRowLogitsKernel:
                 if page_base < seq_len:
                     page_id = Int32(real_page_table[Int32(0), page_col])
                     if page_id >= Int32(0):
-                        if use_scalar_k_load_flag != Int32(0):
+                        if cutlass.const_expr(target_is_pre_hopper()):
                             _load_index_k_page_scalar(
                                 k_quant_bytes,
                                 page_id,
                                 s_k_page_stage,
                                 tx,
                             )
-                        else:
-                            if warp_idx == Int32(0):
-                                _issue_index_k_tma_copy(
-                                    load_k_tma,
-                                    producer_state,
-                                    mbar_ptr_k,
-                                    Int32(_PAGE_SIZE * _INDEX_HEAD_DIM),
-                                    page_id,
+                            scale_idx = tx
+                            while scale_idx < Int32(_PAGE_SIZE):
+                                s_scale[scale_idx] = Float32(
+                                    k_scales[page_id, scale_idx]
                                 )
-                        scale_idx = tx
-                        while scale_idx < Int32(_PAGE_SIZE):
-                            s_scale[scale_idx] = Float32(k_scales[page_id, scale_idx])
-                            scale_idx += Int32(_PAGED_THREADS_PER_CTA)
-                        if use_scalar_k_load_flag == Int32(0):
-                            cute.arch.mbarrier_wait(
-                                mbar_ptr_k + consumer_state.index,
-                                phase=consumer_state.phase,
+                                scale_idx += Int32(_PAGED_THREADS_PER_CTA)
+                            cute.arch.sync_threads()
+                            _repack_k_page_to_permuted(
+                                k_page_base_addr, k_page_perm_base_addr, tx
                             )
-                        cute.arch.sync_threads()
-                        _repack_k_page_to_permuted(
-                            k_page_base_addr, k_page_perm_base_addr, tx
-                        )
-                        cute.arch.fence_view_async_shared()
-                        cute.arch.sync_threads()
+                            cute.arch.sync_threads()
+                        else:
+                            if use_scalar_k_load_flag != Int32(0):
+                                _load_index_k_page_scalar(
+                                    k_quant_bytes,
+                                    page_id,
+                                    s_k_page_stage,
+                                    tx,
+                                )
+                            else:
+                                if warp_idx == Int32(0):
+                                    _issue_index_k_tma_copy(
+                                        load_k_tma,
+                                        producer_state,
+                                        mbar_ptr_k,
+                                        Int32(_PAGE_SIZE * _INDEX_HEAD_DIM),
+                                        page_id,
+                                    )
+                            scale_idx = tx
+                            while scale_idx < Int32(_PAGE_SIZE):
+                                s_scale[scale_idx] = Float32(
+                                    k_scales[page_id, scale_idx]
+                                )
+                                scale_idx += Int32(_PAGED_THREADS_PER_CTA)
+                            if use_scalar_k_load_flag == Int32(0):
+                                cute.arch.mbarrier_wait(
+                                    mbar_ptr_k + consumer_state.index,
+                                    phase=consumer_state.phase,
+                                )
+                            cute.arch.sync_threads()
+                            _repack_k_page_to_permuted(
+                                k_page_base_addr, k_page_perm_base_addr, tx
+                            )
+                            cute.arch.fence_view_async_shared()
+                            cute.arch.sync_threads()
 
                         valid_slots = seq_len - page_base
                         if valid_slots > Int32(_PAGE_SIZE):
@@ -1635,16 +1744,20 @@ class DSAScheduledMultiRowLogitsKernel:
         logits_out: cute.Tensor,
         stream: cuda.CUstream,
     ):
-        k_tma_source = _make_paged_index_k_tma_source(k_quant_bytes)
-        tma_atom_k, tma_tensor_k = cpasync.make_tiled_tma_atom(
-            cpasync.CopyBulkTensorTileG2SOp(),
-            k_tma_source,
-            cute.make_layout(
-                (_PAGE_SIZE, _INDEX_HEAD_DIM), stride=(_INDEX_HEAD_DIM, 1)
-            ),
-            (_PAGE_SIZE, _INDEX_HEAD_DIM),
-            1,
-        )
+        if cutlass.const_expr(target_is_pre_hopper()):
+            tma_atom_k = None
+            tma_tensor_k = None
+        else:
+            k_tma_source = _make_paged_index_k_tma_source(k_quant_bytes)
+            tma_atom_k, tma_tensor_k = cpasync.make_tiled_tma_atom(
+                cpasync.CopyBulkTensorTileG2SOp(),
+                k_tma_source,
+                cute.make_layout(
+                    (_PAGE_SIZE, _INDEX_HEAD_DIM), stride=(_INDEX_HEAD_DIM, 1)
+                ),
+                (_PAGE_SIZE, _INDEX_HEAD_DIM),
+                1,
+            )
         self.kernel(
             q_bytes,
             weights,
@@ -1675,7 +1788,7 @@ class DSAScheduledMultiRowLogitsKernel:
         q_bytes: cute.Tensor,
         weights: cute.Tensor,
         k_quant_bytes: cute.Tensor,
-        k_tma_tensor: cute.Tensor,
+        k_tma_tensor: cute.Tensor | None,
         k_tma_desc_ptrs: cute.Tensor,
         use_scalar_k_load: cute.Tensor,
         k_scales: cute.Tensor,
@@ -1684,7 +1797,7 @@ class DSAScheduledMultiRowLogitsKernel:
         schedule_metadata: cute.Tensor,
         active_width: cute.Tensor | None,
         logits_out: cute.Tensor,
-        tma_atom_k: cute.CopyAtom,
+        tma_atom_k: cute.CopyAtom | None,
     ):
         tx, _, _ = cute.arch.thread_idx()
         interval_idx, cta_lane_idx, _ = cute.arch.block_idx()
@@ -1740,13 +1853,16 @@ class DSAScheduledMultiRowLogitsKernel:
                 stride=(_PAGED_Q_HEAD_TILE, 1),
             )
         )
-        load_k_tma, _, _ = cute_copy.tma_get_copy_fn(
-            tma_atom_k,
-            0,
-            cute.make_layout(1),
-            cute.local_tile(k_tma_tensor, (_PAGE_SIZE, _INDEX_HEAD_DIM), (0, 0, None)),
-            s_k_page_stage,
-        )
+        if cutlass.const_expr(not target_is_pre_hopper()):
+            load_k_tma, _, _ = cute_copy.tma_get_copy_fn(
+                tma_atom_k,
+                0,
+                cute.make_layout(1),
+                cute.local_tile(
+                    k_tma_tensor, (_PAGE_SIZE, _INDEX_HEAD_DIM), (0, 0, None)
+                ),
+                s_k_page_stage,
+            )
         use_scalar_k_load_flag = Int32(use_scalar_k_load[Int32(0)])
         PAGE_HEAD_MAX = cutlass.const_expr(
             self.output_mode == IndexerOutputMode.PAGE_HEAD_MAX
@@ -1755,11 +1871,12 @@ class DSAScheduledMultiRowLogitsKernel:
         if (interval_idx < total_schedule_intervals) & (
             cta_lane_idx < Int32(self.parallel_ctas)
         ):
-            if tx == 0:
-                cute.arch.mbarrier_init(mbar_ptr_k, Int32(1))
-            cute.arch.mbarrier_init_fence()
-            if (warp_idx == Int32(0)) & (use_scalar_k_load_flag == Int32(0)):
-                cpasync.prefetch_descriptor(tma_atom_k)
+            if cutlass.const_expr(not target_is_pre_hopper()):
+                if tx == 0:
+                    cute.arch.mbarrier_init(mbar_ptr_k, Int32(1))
+                cute.arch.mbarrier_init_fence()
+                if (warp_idx == Int32(0)) & (use_scalar_k_load_flag == Int32(0)):
+                    cpasync.prefetch_descriptor(tma_atom_k)
 
             num_heads = Int32(self.num_heads_static)
             producer_state = b12x_pipeline.PipelineStateSimple(1, Int32(0))
@@ -1824,39 +1941,58 @@ class DSAScheduledMultiRowLogitsKernel:
                         if page_base < seq_len:
                             page_id = Int32(real_page_table[current_q_idx, page_col])
                             if page_id >= Int32(0):
-                                if use_scalar_k_load_flag != Int32(0):
+                                if cutlass.const_expr(target_is_pre_hopper()):
                                     _load_index_k_page_scalar(
                                         k_quant_bytes,
                                         page_id,
                                         s_k_page_stage,
                                         tx,
                                     )
-                                else:
-                                    if warp_idx == Int32(0):
-                                        _issue_index_k_tma_copy(
-                                            load_k_tma,
-                                            producer_state,
-                                            mbar_ptr_k,
-                                            Int32(_PAGE_SIZE * _INDEX_HEAD_DIM),
-                                            page_id,
+                                    scale_idx = tx
+                                    while scale_idx < Int32(_PAGE_SIZE):
+                                        s_scale[scale_idx] = Float32(
+                                            k_scales[page_id, scale_idx]
                                         )
-                                scale_idx = tx
-                                while scale_idx < Int32(_PAGE_SIZE):
-                                    s_scale[scale_idx] = Float32(
-                                        k_scales[page_id, scale_idx]
+                                        scale_idx += Int32(_PAGED_THREADS_PER_CTA)
+                                    cute.arch.sync_threads()
+                                    _repack_k_page_to_permuted(
+                                        k_page_base_addr, k_page_perm_base_addr, tx
                                     )
-                                    scale_idx += Int32(_PAGED_THREADS_PER_CTA)
-                                if use_scalar_k_load_flag == Int32(0):
-                                    cute.arch.mbarrier_wait(
-                                        mbar_ptr_k + consumer_state.index,
-                                        phase=consumer_state.phase,
+                                    cute.arch.sync_threads()
+                                else:
+                                    if use_scalar_k_load_flag != Int32(0):
+                                        _load_index_k_page_scalar(
+                                            k_quant_bytes,
+                                            page_id,
+                                            s_k_page_stage,
+                                            tx,
+                                        )
+                                    else:
+                                        if warp_idx == Int32(0):
+                                            _issue_index_k_tma_copy(
+                                                load_k_tma,
+                                                producer_state,
+                                                mbar_ptr_k,
+                                                Int32(_PAGE_SIZE * _INDEX_HEAD_DIM),
+                                                page_id,
+                                            )
+                                    scale_idx = tx
+                                    while scale_idx < Int32(_PAGE_SIZE):
+                                        s_scale[scale_idx] = Float32(
+                                            k_scales[page_id, scale_idx]
+                                        )
+                                        scale_idx += Int32(_PAGED_THREADS_PER_CTA)
+                                    if use_scalar_k_load_flag == Int32(0):
+                                        cute.arch.mbarrier_wait(
+                                            mbar_ptr_k + consumer_state.index,
+                                            phase=consumer_state.phase,
+                                        )
+                                    cute.arch.sync_threads()
+                                    _repack_k_page_to_permuted(
+                                        k_page_base_addr, k_page_perm_base_addr, tx
                                     )
-                                cute.arch.sync_threads()
-                                _repack_k_page_to_permuted(
-                                    k_page_base_addr, k_page_perm_base_addr, tx
-                                )
-                                cute.arch.fence_view_async_shared()
-                                cute.arch.sync_threads()
+                                    cute.arch.fence_view_async_shared()
+                                    cute.arch.sync_threads()
 
                                 valid_slots = seq_len - page_base
                                 if valid_slots > Int32(_PAGE_SIZE):
@@ -3218,7 +3354,7 @@ def _compute_mxfp8_tile_partials_qldm(
             Int32(16),
             Int32(_INDEX_HEAD_DIM // 16),
         )
-        d0, d1, d2, d3 = mxfp8_mma_m16n8k32_f32_e4m3(
+        d0, d1, d2, d3 = _fp8_mma_m16n8k32_f32_e4m3(
             q0_acc,
             q1_acc,
             q2_acc,
@@ -3229,8 +3365,6 @@ def _compute_mxfp8_tile_partials_qldm(
             a3,
             b0_k0,
             b0_k1,
-            Uint32(0x7F7F7F7F),
-            Uint32(0x7F7F7F7F),
         )
         q0_acc = d0
         q1_acc = d1
@@ -3629,7 +3763,7 @@ class DSAPagedStreamLogitsKernel:
                                     ),
                                 )
                                 b0, b1 = ldmatrix_m8n8x2_b16(b_addr)
-                                d0, d1, d2, d3 = mxfp8_mma_m16n8k32_f32_e4m3(
+                                d0, d1, d2, d3 = _fp8_mma_m16n8k32_f32_e4m3(
                                     d0,
                                     d1,
                                     d2,
@@ -3640,8 +3774,6 @@ class DSAPagedStreamLogitsKernel:
                                     ak[kk * 4 + 3],
                                     b0,
                                     b1,
-                                    Uint32(0x7F7F7F7F),
-                                    Uint32(0x7F7F7F7F),
                                 )
                             h0 = Int32(nt * 8) + t * Int32(2)
                             h1 = h0 + Int32(1)

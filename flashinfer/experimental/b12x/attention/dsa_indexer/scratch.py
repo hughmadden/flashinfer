@@ -8,6 +8,7 @@ from dataclasses import dataclass
 
 import torch
 
+from b12x._lib.intrinsics.arch import get_sm_version
 from b12x._lib.scratch import (
     ScratchBufferSpec,
     scratch_buffer_spec,
@@ -1677,7 +1678,7 @@ def _materialize_indexer_contiguous_scratch(
         dtype=torch.int64,
     )
     k_quant_bytes = k_quant.view(torch.uint8)
-    if k_quant.device.type == "cuda":
+    if k_quant.device.type == "cuda" and get_sm_version(k_quant.device) >= 90:
         from b12x.attention.dsa_indexer.contiguous_kernel import (
             _encode_contiguous_k_tma_descriptor_into,
         )

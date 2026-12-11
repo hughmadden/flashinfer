@@ -9,6 +9,7 @@ from typing import Literal
 import torch
 
 from ..._lib.gating import default_is_supported
+from ..._lib.intrinsics.arch import get_sm_version
 from ..._lib.utils.device import validate_reserve_sms
 from ...preparation import FrozenMapping, Plan, require_prepared
 from . import META
@@ -102,6 +103,8 @@ class Caps:
             if self.persistent_merge_state:
                 raise ValueError("FP8 indexer does not support persistent_merge_state")
             return
+        if self.device.type == "cuda" and get_sm_version(self.device) < 120:
+            raise ValueError("MXFP4 DSA indexer requires SM120+ hardware")
         if self.route not in ("auto", "paged_fused"):
             raise ValueError("MXFP4 route must be auto or paged_fused")
         index_mxfp4_page_bytes(self.page_size)

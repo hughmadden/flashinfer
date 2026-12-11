@@ -17,6 +17,12 @@ from b12x._lib.intrinsics.memory import (
     shared_ptr_to_u32,
     st_global_f32,
 )
+from b12x._lib.sm80_pipeline import (
+    _mbar_arrive_lane0,
+    _mbar_init_by_thread0,
+    _mbar_wait_parity,
+    target_is_pre_hopper,
+)
 
 from ._io import issue_dense_page_gather
 from ._layout import (
@@ -185,6 +191,7 @@ class DenseMlaForwardKernel:
 
         consumer_phase = Int32(0)
         consumer_index = Int32(0)
+        mbar_base_u32 = shared_ptr_to_u32(mbar_base)
         kv_buffer_bytes = Int32(CANDIDATES_PER_CHUNK * self.layout.record_stride_bytes)
 
         for local_chunk in cutlass.range(active_chunks, unroll=1):
@@ -194,10 +201,16 @@ class DenseMlaForwardKernel:
             if cutlass.const_expr(self.kv_stages == 2):
                 buffer = Int32(local_chunk) & Int32(1)
             kv_buffer_addr = kv_smem_addr + buffer * kv_buffer_bytes
-            cute.arch.mbarrier_wait(
-                mbar_base + consumer_index,
-                phase=consumer_phase,
-            )
+            if cutlass.const_expr(target_is_pre_hopper()):
+                _mbar_wait_parity(
+                    mbar_base_u32 + consumer_index * Int32(8),
+                    consumer_phase,
+                )
+            else:
+                cute.arch.mbarrier_wait(
+                    mbar_base + consumer_index,
+                    phase=consumer_phase,
+                )
             cute.arch.barrier(
                 barrier_id=barrier_id,
                 number_of_threads=128,
@@ -320,15 +333,26 @@ class DenseMlaForwardKernel:
                 global_sum_fragment[0] = global_sum[0]
                 global_sum_fragment[1] = global_sum[1]
 
-            cute.arch.fence_view_async_shared()
-            cute.arch.barrier(
-                barrier_id=barrier_id,
-                number_of_threads=128,
-            )
-            if local_tid == Int32(0):
-                cute.arch.mbarrier_arrive(
-                    mbar_base + Int32(self.kv_stages) + consumer_index
+            if cutlass.const_expr(target_is_pre_hopper()):
+                cute.arch.barrier(
+                    barrier_id=barrier_id,
+                    number_of_threads=128,
                 )
+                if local_warp == Int32(0):
+                    _mbar_arrive_lane0(
+                        mbar_base_u32
+                        + (Int32(self.kv_stages) + consumer_index) * Int32(8)
+                    )
+            else:
+                cute.arch.fence_view_async_shared()
+                cute.arch.barrier(
+                    barrier_id=barrier_id,
+                    number_of_threads=128,
+                )
+                if local_tid == Int32(0):
+                    cute.arch.mbarrier_arrive(
+                        mbar_base + Int32(self.kv_stages) + consumer_index
+                    )
             consumer_index += Int32(1)
             if consumer_index == Int32(self.kv_stages):
                 consumer_index = Int32(0)
@@ -562,16 +586,31 @@ class DenseMlaForwardKernel:
         weight_scale_smem_addr = shared_ptr_to_u32(storage.weight_scale.data_ptr())
         weight_smem_addr = shared_ptr_to_u32(storage.weight.data_ptr())
         mbar_base = storage.mbar.data_ptr()
+        mbar_base_u32 = shared_ptr_to_u32(mbar_base)
 
-        if tid == Int32(0):
+        if cutlass.const_expr(target_is_pre_hopper()):
             for stage in cutlass.range_constexpr(self.kv_stages):
-                cute.arch.mbarrier_init(mbar_base + stage, Int32(1))
-                cute.arch.mbarrier_init(
-                    mbar_base + Int32(self.kv_stages + stage),
-                    Int32(self.query_tile),
+                _mbar_init_by_thread0(
+                    mbar_base_u32 + Int32(stage * 8),
+                    Int32(32),
+                    tid,
                 )
-        cute.arch.mbarrier_init_fence()
-        cute.arch.barrier()
+                _mbar_init_by_thread0(
+                    mbar_base_u32 + Int32((self.kv_stages + stage) * 8),
+                    Int32(self.query_tile),
+                    tid,
+                )
+            cute.arch.barrier()
+        else:
+            if tid == Int32(0):
+                for stage in cutlass.range_constexpr(self.kv_stages):
+                    cute.arch.mbarrier_init(mbar_base + stage, Int32(1))
+                    cute.arch.mbarrier_init(
+                        mbar_base + Int32(self.kv_stages + stage),
+                        Int32(self.query_tile),
+                    )
+            cute.arch.mbarrier_init_fence()
+            cute.arch.barrier()
 
         if warp == Int32(self.math_warps):
             io_lane = lane
@@ -586,10 +625,17 @@ class DenseMlaForwardKernel:
                 buffer = Int32(0)
                 if cutlass.const_expr(self.kv_stages == 2):
                     buffer = Int32(local_chunk) & Int32(1)
-                cute.arch.mbarrier_wait(
-                    mbar_base + Int32(self.kv_stages) + producer_index,
-                    phase=producer_phase,
-                )
+                if cutlass.const_expr(target_is_pre_hopper()):
+                    _mbar_wait_parity(
+                        mbar_base_u32
+                        + (Int32(self.kv_stages) + producer_index) * Int32(8),
+                        producer_phase,
+                    )
+                else:
+                    cute.arch.mbarrier_wait(
+                        mbar_base + Int32(self.kv_stages) + producer_index,
+                        phase=producer_phase,
+                    )
                 issue_dense_page_gather(
                     cache_bytes,
                     page_table,

@@ -157,7 +157,7 @@ def run_out(
 
 
 def is_supported(device=None) -> bool:
-    """True on SM120/SM121 with nvidia-cutlass-dsl >= 4.6.0."""
+    """True on supported b12x devices (SM89/SM120/SM121) with required runtime."""
     return default_is_supported(device, requires=META.requires)
 
 

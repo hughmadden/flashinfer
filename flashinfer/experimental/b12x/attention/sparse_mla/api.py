@@ -199,7 +199,14 @@ def concat_and_cache_glm_next_mla_nvfp4(
 
 def is_supported(device=None) -> bool:
     """True on SM120/SM121 with nvidia-cutlass-dsl >= 4.6.0 and triton."""
-    return default_is_supported(device, requires=META.requires)
+    if not default_is_supported(device, requires=META.requires):
+        return False
+    resolved = (
+        torch.device("cuda", torch.cuda.current_device())
+        if device is None
+        else torch.device(device)
+    )
+    return tuple(torch.cuda.get_device_capability(resolved)) in ((12, 0), (12, 1))
 
 
 __all__ = [

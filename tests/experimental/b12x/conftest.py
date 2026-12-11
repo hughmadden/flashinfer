@@ -33,8 +33,8 @@ def _deterministic_seed():
     yield
 
 
-def require_kda_device():
-    """Run architecture-independent KDA checks on Ada and consumer Blackwell."""
+def require_ada_or_b12x():
+    """Run shared operator checks on Ada and consumer Blackwell."""
     torch = pytest.importorskip("torch")
     if torch.cuda.is_available() and torch.cuda.get_device_capability() == (8, 9):
         return torch.device("cuda")

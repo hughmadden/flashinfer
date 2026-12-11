@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import torch
+
 from b12x._lib.gating import default_is_supported
 from b12x.preparation import Plan
 
@@ -33,7 +35,14 @@ from ._tuning import SparseMlaConfig, SparseMlaQuery
 
 def is_supported(device=None) -> bool:
     """True on SM120/SM121 with nvidia-cutlass-dsl and Triton available."""
-    return default_is_supported(device, requires=META.requires)
+    if not default_is_supported(device, requires=META.requires):
+        return False
+    resolved = (
+        torch.device("cuda", torch.cuda.current_device())
+        if device is None
+        else torch.device(device)
+    )
+    return tuple(torch.cuda.get_device_capability(resolved)) in ((12, 0), (12, 1))
 
 
 __all__ = [

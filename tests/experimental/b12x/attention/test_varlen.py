@@ -8,11 +8,11 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from ..conftest import require_b12x as require_sm120
+from ..conftest import require_ada_or_b12x
 
 
 def _require_contiguous_backend() -> torch.device:
-    device = require_sm120()
+    device = require_ada_or_b12x()
     pytest.importorskip("cutlass")
     pytest.importorskip("cuda.bindings.driver")
     return device

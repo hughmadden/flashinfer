@@ -9,6 +9,7 @@ from b12x._lib.scratch import scratch_buffer_spec
 
 from b12x._lib.compile_plan import load_programs
 from b12x._lib.compile_pool import CompileJob
+from b12x._lib.intrinsics.arch import get_sm_version
 from b12x._lib.program_cache import program_cache
 from b12x.preparation import (
     FrozenMapping,
@@ -534,7 +535,7 @@ def _sink_memory(invocation, device):
         state = current_prepared_state()
         resident = (
             _owned_tensor_nbytes((state.sink_storage,))
-            if isinstance(state, (_BatchedState, _VarlenState))
+            if getattr(state, "sink_storage", None) is not None
             else 0
         )
         return (
@@ -625,6 +626,12 @@ def plan_batched(
         window_size=window_size,
         attention_sink_bias=attention_sink_bias,
     )
+    if q.device.type == "cuda" and get_sm_version(q.device) == 89:
+        from ._sm89_triton import make_sm89_batched_plan
+
+        return make_sm89_batched_plan(
+            query, invocation, override=override, device=q.device
+        )
 
     def materialize(selection, device):
         _, values, contiguous = _batched_payload(
@@ -756,6 +763,12 @@ def plan(
             raise ValueError(
                 "Sparse attention block capacity must be a nonnegative integer"
             )
+    if q.device.type == "cuda" and get_sm_version(q.device) == 89:
+        from ._sm89_triton import make_sm89_varlen_plan
+
+        return make_sm89_varlen_plan(
+            query, invocation, override=override, device=q.device
+        )
 
     def materialize(selection, device):
         if query.math_mode == "eager_bf16":

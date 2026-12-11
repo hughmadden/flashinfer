@@ -12,7 +12,7 @@ import math
 import pytest
 import torch
 
-from ..conftest import require_kda_device
+from ..conftest import require_ada_or_b12x
 
 from b12x.preparation import PreparationSession, PreparedCall, require_prepared
 
@@ -812,7 +812,7 @@ def _assert_op_matches_oracle(
 
 @pytest.mark.parametrize("tokens", [1, 15, 16, 17, 64, 1024, 4096])
 def test_op_matches_reference_single_sequence(tokens) -> None:
-    device = require_kda_device()
+    device = require_ada_or_b12x()
     inputs = make_inputs(lengths=[tokens], heads=2, seed=61, device=device)
     binding, tensors = make_binding(inputs, max_tokens=4096, max_seqs=4)
     _run(binding, inputs)
@@ -822,7 +822,7 @@ def test_op_matches_reference_single_sequence(tokens) -> None:
 
 @pytest.mark.parametrize("heads", [16, 64])
 def test_op_serving_head_geometries(heads) -> None:
-    device = require_kda_device()
+    device = require_ada_or_b12x()
     inputs = make_inputs(lengths=[256, 500, 244], heads=heads, seed=62, device=device)
     binding, tensors = make_binding(inputs, max_tokens=1024, max_seqs=4)
     _run(binding, inputs)
@@ -843,7 +843,7 @@ def test_op_serving_head_geometries(heads) -> None:
     ids=lambda v: "-".join(map(str, v)),
 )
 def test_op_varlen_packed_with_null_and_inplace_slots(lengths) -> None:
-    device = require_kda_device()
+    device = require_ada_or_b12x()
     count = len(lengths)
     slots = 3 * count + 2
     # Sequence 0 starts from the null slot, sequence 1 updates in place.
@@ -907,7 +907,7 @@ def test_op_lower_bounds_and_saturated_gates(lower_bound, gate_profile) -> None:
 
 
 def test_op_checkpoints_match_states_after_offset() -> None:
-    device = require_kda_device()
+    device = require_ada_or_b12x()
     lengths = [40, 1, 100]
     checkpoint = [(16, 9), (0, 0), (96, 10)]
     inputs = make_inputs(
@@ -942,7 +942,7 @@ def test_op_checkpoints_match_states_after_offset() -> None:
 
 @pytest.mark.parametrize("tokens", [16384, 32768])
 def test_op_long_sequence_accumulation_long_memory(tokens) -> None:
-    device = require_kda_device()
+    device = require_ada_or_b12x()
     inputs = make_inputs(
         lengths=[tokens], heads=2, seed=66, device=device, gate_profile="long_memory"
     )
@@ -1037,7 +1037,7 @@ def test_op_near_collinear_long_sequence_remains_finite(high_state_slots) -> Non
 
 @pytest.mark.parametrize("key_profile", ["repeated", "alternating"])
 def test_op_adversarial_keys(key_profile) -> None:
-    device = require_kda_device()
+    device = require_ada_or_b12x()
     inputs = make_inputs(
         lengths=[256], heads=2, seed=67, device=device, key_profile=key_profile
     )
@@ -1080,7 +1080,7 @@ def test_op_state_matches_mirror_per_tile_prefix(tiles) -> None:
 
 
 def test_op_cuda_graph_replay_is_allocation_free_with_poison() -> None:
-    device = require_kda_device()
+    device = require_ada_or_b12x()
     inputs = make_inputs(
         lengths=[100, 30],
         heads=2,
@@ -1695,7 +1695,7 @@ def test_sm121_kda_prefill_default_matches_reference_under_frozen_graph_replay(
     reason="requires SM89",
 )
 def test_sm89_kda_uneven_sequences() -> None:
-    device = require_kda_device()
+    device = require_ada_or_b12x()
     inputs = make_inputs(lengths=[256, 500, 244], heads=12, seed=61, device=device)
     binding, tensors = make_binding(inputs, max_tokens=4096, max_seqs=4)
     _run(binding, inputs)

@@ -37,10 +37,11 @@ from b12x._lib.intrinsics.memory import (
     shared_ptr_to_u32,
     st_global_v2_f32,
     st_global_v4_f32,
+    st_shared_v4_u32,
 )
-from b12x._lib.intrinsics.mma import mxfp8_mma_m16n8k32_f32_e4m3
+from b12x._lib.sm80_pipeline import target_is_pre_hopper
 from b12x._lib.utils.device import current_cuda_stream
-from .kernel import IndexerScoreMode
+from .kernel import IndexerScoreMode, _fp8_mma_m16n8k32_f32_e4m3
 
 
 _INDEX_HEAD_DIM = 128
@@ -919,7 +920,7 @@ def _literal_qk_mma_into_sfrag_mxfp8_raw(
             )
 
             for mma_q in cutlass.range_constexpr(num_mma_q):
-                d0, d1, d2, d3 = mxfp8_mma_m16n8k32_f32_e4m3(
+                d0, d1, d2, d3 = _fp8_mma_m16n8k32_f32_e4m3(
                     s_frag[mma_q, mma_kv, 0],
                     s_frag[mma_q, mma_kv, 1],
                     s_frag[mma_q, mma_kv, 2],
@@ -930,10 +931,8 @@ def _literal_qk_mma_into_sfrag_mxfp8_raw(
                     q_regs[mma_q, 3],
                     b0_k0,
                     b0_k1,
-                    unit_scale,
-                    unit_scale,
                 )
-                d4, d5, d6, d7 = mxfp8_mma_m16n8k32_f32_e4m3(
+                d4, d5, d6, d7 = _fp8_mma_m16n8k32_f32_e4m3(
                     s_frag[mma_q, mma_kv, 4],
                     s_frag[mma_q, mma_kv, 5],
                     s_frag[mma_q, mma_kv, 6],
@@ -944,8 +943,6 @@ def _literal_qk_mma_into_sfrag_mxfp8_raw(
                     q_regs[mma_q, 3],
                     b1_k0,
                     b1_k1,
-                    unit_scale,
-                    unit_scale,
                 )
                 s_frag[mma_q, mma_kv, 0] = d0
                 s_frag[mma_q, mma_kv, 1] = d1
@@ -995,14 +992,18 @@ class DSAContiguousLogitsKernel:
         write_invalid_logits: Int32,
         stream: cuda.CUstream,
     ):
-        k_tma_source = _make_contiguous_k_tma_source(k_quant_bytes)
-        tma_atom_k, tma_tensor_k = cpasync.make_tiled_tma_atom(
-            cpasync.CopyBulkTensorTileG2SOp(),
-            k_tma_source,
-            _make_contiguous_k_tma_smem_layout(_BLOCK_K),
-            (_BLOCK_K, _INDEX_HEAD_DIM),
-            1,
-        )
+        if cutlass.const_expr(target_is_pre_hopper()):
+            tma_atom_k = None
+            tma_tensor_k = None
+        else:
+            k_tma_source = _make_contiguous_k_tma_source(k_quant_bytes)
+            tma_atom_k, tma_tensor_k = cpasync.make_tiled_tma_atom(
+                cpasync.CopyBulkTensorTileG2SOp(),
+                k_tma_source,
+                _make_contiguous_k_tma_smem_layout(_BLOCK_K),
+                (_BLOCK_K, _INDEX_HEAD_DIM),
+                1,
+            )
         self.kernel(
             q_u32,
             weights,
@@ -1036,7 +1037,7 @@ class DSAContiguousLogitsKernel:
         q_u32: cute.Tensor,
         weights: cute.Tensor,
         k_quant_bytes: cute.Tensor,
-        k_tma_tensor: cute.Tensor,
+        k_tma_tensor: cute.Tensor | None,
         k_tma_desc_ptrs: cute.Tensor,
         k_scales: cute.Tensor,
         k_start: cute.Tensor,
@@ -1048,7 +1049,7 @@ class DSAContiguousLogitsKernel:
         k_tile_offset: Int32,
         output_num_k_tiles: Int32,
         write_invalid_logits: Int32,
-        tma_atom_k: cute.CopyAtom,
+        tma_atom_k: cute.CopyAtom | None,
     ):
         tx, _, _ = cute.arch.thread_idx()
         q_tile_idx, local_k_tile_idx, _ = cute.arch.block_idx()
@@ -1070,20 +1071,21 @@ class DSAContiguousLogitsKernel:
         storage = smem.allocate(SharedStorage)
         mbar_ptr_k = storage.mbar_ptr_k.data_ptr()
         k_perm_base_addr = shared_ptr_to_u32(storage.k_perm.data_ptr())
-        s_k_perm_bytes = storage.k_perm.get_tensor(
-            cute.make_layout((_BLOCK_K * _INDEX_HEAD_DIM,), stride=(1,))
-        )
-        s_k_tma_stage = cute.make_tensor(
-            s_k_perm_bytes.iterator,
-            _make_contiguous_k_tma_smem_stage_layout(_BLOCK_K),
-        )
-        load_k_tma, _, _ = cute_copy.tma_get_copy_fn(
-            tma_atom_k,
-            0,
-            cute.make_layout(1),
-            cute.local_tile(k_tma_tensor, (_BLOCK_K, _INDEX_HEAD_DIM), (None, 0)),
-            s_k_tma_stage,
-        )
+        if cutlass.const_expr(not target_is_pre_hopper()):
+            s_k_perm_bytes = storage.k_perm.get_tensor(
+                cute.make_layout((_BLOCK_K * _INDEX_HEAD_DIM,), stride=(1,))
+            )
+            s_k_tma_stage = cute.make_tensor(
+                s_k_perm_bytes.iterator,
+                _make_contiguous_k_tma_smem_stage_layout(_BLOCK_K),
+            )
+            load_k_tma, _, _ = cute_copy.tma_get_copy_fn(
+                tma_atom_k,
+                0,
+                cute.make_layout(1),
+                cute.local_tile(k_tma_tensor, (_BLOCK_K, _INDEX_HEAD_DIM), (None, 0)),
+                s_k_tma_stage,
+            )
         s_scales = storage.scales.get_tensor(cute.make_layout((_BLOCK_K,), stride=(1,)))
         s_k_start = storage.k_start.get_tensor(
             cute.make_layout((_BLOCK_Q,), stride=(1,))
@@ -1091,9 +1093,10 @@ class DSAContiguousLogitsKernel:
         s_k_end = storage.k_end.get_tensor(cute.make_layout((_BLOCK_Q,), stride=(1,)))
         s_tile_live = storage.tile_live.get_tensor(cute.make_layout((1,), stride=(1,)))
 
-        if tx == 0:
-            cute.arch.mbarrier_init(mbar_ptr_k, Int32(1))
-        cute.arch.mbarrier_init_fence()
+        if cutlass.const_expr(not target_is_pre_hopper()):
+            if tx == 0:
+                cute.arch.mbarrier_init(mbar_ptr_k, Int32(1))
+            cute.arch.mbarrier_init_fence()
         row_linear = tx
         while row_linear < Int32(_BLOCK_Q):
             q_row = q_tile_base + row_linear
@@ -1125,23 +1128,37 @@ class DSAContiguousLogitsKernel:
                 s_tile_live[Int32(0)] = ballot
         cute.arch.sync_threads()
         if s_tile_live[Int32(0)] != Int32(0):
-            producer_state = b12x_pipeline.PipelineStateSimple(1, Int32(0))
-            consumer_state = b12x_pipeline.PipelineStateSimple(1, Int32(0))
-            if warp_idx == Int32(0):
-                cpasync.prefetch_descriptor(tma_atom_k)
-            if warp_idx == Int32(0):
-                _issue_contiguous_k_tma_copy(
-                    load_k_tma,
-                    producer_state,
-                    mbar_ptr_k,
-                    Int32(_BLOCK_K * _INDEX_HEAD_DIM),
-                    k_tile_idx,
+            if cutlass.const_expr(target_is_pre_hopper()):
+                _load_contiguous_k_tile_cp_async(
+                    k_quant_bytes,
+                    k_tile_base,
+                    k_total_rows,
+                    k_perm_base_addr,
+                    tx,
+                    _BLOCK_K,
+                    _THREADS_PER_CTA,
                 )
-            cute.arch.mbarrier_wait(
-                mbar_ptr_k + consumer_state.index,
-                phase=consumer_state.phase,
-            )
-            cute.arch.sync_threads()
+                cute.arch.cp_async_commit_group()
+                cute.arch.cp_async_wait_group(0)
+                cute.arch.sync_threads()
+            else:
+                producer_state = b12x_pipeline.PipelineStateSimple(1, Int32(0))
+                consumer_state = b12x_pipeline.PipelineStateSimple(1, Int32(0))
+                if warp_idx == Int32(0):
+                    cpasync.prefetch_descriptor(tma_atom_k)
+                if warp_idx == Int32(0):
+                    _issue_contiguous_k_tma_copy(
+                        load_k_tma,
+                        producer_state,
+                        mbar_ptr_k,
+                        Int32(_BLOCK_K * _INDEX_HEAD_DIM),
+                        k_tile_idx,
+                    )
+                cute.arch.mbarrier_wait(
+                    mbar_ptr_k + consumer_state.index,
+                    phase=consumer_state.phase,
+                )
+                cute.arch.sync_threads()
 
             scale_linear = tx
             while scale_linear < Int32(_BLOCK_K):
@@ -1279,6 +1296,40 @@ def cp_async_128b_pred(
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
     )
+
+
+@cute.jit
+def _load_contiguous_k_tile_cp_async(
+    k_quant_bytes: cute.Tensor,
+    k_tile_base: Int32,
+    k_total_rows: Int32,
+    k_perm_base_addr: Int32,
+    tx: Int32,
+    block_k: cutlass.Constexpr[int],
+    num_threads: cutlass.Constexpr[int],
+):
+    """Cooperatively load contiguous K rows directly into SWIZZLE_128B SMEM."""
+    k_row_stride = Int64(k_quant_bytes.stride[0])
+    total_vecs = Int32(block_k * _FP8_ROW_VECS)
+    linear = tx
+    while linear < total_vecs:
+        row = linear // Int32(_FP8_ROW_VECS)
+        vec_idx = linear - row * Int32(_FP8_ROW_VECS)
+        k_row = k_tile_base + row
+        dst_addr = (
+            k_perm_base_addr
+            + _permuted_offset_128b(row, vec_idx, Int32(_FP8_ROW_VECS)) * Int32(16)
+        )
+        if k_row < k_total_rows:
+            g_off = Int64(k_row) * k_row_stride + Int64(vec_idx * 16)
+            cp_async_128b_pred(
+                dst_addr,
+                get_ptr_as_int64(k_quant_bytes, g_off),
+                Int32(1),
+            )
+        else:
+            st_shared_v4_u32(dst_addr, Uint32(0), Uint32(0), Uint32(0), Uint32(0))
+        linear += Int32(num_threads)
 
 
 def ld_shared_u32(smem_addr: Int32, *, loc=None, ip=None) -> Uint32:
@@ -1472,7 +1523,7 @@ def _prefill_qk_mma_from_smem_q(
             )
 
             for mma_q in cutlass.range_constexpr(num_mma_q):
-                d0, d1, d2, d3 = mxfp8_mma_m16n8k32_f32_e4m3(
+                d0, d1, d2, d3 = _fp8_mma_m16n8k32_f32_e4m3(
                     s_frag[mma_q, mma_kv, 0],
                     s_frag[mma_q, mma_kv, 1],
                     s_frag[mma_q, mma_kv, 2],
@@ -1483,10 +1534,8 @@ def _prefill_qk_mma_from_smem_q(
                     q_regs[mma_q, 3],
                     b0_k0,
                     b0_k1,
-                    unit_scale,
-                    unit_scale,
                 )
-                d4, d5, d6, d7 = mxfp8_mma_m16n8k32_f32_e4m3(
+                d4, d5, d6, d7 = _fp8_mma_m16n8k32_f32_e4m3(
                     s_frag[mma_q, mma_kv, 4],
                     s_frag[mma_q, mma_kv, 5],
                     s_frag[mma_q, mma_kv, 6],
@@ -1497,8 +1546,6 @@ def _prefill_qk_mma_from_smem_q(
                     q_regs[mma_q, 3],
                     b1_k0,
                     b1_k1,
-                    unit_scale,
-                    unit_scale,
                 )
                 s_frag[mma_q, mma_kv, 0] = d0
                 s_frag[mma_q, mma_kv, 1] = d1
@@ -1556,14 +1603,18 @@ class DSAContiguousLogitsPrefillKernel:
         write_invalid_logits: Int32,
         stream: cuda.CUstream,
     ):
-        k_tma_source = _make_contiguous_k_tma_source(k_quant_bytes)
-        tma_atom_k, tma_tensor_k = cpasync.make_tiled_tma_atom(
-            cpasync.CopyBulkTensorTileG2SOp(),
-            k_tma_source,
-            _make_contiguous_k_tma_smem_layout(_PREFILL_BLOCK_K),
-            (_PREFILL_BLOCK_K, _INDEX_HEAD_DIM),
-            1,
-        )
+        if cutlass.const_expr(target_is_pre_hopper()):
+            tma_atom_k = None
+            tma_tensor_k = None
+        else:
+            k_tma_source = _make_contiguous_k_tma_source(k_quant_bytes)
+            tma_atom_k, tma_tensor_k = cpasync.make_tiled_tma_atom(
+                cpasync.CopyBulkTensorTileG2SOp(),
+                k_tma_source,
+                _make_contiguous_k_tma_smem_layout(_PREFILL_BLOCK_K),
+                (_PREFILL_BLOCK_K, _INDEX_HEAD_DIM),
+                1,
+            )
         self.kernel(
             q_u32,
             weights,
@@ -1599,7 +1650,7 @@ class DSAContiguousLogitsPrefillKernel:
         q_u32: cute.Tensor,
         weights: cute.Tensor,
         k_quant_bytes: cute.Tensor,
-        k_tma_tensor: cute.Tensor,
+        k_tma_tensor: cute.Tensor | None,
         k_tma_desc_ptrs: cute.Tensor,
         k_scales: cute.Tensor,
         k_start: cute.Tensor,
@@ -1613,7 +1664,7 @@ class DSAContiguousLogitsPrefillKernel:
         k_tile_offset: Int32,
         output_num_k_tiles: Int32,
         write_invalid_logits: Int32,
-        tma_atom_k: cute.CopyAtom,
+        tma_atom_k: cute.CopyAtom | None,
     ):
         tx, _, _ = cute.arch.thread_idx()
         q_tile_idx, local_k_tile_idx, _ = cute.arch.block_idx()
@@ -1637,22 +1688,23 @@ class DSAContiguousLogitsPrefillKernel:
         storage = smem.allocate(SharedStorage)
         mbar_ptr_k = storage.mbar_ptr_k.data_ptr()
         k_perm_base_addr = shared_ptr_to_u32(storage.k_perm.data_ptr())
-        s_k_perm_bytes = storage.k_perm.get_tensor(
-            cute.make_layout((_PREFILL_BLOCK_K * _INDEX_HEAD_DIM,), stride=(1,))
-        )
-        s_k_tma_stage = cute.make_tensor(
-            s_k_perm_bytes.iterator,
-            _make_contiguous_k_tma_smem_stage_layout(_PREFILL_BLOCK_K),
-        )
-        load_k_tma, _, _ = cute_copy.tma_get_copy_fn(
-            tma_atom_k,
-            0,
-            cute.make_layout(1),
-            cute.local_tile(
-                k_tma_tensor, (_PREFILL_BLOCK_K, _INDEX_HEAD_DIM), (None, 0)
-            ),
-            s_k_tma_stage,
-        )
+        if cutlass.const_expr(not target_is_pre_hopper()):
+            s_k_perm_bytes = storage.k_perm.get_tensor(
+                cute.make_layout((_PREFILL_BLOCK_K * _INDEX_HEAD_DIM,), stride=(1,))
+            )
+            s_k_tma_stage = cute.make_tensor(
+                s_k_perm_bytes.iterator,
+                _make_contiguous_k_tma_smem_stage_layout(_PREFILL_BLOCK_K),
+            )
+            load_k_tma, _, _ = cute_copy.tma_get_copy_fn(
+                tma_atom_k,
+                0,
+                cute.make_layout(1),
+                cute.local_tile(
+                    k_tma_tensor, (_PREFILL_BLOCK_K, _INDEX_HEAD_DIM), (None, 0)
+                ),
+                s_k_tma_stage,
+            )
         s_scales = storage.scales.get_tensor(
             cute.make_layout((_PREFILL_BLOCK_K,), stride=(1,))
         )
@@ -1670,9 +1722,10 @@ class DSAContiguousLogitsPrefillKernel:
             )
         )
 
-        if tx == 0:
-            cute.arch.mbarrier_init(mbar_ptr_k, Int32(1))
-        cute.arch.mbarrier_init_fence()
+        if cutlass.const_expr(not target_is_pre_hopper()):
+            if tx == 0:
+                cute.arch.mbarrier_init(mbar_ptr_k, Int32(1))
+            cute.arch.mbarrier_init_fence()
         row_linear = tx
         while row_linear < Int32(_PREFILL_BLOCK_Q):
             q_row = q_tile_base + row_linear
@@ -1709,23 +1762,36 @@ class DSAContiguousLogitsPrefillKernel:
             w_smem_base = q_smem_base + Int32(
                 _PREFILL_Q_STAGE_BYTES * _PREFILL_Q_HEADS_BATCH
             )
-            # TMA load K-tile (256 rows x 128 bytes = 32 KB)
-            producer_state = b12x_pipeline.PipelineStateSimple(1, Int32(0))
-            consumer_state = b12x_pipeline.PipelineStateSimple(1, Int32(0))
-            if warp_idx == Int32(0):
-                cpasync.prefetch_descriptor(tma_atom_k)
-            if warp_idx == Int32(0):
-                _issue_contiguous_k_tma_copy(
-                    load_k_tma,
-                    producer_state,
-                    mbar_ptr_k,
-                    Int32(_PREFILL_BLOCK_K * _INDEX_HEAD_DIM),
-                    k_tile_idx,
+            if cutlass.const_expr(target_is_pre_hopper()):
+                _load_contiguous_k_tile_cp_async(
+                    k_quant_bytes,
+                    k_tile_base,
+                    k_total_rows,
+                    k_perm_base_addr,
+                    tx,
+                    _PREFILL_BLOCK_K,
+                    _PREFILL_THREADS_PER_CTA,
                 )
-            cute.arch.mbarrier_wait(
-                mbar_ptr_k + consumer_state.index,
-                phase=consumer_state.phase,
-            )
+                cute.arch.cp_async_commit_group()
+                cute.arch.cp_async_wait_group(0)
+            else:
+                # TMA load K-tile (256 rows x 128 bytes = 32 KB)
+                producer_state = b12x_pipeline.PipelineStateSimple(1, Int32(0))
+                consumer_state = b12x_pipeline.PipelineStateSimple(1, Int32(0))
+                if warp_idx == Int32(0):
+                    cpasync.prefetch_descriptor(tma_atom_k)
+                if warp_idx == Int32(0):
+                    _issue_contiguous_k_tma_copy(
+                        load_k_tma,
+                        producer_state,
+                        mbar_ptr_k,
+                        Int32(_PREFILL_BLOCK_K * _INDEX_HEAD_DIM),
+                        k_tile_idx,
+                    )
+                cute.arch.mbarrier_wait(
+                    mbar_ptr_k + consumer_state.index,
+                    phase=consumer_state.phase,
+                )
 
             # Overlap: issue weight loads before TMA sync (no K dependency)
             w_linear = tx * Int32(4)
@@ -2110,14 +2176,18 @@ class DSAContiguousLogitsPrefill512Kernel:
         write_invalid_logits: Int32,
         stream: cuda.CUstream,
     ):
-        k_tma_source = _make_contiguous_k_tma_source(k_quant_bytes)
-        tma_atom_k, tma_tensor_k = cpasync.make_tiled_tma_atom(
-            cpasync.CopyBulkTensorTileG2SOp(),
-            k_tma_source,
-            _make_contiguous_k_tma_smem_layout(_PREFILL_BLOCK_K),
-            (_PREFILL_BLOCK_K, _INDEX_HEAD_DIM),
-            1,
-        )
+        if cutlass.const_expr(target_is_pre_hopper()):
+            tma_atom_k = None
+            tma_tensor_k = None
+        else:
+            k_tma_source = _make_contiguous_k_tma_source(k_quant_bytes)
+            tma_atom_k, tma_tensor_k = cpasync.make_tiled_tma_atom(
+                cpasync.CopyBulkTensorTileG2SOp(),
+                k_tma_source,
+                _make_contiguous_k_tma_smem_layout(_PREFILL_BLOCK_K),
+                (_PREFILL_BLOCK_K, _INDEX_HEAD_DIM),
+                1,
+            )
         self.kernel(
             q_u32,
             weights,
@@ -2151,7 +2221,7 @@ class DSAContiguousLogitsPrefill512Kernel:
         q_u32: cute.Tensor,
         weights: cute.Tensor,
         k_quant_bytes: cute.Tensor,
-        k_tma_tensor: cute.Tensor,
+        k_tma_tensor: cute.Tensor | None,
         k_tma_desc_ptrs: cute.Tensor,
         k_scales: cute.Tensor,
         k_start: cute.Tensor,
@@ -2163,7 +2233,7 @@ class DSAContiguousLogitsPrefill512Kernel:
         k_tile_offset: Int32,
         output_num_k_tiles: Int32,
         write_invalid_logits: Int32,
-        tma_atom_k: cute.CopyAtom,
+        tma_atom_k: cute.CopyAtom | None,
     ):
         tx, _, _ = cute.arch.thread_idx()
         q_tile_idx, local_k_tile_idx, _ = cute.arch.block_idx()
@@ -2189,36 +2259,37 @@ class DSAContiguousLogitsPrefill512Kernel:
         storage = smem.allocate(SharedStorage)
         mbar_ptr_k = storage.mbar_ptr_k.data_ptr()
         k_perm_base_addr = shared_ptr_to_u32(storage.k_perm.data_ptr())
-        s_k_perm_bytes = storage.k_perm.get_tensor(
-            cute.make_layout((_PREFILL512_BLOCK_K * _INDEX_HEAD_DIM,), stride=(1,))
-        )
-        s_k_tma_stage0 = cute.make_tensor(
-            s_k_perm_bytes.iterator,
-            _make_contiguous_k_tma_smem_stage_layout(_PREFILL_BLOCK_K),
-        )
-        s_k_tma_stage1 = cute.make_tensor(
-            s_k_perm_bytes.iterator + Int32(_PREFILL_BLOCK_K * _INDEX_HEAD_DIM),
-            _make_contiguous_k_tma_smem_stage_layout(_PREFILL_BLOCK_K),
-        )
-        g_k_tma_tile = cute.local_tile(
-            k_tma_tensor,
-            (_PREFILL_BLOCK_K, _INDEX_HEAD_DIM),
-            (None, 0),
-        )
-        load_k_tma0, _, _ = cute_copy.tma_get_copy_fn(
-            tma_atom_k,
-            0,
-            cute.make_layout(1),
-            g_k_tma_tile,
-            s_k_tma_stage0,
-        )
-        load_k_tma1, _, _ = cute_copy.tma_get_copy_fn(
-            tma_atom_k,
-            0,
-            cute.make_layout(1),
-            g_k_tma_tile,
-            s_k_tma_stage1,
-        )
+        if cutlass.const_expr(not target_is_pre_hopper()):
+            s_k_perm_bytes = storage.k_perm.get_tensor(
+                cute.make_layout((_PREFILL512_BLOCK_K * _INDEX_HEAD_DIM,), stride=(1,))
+            )
+            s_k_tma_stage0 = cute.make_tensor(
+                s_k_perm_bytes.iterator,
+                _make_contiguous_k_tma_smem_stage_layout(_PREFILL_BLOCK_K),
+            )
+            s_k_tma_stage1 = cute.make_tensor(
+                s_k_perm_bytes.iterator + Int32(_PREFILL_BLOCK_K * _INDEX_HEAD_DIM),
+                _make_contiguous_k_tma_smem_stage_layout(_PREFILL_BLOCK_K),
+            )
+            g_k_tma_tile = cute.local_tile(
+                k_tma_tensor,
+                (_PREFILL_BLOCK_K, _INDEX_HEAD_DIM),
+                (None, 0),
+            )
+            load_k_tma0, _, _ = cute_copy.tma_get_copy_fn(
+                tma_atom_k,
+                0,
+                cute.make_layout(1),
+                g_k_tma_tile,
+                s_k_tma_stage0,
+            )
+            load_k_tma1, _, _ = cute_copy.tma_get_copy_fn(
+                tma_atom_k,
+                0,
+                cute.make_layout(1),
+                g_k_tma_tile,
+                s_k_tma_stage1,
+            )
         s_scales = storage.scales.get_tensor(
             cute.make_layout((_PREFILL512_BLOCK_K,), stride=(1,))
         )
@@ -2248,15 +2319,17 @@ class DSAContiguousLogitsPrefill512Kernel:
                 & (k_tile_base < tile_k_end)
             )
             tile_live_mask = cute.arch.vote_ballot_sync(Boolean(row_live_l))
-            if tile_live_mask != Int32(0):
+            if cutlass.const_expr(not target_is_pre_hopper()):
+                if tile_live_mask != Int32(0):
+                    if tx == 0:
+                        cute.arch.mbarrier_init(mbar_ptr_k, Int32(1))
+                    cute.arch.mbarrier_init_fence()
+                    cute.arch.sync_threads()
+        else:
+            if cutlass.const_expr(not target_is_pre_hopper()):
                 if tx == 0:
                     cute.arch.mbarrier_init(mbar_ptr_k, Int32(1))
                 cute.arch.mbarrier_init_fence()
-                cute.arch.sync_threads()
-        else:
-            if tx == 0:
-                cute.arch.mbarrier_init(mbar_ptr_k, Int32(1))
-            cute.arch.mbarrier_init_fence()
             row_linear = tx
             while row_linear < Int32(_PREFILL512_BLOCK_Q):
                 q_row = q_tile_base + row_linear
@@ -2303,23 +2376,35 @@ class DSAContiguousLogitsPrefill512Kernel:
             q_smem_base = k_perm_base_addr + Int32(
                 _PREFILL512_BLOCK_K * _INDEX_HEAD_DIM
             )
-            producer_state = b12x_pipeline.PipelineStateSimple(1, Int32(0))
-            consumer_state = b12x_pipeline.PipelineStateSimple(1, Int32(0))
-            if warp_idx == Int32(0):
-                cpasync.prefetch_descriptor(tma_atom_k)
-            if warp_idx == Int32(0):
-                k_subtile_idx = k_tile_idx * Int32(2)
-                _issue_contiguous_k_tma_copy_pair(
-                    load_k_tma0,
-                    load_k_tma1,
-                    producer_state,
-                    mbar_ptr_k,
-                    Int32(_PREFILL512_BLOCK_K * _INDEX_HEAD_DIM),
-                    k_subtile_idx,
-                    k_subtile_idx + Int32(1),
+            if cutlass.const_expr(target_is_pre_hopper()):
+                _load_contiguous_k_tile_cp_async(
+                    k_quant_bytes,
+                    k_tile_base,
+                    k_total_rows,
+                    k_perm_base_addr,
+                    tx,
+                    _PREFILL512_BLOCK_K,
+                    _PREFILL512_THREADS_PER_CTA,
                 )
+                cute.arch.cp_async_commit_group()
+            else:
+                producer_state = b12x_pipeline.PipelineStateSimple(1, Int32(0))
+                consumer_state = b12x_pipeline.PipelineStateSimple(1, Int32(0))
+                if warp_idx == Int32(0):
+                    cpasync.prefetch_descriptor(tma_atom_k)
+                if warp_idx == Int32(0):
+                    k_subtile_idx = k_tile_idx * Int32(2)
+                    _issue_contiguous_k_tma_copy_pair(
+                        load_k_tma0,
+                        load_k_tma1,
+                        producer_state,
+                        mbar_ptr_k,
+                        Int32(_PREFILL512_BLOCK_K * _INDEX_HEAD_DIM),
+                        k_subtile_idx,
+                        k_subtile_idx + Int32(1),
+                    )
             # Exp40: weight staging removed — weights read from gmem directly (hidden by QK MMA latency).
-            # Only stage scales while the K TMA copy is in flight.
+            # Only stage scales while the K copy is in flight.
             scale_linear = tx
             while scale_linear < Int32(_PREFILL512_BLOCK_K):
                 s_scales[scale_linear] = Float32(k_scales[k_tile_base + scale_linear])
@@ -2332,6 +2417,10 @@ class DSAContiguousLogitsPrefill512Kernel:
             for mma_kv in cutlass.range_constexpr(_PREFILL512_NUM_MMA_KV):
                 for reg_id in cutlass.range_constexpr(8):
                     acc_frag[Int32(0), mma_kv, reg_id] = Float32(0.0)
+
+            if cutlass.const_expr(target_is_pre_hopper()):
+                cute.arch.cp_async_wait_group(0)
+                cute.arch.sync_threads()
 
             # Exp38: compute Q staging variables and issue first Q-head batch
             # cp_async BEFORE mbarrier_wait — Q loads from gmem, independent of K TMA.
@@ -2370,11 +2459,12 @@ class DSAContiguousLogitsPrefill512Kernel:
                     )
             cute.arch.cp_async_commit_group()
 
-            cute.arch.mbarrier_wait(
-                mbar_ptr_k + consumer_state.index,
-                phase=consumer_state.phase,
-            )
-            cute.arch.sync_threads()
+            if cutlass.const_expr(not target_is_pre_hopper()):
+                cute.arch.mbarrier_wait(
+                    mbar_ptr_k + consumer_state.index,
+                    phase=consumer_state.phase,
+                )
+                cute.arch.sync_threads()
 
             lane_group_pre = lane // Int32(4)
             q_local_rs0 = warp_q_idx * Int32(16) + lane_group_pre

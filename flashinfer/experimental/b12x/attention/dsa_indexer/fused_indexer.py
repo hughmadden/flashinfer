@@ -66,6 +66,7 @@ from b12x.attention.dsa_indexer.kernel import (
     _PAGED_TOKENS_PER_GROUP,
     _WARP_THREADS,
     _compute_mxfp8_tile_partials_qldm,
+    _fp8_mma_m16n8k32_f32_e4m3,
     _num_q_head_tiles,
     _permuted_offset_128b,
     _reduce_column_pair_sum,
@@ -99,7 +100,7 @@ from b12x._lib.intrinsics.sync import (
     spin_wait_global_ge_i32,
     threadfence,
 )
-from b12x._lib.intrinsics.mma import mxfp8_mma_m16n8k32_f32_e4m3
+from b12x._lib.sm80_pipeline import target_is_pre_hopper
 
 # Triage kill-switch: B12X_INDEXER_DIRECT_K=0 forces every variant back to
 # the staged pipeline (which also restores the v2 cache keys), so serving can
@@ -869,7 +870,7 @@ def _score_tokens_direct_k(
             else:
                 bk0 = k0_3
                 bk1 = k1_3
-            d0, d1, d2, d3 = mxfp8_mma_m16n8k32_f32_e4m3(
+            d0, d1, d2, d3 = _fp8_mma_m16n8k32_f32_e4m3(
                 acc0,
                 acc1,
                 acc2,
@@ -880,8 +881,6 @@ def _score_tokens_direct_k(
                 a3,
                 bk0,
                 bk1,
-                Uint32(0x7F7F7F7F),
-                Uint32(0x7F7F7F7F),
             )
             acc0 = d0
             acc1 = d1
@@ -1001,7 +1000,7 @@ def resolve_fused_indexer_path(
         # C4 (DSV4 heads=64, GLM-5.3-Flash heads=32): both RTX-class SM120 and
         # GB10/SM121 use the same fixed-page scorer and top-k specialization.
         return (
-            compute_capability in {(12, 0), (12, 1)}
+            compute_capability in {(8, 9), (12, 0), (12, 1)}
             and int(num_rows) <= _C4_B12X_FUSED_MAX_ROWS
         )
     if int(topk) == 2048 and num_heads is not None and int(num_heads) == 32:
@@ -1020,7 +1019,7 @@ def fused_indexer_scratch_max_rows(
     if (
         int(topk) == 512
         and int(num_heads) in {32, 64}
-        and compute_capability in {(12, 0), (12, 1)}
+        and compute_capability in {(8, 9), (12, 0), (12, 1)}
     ):
         return _C4_B12X_FUSED_MAX_ROWS
     if int(topk) == 2048 and int(num_heads) == 32:
@@ -3291,7 +3290,7 @@ class DSAFusedIndexerKernel:
                 grid = (self.ctas_per_group, q_bytes.shape[0], 1)
             elif cutlass.const_expr(self.mxfp4 and self.grid_layout == "slice_major"):
                 grid = (q_bytes.shape[0], self.ctas_per_group, 1)
-            self.kernel(
+            launch_call = self.kernel(
                 q_bytes,
                 weights,
                 k_quant_bytes,
@@ -3306,17 +3305,27 @@ class DSAFusedIndexerKernel:
                 pack_indices,
                 merge_state,
                 mxfp4_operands,
-            ).launch(
-                grid=grid,
-                block=[self.radix_threads, 1, 1],
-                # The 1024-thread radix CTA is architecturally limited to one
-                # resident block on SM120 (1536 threads/SM).  The cooperative
-                # planner also caps the default launch to one machine-wide wave.
-                min_blocks_per_mp=self.coop_resident_blocks,
-                stream=stream,
-                use_pdl=self.state_reset_pdl,
-                cooperative=self.coop_merge_possible,
             )
+            if cutlass.const_expr(target_is_pre_hopper()):
+                launch_call.launch(
+                    grid=grid,
+                    block=[self.radix_threads, 1, 1],
+                    min_blocks_per_mp=self.coop_resident_blocks,
+                    stream=stream,
+                    cooperative=self.coop_merge_possible,
+                )
+            else:
+                launch_call.launch(
+                    grid=grid,
+                    block=[self.radix_threads, 1, 1],
+                    # The 1024-thread radix CTA is architecturally limited to one
+                    # resident block on SM120 (1536 threads/SM).  The cooperative
+                    # planner also caps the default launch to one machine-wide wave.
+                    min_blocks_per_mp=self.coop_resident_blocks,
+                    stream=stream,
+                    use_pdl=self.state_reset_pdl,
+                    cooperative=self.coop_merge_possible,
+                )
 
     @cute.kernel
     def ordered_all_keys_kernel(

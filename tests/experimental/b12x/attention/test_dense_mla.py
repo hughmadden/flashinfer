@@ -10,7 +10,7 @@ import torch
 
 from b12x.attention import dense_mla
 
-from ..conftest import require_b12x
+from ..conftest import require_ada_or_b12x
 
 FP8 = torch.float8_e4m3fn
 HEADS = 8
@@ -162,7 +162,7 @@ def _assert_matches(
 
 @torch.inference_mode()
 def test_fp8_physical_record_stride_ignores_padding() -> None:
-    device = require_b12x()
+    device = require_ada_or_b12x()
     torch.manual_seed(20260813)
     rows = 2
     heads = 16
@@ -233,7 +233,7 @@ def test_fp8_physical_record_stride_ignores_padding() -> None:
 @pytest.mark.parametrize("heads", [8, 12])
 @torch.inference_mode()
 def test_bf16_multi_request_decode_matches_reference(heads: int) -> None:
-    device = require_b12x()
+    device = require_ada_or_b12x()
     torch.manual_seed(20260730)
     batch = 4
     page_size = 16
@@ -350,7 +350,7 @@ def test_bf16_multi_request_decode_matches_reference(heads: int) -> None:
 @pytest.mark.parametrize("heads", [8, 12])
 @torch.inference_mode()
 def test_fp8_query_tiled_causal_extend_matches_reference(heads: int) -> None:
-    device = require_b12x()
+    device = require_ada_or_b12x()
     torch.manual_seed(20260731)
     query_rows = 5
     page_size = 16
@@ -424,7 +424,7 @@ def test_fp8_query_tiled_causal_extend_matches_reference(heads: int) -> None:
 
 @torch.inference_mode()
 def test_bf16_query_tiled_causal_extend_matches_reference() -> None:
-    device = require_b12x()
+    device = require_ada_or_b12x()
     torch.manual_seed(20260732)
     query_rows = 7
     page_size = 16
@@ -492,7 +492,7 @@ def test_bf16_query_tiled_causal_extend_matches_reference() -> None:
 
 @torch.inference_mode()
 def test_padded_page_stride_matches_reference() -> None:
-    device = require_b12x()
+    device = require_ada_or_b12x()
     torch.manual_seed(20260801)
     page_size = 16
     pages = 5
@@ -581,7 +581,7 @@ def test_padded_page_stride_matches_reference() -> None:
 
 @torch.inference_mode()
 def test_cuda_graph_replay_is_allocation_stable_and_reads_live_inputs() -> None:
-    device = require_b12x()
+    device = require_ada_or_b12x()
     torch.manual_seed(20260802)
     page_size = 16
     pages = 8
@@ -662,7 +662,7 @@ def test_cuda_graph_replay_is_allocation_stable_and_reads_live_inputs() -> None:
 @torch.inference_mode()
 def test_fp8_production_split_plan_handles_short_live_sequence() -> None:
     """The 1M K3 plan must not touch inactive split storage or cache pages."""
-    device = require_b12x()
+    device = require_ada_or_b12x()
     torch.manual_seed(20260803)
     page_size = 768
     page_width = (131_072 + page_size - 1) // page_size
@@ -781,7 +781,7 @@ def test_fp8_production_split_plan_handles_short_live_sequence() -> None:
 
 @torch.inference_mode()
 def test_page_ids_past_int32_scaled_offset_match_reference() -> None:
-    device = require_b12x()
+    device = require_ada_or_b12x()
     torch.manual_seed(20260803)
     page_size = 16
     record_bytes = (
@@ -873,7 +873,7 @@ def test_page_ids_past_int32_scaled_offset_match_reference() -> None:
 
 @torch.inference_mode()
 def test_fp8_page_ids_past_int32_scaled_offset_match_reference() -> None:
-    device = require_b12x()
+    device = require_ada_or_b12x()
     torch.manual_seed(20260803)
     page_size = 768
     record_bytes = QK_DIM
@@ -972,7 +972,7 @@ def test_fp8_page_ids_past_int32_scaled_offset_match_reference() -> None:
 
 
 def test_partial_dtype_accepts_only_bf16_and_fp32() -> None:
-    device = require_b12x()
+    device = require_ada_or_b12x()
     common = dict(
         device=device,
         mode="decode",
@@ -997,7 +997,7 @@ def test_partial_dtype_accepts_only_bf16_and_fp32() -> None:
 @pytest.mark.parametrize("live_tokens", [2_817, 10_240, 40_960])
 def test_fp32_split_partials_reduce_error_against_reference(live_tokens: int) -> None:
     """Float32 partials remove the BF16 rounding between split and merge."""
-    device = require_b12x()
+    device = require_ada_or_b12x()
     torch.manual_seed(20260924)
     heads, page_size, max_tokens = 16, 64, 65_536
     width = max_tokens // page_size
@@ -1074,7 +1074,7 @@ def test_dense_mla_partial_output_above_2gib_matches_reference(
     num_splits: int, partial_dtype: torch.dtype
 ) -> None:
     """Kimi prefill4096-scale split partials (> 2 GiB) must use 64-bit addressing."""
-    device = require_b12x()
+    device = require_ada_or_b12x()
     free_bytes, _ = torch.cuda.mem_get_info(device)
     if free_bytes < 16 * (1024**3):
         pytest.skip("requires at least 16 GiB free VRAM for >2 GiB partial_output test")

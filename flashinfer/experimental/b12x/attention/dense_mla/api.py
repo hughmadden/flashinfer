@@ -93,7 +93,7 @@ def is_supported(device=None) -> bool:
         device = torch.device("cuda", torch.cuda.current_device())
     else:
         device = torch.device(device)
-    return tuple(torch.cuda.get_device_capability(device)) in ((12, 0), (12, 1))
+    return tuple(torch.cuda.get_device_capability(device)) in ((8, 9), (12, 0), (12, 1))
 
 
 def clear_caches() -> None:
