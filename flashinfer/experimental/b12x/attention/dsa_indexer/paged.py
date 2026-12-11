@@ -916,6 +916,9 @@ def index_topk_fp8(
             f"need={page_table_width}, have={getattr(scratch, 'max_page_table_width', None)}"
         )
     use_shared_prefill_scorer = route == "packed_contiguous"
+    # DCP carries these IDs into a second selection. Varying the local
+    # cutoff set changes which latent records participate in attention.
+    stable_ties = out_scores is not None and torch.cuda.get_device_capability(q_fp8.device) == (8, 9)
     topk_block_k = (
         int(
             getattr(binding, "prefill_block_k", 0)
@@ -1193,6 +1196,7 @@ def index_topk_fp8(
             split_extent = -(-chunk_width_tokens // chunk_splits)
             split_extent = -(-split_extent // topk_block_k) * topk_block_k
             run_tiled_topk(
+                stable_ties=stable_ties,
                 tile_logits=tile_logits,
                 k_start=None,
                 lengths=topk_lengths,
@@ -1227,6 +1231,7 @@ def index_topk_fp8(
                 )
         else:
             run_tiled_topk(
+                stable_ties=stable_ties,
                 tile_logits=tile_logits,
                 k_start=None,
                 lengths=topk_lengths,

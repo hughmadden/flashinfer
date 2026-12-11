@@ -1618,6 +1618,7 @@ def _build_tiled_topk_kernel(
     smem_candidate_capacity: int = _DEFAULT_SMEM_CANDIDATES,
     write_values: bool = True,
     in_place_carry: bool = False,
+    stable_ties: bool = False,
 ):
     return DSATiledTopkKernel(
         is_tiled=True,
@@ -1631,6 +1632,7 @@ def _build_tiled_topk_kernel(
         smem_candidate_capacity=smem_candidate_capacity,
         write_values=write_values,
         in_place_carry=in_place_carry,
+        stable_ties=stable_ties,
     )
 
 
@@ -1713,6 +1715,7 @@ def run_tiled_topk(
     output_row_base: int = 0,
     write_values: bool = True,
     in_place_carry: bool = False,
+    stable_ties: bool = False,
     launcher=None,
     launcher_sink: dict[tuple[object, ...], object] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -1721,6 +1724,8 @@ def run_tiled_topk(
     ``write_values=False`` leaves ``output_values`` untouched. It is valid when
     the caller consumes only indices; carry-producing launches must keep value
     writes enabled because later folds read the selected scores.
+    With stable ties, lower input positions win at the cutoff. The selected
+    set is stable, but its output order is unspecified.
     """
     topk = _validate_supported_topk(topk, caller="run_tiled_topk")
     extent_splits = int(extent_splits)
@@ -1925,6 +1930,7 @@ def run_tiled_topk(
         smem_candidate_capacity,
         bool(write_values),
         bool(in_place_carry),
+        bool(stable_ties),
     )
     input_key_tensor = tile_logits
     lengths_key_tensor = lengths
@@ -1979,7 +1985,7 @@ def run_tiled_topk(
             "output_page_table", output_page_table_key_tensor, dynamic=True
         ),
         (
-            "tiled_topk_v31_inplace_empty_skip",
+            "tiled_topk_v32_stable_ties",
             topk,
             block_q,
             block_k,
@@ -1990,6 +1996,7 @@ def run_tiled_topk(
             smem_candidate_capacity,
             bool(write_values),
             bool(in_place_carry),
+            bool(stable_ties),
         ),
     )
     compile_spec = KernelCompileSpec.from_key(
@@ -2015,6 +2022,7 @@ def run_tiled_topk(
         int(extent_splits),
         bool(write_values),
         bool(in_place_carry),
+        bool(stable_ties),
     )
     if isinstance(launcher, Mapping):
         launcher = launcher[launcher_key]
