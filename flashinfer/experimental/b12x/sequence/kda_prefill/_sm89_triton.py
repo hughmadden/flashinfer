@@ -594,22 +594,24 @@ def _segment_stash_views(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     caps = binding._state.caps
     tokens = binding.token_capacity
-    q_bytes = tokens * caps.heads * KDA_HEAD_DIM * torch.bfloat16.itemsize
-    q_saved, _ = materialize_scratch_view(
-        binding.ws,
+    # The shared binder exposes a three-dimensional record view. The saved
+    # tensors occupy aligned byte ranges in this one contiguous allocation.
+    storage = binding.ws.view(-1)
+    q_saved, cursor = materialize_scratch_view(
+        storage,
         offset_bytes=0,
         shape=(tokens, caps.heads, KDA_HEAD_DIM),
         dtype=torch.bfloat16,
     )
-    k_saved, _ = materialize_scratch_view(
-        binding.ws,
-        offset_bytes=q_bytes,
+    k_saved, cursor = materialize_scratch_view(
+        storage,
+        offset_bytes=cursor,
         shape=(tokens, caps.heads, KDA_HEAD_DIM),
         dtype=torch.bfloat16,
     )
     scalars_buf, _ = materialize_scratch_view(
-        binding.ws,
-        offset_bytes=2 * q_bytes,
+        storage,
+        offset_bytes=cursor,
         shape=(4,),
         dtype=torch.float32,
     )
