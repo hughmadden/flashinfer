@@ -123,15 +123,15 @@ struct Tile {
             }
         }
     }
-    __device__ __forceinline__ void scatter(int i, const float (&acc)[Rows / 8][4]) {
+    __device__ __forceinline__ void scatter(int i, const float (&acc)[Rows / 8][4], float scale = kScale) {
         int lane = threadIdx.x % 32, col = 16 * (threadIdx.x / 32) + lane / 4;
         #pragma unroll
         for (int r = 0; r < Rows / 8; ++r) {
             int row = 8 * r + 2 * (lane % 4);
-            out[i][row][col] = acc[r][0] * kScale;
-            out[i][row + 1][col] = acc[r][1] * kScale;
-            out[i][row][col + 8] = acc[r][2] * kScale;
-            out[i][row + 1][col + 8] = acc[r][3] * kScale;
+            out[i][row][col] = acc[r][0] * scale;
+            out[i][row + 1][col] = acc[r][1] * scale;
+            out[i][row][col + 8] = acc[r][2] * scale;
+            out[i][row + 1][col + 8] = acc[r][3] * scale;
         }
     }
     __device__ __forceinline__ void inverse(int i, int row, float (&x)[4]) {
@@ -161,20 +161,43 @@ __device__ __forceinline__ Group assignment(const int* groups, const int* slots,
     return g;
 }
 
-template<int Bits, int Rows>
+__device__ __forceinline__ void activate(float (&a)[4], const float (&b)[4], const half* inner,
+                                        half* intermediate, int lane, int expert, int slot, int unit,
+                                        int experts, int units) {
+    int col = unit * 128 + lane * 4;
+    int base = expert * units * 128 + col, pitch = experts * units * 128;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        float x = a[i] * __half2float(inner[base + i]);
+        float y = b[i] * __half2float(inner[base + pitch + i]);
+        float z = 2.f * tanhf(x * .25f);
+        a[i] = (z + z * tanhf(.5f * x)) * (25.f * tanhf(.04f * y))
+            * __half2float(inner[base + 2 * pitch + i]);
+    }
+    transform(a);
+    auto* p = reinterpret_cast<half2*>(intermediate + slot * units * 128 + col);
+    p[0] = __floats2half2_rn(a[0], a[1]);
+    p[1] = __floats2half2_rn(a[2], a[3]);
+}
+
+template<int Bits, int Rows, bool Split>
 __device__ __forceinline__ void fc1(const float* prepared, const U* code, const half* outer,
                                    const half* inner, const int* groups, const int* slots,
-                                   half* intermediate, int tokens, int experts, int blocks, int units) {
+                                   half* intermediate, int tokens, int experts, int blocks, int units,
+                                   float* sums, int slices) {
     constexpr bool shared = Bits == 4;
     __shared__ Tile<Bits, Rows> s;
     Group g = assignment<Rows, shared>(groups, slots, tokens, s.slots);
     if (!g.size) return;
-    const int lane = threadIdx.x % 32, warp = threadIdx.x / 32, unit = blockIdx.x;
+    const int lane = threadIdx.x % 32, warp = threadIdx.x / 32, unit = Split ? blockIdx.x / slices : blockIdx.x;
+    const int slice = Split ? blockIdx.x % slices : 0;
+    const int begin = Split ? (slice * blocks) / slices : 0;
+    const int end = Split ? ((slice + 1) * blocks) / slices : blocks;
     Ring<Bits> ring(lane);
     float gate[Rows / 8][4] = {}, up[Rows / 8][4] = {};
     const size_t proj = size_t(experts) * units * blocks * s.words;
     const U* first = code + (size_t(g.expert) * units + unit) * blocks * s.words;
-    for (int k = 0; k < blocks; ++k) {
+    for (int k = begin; k < end; ++k) {
         const U* tile = first + k * s.words;
         s.load(0, tile);
         s.load(1, tile + proj);
@@ -197,6 +220,22 @@ __device__ __forceinline__ void fc1(const float* prepared, const U* code, const 
         s.multiply(1, ring, up);
         __syncthreads();
     }
+    if constexpr (Split) {
+        // Write in original route order. A warp reduces the slices in that
+        // order before scaling or applying any nonlinear operation.
+        s.scatter(0, gate, 1.f);
+        s.scatter(1, up, 1.f);
+        __syncthreads();
+        for (int row = warp; row < g.size; row += 8) {
+            int index = (s.slots[row] * units + unit) * slices + slice;
+            #pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                reinterpret_cast<float4*>(sums)[(index * 2 + i) * 32 + lane] =
+                    reinterpret_cast<const float4*>(s.out[i][row])[lane];
+            }
+        }
+        return;
+    }
     s.scatter(0, gate);
     s.scatter(1, up);
     __syncthreads();
@@ -204,20 +243,7 @@ __device__ __forceinline__ void fc1(const float* prepared, const U* code, const 
         float a[4], b[4];
         s.inverse(0, row, a);
         s.inverse(1, row, b);
-        int col = unit * 128 + lane * 4;
-        int base = g.expert * units * 128 + col, pitch = experts * units * 128;
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            float x = a[i] * __half2float(inner[base + i]);
-            float y = b[i] * __half2float(inner[base + pitch + i]);
-            float z = 2.f * tanhf(x * .25f);
-            a[i] = (z + z * tanhf(.5f * x)) * (25.f * tanhf(.04f * y))
-                * __half2float(inner[base + 2 * pitch + i]);
-        }
-        transform(a);
-        auto* p = reinterpret_cast<half2*>(intermediate + s.slots[row] * units * 128 + col);
-        p[0] = __floats2half2_rn(a[0], a[1]);
-        p[1] = __floats2half2_rn(a[2], a[3]);
+        activate(a, b, inner, intermediate, lane, g.expert, s.slots[row], unit, experts, units);
     }
 }
 
@@ -267,6 +293,33 @@ __device__ __forceinline__ void fc2(const half* intermediate, const U* code, con
     }
 }
 }  // namespace
+
+// Run only for small launches. Masked slots have no producer and must
+// remain unread even if they held valid values on the previous graph replay.
+extern "C" __global__ __launch_bounds__(256)
+void pmul_gate_merge(const float* sums, const half* inner, const int* ids, half* intermediate,
+                     int pairs, int units, int experts, int slices) {
+    const int index = blockIdx.x * 8 + threadIdx.x / 32;
+    if (index >= pairs * units) return;
+    const int lane = threadIdx.x % 32, unit = index % units, slot = index / units;
+    const int expert = ids ? ids[slot] : 0;
+    if (unsigned(expert) >= unsigned(experts)) return;
+    float a[4] = {}, b[4] = {};
+    for (int j = 0; j < slices; ++j) {
+        const float4* p = reinterpret_cast<const float4*>(sums) + (index * slices + j) * 64 + lane;
+        float4 x = p[0], y = p[32];
+        a[0] += x.x; a[1] += x.y; a[2] += x.z; a[3] += x.w;
+        b[0] += y.x; b[1] += y.y; b[2] += y.z; b[3] += y.w;
+    }
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        a[j] *= kScale;
+        b[j] *= kScale;
+    }
+    transform(a);
+    transform(b);
+    activate(a, b, inner, intermediate, lane, expert, slot, unit, experts, units);
+}
 
 // A single 1024-thread CTA creates a compact table of non-empty expert groups.
 // Scatter order has no effect on the sum, which reads the original top-k slots.
@@ -357,7 +410,12 @@ __device__ __forceinline__ void decode(const U* code, half* dest) {
 extern "C" __global__ __launch_bounds__(256, 3) \
 void pmul_gate_##B##_##R(const float* x, const U* c, const half* o, const half* in, \
     const int* groups, const int* slots, half* y, int t, int e, int b, int u) { \
-    fc1<B, R>(x, c, o, in, groups, slots, y, t, e, b, u); \
+    fc1<B, R, false>(x, c, o, in, groups, slots, y, t, e, b, u, nullptr, 1); \
+} \
+extern "C" __global__ __launch_bounds__(256, 3) \
+void pmul_split_##B##_##R(const float* x, const U* c, const half* o, const half* in, \
+    const int* groups, const int* slots, half* y, int t, int e, int b, int u, float* p, int slices) { \
+    fc1<B, R, true>(x, c, o, in, groups, slots, y, t, e, b, u, p, slices); \
 } \
 extern "C" __global__ __launch_bounds__(256, 3) \
 void pmul_down_##B##_##R(const half* x, const U* c, const half* o, const int8_t* s, \

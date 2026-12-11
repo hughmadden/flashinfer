@@ -131,6 +131,10 @@ def test_ring(bits):
         (67, 7, 2, 1, False),
         (1, 1, 4, 3, True),
         (17, 1, 3, 4, True),
+        (3, 7, 9, 2, False),
+        (5, 3, 11, 1, False),
+        (1, 1, 56, 6, True),
+        (33, 1, 28, 2, True),
     ],
 )
 def test_ffn_replay(tokens, e, b, u, shared):

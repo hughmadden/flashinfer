@@ -24,11 +24,12 @@ _NAMES = (
     "pmul_groups",
     "pmul_input",
     "pmul_sum",
+    "pmul_gate_merge",
     "pmul_tile_3",
     "pmul_tile_4",
     *(
         f"pmul_{layer}_{bits}_{rows}"
-        for layer in ("gate", "down")
+        for layer in ("gate", "split", "down")
         for bits in (3, 4)
         for rows in (8, 16)
     ),
@@ -152,6 +153,15 @@ def unpack_pmul1x_tiles(codes: torch.Tensor, bits: int) -> torch.Tensor:
         return dest
 
 
+def _gate_slices(groups, units, blocks):
+    # A shared projection has just six output tiles per group. Give each
+    # partition an independent CTA when row parallelism leaves most SMs idle.
+    tiles = groups * units
+    if blocks < 8 or tiles >= 224:
+        return 1
+    return min(blocks, (384 + tiles - 1) // tiles)
+
+
 def pmul1x_workspace(tokens, experts, blocks, units, *, shared=False):
     """Return typed scratch shapes for one invocation, independent of route values."""
     if not (
@@ -167,6 +177,11 @@ def pmul1x_workspace(tokens, experts, blocks, units, *, shared=False):
     rows = 16 if (tokens >= 16 if shared else pairs >= 8 * experts) else 8
     limit = (pairs + rows - 1) // rows
     groups = limit if shared else min(pairs, experts + limit - 1)
+    slices = _gate_slices(groups, units, blocks)
+    # The split reduction finishes before the down projection. Both can
+    # occupy the same region, including in captured graphs.
+    gate_partial = pairs * units * 2 * slices if slices > 1 else 0
+    down_partial = 1 if shared else pairs * blocks
     return (
         rows,
         groups,
@@ -175,7 +190,7 @@ def pmul1x_workspace(tokens, experts, blocks, units, *, shared=False):
             ((pairs if not shared else 1,), torch.int32),
             ((tokens, blocks * 128), torch.float32),
             ((pairs, units * 128), torch.float16),
-            ((pairs if not shared else 1, blocks * 128), torch.float32),
+            ((max(gate_partial, down_partial), 128), torch.float32),
         ),
     )
 
@@ -235,9 +250,11 @@ def pmul1x_moe_out(x, codes, outer, inner, signs, ids, weights, out, scratch):
                 rows,
             )
         _launch("pmul_input", n, 1, 256, dev, x, signs, prepared, tokens, blocks)
+        slices = _gate_slices(ng, units, blocks)
+        entry = "split" if slices > 1 else "gate"
         _launch(
-            f"pmul_gate_{bits}_{rows}",
-            units,
+            f"pmul_{entry}_{bits}_{rows}",
+            units * slices,
             ng,
             256,
             dev,
@@ -252,7 +269,25 @@ def pmul1x_moe_out(x, codes, outer, inner, signs, ids, weights, out, scratch):
             experts,
             blocks,
             units,
+            *((partial, slices) if slices > 1 else ()),
         )
+        if slices > 1:
+            pairs = tokens if shared else tokens * 16
+            _launch(
+                "pmul_gate_merge",
+                (pairs * units + 7) // 8,
+                1,
+                256,
+                dev,
+                partial,
+                inner,
+                ids,
+                intermediate,
+                pairs,
+                units,
+                experts,
+                slices,
+            )
         _launch(
             f"pmul_down_{bits}_{rows}",
             blocks,
