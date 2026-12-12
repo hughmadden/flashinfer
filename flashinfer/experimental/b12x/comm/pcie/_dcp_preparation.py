@@ -63,6 +63,19 @@ def _call_value(call: Mapping[str, object], name: str):
         raise ValueError(f"DCP preparation call metadata misses {name!r}") from None
 
 
+def _ada_gather_geometry(source: torch.Tensor) -> tuple[int, int]:
+    """Return threads and block limit for a two-socket TP8 gather."""
+    # On small rows, additional CTA barriers outweigh the extra PCIe
+    # requests. Vary launch width with the bytes each rank contributes.
+    if source.dtype != torch.bfloat16 or source.nbytes < 32 * 1024:
+        return 256, 1
+    if source.nbytes < 64 * 1024:
+        return 256, 2
+    if source.nbytes < 128 * 1024:
+        return 512, 4
+    return 512, 16
+
+
 def query_from_runtime(runtime, *, surface, call) -> PcieQuery:
     """Extract immutable exact-shape/native-launch metadata from a DCP owner."""
     if surface not in _DCP_SURFACES:
@@ -114,16 +127,27 @@ def query_from_runtime(runtime, *, surface, call) -> PcieQuery:
         )
     from b12x._lib.gating import is_sm89
 
-    requested_threads = int(call.get("threads", 256))
-    default_blocks = (
-        1
+    default_threads, default_blocks = 256, 16
+    if (
+        surface.endswith("all_gather_heads")
+        and runtime.world_size == 8
+        and is_sm89(runtime.device)
+    ):
+        default_blocks = 1
         if (
-            surface.endswith("all_gather_heads")
-            and runtime.world_size == 8
-            and is_sm89(runtime.device)
-        )
-        else 16
-    )
+            call.get("gather_transport", "barrier") == "barrier"
+            and not call.get("has_gate", call.get("gate") is not None)
+            and not call.get("rank_major_out", False)
+            and not call.get("gather_pull", False)
+            and "threads" not in call
+            and "block_limit" not in call
+            and not runtime._threads_override
+            and not runtime._block_limit_override
+        ):
+            default_threads, default_blocks = _ada_gather_geometry(
+                _call_value(call, "local_input")
+            )
+    requested_threads = int(call.get("threads", default_threads))
     requested_blocks = int(call.get("block_limit", default_blocks))
     effective_threads, effective_blocks = runtime._resolve_launch_config(
         threads=requested_threads,

@@ -85,7 +85,10 @@ def test_tp4_transport_race_retains_direct_candidate_and_default(
     )
     prepared = collective_plan(q, runtime=runtime_for_query(q))
     assert prepared.contract.collective_bucket(prepared.query) is None
-    assert set(prepared.query.alternatives) == {"dcp", alternative}
+    expected = {"dcp", alternative}
+    if operation == "all_gather_heads":
+        expected.update({"dcp_recursive_pix_last", "dcp_switch_push"})
+    assert set(prepared.query.alternatives) == expected
     assert prepared.query.default.implementation == "dcp"
     device = DeviceIdentity("nvidia", (12, 0), 148, "synthetic SM120")
     with autotune_effort("default"):
@@ -95,7 +98,7 @@ def test_tp4_transport_race_retains_direct_candidate_and_default(
                 prepared.contract.configure(prepared.query, device=device)
             )
         ]
-    assert {config.implementation for config in configs} == {"dcp", alternative}
+    assert {config.implementation for config in configs} == expected
     assert {c.threads for c in configs if c.implementation == alternative} == (
         {128, 512} if alternative == "dcp_ring" else {128}
     )
@@ -401,3 +404,40 @@ def test_pairwise_requires_tp4_cluster_geometry(surface, changes):
     )
     with pytest.raises(ValueError, match="pairwise"):
         TUNING.validate_query(q, None)
+
+
+@pytest.mark.parametrize(
+    "kib,world,ada,flags,expected",
+    [
+        (16, 8, True, {}, (256, 1)),
+        (32, 8, True, {}, (256, 2)),
+        (64, 8, True, {}, (512, 4)),
+        (128, 8, True, {}, (512, 16)),
+        (2048, 8, True, {}, (512, 16)),
+        (128, 8, False, {}, (256, 16)),
+        (128, 4, True, {}, (256, 16)),
+        (128, 8, True, {"has_gate": True}, (256, 1)),
+        (128, 8, True, {"threads": 128}, (128, 1)),
+        (128, 8, True, {"block_limit": 7}, (256, 7)),
+        (128, 8, True, {"gather_pull": True}, (256, 1)),
+        (128, 8, True, {"rank_major_out": True}, (256, 1)),
+    ],
+)
+def test_ada_head_gather_defaults_follow_payload(monkeypatch, kib, world, ada, flags, expected):
+    import torch
+    from b12x._lib import gating
+    from b12x.comm.pcie import _dcp_preparation
+
+    monkeypatch.setattr(gating, "is_sm89", lambda device: ada)
+    owner = SimpleNamespace(
+        world_size=world, rank=0, device=torch.device("cpu"), max_batch_size=128,
+        heads_per_rank=1, total_heads=world, head_dim=8192, query_head_dim=8192,
+        _signal_ptrs=(0,) * world, _threads_override=0, _block_limit_override=0,
+        _slot_bytes=1 << 24,
+        _resolve_launch_config=lambda **kw: (kw["threads"], kw["block_limit"]),
+    )
+    src = torch.empty((kib // 16, 1, 8192), dtype=torch.bfloat16)
+    plan = _dcp_preparation.query_from_runtime(
+        owner, surface="DcpAllToAll.all_gather_heads", call={"local_input": src, **flags}
+    )
+    assert (plan.call["threads"], plan.call["block_limit"]) == expected
