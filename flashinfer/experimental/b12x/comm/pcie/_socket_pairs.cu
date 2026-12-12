@@ -13,7 +13,7 @@ namespace {
 using Pack = uint4;
 using Word = unsigned;
 constexpr int kPointerStride = 16;
-constexpr int kFlatMinPacks = 14336;
+constexpr int kFlatMinPacks = 57344;
 
 __device__ __forceinline__ Word add_pair(Word x, Word y) {
     Word out;

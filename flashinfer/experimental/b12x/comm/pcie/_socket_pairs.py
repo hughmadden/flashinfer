@@ -12,11 +12,12 @@ from tempfile import TemporaryDirectory
 import torch
 
 
-FLAT_MIN_PACKS = 14336
+# Measured crossover for staged traffic at 128 rows of 3584 BF16 values.
+FLAT_MIN_PACKS = 57344
 
 
 def uses_flat(packs: int) -> bool:
-    """Return True when the flat eighth-ownership arm handles ``packs``."""
+    """Use eight owners only for complete eighths above the measured PCIe crossover."""
     return packs >= FLAT_MIN_PACKS and packs % 8 == 0
 
 
