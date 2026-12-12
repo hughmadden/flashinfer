@@ -12,12 +12,29 @@ from tempfile import TemporaryDirectory
 import torch
 
 
+FLAT_MIN_PACKS = 14336
+
+
+def uses_flat(packs: int) -> bool:
+    """Return True when the flat eighth-ownership arm handles ``packs``."""
+    return packs >= FLAT_MIN_PACKS and packs % 8 == 0
+
+
 def geometry(packs: int) -> tuple[int, int]:
     """Balance per-block system fences against outstanding PCIe writes on Ada."""
     if packs <= 0 or packs % 4:
         raise ValueError(
             "each rank group needs four complete quarters of 16-byte packs"
         )
+    if uses_flat(packs):
+        eighth = packs // 8
+        if eighth <= 8192:
+            return 4, 256
+        if eighth <= 32768:
+            return 8, 512
+        if eighth <= 65536:
+            return 16, 512
+        return 16, 1024
     # On the small decode and prefill buckets, fewer independently
     # signalled stripes reduce the cost of the four phase barriers.
     stripe = packs // 4

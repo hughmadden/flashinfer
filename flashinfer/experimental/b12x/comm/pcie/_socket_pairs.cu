@@ -1,6 +1,7 @@
-// TP8 BF16 all-reduce for two groups of four PCIe peers. Ranks [0,4)
-// and [4,8) are local groups. Only equal quarters cross the socket
-// boundary. Each crossing carries FP32 partials, never quantized values.
+// TP8 BF16 all-reduce for two groups of four PCIe peers. Small transfers
+// use FP32 partials between local groups [0,4) and [4,8). Larger transfers
+// distribute the BF16 inputs by eighths. Both reduce the same rank pairs
+// in FP32 and round the result once.
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <cuda/std/bit>
@@ -12,6 +13,7 @@ namespace {
 using Pack = uint4;
 using Word = unsigned;
 constexpr int kPointerStride = 16;
+constexpr int kFlatMinPacks = 14336;
 
 __device__ __forceinline__ Word add_pair(Word x, Word y) {
     Word out;
@@ -55,7 +57,7 @@ __device__ __forceinline__ void exchange(Word* const* flags, int rank, Word epoc
     __syncthreads();
     int n = int(threadIdx.x) + First;
     if (n < End) {
-        int other = n == 3 ? (rank ^ 4) : (rank ^ (n + 1));
+        int other = rank ^ (n + 1);
         int offset = 64 * int(blockIdx.x) + 8 * (Phase + 1);
         Word* remote = flags[other] + offset + rank;
         Word* local = flags[rank] + offset + other;
@@ -79,12 +81,92 @@ __device__ __forceinline__ Pack* result(Pack* const* table, int rank,
                         : table[kPointerStride + rank] + (channel + 1) * capacity;
 }
 
+__device__ __forceinline__ Word reduce_eight(
+        Word x0, Word x1, Word x2, Word x3,
+        Word x4, Word x5, Word x6, Word x7) {
+    float2 a = reduce(x0, x1, x2, x3);
+    float2 b = reduce(x4, x5, x6, x7);
+    return finish(a.x, a.y, b.x, b.y);
+}
+
+__device__ __forceinline__ Pack add_eight(const Pack (&x)[8]) {
+    return make_uint4(
+        reduce_eight(x[0].x, x[1].x, x[2].x, x[3].x,
+                     x[4].x, x[5].x, x[6].x, x[7].x),
+        reduce_eight(x[0].y, x[1].y, x[2].y, x[3].y,
+                     x[4].y, x[5].y, x[6].y, x[7].y),
+        reduce_eight(x[0].z, x[1].z, x[2].z, x[3].z,
+                     x[4].z, x[5].z, x[6].z, x[7].z),
+        reduce_eight(x[0].w, x[1].w, x[2].w, x[3].w,
+                     x[4].w, x[5].w, x[6].w, x[7].w));
+}
+
+__device__ __forceinline__ Pack* flat_input(Pack* const* table, int rank,
+                                            int partner, int n) {
+    // Store partner 7 in slab 1 [0, n) so slab 0 writes stay in [0, 6*n) <=
+    // 3/4 of capacity and stay disjoint from trailing paired-path reads of
+    // slab 0 [3/4 * capacity, capacity) and slab 1 [1/2 * capacity, capacity).
+    return partner == 7 ? table[kPointerStride + rank]
+                        : table[rank] + (partner - 1) * n;
+}
+
+__device__ __forceinline__ void flat_eighth(
+        Pack* const* table, Word* const* flags, const Pack* src, const Pack* extra,
+        Pack* out, int rank, int size, Word epoch) {
+    const int first = blockIdx.x * blockDim.x + threadIdx.x;
+    const int stride = gridDim.x * blockDim.x;
+    const int n = size / 8;
+    const int start = rank * n;
+    for (int i = first; i < n; i += stride) {
+        #pragma unroll
+        for (int p = 1; p < 8; ++p) {
+            int other = rank ^ p;
+            flat_input(table, other, p, n)[i] = input(src, extra, other * n + i);
+        }
+    }
+    // An earlier paired launch acknowledged all local ranks and the twin.
+    // The twin gathered from its three peers before acknowledging, so none
+    // of those peers still needs its input slots. Wait for every rank before
+    // replacing any output slots, even if the launch geometry changed.
+    exchange<4, 0, 7>(flags, rank, epoch);
+    for (int i = first; i < n; i += stride) {
+        Pack terms[8];
+        terms[0] = input(src, extra, start + i);
+        #pragma unroll
+        for (int p = 1; p < 8; ++p) {
+            terms[p] = flat_input(table, rank, p, n)[i];
+        }
+        Pack value = add_eight(terms);
+        out[start + i] = value;
+        #pragma unroll
+        for (int p = 1; p < 8; ++p) {
+            table[kPointerStride + (rank ^ p)][p * n + i] = value;
+        }
+    }
+    exchange<5, 0, 7>(flags, rank, epoch);
+    for (int i = first; i < n; i += stride) {
+        #pragma unroll
+        for (int p = 1; p < 8; ++p) {
+            out[(rank ^ p) * n + i] = table[kPointerStride + rank][p * n + i];
+        }
+    }
+    exchange<6, 0, 7>(flags, rank, epoch);
+}
+
 }  // namespace
 
-extern "C" __global__ void socket_pairs_bf16(
+extern "C" __global__ void __launch_bounds__(1024) socket_pairs_bf16(
         Pack* const* table, Word* const* flags, const Pack* src, const Pack* extra,
         Pack* out, int rank, int size, int capacity) {
     __shared__ Word sequence;
+    if (size >= kFlatMinPacks && (size & 7) == 0) {
+        // Each rank owns one eighth and exchanges BF16 inputs and results with
+        // all seven partners using its own per-block counter and phase flags.
+        if (threadIdx.x == 0) sequence = ++flags[rank][64 * blockIdx.x + 1];
+        __syncthreads();
+        flat_eighth(table, flags, src, extra, out, rank, size, sequence);
+        return;
+    }
     if (threadIdx.x == 0) sequence = ++flags[rank][64 * blockIdx.x];
     __syncthreads();
     const Word epoch = sequence;
