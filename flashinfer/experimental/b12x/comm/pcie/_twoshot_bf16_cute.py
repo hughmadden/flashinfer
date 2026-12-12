@@ -849,7 +849,9 @@ class _TwoShotPullAllReduceLaunch(_TwoShotBf16Launch):
                 f"invalid two-shot pull skip_rank {skip_rank} for world size {world_size}"
             )
         self._skip_rank = skip_rank
-        self._pdl = bool(use_pdl)
+        # Both the launch flag and griddepcontrol require Hopper or newer.
+        # Earlier chips use normal stream dependencies.
+        self._pdl = bool(use_pdl) and not target_is_pre_hopper()
 
     @cute.jit
     def __call__(

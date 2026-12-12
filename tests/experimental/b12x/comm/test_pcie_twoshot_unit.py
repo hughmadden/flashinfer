@@ -391,3 +391,15 @@ def test_twoshot_scalar_pointer_abi_pads_with_rank_local_address(
     )
     assert padded[:world_size] == pointers
     assert padded[world_size:] == (pointers[rank],) * (8 - world_size)
+
+
+@pytest.mark.parametrize("early,requested,expected", [(True, True, False), (False, True, True), (False, False, False)])
+def test_twoshot_pull_pdl_follows_target(monkeypatch, early, requested, expected):
+    from b12x.comm.pcie import _twoshot_bf16_cute as impl
+
+    monkeypatch.setattr(impl, "target_is_pre_hopper", lambda: early)
+    kernel = impl._TwoShotPullAllReduceLaunch(
+        world_size=8, rank=0, device_slot_selection=True, slot_bias=0,
+        threads=256, row_elems=8, use_pdl=requested,
+    )
+    assert kernel._pdl is expected
