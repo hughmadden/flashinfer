@@ -2176,6 +2176,18 @@ def test_b12x_paged_attention_materialize_and_resources_exit_transient_pool_clea
     monkeypatch.setattr(paged_prep, "compile_paged", lambda *a, **k: {})
     monkeypatch.setattr(paged_prep, "load_programs", lambda p: p)
 
+    if torch.cuda.get_device_capability(device)[0] < 9:
+        # Pre-Hopper GPUs have no TMA encoder. Supply only the opaque host
+        # words. Keep the descriptor, pointer and pool allocations real.
+        monkeypatch.setattr(
+            paged_forward.cuda,
+            "cuTensorMapEncodeTiled",
+            lambda *_: (
+                paged_forward.cuda.CUresult.CUDA_SUCCESS,
+                SimpleNamespace(opaque=range(16)),
+            ),
+        )
+
     # Caller-owned operands live outside the transient pool.
     num_pages, page_size, q_heads, kv_heads, head_dim = 8, 64, 16, 1, 128
     max_batch, max_pages = 2, 4
@@ -2283,21 +2295,22 @@ def test_b12x_paged_attention_materialize_and_resources_exit_transient_pool_clea
                 k_cache=k_cache,
                 v_cache=v_cache,
                 plan=sample_plan,
-                launchers=SimpleNamespace(forward_kernel=None),
+                launchers=paged_forward._PagedLaunchers(controls={}),
                 attention_sink_bias=None,
             )
             res_sink = paged_forward.materialize_paged_resources(
                 k_cache=k_cache,
                 v_cache=v_cache,
                 plan=sample_plan,
-                launchers=SimpleNamespace(forward_kernel=None),
+                launchers=paged_forward._PagedLaunchers(controls={}),
                 attention_sink_bias=sink_bf16,
             )
             res_tma = paged_forward.materialize_paged_resources(
                 k_cache=k_cache,
                 v_cache=v_cache,
                 plan=sample_plan,
-                launchers=SimpleNamespace(
+                launchers=paged_forward._PagedLaunchers(
+                    controls={},
                     forward_kernel=SimpleNamespace(
                         use_paged_kv_tma_raw_desc_issue=True,
                         use_paged_kv_tma_fp8_raw_issue=False,

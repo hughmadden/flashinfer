@@ -33,6 +33,7 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 
 from b12x._lib.compile_plan import attach_programs
 from b12x._lib.compiler import KernelCompileSpec, compile as b12x_compile
+from b12x._lib.device_constants import get_device_constant, lookup_device_constant
 from b12x._lib.intrinsics.constants import FLOAT8_E4M3_MAX
 from b12x._lib.intrinsics.conversion import (
     cvt_e4m3x2_to_f16x2_pair,
@@ -3472,35 +3473,39 @@ class _Sm89SplitKReduceKernel:
             _st_global_v2_u32(o_base + Int64(elem) * Int64(2), p0, p1)
 
 
-_SM89_SPLITK_SCRATCH_FLOATS = 2_097_152  # 8 MiB per stream slot (2 slots = 16 MiB/GPU)
-_SM89_SPLITK_SCRATCH_POOL: dict[tuple[int, int], torch.Tensor] = {}
+_SM89_SPLITK_SCRATCH_FLOATS = 2_097_152  # 8 MiB per active split-K stream
+_SM89_SPLITK_NAME = "dense.sm89.splitk_partials"
 
 
 def _get_sm89_splitk_scratch(
     device: torch.device, stream_int: Optional[int]
 ) -> Optional[torch.Tensor]:
-    """Return a pre-allocated per-(device, stream-slot) FP32 scratch buffer.
+    """Keep a stable partials address per export, device and launch stream.
 
-    Slot 0 serves the default stream (``stream_int in (None, 0)``) and slot 1
-    serves an overlap/aux stream. Never allocates during CUDA Graph capture or
-    FakeTensor tracing: if the pool is cold during capture, returns ``None`` so
-    the caller falls back cleanly to the single-slice kernel.
+    Each split writes its entire live range before the reduction on that
+    same stream. An explicit zero selects the default stream. None uses the
+    current stream, including during warmup for graph capture.
     """
     if device.type != "cuda":
         return None
-    dev_idx = int(device.index if device.index is not None else torch.cuda.current_device())
-    slot = 0 if (stream_int is None or int(stream_int) == 0) else 1
-    key = (dev_idx, slot)
-    buf = _SM89_SPLITK_SCRATCH_POOL.get(key)
+    if stream_int is None:
+        stream_int = torch.cuda.current_stream(device).cuda_stream
+    key = (int(stream_int),)
+    buf = lookup_device_constant(_SM89_SPLITK_NAME, device, key=key)
     if buf is not None:
         return buf
-    if torch.cuda.is_current_stream_capturing():
+    if torch.cuda.is_current_stream_capturing() or torch._guards.detect_fake_mode() is not None:
         return None
-    buf = torch.empty((_SM89_SPLITK_SCRATCH_FLOATS,), dtype=torch.float32, device=device)
-    if getattr(buf, "fake_mode", None) is not None:
-        return None
-    _SM89_SPLITK_SCRATCH_POOL[key] = buf
-    return buf
+    # The registry owns the allocation, not the mutable values. Never cache a
+    # pointer into transient preparation storage or allocate in a cold capture.
+    return get_device_constant(
+        _SM89_SPLITK_NAME,
+        device,
+        lambda dev, alloc: alloc(
+            (_SM89_SPLITK_SCRATCH_FLOATS,), dtype=torch.float32, device=dev
+        ).zero_(),
+        key=key,
+    )
 
 
 def _select_sm89_launch(

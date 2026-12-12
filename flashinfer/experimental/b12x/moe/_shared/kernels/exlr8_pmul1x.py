@@ -17,6 +17,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 
 import cuda.bindings.driver as cu
+import cuda.bindings.runtime as cudart
 import torch
 
 _SOURCE = Path(__file__).with_suffix(".cu")
@@ -77,7 +78,9 @@ def _functions(device_index: int):
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError("call prepare_pmul1x before CUDA graph capture")
         # Selecting the default ordinal may leave its primary context lazy.
-        torch.empty(1, device=torch.device("cuda", device_index))
+        (status,) = cudart.cudaFree(0)
+        if status != cudart.cudaError_t.cudaSuccess:
+            raise RuntimeError(f"initializing CUDA context for PMUL1X failed with {status}")
         module = _check(cu.cuModuleLoadData(compile_pmul1x()), "loading pmul1x")
         return module, {
             n: _check(cu.cuModuleGetFunction(module, n.encode()), n) for n in _NAMES
