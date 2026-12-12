@@ -163,10 +163,11 @@ def _gate_slices(groups, units, blocks):
 
 
 def _output_window(pairs, blocks):
-    # 224 MiB holds all 28 blocks for 1024 tokens and sixteen experts.
-    # Keep whole input groups together and reuse the same partial buffer
-    # across independent 128-channel output transforms.
-    return min(blocks, max(1, (224 << 20) // (pairs * 128 * 4)))
+    # Keep each routed FP32 partial hot until its ordered top-k reduction.
+    # A full 128-channel block is the minimum, even for long prompts.
+    # Wider windows amortize launches once a block spans many tokens.
+    budget = (16 if pairs <= 512 * 16 else 32) << 20
+    return min(blocks, max(1, budget // (pairs * 128 * 4)))
 
 
 def pmul1x_workspace(tokens, experts, blocks, units, *, shared=False):

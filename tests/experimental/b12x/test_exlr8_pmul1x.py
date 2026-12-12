@@ -129,7 +129,7 @@ def test_ring(bits):
         (8, 23, 1, 1, False),
         (19, 5, 2, 3, False),
         (67, 7, 2, 1, False),
-        (1501, 3, 23, 1, False),  # 19 blocks followed by a four-block tail
+        (1501, 3, 23, 1, False),  # eleven pairs of blocks and a one-block tail
         (1, 1, 4, 3, True),
         (17, 1, 3, 4, True),
         (3, 7, 9, 2, False),
@@ -178,9 +178,27 @@ def test_ffn_replay(tokens, e, b, u, shared):
         torch.testing.assert_close(observed, out.cpu().float(), rtol=0, atol=0)
 
 
-def test_full_width_projection_bounds_fp32_partials():
-    for rows in (1024, 1025, 2048, 4096, 8192, 16384):
-        _, _, specs = pmul1x_workspace(rows, 896, 28, 3)
-        (groups, columns), dtype = specs[-1]
-        assert dtype == torch.float32 and columns == 128
-        assert groups * columns * 4 <= 224 << 20
+@pytest.mark.parametrize(
+    "rows,window",
+    [
+        (64, 28),
+        (128, 16),
+        (192, 10),
+        (256, 8),
+        (512, 4),
+        (513, 7),
+        (1024, 4),
+        (1025, 3),
+        (2048, 2),
+        (4096, 1),
+        (8192, 1),
+        (16384, 1),
+    ],
+)
+def test_full_width_projection_bounds_fp32_partials(rows, window):
+    _, _, specs = pmul1x_workspace(rows, 896, 28, 3)
+    (groups, columns), dtype = specs[-1]
+    assert dtype == torch.float32 and columns == 128
+    assert groups == rows * 16 * window
+    block_bytes = rows * 16 * 128 * 4
+    assert groups * columns * 4 <= max(32 << 20, block_bytes)
