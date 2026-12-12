@@ -1,12 +1,12 @@
 from __future__ import annotations
 
-from contextlib import nullcontext
 import inspect
+from types import SimpleNamespace
 
 import pytest
 import torch
 
-from b12x.comm.pcie import _twoshot_cute
+from b12x.comm.pcie import _twoshot_cute, _twoshot_preparation
 from b12x.comm.pcie.pcie_oneshot import _OwnedSharedBuffer
 from b12x.comm.pcie.pcie_twoshot import (
     PCIeTwoShotSP,
@@ -190,7 +190,7 @@ def test_twoshot_serialized_epoch_arrival_orders_reads_before_advance() -> None:
 def test_twoshot_graph_slot_size_is_a_precomputed_kernel_argument() -> None:
     call_source = inspect.getsource(_twoshot_cute._TwoShotLaunch.__call__)
     kernel_source = inspect.getsource(_twoshot_cute._TwoShotLaunch.kernel)
-    launch_source = inspect.getsource(PCIeTwoShotSP._launch)
+    launch_source = inspect.getsource(PCIeTwoShotSP._launch_prepared)
     assert "slot_bytes: Int64" in call_source
     assert "slot_bytes: Int64" in kernel_source
     assert "self._slot_bytes" in launch_source
@@ -253,34 +253,26 @@ def test_twoshot_explicit_close_unmaps_before_free() -> None:
     assert pool._owned_buffers == []
 
 
-def test_twoshot_rejects_grid_larger_than_signal_capacity() -> None:
-    pool = object.__new__(PCIeTwoShotSP)
-    pool.row_elems = 16
-    pool._pack_stride = 64
-    pool._scale_stride = 64
-    with pytest.raises(ValueError, match=r"block_limit must be in \[1, 64\]"):
-        pool._launch(
-            "reduce_scatter",
-            None,
-            None,
-            None,
-            rows_per_rank=1,
-            threads=32,
-            block_limit=65,
-        )
-
-
-def test_twoshot_rejects_threads_above_native_launch_bound() -> None:
-    pool = object.__new__(PCIeTwoShotSP)
-    with pytest.raises(ValueError, match=r"warp-aligned value in \[32, 512\]"):
-        pool._launch(
-            "all_gather",
-            None,
-            None,
-            None,
-            rows_per_rank=1,
-            threads=544,
-            block_limit=1,
+@pytest.mark.parametrize(
+    "operation,threads,blocks,message",
+    [
+        ("reduce_scatter", 32, 65, r"block_limit must be in \[1, 64\]"),
+        ("all_gather", 544, 1, r"warp-aligned value in \[32, 512\]"),
+    ],
+)
+def test_twoshot_rejects_invalid_launch_during_preparation(
+    operation, threads, blocks, message
+):
+    pool = SimpleNamespace(device=torch.device("cpu"), row_elems=16, world_size=2)
+    call = {
+        "payload": torch.zeros((2, 16), dtype=torch.uint8),
+        "scale": torch.ones(2),
+        "threads": threads,
+        "block_limit": blocks,
+    }
+    with pytest.raises(ValueError, match=message):
+        _twoshot_preparation.query_from_runtime(
+            pool, surface=f"TwoShotReduceScatter.{operation}_fp8", call=call
         )
 
 
@@ -288,6 +280,8 @@ def test_twoshot_odd_eager_to_graph_transition_seeds_slot_bias(
     monkeypatch,
 ) -> None:
     class _Pointer:
+        shape = (2, 16)
+
         def __init__(self, address: int) -> None:
             self._address = address
 
@@ -299,20 +293,10 @@ def test_twoshot_odd_eager_to_graph_transition_seeds_slot_bias(
         "b12x.comm.pcie.pcie_twoshot._is_current_stream_capturing",
         lambda _device: next(captures),
     )
-    monkeypatch.setattr(torch.cuda, "device", lambda _device: nullcontext())
     getters: list[tuple[bool, int]] = []
     launches: list[tuple[int, ...]] = []
 
-    def _get_launcher(
-        _operation,
-        _world_size,
-        _rank,
-        device_slot_selection,
-        slot_bias,
-        _threads,
-        _row_elems,
-        _device_index,
-    ):
+    def _get_launcher(device_slot_selection, slot_bias):
         getters.append((device_slot_selection, slot_bias))
 
         def _launch(*args) -> None:
@@ -320,13 +304,11 @@ def test_twoshot_odd_eager_to_graph_transition_seeds_slot_bias(
 
         return _launch
 
-    monkeypatch.setattr(
-        "b12x.comm.pcie.pcie_twoshot.get_twoshot_launcher",
-        _get_launcher,
-    )
-    monkeypatch.setattr(
-        "b12x.comm.pcie.pcie_twoshot.is_twoshot_launcher_prepared",
-        lambda *args: True,
+    state = SimpleNamespace(
+        query=SimpleNamespace(
+            call={"operation": "reduce_scatter", "threads": 32, "block_limit": 1}
+        ),
+        launcher=_get_launcher,
     )
 
     pool = object.__new__(PCIeTwoShotSP)
@@ -349,26 +331,12 @@ def test_twoshot_odd_eager_to_graph_transition_seeds_slot_bias(
     )
     payload, scale, output = _Pointer(400), _Pointer(500), _Pointer(600)
 
-    pool._launch(
-        "reduce_scatter",
-        payload,
-        scale,
-        output,
-        rows_per_rank=1,
-        threads=32,
-        block_limit=1,
-    )
-    pool._launch(
-        "reduce_scatter",
-        payload,
-        scale,
-        output,
-        rows_per_rank=1,
-        threads=32,
-        block_limit=1,
-    )
+    for _ in range(2):
+        pool._launch_prepared(
+            payload, scale, output, state=state, threads=32, block_limit=1
+        )
 
-    assert getters == [(False, 0), (True, 0), (True, 1), (True, 1)]
+    assert getters == [(False, 0), (True, 1)]
     assert launches[0][2][0] == 200  # eager invocation consumed slot zero
     assert launches[1][2][0] == 200  # graph always receives slot zero
     assert launches[0][9] == 768
