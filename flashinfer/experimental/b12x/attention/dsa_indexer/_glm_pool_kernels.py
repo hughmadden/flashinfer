@@ -105,7 +105,18 @@ def _write_pool(
     else:
         scale = tl.div_rn(absmax, FP8_MAX)
         inverse_scale = tl.div_rn(1.0, scale)
-        quantized = tl.minimum(tl.maximum(x * inverse_scale, -FP8_MAX), FP8_MAX)
+        # On SM89 an implicit FP8 store can truncate to FP16 first. Values
+        # just past an E4M3 midpoint then round to the wrong neighbor.
+        # Each thread owns one scalar. Duplicate it for the packed conversion.
+        pair = tl.inline_asm_elementwise(
+            "cvt.rn.satfinite.e4m3x2.f32 $0, $1, $1;",
+            constraints="=h,f",
+            args=[x * inverse_scale],
+            dtype=tl.uint16,
+            is_pure=True,
+            pack=1,
+        )
+        quantized = pair.to(tl.uint8).to(tl.float8e4nv, bitcast=True)
     location = cache_location.to(tl.int64)
     page = location // PAGE_SIZE
     offset = location - page * PAGE_SIZE
