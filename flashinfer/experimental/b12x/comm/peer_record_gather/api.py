@@ -116,3 +116,34 @@ __all__ = [
     "plan_interleaved_stage",
     "stage_interleaved_records",
 ]
+
+from ._posted import (  # noqa: E402
+    DedupSliceResult,
+    DedupSliceState,
+    PublishedBufferLayout,
+    RECORD_BYTES,
+    build_published_layout,
+    deduplicate_slice_tokens_reference,
+    ordered_topk_reference,
+    posted_dedup_stage_records,
+    prepare_posted_kernels,
+    published_candidate_exchange,
+    sm89_slow_links_avoided,
+    twin_link_schedule,
+)
+
+__all__ = [
+    *__all__,
+    "DedupSliceResult",
+    "DedupSliceState",
+    "PublishedBufferLayout",
+    "RECORD_BYTES",
+    "build_published_layout",
+    "deduplicate_slice_tokens_reference",
+    "ordered_topk_reference",
+    "posted_dedup_stage_records",
+    "prepare_posted_kernels",
+    "published_candidate_exchange",
+    "sm89_slow_links_avoided",
+    "twin_link_schedule",
+]
