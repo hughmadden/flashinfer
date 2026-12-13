@@ -1,10 +1,18 @@
 """Independent PMUL1X-F16 ring, projection and replay checks on synthetic data."""
 
+import ast
+import math
+import re
+import shutil
+import subprocess
+
 import numpy as np
 import pytest
 import torch
 
+from b12x.moe._shared.kernels import exlr8_pmul1x
 from b12x.moe._shared.kernels.exlr8_pmul1x import (
+    plan_pmul1x_launches,
     pmul1x_moe_out,
     pmul1x_workspace,
     prepare_pmul1x,
@@ -136,6 +144,12 @@ def test_ring(bits):
         (5, 3, 11, 1, False),
         (1, 1, 56, 6, True),
         (33, 1, 28, 2, True),
+        (12, 16, 2, 3, False),       # pairs=192, rows=16
+        (256, 17, 7, 3, False),      # rows=32, odd blocks=7 with B_OUT=2
+        (2048, 4, 28, 3, False),     # rows=32, window=4, 7 passes of B_OUT=2
+        (512, 1, 56, 6, True),       # shared prefill medium
+        (2048, 1, 56, 6, True),      # shared K2 full T=2048
+        (65, 1, 9, 3, True),         # shared odd blocks=9, partial tail row
     ],
 )
 def test_ffn_replay(tokens, e, b, u, shared):
@@ -182,15 +196,15 @@ def test_ffn_replay(tokens, e, b, u, shared):
     "rows,window",
     [
         (64, 28),
-        (128, 16),
-        (192, 10),
-        (256, 8),
-        (512, 4),
-        (513, 7),
-        (1024, 4),
-        (1025, 3),
-        (2048, 2),
-        (4096, 1),
+        (128, 28),
+        (192, 21),
+        (256, 16),
+        (512, 8),
+        (513, 15),
+        (1024, 8),
+        (1025, 7),
+        (2048, 4),
+        (4096, 2),
         (8192, 1),
         (16384, 1),
     ],
@@ -201,4 +215,198 @@ def test_full_width_projection_bounds_fp32_partials(rows, window):
     assert dtype == torch.float32 and columns == 128
     assert groups == rows * 16 * window
     block_bytes = rows * 16 * 128 * 4
-    assert groups * columns * 4 <= max(32 << 20, block_bytes)
+    assert groups * columns * 4 <= max(64 << 20, block_bytes)
+
+
+def test_workspace_row_tiles_and_vram_budget():
+    # Decode shapes stay on Rows=8 and small scratch (<= 4 MiB routed, <= 6 MiB shared split-K).
+    for tokens in (1, 2, 4, 8, 16):
+        rows, _, specs = pmul1x_workspace(tokens, 896, 28, 3, shared=False)
+        assert rows == 8
+        total = sum(math.prod(shape) * dtype.itemsize for shape, dtype in specs)
+        assert total <= 4 << 20
+        s_rows, _, s_specs = pmul1x_workspace(tokens, 1, 56, 6, shared=True)
+        assert s_rows == (8 if tokens < 16 else 16)
+        assert sum(math.prod(shape) * dtype.itemsize for shape, dtype in s_specs) <= 6 << 20
+
+    # Medium routed batch transitions through Rows=16 to Rows=32 for prefill.
+    assert pmul1x_workspace(512, 896, 28, 3, shared=False)[0] == 16
+    assert pmul1x_workspace(1024, 896, 28, 3, shared=False)[0] == 32
+    rows, ng, specs = pmul1x_workspace(2048, 896, 28, 3, shared=False)
+    assert rows == 32
+    assert ng == 1919
+    total_bytes = sum(math.prod(shape) * dtype.itemsize for shape, dtype in specs)
+    # 28 MiB prepared + 24 MiB intermediate + 64 MiB partial + 0.15 MiB groups/slots <= 128 MiB.
+    assert total_bytes <= 128 << 20
+
+    # Shared K2 T=2048 switches to larger row tile while keeping slices=1.
+    s_rows, s_ng, _ = pmul1x_workspace(2048, 1, 56, 6, shared=True)
+    assert s_rows == 32
+    assert s_ng == 64
+
+
+def test_invalid_geometry_rejected():
+    with pytest.raises(ValueError, match="invalid PMUL1X geometry"):
+        pmul1x_workspace(0, 896, 28, 3)
+    with pytest.raises(ValueError, match="invalid PMUL1X geometry"):
+        pmul1x_workspace(16385, 896, 28, 3)
+    with pytest.raises(ValueError, match="invalid PMUL1X geometry"):
+        pmul1x_workspace(16, 1025, 28, 3)
+    with pytest.raises(ValueError, match="K2 represents a single shared expert"):
+        pmul1x_workspace(16, 2, 56, 6, shared=True)
+
+
+def test_nvcc_cubin_zero_spills_and_entry_points(tmp_path):
+    nvcc = shutil.which("nvcc")
+    if nvcc is None:
+        pytest.skip("nvcc required")
+    cubin = tmp_path / "pmul1x.cubin"
+    proc = subprocess.run(
+        [
+            nvcc,
+            "-O3",
+            "-std=c++17",
+            "-arch=sm_89",
+            "--cubin",
+            "--ptxas-options=-v",
+            str(exlr8_pmul1x._SOURCE),
+            "-o",
+            str(cubin),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    log = proc.stdout + proc.stderr
+    assert cubin.exists() and cubin.stat().st_size > 0
+    assert "0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads" in log
+    # Every compiled entry point must have zero stack frame and zero spills.
+    for line in log.splitlines():
+        if "bytes stack frame" in line:
+            assert "0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads" in line
+    for name in exlr8_pmul1x._NAMES:
+        assert f"Compiling entry function '{name}'" in log
+    # Ensure Rows=32 kernels and fused down2 kernels are included.
+    for name in (
+        "pmul_gate_3_32",
+        "pmul_split_3_32",
+        "pmul_down_3_32",
+        "pmul_down2_3_16",
+        "pmul_down2_3_32",
+        "pmul_gate_4_32",
+        "pmul_down2_4_32",
+    ):
+        assert name in exlr8_pmul1x._NAMES
+
+
+def test_launch_plan_geometry_and_b_out_selection():
+    # Decode routed T=1,8,16 stays on Rows=8 and BOut=1.
+    p1 = plan_pmul1x_launches(1, 896, 28, 3, shared=False)
+    assert p1.gate_kernel == "pmul_split_3_8"
+    assert p1.slices == 8
+    assert p1.window == 28
+    assert len(p1.down_passes) == 1
+    assert p1.down_passes[0].kernel == "pmul_down_3_8"
+    assert p1.down_passes[0].grid_x == 28
+
+    for t in (8, 16):
+        pt = plan_pmul1x_launches(t, 896, 28, 3, shared=False)
+        assert pt.rows == 8 and pt.slices == 1
+        assert pt.gate_kernel == "pmul_gate_3_8"
+        assert len(pt.down_passes) == 1
+        assert pt.down_passes[0].kernel == "pmul_down_3_8"
+        assert pt.down_passes[0].grid_x == 28
+
+    # Routed T=512 uses Rows=16 and fused down2.
+    p512 = plan_pmul1x_launches(512, 896, 28, 3, shared=False)
+    assert p512.rows == 16 and p512.gate_kernel == "pmul_gate_3_16"
+    assert p512.window == 8 and len(p512.down_passes) == 4
+    assert [dp.width for dp in p512.down_passes] == [8, 8, 8, 4]
+    assert all(dp.kernel == "pmul_down2_3_16" for dp in p512.down_passes)
+    assert [dp.grid_x for dp in p512.down_passes] == [4, 4, 4, 2]
+
+    # Routed T=2048 uses Rows=32, 7 equal passes of width=4, fused down2.
+    p2048 = plan_pmul1x_launches(2048, 896, 28, 3, shared=False)
+    assert p2048.rows == 32 and p2048.ng == 1919 and p2048.slices == 1
+    assert p2048.gate_kernel == "pmul_gate_3_32"
+    assert p2048.window == 4 and len(p2048.down_passes) == 7
+    assert [dp.first for dp in p2048.down_passes] == [0, 4, 8, 12, 16, 20, 24]
+    assert all(dp.width == 4 and dp.kernel == "pmul_down2_3_32" and dp.grid_x == 2 for dp in p2048.down_passes)
+
+    # Shared K2: decode T=1,8 unchanged; T=16,64 stay BOut=1; T=512..2048 use down_rows=32 + down2.
+    s8 = plan_pmul1x_launches(8, 1, 56, 6, shared=True)
+    assert s8.gate_kernel == "pmul_split_4_8" and s8.down_passes[0].kernel == "pmul_down_4_8"
+    s16 = plan_pmul1x_launches(16, 1, 56, 6, shared=True)
+    assert s16.gate_kernel == "pmul_split_4_16" and s16.down_passes[0].kernel == "pmul_down_4_16"
+    s512 = plan_pmul1x_launches(512, 1, 56, 6, shared=True)
+    assert s512.rows == 16 and s512.ng == 32 and s512.down_rows == 32 and s512.down_ng == 16
+    assert s512.down_passes[0].kernel == "pmul_down2_4_32" and s512.down_passes[0].grid_x == 28
+    s2048 = plan_pmul1x_launches(2048, 1, 56, 6, shared=True)
+    assert s2048.rows == 32 and s2048.ng == 64 and s2048.slices == 1
+    assert s2048.gate_kernel == "pmul_gate_4_32"
+    assert s2048.down_rows == 32 and s2048.down_ng == 64
+    assert len(s2048.down_passes) == 1
+    assert s2048.down_passes[0].kernel == "pmul_down2_4_32"
+    assert s2048.down_passes[0].grid_x == 28
+
+    # Odd width and single-block tail handling with BOut=2.
+    p_odd = plan_pmul1x_launches(256, 17, 7, 3, shared=False)
+    assert p_odd.rows == 32
+    assert p_odd.down_passes[0].kernel == "pmul_down2_3_32"
+    assert p_odd.down_passes[0].width == 7
+    assert p_odd.down_passes[0].grid_x == 4  # ceil(7/2) = 4, last CTA has has_b1=False
+
+    # Single-block width=1 falls back to BOut=1.
+    p_single = plan_pmul1x_launches(16384, 896, 28, 3, shared=False)
+    assert p_single.window == 1
+    assert all(dp.kernel == "pmul_down_3_32" and dp.grid_x == 1 for dp in p_single.down_passes)
+
+
+def test_kernel_arg_signatures_match_cu():
+    cu_src = exlr8_pmul1x._SOURCE.read_text()
+    py_src = exlr8_pmul1x._SOURCE.with_suffix(".py").read_text()
+    tree = ast.parse(py_src)
+
+    # Extract parameter counts of concrete kernels and instantiated macros in .cu.
+    cu_arities = {}
+    for m in re.finditer(
+        r'extern "C" __global__[^\n]*\s+void\s+(pmul_[a-z0-9_]+)\s*\(([^)]*)\)',
+        cu_src,
+    ):
+        cu_arities[m.group(1)] = len([a for a in m.group(2).split(",") if a.strip()])
+    for m in re.finditer(r"INSTANTIATE_GATE\((\d+),\s*(\d+),", cu_src):
+        b, r = m.group(1), m.group(2)
+        cu_arities[f"pmul_gate_{b}_{r}"] = 11
+        cu_arities[f"pmul_split_{b}_{r}"] = 13
+    for m in re.finditer(r"INSTANTIATE_DOWN\((\d+),\s*(\d+),", cu_src):
+        b, r = m.group(1), m.group(2)
+        cu_arities[f"pmul_down_{b}_{r}"] = 14
+    for m in re.finditer(r"INSTANTIATE_DOWN2\((\d+),\s*(\d+),", cu_src):
+        b, r = m.group(1), m.group(2)
+        cu_arities[f"pmul_down2_{b}_{r}"] = 14
+
+    assert set(cu_arities) == set(exlr8_pmul1x._NAMES)
+
+    # Verify every _launch(...) call in exlr8_pmul1x.py passes the exact number of kernel args.
+    launch_calls = 0
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "_launch":
+            launch_calls += 1
+            # _launch(name, grid_x, grid_y, threads, device, *kernel_args)
+            name_node = node.args[0]
+            k_args = node.args[5:]
+            has_star = any(isinstance(a, ast.Starred) for a in k_args)
+            if isinstance(name_node, ast.Constant) and isinstance(name_node.value, str):
+                assert not has_star
+                assert len(k_args) == cu_arities[name_node.value]
+            elif isinstance(name_node, ast.JoinedStr):
+                # pmul_tile_{bits}: 2 args (codes, dest)
+                assert not has_star
+                assert len(k_args) == cu_arities["pmul_tile_3"]
+            elif has_star:
+                # plan.gate_kernel: 11 args + optional 2 (partial, slices) = 11 or 13
+                assert len(k_args) == 12
+            else:
+                # dp.kernel -> 14 args
+                assert len(k_args) == 14
+    assert launch_calls >= 6

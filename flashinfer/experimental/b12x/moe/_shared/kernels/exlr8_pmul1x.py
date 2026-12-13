@@ -10,6 +10,7 @@ expert matrix or activation-dependent workspace is materialized during replay.
 from __future__ import annotations
 
 import ctypes
+from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 import shutil
@@ -30,11 +31,47 @@ _NAMES = (
     "pmul_tile_4",
     *(
         f"pmul_{layer}_{bits}_{rows}"
-        for layer in ("gate", "split", "down")
+        for layer in ("gate", "split")
         for bits in (3, 4)
-        for rows in (8, 16)
+        for rows in (8, 16, 32)
+    ),
+    *(
+        f"pmul_down_{bits}_{rows}"
+        for bits in (3, 4)
+        for rows in (8, 16, 32)
+    ),
+    "pmul_down_4_64",
+    *(
+        f"pmul_down2_{bits}_{rows}"
+        for bits in (3, 4)
+        for rows in (16, 32)
     ),
 )
+
+
+@dataclass(frozen=True)
+class DownPass:
+    """One output-block window pass for the down projection and optional sum."""
+
+    first: int
+    width: int
+    kernel: str
+    grid_x: int
+
+
+@dataclass(frozen=True)
+class Pmul1xLaunchPlan:
+    """Pure geometry and kernel-selection plan for one PMUL1X invocation."""
+
+    bits: int
+    rows: int
+    ng: int
+    slices: int
+    gate_kernel: str
+    down_rows: int
+    down_ng: int
+    window: int
+    down_passes: tuple[DownPass, ...]
 
 
 @lru_cache(maxsize=1)
@@ -156,6 +193,39 @@ def unpack_pmul1x_tiles(codes: torch.Tensor, bits: int) -> torch.Tensor:
         return dest
 
 
+def _validate_geometry(tokens: int, experts: int, blocks: int, units: int, *, shared: bool) -> None:
+    if not (
+        0 < tokens <= 16384
+        and 0 < experts <= 1024
+        and 0 < blocks <= 56
+        and 0 < units <= 48
+    ):
+        raise ValueError("invalid PMUL1X geometry")
+    if shared and experts != 1:
+        raise ValueError("K2 represents a single shared expert")
+
+
+def _row_tile(tokens: int, experts: int, *, shared: bool) -> int:
+    if shared:
+        if tokens >= 1536:
+            return 32
+        return 16 if tokens >= 16 else 8
+    pairs = tokens * 16
+    if pairs >= 16 * experts:
+        return 32
+    return 16 if pairs >= 8 * experts else 8
+
+
+def _down_row_tile(tokens: int, fc1_rows: int, *, shared: bool) -> int:
+    # Shared projections compute row bounds directly from blockIdx.y without
+    # pmul_groups, so fc2 can choose a larger row tile independently of fc1.
+    if not shared:
+        return fc1_rows
+    if tokens >= 512:
+        return 32
+    return 16 if tokens >= 16 else 8
+
+
 def _gate_slices(groups, units, blocks):
     # A shared projection has just six output tiles per group. Give each
     # partition an independent CTA when row parallelism leaves most SMs idle.
@@ -166,29 +236,75 @@ def _gate_slices(groups, units, blocks):
 
 
 def _output_window(pairs, blocks):
-    # Keep each routed FP32 partial hot until its ordered top-k reduction.
-    # A full 128-channel block is the minimum, even for long prompts.
-    # Wider windows amortize launches once a block spans many tokens.
-    budget = (16 if pairs <= 512 * 16 else 32) << 20
+    # Keep routed FP32 partials bounded for Ada L2 locality while reducing
+    # serialized fc2/pmul_sum passes. Below 512 tokens, 32 MiB stays comfortably
+    # L2-resident; above 512 tokens, 64 MiB cuts T=2048 passes from 14 to 7
+    # (window=4, 116.15 MiB total scratch <= 128 MiB budget).
+    budget = (32 if pairs <= 512 * 16 else 64) << 20
     return min(blocks, max(1, budget // (pairs * 128 * 4)))
+
+
+def _down_kernel_spec(bits: int, rows: int, ng: int, width: int) -> tuple[str, int]:
+    # Fuse two consecutive 128-channel output blocks per CTA when SM parallelism
+    # stays high (>= 256 CTAs) to halve intermediate reloads and launch overhead.
+    if rows >= 16 and width >= 2 and ng * (width // 2) >= 256:
+        return f"pmul_down2_{bits}_{rows}", (width + 1) // 2
+    return f"pmul_down_{bits}_{rows}", width
+
+
+def _workspace_geometry(
+    tokens: int, experts: int, blocks: int, units: int, *, shared: bool
+) -> tuple[int, int, int, int, int]:
+    _validate_geometry(tokens, experts, blocks, units, shared=shared)
+    pairs = tokens if shared else tokens * 16
+    rows = _row_tile(tokens, experts, shared=shared)
+    limit = (pairs + rows - 1) // rows
+    ng = limit if shared else min(pairs, experts + limit - 1)
+    slices = _gate_slices(ng, units, blocks)
+    return pairs, rows, ng, slices, (4 if shared else 3)
+
+
+def plan_pmul1x_launches(
+    tokens: int,
+    experts: int,
+    blocks: int,
+    units: int,
+    *,
+    shared: bool = False,
+) -> Pmul1xLaunchPlan:
+    """Compute tile sizes, split-K slices, and down-projection passes on CPU."""
+    pairs, rows, ng, slices, bits = _workspace_geometry(
+        tokens, experts, blocks, units, shared=shared
+    )
+    entry = "split" if slices > 1 else "gate"
+    gate_kernel = f"pmul_{entry}_{bits}_{rows}"
+
+    down_rows = _down_row_tile(tokens, rows, shared=shared)
+    down_ng = (tokens + down_rows - 1) // down_rows if shared else ng
+    window = blocks if shared else _output_window(pairs, blocks)
+    down_passes = []
+    for first in range(0, blocks, window):
+        width = min(window, blocks - first)
+        kernel, grid_x = _down_kernel_spec(bits, down_rows, down_ng, width)
+        down_passes.append(DownPass(first=first, width=width, kernel=kernel, grid_x=grid_x))
+    return Pmul1xLaunchPlan(
+        bits=bits,
+        rows=rows,
+        ng=ng,
+        slices=slices,
+        gate_kernel=gate_kernel,
+        down_rows=down_rows,
+        down_ng=down_ng,
+        window=window,
+        down_passes=tuple(down_passes),
+    )
 
 
 def pmul1x_workspace(tokens, experts, blocks, units, *, shared=False):
     """Return typed scratch shapes for one invocation, independent of route values."""
-    if not (
-        0 < tokens <= 16384
-        and 0 < experts <= 1024
-        and 0 < blocks <= 56
-        and 0 < units <= 48
-    ):
-        raise ValueError("invalid PMUL1X geometry")
-    if shared and experts != 1:
-        raise ValueError("K2 represents a single shared expert")
-    pairs = tokens * (1 if shared else 16)
-    rows = 16 if (tokens >= 16 if shared else pairs >= 8 * experts) else 8
-    limit = (pairs + rows - 1) // rows
-    groups = limit if shared else min(pairs, experts + limit - 1)
-    slices = _gate_slices(groups, units, blocks)
+    pairs, rows, groups, slices, _ = _workspace_geometry(
+        tokens, experts, blocks, units, shared=shared
+    )
     # The split reduction finishes before the down projection. Both can
     # occupy the same region, including in captured graphs.
     gate_partial = pairs * units * 2 * slices if slices > 1 else 0
@@ -225,12 +341,12 @@ def pmul1x_moe_out(x, codes, outer, inner, signs, ids, weights, out, scratch):
     tokens, hidden = x.shape
     blocks, experts, units = hidden // 128, inner.shape[1], inner.shape[2] // 128
     shared = ids is None
-    bits = 4 if shared else 3
     rows, ng, specs = pmul1x_workspace(tokens, experts, blocks, units, shared=shared)
+    plan = plan_pmul1x_launches(tokens, experts, blocks, units, shared=shared)
     _expect(x, (tokens, hidden), torch.bfloat16, dev, "x")
     _expect(out, (tokens, hidden), torch.bfloat16, dev, "output")
     _expect(
-        codes, (3, experts, units * blocks * bits * 1024), torch.uint8, dev, "codes", 16
+        codes, (3, experts, units * blocks * plan.bits * 1024), torch.uint8, dev, "codes", 16
     )
     _expect(outer, (3, experts, blocks), torch.float16, dev, "block scales")
     _expect(inner, (3, experts, units * 128), torch.float16, dev, "channel scales")
@@ -261,11 +377,9 @@ def pmul1x_moe_out(x, codes, outer, inner, signs, ids, weights, out, scratch):
                 rows,
             )
         _launch("pmul_input", n, 1, 256, dev, x, signs, prepared, tokens, blocks)
-        slices = _gate_slices(ng, units, blocks)
-        entry = "split" if slices > 1 else "gate"
         _launch(
-            f"pmul_{entry}_{bits}_{rows}",
-            units * slices,
+            plan.gate_kernel,
+            units * plan.slices,
             ng,
             256,
             dev,
@@ -280,9 +394,9 @@ def pmul1x_moe_out(x, codes, outer, inner, signs, ids, weights, out, scratch):
             experts,
             blocks,
             units,
-            *((partial, slices) if slices > 1 else ()),
+            *((partial, plan.slices) if plan.slices > 1 else ()),
         )
-        if slices > 1:
+        if plan.slices > 1:
             pairs = tokens if shared else tokens * 16
             _launch(
                 "pmul_gate_merge",
@@ -297,15 +411,13 @@ def pmul1x_moe_out(x, codes, outer, inner, signs, ids, weights, out, scratch):
                 pairs,
                 units,
                 experts,
-                slices,
+                plan.slices,
             )
-        window = blocks if shared else _output_window(tokens * 16, blocks)
-        for first in range(0, blocks, window):
-            width = min(window, blocks - first)
+        for dp in plan.down_passes:
             _launch(
-                f"pmul_down_{bits}_{rows}",
-                width,
-                ng,
+                dp.kernel,
+                dp.grid_x,
+                plan.down_ng,
                 256,
                 dev,
                 intermediate,
@@ -320,12 +432,13 @@ def pmul1x_moe_out(x, codes, outer, inner, signs, ids, weights, out, scratch):
                 experts,
                 blocks,
                 units,
-                first,
+                dp.first,
+                dp.width,
             )
             if not shared:
                 _launch(
                     "pmul_sum",
-                    (tokens * width + 7) // 8,
+                    (tokens * dp.width + 7) // 8,
                     1,
                     256,
                     dev,
@@ -337,7 +450,7 @@ def pmul1x_moe_out(x, codes, outer, inner, signs, ids, weights, out, scratch):
                     tokens,
                     experts,
                     blocks,
-                    first,
-                    width,
+                    dp.first,
+                    dp.width,
                 )
     return out
