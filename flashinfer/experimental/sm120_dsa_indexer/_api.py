@@ -194,6 +194,13 @@ def _res_cta_words(block_q: int, stride: int, slots: int = _RES_SLOTS) -> int:
     )
 
 
+def _score_scratch_words(resident_words: int, scan_rows: int) -> int:
+    # Run in binding.cu completes the resident classes before SAMPLE, then
+    # consumes the samples in the fused tail or tau_kernel before SCAN.
+    # Even with PDL, pdl_enter() waits for the preceding grid before access.
+    return max(resident_words, scan_rows * _SAMPLE_SLOTS, 2 * scan_rows * _CAPACITY)
+
+
 def ragged_scratch_bytes(
     num_rows: int,
     top_k: int = 2048,
@@ -207,9 +214,9 @@ def ragged_scratch_bytes(
     block_q = 128 // num_heads
     q_blocks = (num_rows + block_q - 1) // block_q
     sr = min(num_rows, _SCAN_ROWS)
-    # Per scan row: tau, count, sample, candidates, flagged rows, exact state
-    # and sample slots; four counters a call.
-    scan = 4 * sr * (13 + _SAMPLE_SLOTS + 2 * _CAPACITY) + 4 * 4
+    # Per scan row: tau, count, flagged rows, exact state and sample slots;
+    # four counters a call. These stay separate from the shared score buffer.
+    scan = 4 * (13 * sr + 4)
     # row_ks, row_ke, tile prefix, class masks.
     rows = 4 * (2 * num_rows + q_blocks + (num_rows + 255) // 256)
     dev = (
@@ -222,7 +229,7 @@ def ragged_scratch_bytes(
         _res_cta_words(block_q, _RES_CAP * cap, slots)
         for cap, slots in zip(_CLASS_CAPS, _CLASS_SLOTS, strict=True)
     )
-    return scan + rows + 4 * ctas * res
+    return scan + rows + 4 * _score_scratch_words(ctas * res, sr)
 
 
 def dsa_indexer_det_topk(
@@ -303,9 +310,6 @@ def dsa_indexer_det_topk(
     row_ke = torch.empty(num_rows, **i32)
     tau = torch.empty(sr, **f32)
     count = torch.empty(sr, **i32)
-    sample = torch.empty(sr, _SAMPLE_SLOTS, **f32)
-    cand_score = torch.empty(sr, _CAPACITY, **f32)
-    cand_id = torch.empty(sr, _CAPACITY, **i32)
     fallback_rows = torch.empty(2, sr, **i32)
     fallback_count = torch.empty(4, **i32)  # zeroed on the device
     exact_state = torch.empty(sr, 8, **i32)
@@ -313,7 +317,7 @@ def dsa_indexer_det_topk(
     block_q = 128 // num_heads
     q_blocks = (num_rows + block_q - 1) // block_q
     tile_prefix = torch.empty(q_blocks, **i32)
-    res_scratch, res_bound, row_classes = None, 0, None
+    res_words, res_bound, row_classes = 0, 0, None
     if classes:
         # Score rows as long as the class's cap, or the bound when shorter.
         res_bound = (bound + 31) // 32 * 32
@@ -324,11 +328,20 @@ def dsa_indexer_det_topk(
             )
             if classes >> i & 1
         )
-        res_scratch = torch.empty(min(q_blocks, _sm_count(dev)) * cta_words, **f32)
+        res_words = min(q_blocks, _sm_count(dev)) * cta_words
         # With several classes, a class's launch without rows of its class
         # leaves at once, by the rows' class masks (a word per 256 rows).
         if classes & (classes - 1):
             row_classes = torch.empty((num_rows + 255) // 256, **i32)
+
+    buf = torch.empty(_score_scratch_words(res_words, sr), **f32)
+    res_scratch = buf[:res_words] if classes else None
+    sample = buf[: sr * _SAMPLE_SLOTS].view(sr, _SAMPLE_SLOTS)
+    # SCAN and its exact split-KV rescan need both planes simultaneously.
+    # Each plane starts on a 16-byte boundary even for a partial chunk.
+    candidates = buf[: 2 * sr * _CAPACITY].view(2, sr, _CAPACITY)
+    cand_score = candidates[0]
+    cand_id = candidates[1].view(torch.int32)
 
     _module().run(
         q,
