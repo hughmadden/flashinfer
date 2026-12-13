@@ -168,13 +168,12 @@ def test_multiquery_q_tile_requires_shared_pages_32_heads_and_wave_neutrality():
             operands=FrozenMapping({"page_table": {"shape": (pt_rows, width // 64)}}),
         )
 
-    # Wave 32 _single_wave_prefill_q_tile unlocks q_tile=11 strictly for 1-wave
-    # rows <= 11 * sms (H <= 32), while keeping rows > 11 * sms capped at q_tile=9
-    # (and H=64 capped at 8).
+    # Prefill q_tile clamps to >= 8 on SM120, unlocks q_tile=11 for 1-wave
+    # rows <= 11*sms (and deep-context dense prefill), and caps H=64 at 8.
     for rows, expected in [
-        (1024, (7, 1)),
+        (1024, (8, 1)),
         (1536, (10, 1)),
-        (2048, (7, 1)),
+        (2048, (8, 1)),
         (4096, (9, 1)),
     ]:
         q = make_query(rows, heads=32, pt_rows=2)
@@ -214,17 +213,17 @@ def test_multiquery_q_tile_requires_shared_pages_32_heads_and_wave_neutrality():
         q_bcast,
         TUNING.default_config(q_bcast, dev170),
         SimpleNamespace(identity=dev170),
-    ) == (7, 1)
+    ) == (8, 1)
     q_per_row = make_query(2048, heads=32, pt_rows=2048)
     assert _multiquery_dense_spec(
         q_per_row,
         TUNING.default_config(q_per_row, dev170),
         SimpleNamespace(identity=dev170),
-    ) == (7, 1)
+    ) == (8, 1)
     q_thin = make_query(1024, heads=32, pt_rows=512)
     assert _multiquery_dense_spec(
         q_thin, TUNING.default_config(q_thin, dev170), SimpleNamespace(identity=dev170)
-    ) == (7, 1)
+    ) == (8, 1)
     q_sm121 = make_query(1024, heads=32, pt_rows=2)
     assert _multiquery_dense_spec(
         q_sm121, TUNING.default_config(q_sm121, dev48), SimpleNamespace(identity=dev48)
@@ -520,7 +519,7 @@ def test_prefill_one_row_page_table_retains_multiquery_for_large_rows():
     )
     from b12x.attention.dsa_indexer._tuning import TUNING
 
-    for sm_count, expected_q_tile in ((170, 7), (188, 11)):
+    for sm_count, expected_q_tile in ((170, 8), (188, 11)):
         device = SimpleNamespace(sm_count=sm_count)
         for pt_desc in (
             {"shape": (1, 512), "strides": (512, 1)},
@@ -1206,7 +1205,7 @@ def test_sm121_fused_coop2_defaults_and_invariance():
             active_sm_count=active_sm_count,
         )
 
-    assert TUNING.candidate_contract_version == 18
+    assert TUNING.candidate_contract_version == 19
 
     # Case A: candidate-restricted single-CTA rows (sms < rows <= 2048, width in [1024, 16384]).
     for mc in (1024, 2048, 4096, 8192, 16384):

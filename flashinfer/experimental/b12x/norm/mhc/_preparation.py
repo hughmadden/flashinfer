@@ -360,6 +360,11 @@ def _compile_mhc(query_payload, config_payload, native_payload, ordinal):
 
             mix = operands["mix"] if query.lagged_mix else None
             y = operands["y"] if query.lagged_mix else x
+            res_cs_store = (
+                None
+                if config.fused_res_cs_store < 0
+                else bool(config.fused_res_cs_store)
+            )
             programs["partial"] = _fused_tf32.partial(
                 x=x,
                 residual=residual,
@@ -375,6 +380,7 @@ def _compile_mhc(query_payload, config_payload, native_payload, ordinal):
                 k_splits=config.projection_k_splits,
                 fuse_norm=query.has_norm_weight,
                 lagged=query.lagged_mix,
+                res_cs_store=res_cs_store,
                 use_pdl=native.fused_pdl,
             )
             programs["finalize"] = _fused_tf32.finalize(
@@ -792,6 +798,11 @@ def _launchers(query, config, native, programs):
     if native.route == "tf32_fused":
         from . import _fused_tf32
 
+        res_cs_store = (
+            None
+            if config.fused_res_cs_store < 0
+            else bool(config.fused_res_cs_store)
+        )
         launchers = {
             "partial": attach_programs(
                 partial(
@@ -801,6 +812,7 @@ def _launchers(query, config, native, programs):
                     k_splits=config.projection_k_splits,
                     fuse_norm=query.has_norm_weight,
                     lagged=query.lagged_mix,
+                    res_cs_store=res_cs_store,
                     use_pdl=native.fused_pdl,
                     _prepared=programs["partial"],
                 ),

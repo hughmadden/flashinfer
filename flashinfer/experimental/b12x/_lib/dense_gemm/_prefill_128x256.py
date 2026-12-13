@@ -124,6 +124,13 @@ def streamk_should_auto_enable(
     total_tiles = ((m + tile_m - 1) // tile_m) * ((n + tile_n - 1) // tile_n) * l
     full_waves = total_tiles // sm_count
     rem_tiles = total_tiles % sm_count
+    k_tiles = k // 64
+    # Short-K multi-wave shapes (e.g. N=5120, K=768 -> k_tiles=12): 1-wave SK
+    # splits each short-K tile across multiple SMs so FP32 partial traffic
+    # outweighs DP tail waste. Prefer DP automatically while keeping explicit
+    # SK raceable.
+    if full_waves >= 3 and k_tiles < 16:
+        return False
     return full_waves <= 8 or (rem_tiles / total_tiles) >= 0.04
 
 
@@ -2187,6 +2194,13 @@ class Prefill128x256Mxfp8Kernel:
                 tRS_rD_out.store(acc_vec)
 
                 epi_buffer = (epi_m * epi_rest_n + epi_n) % self.epi_stage
+                # Acquire sC[epi_buffer] before r2s (after FP32->BF16 conversion)
+                # rather than after commit so final TMA stores overlap the next
+                # persistent tile's K-loop and FP32->BF16 conversion overlaps the
+                # previous sub-tile's TMA store. The barrier ensures all 8 warps
+                # observe warp 0's cp.async.bulk.wait_group before r2s.
+                if warp_idx == Int32(0):
+                    tma_store_pipeline.producer_acquire()
                 self.epilog_sync_barrier.arrive_and_wait()
                 cute.copy(
                     tiled_copy_r2s,
@@ -2203,7 +2217,6 @@ class Prefill128x256Mxfp8Kernel:
                         cache_policy=c_store_policy,
                     )
                     tma_store_pipeline.producer_commit()
-                    tma_store_pipeline.producer_acquire()
 
     # -----------------------------------------------------------------------
     # Wave 32 288-thread v1.5 + Tail-Wave Stream-K + quantize_c Kernel
@@ -2797,8 +2810,8 @@ class Prefill128x256SwiGLUQuantKernel(Prefill128x256Mxfp8Kernel):
         self._round_silu = bool(round_silu)
 
     @cute.jit
-    def _swiglu_exact_bf16(self, gate: Float32, up: Float32) -> Float32:
-        """Exact parity with ``sh_up`` (BF16 output) -> ``_SwiGLUMXFP8RowsQuantLaunch._swiglu_bf16``."""
+    def _swiglu_exact_prod_f32(self, gate: Float32, up: Float32) -> Float32:
+        """Compute exact SwiGLU pre-output FP32 product with const_expr alpha/beta guards."""
         gate_bf = Float32(BFloat16(gate))
         up_bf = Float32(BFloat16(up))
         if cutlass.const_expr(self._has_limit):
@@ -2809,9 +2822,12 @@ class Prefill128x256SwiGLUQuantKernel(Prefill128x256Mxfp8Kernel):
                 up_bf = Float32(self._limit)
             if up_bf < Float32(-self._limit):
                 up_bf = Float32(-self._limit)
+        if cutlass.const_expr(self._swiglu_alpha == 1.0):
+            neg_scaled_gate = -gate_bf
+        else:
+            neg_scaled_gate = -(Float32(self._swiglu_alpha) * gate_bf)
         sig = Float32(1.0) / (
-            Float32(1.0)
-            + cute.math.exp(-(Float32(self._swiglu_alpha) * gate_bf), fastmath=True)
+            Float32(1.0) + cute.math.exp(neg_scaled_gate, fastmath=True)
         )
         activated = gate_bf * sig
         if cutlass.const_expr(self._has_limit and self._clamp_after_silu):
@@ -2819,7 +2835,14 @@ class Prefill128x256SwiGLUQuantKernel(Prefill128x256Mxfp8Kernel):
                 activated = Float32(self._limit)
         if cutlass.const_expr(self._round_silu):
             activated = Float32(BFloat16(activated))
-        return Float32(BFloat16(activated * (up_bf + Float32(self._swiglu_beta))))
+        if cutlass.const_expr(self._swiglu_beta == 0.0):
+            return activated * up_bf
+        return activated * (up_bf + Float32(self._swiglu_beta))
+
+    @cute.jit
+    def _swiglu_exact_bf16(self, gate: Float32, up: Float32) -> Float32:
+        """Exact parity with ``sh_up`` (BF16 output) -> ``_SwiGLUMXFP8RowsQuantLaunch._swiglu_bf16``."""
+        return Float32(BFloat16(self._swiglu_exact_prod_f32(gate, up)))
 
     @cute.jit
     def _producer_issue_one_k_tile_dual_b(
@@ -3281,31 +3304,31 @@ class Prefill128x256SwiGLUQuantKernel(Prefill128x256Mxfp8Kernel):
 
         for epi_m in cutlass.range_constexpr(epi_rest_m):
             for epi_n in cutlass.range_constexpr(epi_rest_n_half):
-                tRS_rD = cute.make_rmem_tensor(tRS_rD_layout.shape, self.acc_dtype)
-                # Pair gate (epi_n in 0..1) with up (epi_n+2 in 2..3) directly in
-                # registers on the EXACT SAME thread for both (4,2,1) and (2,4,1)!
+                tRS_rD_out = cute.make_rmem_tensor(tRS_rD_layout.shape, self.c_dtype)
+                # Store BFloat16 directly into tRS_rD_out, avoiding intermediate
+                # FP32 staging and redundant BF16->FP32->BF16 rounding while
+                # pairing gate (epi_n in 0..1) with up (epi_n+2 in 2..3) in registers.
                 for mma_n_in_epi in cutlass.range_constexpr(MmaNPerEpiN):
                     for mma_m_in_epi in cutlass.range_constexpr(MmaMPerEpiM):
                         mma_n_gate = (epi_n * MmaNPerEpiN) + mma_n_in_epi
                         mma_n_up = ((epi_n + 2) * MmaNPerEpiN) + mma_n_in_epi
                         mma_m = (epi_m * MmaMPerEpiM) + mma_m_in_epi
-                        tRS_rD_slice = tRS_rD[(None, mma_m_in_epi, mma_n_in_epi)]
+                        tRS_rD_out_slice = tRS_rD_out[
+                            (None, mma_m_in_epi, mma_n_in_epi)
+                        ]
                         gate_slice = tRS_rAcc[(None, mma_m, mma_n_gate)]
                         up_slice = tRS_rAcc[(None, mma_m, mma_n_up)]
                         for elem_idx in cutlass.range_constexpr(
-                            cute.size(tRS_rD_slice)
+                            cute.size(tRS_rD_out_slice)
                         ):
                             g_val = gate_slice[elem_idx]
                             u_val = up_slice[elem_idx]
                             if cutlass.const_expr(not self.alpha_is_one):
                                 g_val = g_val * alpha_value
                                 u_val = u_val * alpha_value
-                            tRS_rD_slice[elem_idx] = self._swiglu_exact_bf16(
-                                g_val, u_val
+                            tRS_rD_out_slice[elem_idx] = BFloat16(
+                                self._swiglu_exact_prod_f32(g_val, u_val)
                             )
-
-                tRS_rD_out = cute.make_rmem_tensor(tRS_rD_layout.shape, self.c_dtype)
-                tRS_rD_out.store(tRS_rD.load().to(self.c_dtype))
 
                 epi_buffer = (epi_m * epi_rest_n_half + epi_n) % self.epi_stage
                 if cutlass.const_expr(not skip_pre_r2s_barrier):

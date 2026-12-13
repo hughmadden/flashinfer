@@ -1481,39 +1481,51 @@ def _launch(kind, recipe, tensors, scalars, *, launcher=None):
 class _FusedStateReset:
     def __init__(
         self,
-        groups: int,
         row_words: int,
         coarse1: int,
         arrival: int,
         contiguous: bool = False,
     ):
-        self.groups = int(groups)
         self.contiguous = bool(contiguous)
-        self.words = groups * row_words if self.contiguous else groups * 520
-        self.row_words = row_words
-        self.coarse1 = coarse1
-        self.arrival = arrival
+        self.row_words = int(row_words)
+        self.coarse1 = int(coarse1)
+        self.arrival = int(arrival)
 
     @cute.jit
-    def __call__(self, state: cute.Tensor, live_rows: Int32, stream: cuda.CUstream):
-        self.kernel(state, live_rows).launch(
-            grid=((self.words + 1023) // 1024, 1, 1),
+    def __call__(
+        self,
+        state: cute.Tensor,
+        live_rows: Int32,
+        groups: Int32,
+        stream: cuda.CUstream,
+    ):
+        if cutlass.const_expr(self.contiguous):
+            grid_x = Int32(
+                (Int64(groups) * Int64(self.row_words) + Int64(1023)) // Int64(1024)
+            )
+        else:
+            grid_x = (groups * Int32(520) + Int32(1023)) // Int32(1024)
+        self.kernel(state, live_rows, groups).launch(
+            grid=(grid_x, 1, 1),
             block=(256, 1, 1),
             stream=stream,
         )
 
     @cute.kernel
-    def kernel(self, state: cute.Tensor, live_rows: Int32):
+    def kernel(self, state: cute.Tensor, live_rows: Int32, groups: Int32):
         cute.arch.griddepcontrol_launch_dependents()
         tx, _, _ = cute.arch.thread_idx()
         bx, _, _ = cute.arch.block_idx()
         word = Int32(bx) * Int32(1024) + Int32(tx) * Int32(4)
         if cutlass.const_expr(self.contiguous):
+            words = Int64(groups) * Int64(self.row_words)
             for j in cutlass.range_constexpr(4):
-                if word + Int32(j) < Int32(self.words):
-                    state[Int64(word + Int32(j))] = Int32(0)
+                idx = Int64(word) + Int64(j)
+                if idx < words:
+                    state[idx] = Int32(0)
         else:
-            if (word < Int32(self.words)) & (word // Int32(520) < live_rows):
+            words = groups * Int32(520)
+            if (word < words) & (word // Int32(520) < live_rows):
                 group = word // Int32(520)
                 slot = word - group * Int32(520)
                 physical = slot
@@ -1530,7 +1542,9 @@ class _FusedStateReset:
                     Uint32(0),
                 )
             inactive = Int64(live_rows) * Int64(self.row_words) + Int64(word)
-            while inactive < Int64(self.groups * self.row_words):
+            total_words = Int64(groups) * Int64(self.row_words)
+            stride_words = Int64(((words + Int32(1023)) // Int32(1024)) * Int32(1024))
+            while inactive < total_words:
                 st_global_v4_u32(
                     get_ptr_as_int64(state, inactive),
                     Uint32(0),
@@ -1538,7 +1552,7 @@ class _FusedStateReset:
                     Uint32(0),
                     Uint32(0),
                 )
-                inactive += Int64(((self.words + 1023) // 1024) * 1024)
+                inactive += stride_words
 
 
 @dataclass(frozen=True)
@@ -1572,7 +1586,8 @@ class _PreparedFusedMXFP4:
             stream = current_cuda_stream()
             if self.reset_launcher is not None:
                 run_compiled(
-                    self.reset_launcher, (self.reset_args[0], Int32(self.rows), stream)
+                    self.reset_launcher,
+                    (self.reset_args[0], Int32(self.rows), Int32(self.rows), stream),
                 )
             args = (*self.args[:13], stream, self.args[14])
             run_compiled(self.launcher, args)
@@ -1861,24 +1876,25 @@ def prepare_fused_mxfp4(
         reset_launcher = None
         reset_args = ()
         if kernel.merge_in_kernel and not kernel.self_reset:
+            contiguous = kernel.state_words_per_group != _COOP_STATE_WORDS
             reset_args = (
-                _to_kernel_tensor(state, Int32, assumed_align=16),
+                _to_kernel_tensor(state, Int32, assumed_align=16, dynamic_1d=True),
+                Int32(rows),
                 Int32(rows),
             )
             reset_launcher = b12x_compile(
                 _FusedStateReset(
-                    rows,
                     kernel.state_words_per_group,
                     _FUSED_COARSE1,
                     _FUSED_STATE_ARRIVAL,
-                    contiguous=(kernel.state_words_per_group != _COOP_STATE_WORDS),
+                    contiguous=contiguous,
                 ),
                 *reset_args,
                 current_cuda_stream(),
                 compile_spec=KernelCompileSpec.from_key(
                     "attention.indexer.mxfp4_state_reset",
-                    6,
-                    (state.numel(), kernel.state_words_per_group),
+                    8,
+                    (kernel.state_words_per_group, bool(contiguous)),
                 ),
             )
     owners = (
@@ -3881,6 +3897,7 @@ class MultiQueryFusedMXFP4:
         prune_dead_batch2: bool | None = None,
         sm_count: int | None = None,
         decode_port_w309: bool | None = None,
+        blk1024_kpref_batch: bool = True,
     ):
         if heads < 1 or heads > 64 or 64 % heads:
             raise ValueError("MXFP4 heads must divide 64")
@@ -4056,6 +4073,12 @@ class MultiQueryFusedMXFP4:
             )
             and self.q_tile >= 8
         )
+        self.blk1024_kpref_batch = bool(
+            blk1024_kpref_batch
+            and self.threads == 1024
+            and self.q_tile >= 8
+            and not self.k_prefetch
+        )
 
     def local_compile_key(self) -> tuple:
         """Return complete compile cache key including Wave 30.8/30.9 prefill toggles."""
@@ -4086,6 +4109,7 @@ class MultiQueryFusedMXFP4:
             *(("reverse_scan",) if self.reverse_scan else ()),
             *(("kload_opt",) if self.k_prefetch else ()),
             *(("kload_batch",) if self.kload_batch else ()),
+            *(("blk1024_kpref_batch",) if self.blk1024_kpref_batch else ()),
         )
 
     @cute.jit
@@ -4226,7 +4250,7 @@ class MultiQueryFusedMXFP4:
         skip_end_check: cutlass.Constexpr[bool] = False,
     ):
         if cutlass.const_expr(
-            (self.kload_batch or self.k_prefetch)
+            (self.kload_batch or self.k_prefetch or self.blk1024_kpref_batch)
             and self.page_size % 16 == 0
             and self.specialize_pool_vec_aligned
         ):
@@ -4578,7 +4602,9 @@ class MultiQueryFusedMXFP4:
         block = Int32(bx_u)
         warp = (
             cute.arch.make_warp_uniform(tx // Int32(32))
-            if cutlass.const_expr(self.kload_batch or self.k_prefetch)
+            if cutlass.const_expr(
+                self.kload_batch or self.k_prefetch or self.blk1024_kpref_batch
+            )
             else (tx // Int32(32))
         )
         lane = tx % Int32(32)

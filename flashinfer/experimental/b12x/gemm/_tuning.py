@@ -506,9 +506,13 @@ def knob_values(query):
         and query.in_features % 128 == 0
         and not query.sfb_k_replicated
     )
-    # Direct gemm.mm (e.g. q_b) races prefill_variant here; gemm.blockscaled.mm
-    # owns prefill_variant at BlockscaledConfig level to avoid cross-product duplicates.
-    mxfp8_prefill_variant_ok = mxfp8_128x256_ok and query.entry_point == "gemm.mm"
+    # Direct gemm.mm and 3D pre-encoded gemm.blockscaled.mm (e.g. q_b) race
+    # prefill_variant here; BlockscaledConfig filters dense_config to
+    # prefill_variant=None so it owns prefill_variant without cross-product duplicates.
+    mxfp8_prefill_variant_ok = mxfp8_128x256_ok and query.entry_point in (
+        "gemm.mm",
+        "gemm.blockscaled.mm",
+    )
     return dict(
         backend=("cutedsl",),
         tile_m=(16, 32, 64, 128),
@@ -1126,7 +1130,7 @@ def _parameters(query, device):
     )
     prefill_sk_eligible = (
         query.recipe == "mxfp8"
-        and query.entry_point == "gemm.mm"
+        and query.entry_point in ("gemm.mm", "gemm.blockscaled.mm")
         and query.workspace_form == "provided"
         and query.max_rows >= 512
         and query.in_features % 128 == 0
@@ -1235,12 +1239,38 @@ def _parameters(query, device):
             return False
         return True
 
+    def compact_mxfp8_search(p):
+        # Prune dominated high-SM SM120 MXFP8 tile/split-K combinations during
+        # default search; audit effort lifts all efficiency predicates.
+        if query.recipe != "mxfp8":
+            return True
+        tm, tn, tk = p["tile_m"], p["tile_n"], p["tile_k"]
+        sk = p["split_k_slices"]
+        if query.max_rows >= 512:
+            if p["swap_ab"]:
+                return False
+            if tm < 64 or tn < 64:
+                return False
+            if (tm, tn, tk) in ((128, 128, 128), (128, 64, 64), (64, 64, 128)):
+                return False
+            return True
+        if tn in (16, 32):
+            return False
+        if sk in (4, 8):
+            return False
+        if tm == 16 and tk == 128:
+            return False
+        if sk is not None and sk > 1 and tk == 64:
+            return False
+        if (tm, tn, tk) in ((128, 64, 64), (128, 128, 128)):
+            return False
+        if (tm, tn, tk) == (64, 128, 128) and sk is not None and sk > 1:
+            return False
+        return True
+
     constrained = not query.overrides and query.batch == 1
-    return ParameterSpace.create(
-        TUNING.knobs,
-        values=values,
-        autotune_effort=query.autotune_effort,
-        predicates=(
+    preds = (
+        (
             valid_split_k,
             valid_tile_256,
             valid_prefill_variant,
@@ -1256,8 +1286,10 @@ def _parameters(query, device):
             valid_prefill_variant,
             valid_preserve_raster,
             dependent_loads,
-        ),
-        efficiency_predicates=(
+        )
+    )
+    base_eff = (
+        (
             bounded_row_padding,
             narrow_output_swap,
             reuse_rows,
@@ -1265,7 +1297,31 @@ def _parameters(query, device):
             sm121_tile_256_efficiency,
         )
         if constrained
-        else (),
+        else ()
+    )
+    dev_sms = None if device is None else getattr(device, "sm_count", None)
+    high_sm = (
+        getattr(device, "compute_capability", None) != (12, 1)
+        and (
+            dev_sms is None
+            or (
+                type(dev_sms) is int
+                and not _module__lib_dense_gemm_config._use_low_sm_dense_tactics(
+                    dev_sms
+                )
+            )
+        )
+    )
+    if constrained and high_sm and query.recipe == "mxfp8":
+        default_payload = asdict(default_config(query, device))
+        if compact_mxfp8_search(default_payload):
+            base_eff = (*base_eff, compact_mxfp8_search)
+    return ParameterSpace.create(
+        TUNING.knobs,
+        values=values,
+        autotune_effort=query.autotune_effort,
+        predicates=preds,
+        efficiency_predicates=base_eff,
     )
 
 

@@ -2429,6 +2429,8 @@ def s1_qk_dsv41_source_mg2(
     swa: cutlass.Constexpr,
     n_hg: cutlass.Constexpr = 2,
     qk_prmt: cutlass.Constexpr = False,
+    use_idx_u64_mask: cutlass.Constexpr = False,
+    idx_mask_addr: Int32 = Int32(0),
 ):
     """Compile-time source-specialized BF16 QK-NoPE for DSV4.1.
 
@@ -2447,10 +2449,28 @@ def s1_qk_dsv41_source_mg2(
     kv_gid_row = warp_first_cand + gid
     row_addr = kv_base_addr + kv_gid_row * Int32(kv_row_stride)
 
-    valid = ld_shared_u32(row_addr + Int32(tag_off)) == expected_tag
-    valid_ballot = cute.arch.vote_ballot_sync(Boolean(valid))
-    all_valid = valid_ballot == Uint32(0xFFFFFFFF)
-    none_valid = valid_ballot == Uint32(0)
+    if cutlass.const_expr(use_idx_u64_mask and not swa):
+        mask_word = ld_shared_u32(
+            idx_mask_addr + ((warp_first_cand >> Int32(5)) * Int32(4))
+        )
+        warp_mask8 = (
+            mask_word >> (warp_first_cand & Int32(31)).to(Uint32)
+        ) & Uint32(0xFF)
+        all_valid = warp_mask8 == Uint32(0xFF)
+        none_valid = warp_mask8 == Uint32(0)
+        valid = ((warp_mask8 >> gid.to(Uint32)) & Uint32(1)) != Uint32(0)
+        valid_ballot = Int32(0)
+        if all_valid:
+            valid_ballot = Int32(-1)
+        elif none_valid:
+            valid_ballot = Int32(0)
+        else:
+            valid_ballot = cute.arch.vote_ballot_sync(Boolean(valid))
+    else:
+        valid = ld_shared_u32(row_addr + Int32(tag_off)) == expected_tag
+        valid_ballot = cute.arch.vote_ballot_sync(Boolean(valid))
+        all_valid = valid_ballot == Uint32(0xFFFFFFFF)
+        none_valid = valid_ballot == Uint32(0)
 
     q00, q01, q02, q03 = qk0[0], qk0[1], qk0[2], qk0[3]
     q10, q11, q12, q13 = qk1[0], qk1[1], qk1[2], qk1[3]
@@ -2951,6 +2971,8 @@ def s6_xv_dsv41_source_mg2(
     predeq_pv: cutlass.Constexpr = False,
     predeq_lop3: cutlass.Constexpr = False,
     nvfp4_b2: cutlass.Constexpr = False,
+    use_idx_u64_mask: cutlass.Constexpr = False,
+    idx_mask_addr: Int32 = Int32(0),
 ):
     """Compile-time source-specialized BF16 P.V for DSV4.1.
 
@@ -2994,6 +3016,38 @@ def s6_xv_dsv41_source_mg2(
                 valid_mask = valid_mask | Uint32(1 << (ks_off * 2 + 1))
         all_valid = swa_valid_mask == Uint32(0xFFFFFFFF)
         none_valid = swa_valid_mask == Uint32(0)
+    elif cutlass.const_expr(not swa and use_idx_u64_mask):
+        idx_lo = Uint32(0xFFFFFFFF)
+        idx_hi = Uint32(0xFFFFFFFF)
+        if cutlass.const_expr(ks_start < 2 and ks_end > 2):
+            idx_lo, idx_hi = ld_shared_v2_u32(idx_mask_addr)
+            all_valid = (idx_lo & idx_hi) == Uint32(0xFFFFFFFF)
+            none_valid = (idx_lo | idx_hi) == Uint32(0)
+        elif cutlass.const_expr(ks_start < 2):
+            idx_lo = ld_shared_u32(idx_mask_addr)
+            all_valid = idx_lo == Uint32(0xFFFFFFFF)
+            none_valid = idx_lo == Uint32(0)
+        else:
+            idx_hi = ld_shared_u32(idx_mask_addr + Int32(4))
+            all_valid = idx_hi == Uint32(0xFFFFFFFF)
+            none_valid = idx_hi == Uint32(0)
+        valid_mask = Uint32(0)
+        for ks_off in cutlass.range_constexpr(ks_end - ks_start):
+            ks_t = ks_start + ks_off
+            if cutlass.const_expr(ks_t < 2):
+                r0_bit = base_ent + Int32(ks_t * 16)
+                r8_bit = r0_bit + Int32(8)
+                if ((idx_lo >> r0_bit.to(Uint32)) & Uint32(1)) != Uint32(0):
+                    valid_mask = valid_mask | Uint32(1 << (ks_off * 2))
+                if ((idx_lo >> r8_bit.to(Uint32)) & Uint32(1)) != Uint32(0):
+                    valid_mask = valid_mask | Uint32(1 << (ks_off * 2 + 1))
+            else:
+                r0_bit = base_ent + Int32((ks_t - 2) * 16)
+                r8_bit = r0_bit + Int32(8)
+                if ((idx_hi >> r0_bit.to(Uint32)) & Uint32(1)) != Uint32(0):
+                    valid_mask = valid_mask | Uint32(1 << (ks_off * 2))
+                if ((idx_hi >> r8_bit.to(Uint32)) & Uint32(1)) != Uint32(0):
+                    valid_mask = valid_mask | Uint32(1 << (ks_off * 2 + 1))
     else:
         valid_mask = Uint32(0)
         full_mask = Uint32(0)
@@ -3687,6 +3741,9 @@ def s6_s1_pv_qk_interleaved_indexed_mg2(
     nvfp4_b2: cutlass.Constexpr = False,
     qk_prmt: cutlass.Constexpr = False,
     idx_interleave_32: cutlass.Constexpr = False,
+    use_idx_u64_mask: cutlass.Constexpr = False,
+    idx_mask_cur_addr: Int32 = Int32(0),
+    idx_mask_nxt_addr: Int32 = Int32(0),
 ):
     """Fused register-recycled PV(t) + QK(t+1) for DSV4.1 indexed NVFP4 tiles.
 
@@ -3719,24 +3776,36 @@ def s6_s1_pv_qk_interleaved_indexed_mg2(
         pv_row0_base = kv_cur_addr + base_ent * Int32(kv_row_stride)
         qk_row_addr = kv_nxt_addr + (warp_first_cand + gid) * Int32(kv_row_stride)
 
-        valid_mask_pv4 = Uint32(0)
-        for ks_t in cutlass.range_constexpr(4):
-            t0 = ld_shared_u32(
-                pv_row0_base + Int32(ks_t * 16 * kv_row_stride + tag_off)
+        if cutlass.const_expr(use_idx_u64_mask):
+            cur_lo, cur_hi = ld_shared_v2_u32(idx_mask_cur_addr)
+            all_valid_pv4 = (cur_lo & cur_hi) == Uint32(0xFFFFFFFF)
+            nxt_word = ld_shared_u32(
+                idx_mask_nxt_addr + ((warp_first_cand >> Int32(5)) * Int32(4))
             )
-            t8 = ld_shared_u32(
-                pv_row0_base + Int32((ks_t * 16 + 8) * kv_row_stride + tag_off)
-            )
-            if t0 == expected_tag:
-                valid_mask_pv4 = valid_mask_pv4 | Uint32(1 << (ks_t * 2))
-            if t8 == expected_tag:
-                valid_mask_pv4 = valid_mask_pv4 | Uint32(1 << (ks_t * 2 + 1))
+            nxt_mask8 = (
+                nxt_word >> (warp_first_cand & Int32(31)).to(Uint32)
+            ) & Uint32(0xFF)
+            all_valid_qk = nxt_mask8 == Uint32(0xFF)
+            valid_ballot_qk = Int32(-1)
+        else:
+            valid_mask_pv4 = Uint32(0)
+            for ks_t in cutlass.range_constexpr(4):
+                t0 = ld_shared_u32(
+                    pv_row0_base + Int32(ks_t * 16 * kv_row_stride + tag_off)
+                )
+                t8 = ld_shared_u32(
+                    pv_row0_base + Int32((ks_t * 16 + 8) * kv_row_stride + tag_off)
+                )
+                if t0 == expected_tag:
+                    valid_mask_pv4 = valid_mask_pv4 | Uint32(1 << (ks_t * 2))
+                if t8 == expected_tag:
+                    valid_mask_pv4 = valid_mask_pv4 | Uint32(1 << (ks_t * 2 + 1))
 
-        all_valid_pv4 = cute.arch.vote_all_sync(valid_mask_pv4 == Uint32(0xFF))
+            all_valid_pv4 = cute.arch.vote_all_sync(valid_mask_pv4 == Uint32(0xFF))
 
-        valid_qk = ld_shared_u32(qk_row_addr + Int32(tag_off)) == expected_tag
-        valid_ballot_qk = cute.arch.vote_ballot_sync(Boolean(valid_qk))
-        all_valid_qk = valid_ballot_qk == Uint32(0xFFFFFFFF)
+            valid_qk = ld_shared_u32(qk_row_addr + Int32(tag_off)) == expected_tag
+            valid_ballot_qk = cute.arch.vote_ballot_sync(Boolean(valid_qk))
+            all_valid_qk = valid_ballot_qk == Uint32(0xFFFFFFFF)
 
         if all_valid_pv4 and all_valid_qk:
             acc0 = [
@@ -4071,6 +4140,8 @@ def s6_s1_pv_qk_interleaved_indexed_mg2(
                 predeq_pv=predeq_pv,
                 predeq_lop3=predeq_lop3,
                 nvfp4_b2=nvfp4_b2,
+                use_idx_u64_mask=use_idx_u64_mask,
+                idx_mask_addr=idx_mask_cur_addr,
             )
             qk0_fb = [Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)]
             qk1_fb = [Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)]
@@ -4088,6 +4159,8 @@ def s6_s1_pv_qk_interleaved_indexed_mg2(
                 swa=False,
                 n_hg=n_hg,
                 qk_prmt=qk_prmt,
+                use_idx_u64_mask=use_idx_u64_mask,
+                idx_mask_addr=idx_mask_nxt_addr,
             )
             for at in cutlass.range_constexpr(n_acc_tiles):
                 acc0_frag[at * 4 + 0] = acc0_fb[at][0]
@@ -4152,6 +4225,8 @@ def s6_s1_pv_qk_interleaved_indexed_mg2(
         predeq_pv=predeq_pv,
         predeq_lop3=predeq_lop3,
         nvfp4_b2=nvfp4_b2,
+        use_idx_u64_mask=use_idx_u64_mask,
+        idx_mask_addr=idx_mask_cur_addr,
     )
     for at in cutlass.range_constexpr(n_acc_tiles):
         acc0_frag[at * 4 + 0] = acc0_p1[at][0]
@@ -4179,25 +4254,37 @@ def s6_s1_pv_qk_interleaved_indexed_mg2(
 
     base_ent = tid * Int32(2) + entry_parity
     pv_row0_base = kv_cur_addr + base_ent * Int32(kv_row_stride)
-
-    valid_mask_pv2 = Uint32(0)
-    for ks_off in cutlass.range_constexpr(2):
-        ks_t = 2 + ks_off
-        t0 = ld_shared_u32(pv_row0_base + Int32(ks_t * 16 * kv_row_stride + tag_off))
-        t8 = ld_shared_u32(
-            pv_row0_base + Int32((ks_t * 16 + 8) * kv_row_stride + tag_off)
-        )
-        if t0 == expected_tag:
-            valid_mask_pv2 = valid_mask_pv2 | Uint32(1 << (ks_off * 2))
-        if t8 == expected_tag:
-            valid_mask_pv2 = valid_mask_pv2 | Uint32(1 << (ks_off * 2 + 1))
-
-    all_valid_pv2 = cute.arch.vote_all_sync(valid_mask_pv2 == Uint32(0x0F))
-
     qk_row_addr = kv_nxt_addr + (warp_first_cand + gid) * Int32(kv_row_stride)
-    valid_qk = ld_shared_u32(qk_row_addr + Int32(tag_off)) == expected_tag
-    valid_ballot_qk = cute.arch.vote_ballot_sync(Boolean(valid_qk))
-    all_valid_qk = valid_ballot_qk == Uint32(0xFFFFFFFF)
+
+    if cutlass.const_expr(use_idx_u64_mask):
+        cur_hi = ld_shared_u32(idx_mask_cur_addr + Int32(4))
+        all_valid_pv2 = cur_hi == Uint32(0xFFFFFFFF)
+        nxt_word = ld_shared_u32(
+            idx_mask_nxt_addr + ((warp_first_cand >> Int32(5)) * Int32(4))
+        )
+        nxt_mask8 = (
+            nxt_word >> (warp_first_cand & Int32(31)).to(Uint32)
+        ) & Uint32(0xFF)
+        all_valid_qk = nxt_mask8 == Uint32(0xFF)
+        valid_ballot_qk = Int32(-1)
+    else:
+        valid_mask_pv2 = Uint32(0)
+        for ks_off in cutlass.range_constexpr(2):
+            ks_t = 2 + ks_off
+            t0 = ld_shared_u32(pv_row0_base + Int32(ks_t * 16 * kv_row_stride + tag_off))
+            t8 = ld_shared_u32(
+                pv_row0_base + Int32((ks_t * 16 + 8) * kv_row_stride + tag_off)
+            )
+            if t0 == expected_tag:
+                valid_mask_pv2 = valid_mask_pv2 | Uint32(1 << (ks_off * 2))
+            if t8 == expected_tag:
+                valid_mask_pv2 = valid_mask_pv2 | Uint32(1 << (ks_off * 2 + 1))
+
+        all_valid_pv2 = cute.arch.vote_all_sync(valid_mask_pv2 == Uint32(0x0F))
+
+        valid_qk = ld_shared_u32(qk_row_addr + Int32(tag_off)) == expected_tag
+        valid_ballot_qk = cute.arch.vote_ballot_sync(Boolean(valid_qk))
+        all_valid_qk = valid_ballot_qk == Uint32(0xFFFFFFFF)
 
     if all_valid_pv2 and all_valid_qk:
         acc0 = [
@@ -4516,6 +4603,8 @@ def s6_s1_pv_qk_interleaved_indexed_mg2(
             predeq_pv=predeq_pv,
             predeq_lop3=predeq_lop3,
             nvfp4_b2=nvfp4_b2,
+            use_idx_u64_mask=use_idx_u64_mask,
+            idx_mask_addr=idx_mask_cur_addr,
         )
         qk0_fb = [Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)]
         qk1_fb = [Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)]
@@ -4533,6 +4622,8 @@ def s6_s1_pv_qk_interleaved_indexed_mg2(
             swa=False,
             n_hg=n_hg,
             qk_prmt=qk_prmt,
+            use_idx_u64_mask=use_idx_u64_mask,
+            idx_mask_addr=idx_mask_nxt_addr,
         )
         for at in cutlass.range_constexpr(n_acc_tiles):
             acc0_frag[at * 4 + 0] = acc0_fb[at][0]
@@ -10989,6 +11080,9 @@ class UnifiedPrefillMGKernel:
         qk_prmt=False,
         swa32_ksplit=False,
         idx_interleave_32=False,
+        idx_u64_mask=False,
+        blk320=False,
+        htile1_first=False,
         fuse_mxfp8_out=False,
         fuse_mxfp8_wo=False,
         mxfp8_heads_per_group=0,
@@ -11048,6 +11142,22 @@ class UnifiedPrefillMGKernel:
         self.qk_prmt = bool(qk_prmt)
         self.swa32_ksplit = bool(swa32_ksplit and self.swa32_pipe)
         self.idx_interleave_32 = bool(idx_interleave_32 and self.contig_pv)
+        _is_dsv41_bf16 = (
+            int(traits.model_type) == int(ModelType.DSV41)
+            and not bool(traits.fp8_internal)
+        )
+        self.idx_u64_mask = bool(
+            idx_u64_mask
+            and _is_dsv41_bf16
+            and int(traits.bi) == 64
+            and int(layout.w_head_sc_bytes) >= 24
+            and int(layout.w_head_sc_off) % 8 == 0
+        )
+        # Drop 2 idle IO warps (io_lane >= 64 exit right after warpgroup-aligned
+        # setmaxnreg.dec(24)) while keeping 384 launch threads for SM120
+        # warpgroup-128 setmaxnreg.inc(240) legality (0 B stack).
+        self.blk320 = bool(blk320 and _is_dsv41_bf16)
+        self.htile1_first = bool(htile1_first and self.replicate_h > 1)
         self.fuse_mxfp8_out = bool(fuse_mxfp8_out)
         self.fuse_mxfp8_wo = bool(fuse_mxfp8_wo)
         self.mxfp8_heads_per_group = int(mxfp8_heads_per_group)
@@ -11059,8 +11169,13 @@ class UnifiedPrefillMGKernel:
         # const so every group-1 op const_expr-elides for n_hg==1.
         self.mg_n_hg = int(layout.heads_per_cta // traits.hpb)
         self.math_threads = int(traits.math_threads)
-        self.io_threads = _PREFILL_IO_THREADS
+        self.io_threads = 64 if self.blk320 else _PREFILL_IO_THREADS
         self.block_threads = _PREFILL_BLOCK_THREADS
+        self.io_barrier_threads = (
+            self.math_threads + self.io_threads
+            if self.blk320
+            else _PREFILL_BLOCK_THREADS
+        )
         # H32 register-pool policy: give the CUTLASS 4.6 DSV4 FP8 trace eight
         # more math-warp registers while returning the same amount from the IO
         # warpgroup. Keep the budget pinned to the exact topk512 specialization;
@@ -12118,8 +12233,20 @@ class UnifiedPrefillMGKernel:
         block_x, _, _ = cute.arch.block_idx()
         block_x = Int32(block_x)
         rep_h = Int32(self.replicate_h)
-        token_idx = block_x // rep_h
-        h_tile = block_x - token_idx * rep_h
+        if cutlass.const_expr(self.htile1_first):
+            grid_x, _, _ = cute.arch.grid_dim()
+            num_tokens_grid = Int32(grid_x) // rep_h
+            if cutlass.const_expr(self.replicate_h == 2):
+                is_second_half = block_x >= num_tokens_grid
+                h_tile = Int32(0) if is_second_half else Int32(1)
+                token_idx = block_x - num_tokens_grid if is_second_half else block_x
+            else:
+                h_pass = block_x // num_tokens_grid
+                token_idx = block_x - h_pass * num_tokens_grid
+                h_tile = (rep_h - Int32(1)) - h_pass
+        else:
+            token_idx = block_x // rep_h
+            h_tile = block_x - token_idx * rep_h
         head_base = Int32(self.head_offset) + h_tile * Int32(L.heads_per_cta)
 
         bf16_qk = cutlass.const_expr(t.compute_mode == ComputeMode.BF16)
@@ -12177,6 +12304,7 @@ class UnifiedPrefillMGKernel:
         kv_fp8_addr = shared_ptr_to_u32(st.kv_fp8.data_ptr())
         reduce_addr = shared_ptr_to_u32(st.reduce.data_ptr())
         w_fp8_addr = shared_ptr_to_u32(st.w_fp8.data_ptr())
+        idx_mask_base = shared_ptr_to_u32(st.w_head_sc.data_ptr())
         # GLM has no kv_sc footer (its fp32 scales are inline), EXCEPT the
         # NVFP4 per-token latent-scale mode and V4.1 FP8 PV, which stage the
         # post-normalization DSV4-compatible UE8M0 scales.
@@ -12282,6 +12410,9 @@ class UnifiedPrefillMGKernel:
         dsv41_swa32_ksplit = cutlass.const_expr(use_swa32_pipe and self.swa32_ksplit)
         dsv41_idx_interleave_32 = cutlass.const_expr(
             dsv41_contig_pv and self.idx_interleave_32
+        )
+        dsv41_idx_u64_mask = cutlass.const_expr(
+            is_dsv41 and not dsv41_fp8_pv and self.idx_u64_mask
         )
         dsv41_balanced_s0 = cutlass.const_expr(self.balanced_s0)
         mbar_arrive_count = prefill_full_mbar_arrive_count(
@@ -12405,6 +12536,7 @@ class UnifiedPrefillMGKernel:
         warp_first_cand = warp_id * Int32(8)
         use_240_24_reg_budget = cutlass.const_expr(
             self.use_h32_240_24_reg_budget
+            or self.blk320
             or (is_glm_next_fp8 and t.nt_per_warp_xv == 2 and not has_extra)
         )
 
@@ -12587,6 +12719,11 @@ class UnifiedPrefillMGKernel:
                             coherent_loads=self.use_pdl,
                         )
             elif cutlass.const_expr(is_dsv41 and not dsv41_fp8_pv):
+                io_active = (
+                    io_lane < Int32(64)
+                    if cutlass.const_expr(self.blk320)
+                    else Boolean(True)
+                )
                 idx_slot_bytes = Int32(t.bi * 304)
                 swa_slot_bytes = Int32(t.bi * 544)
                 swa32_buf_bytes = Int32(_DSV41_SWA32_BUF_BYTES)
@@ -12601,7 +12738,7 @@ class UnifiedPrefillMGKernel:
                             idx_phys_offset = Int32(2)
 
                 if cutlass.const_expr(use_swa32_pipe):
-                    if swa_sub_tiles > Int32(0):
+                    if io_active and swa_sub_tiles > Int32(0):
                         # Lock-free 2x32 conflict-free 528B SWA sub-buffer pipeline:
                         # buf 0 [0..16896), buf 1 [16896..33792), masks [33792..33800),
                         # completely disjoint from Indexed Slot 2 [38912..58368).
@@ -12692,6 +12829,8 @@ class UnifiedPrefillMGKernel:
                                     dsv41_swa=False,
                                     dsv41_fp8=False,
                                     coherent_loads=self.use_pdl,
+                                    valid_mask_dst_addr=idx_mask_base + Int32(16),
+                                    use_u64_valid_mask=dsv41_idx_u64_mask,
                                 )
                                 if num_extra_tiles > Int32(1):
                                     # Wait for the live SWA32 buffers to be released
@@ -12709,7 +12848,7 @@ class UnifiedPrefillMGKernel:
                                             swa_empty_bar + (prev_s & Int32(1)),
                                             phase=(prev_s >> Int32(1)) & Int32(1),
                                         )
-                elif active_main_tiles > Int32(0):
+                elif io_active and active_main_tiles > Int32(0):
                     g_end0 = Int32(_CAND_WINDOW)
                     if g_end0 > section_len:
                         g_end0 = section_len
@@ -12768,9 +12907,11 @@ class UnifiedPrefillMGKernel:
                                         dsv41_swa=False,
                                         dsv41_fp8=False,
                                         coherent_loads=self.use_pdl,
+                                        valid_mask_dst_addr=idx_mask_base + Int32(16),
+                                        use_u64_valid_mask=dsv41_idx_u64_mask,
                                     )
                             cute.arch.barrier(
-                                barrier_id=1, number_of_threads=self.block_threads
+                                barrier_id=1, number_of_threads=self.io_barrier_threads
                             )
                             if next_swa < active_main_tiles:
                                 mbar_slot = next_swa & Int32(1)
@@ -12893,14 +13034,17 @@ class UnifiedPrefillMGKernel:
                                     dsv41_swa=False,
                                     dsv41_fp8=False,
                                     coherent_loads=self.use_pdl,
+                                    valid_mask_dst_addr=idx_mask_base
+                                    + idx_phys_offset * Int32(8),
+                                    use_u64_valid_mask=dsv41_idx_u64_mask,
                                 )
                                 cute.arch.barrier(
                                     barrier_id=1,
-                                    number_of_threads=self.block_threads,
+                                    number_of_threads=self.io_barrier_threads,
                                 )
 
                 if cutlass.const_expr(has_extra):
-                    if num_extra_tiles > Int32(0):
+                    if io_active and num_extra_tiles > Int32(0):
                         if active_main_tiles == Int32(0):
                             g_end_i0 = Int32(_CAND_WINDOW)
                             if g_end_i0 > extra_section_len:
@@ -12925,6 +13069,8 @@ class UnifiedPrefillMGKernel:
                                 dsv41_swa=False,
                                 dsv41_fp8=False,
                                 coherent_loads=self.use_pdl,
+                                valid_mask_dst_addr=idx_mask_base,
+                                use_u64_valid_mask=dsv41_idx_u64_mask,
                             )
                         if num_extra_tiles > Int32(1):
                             phys1 = Int32(1) + idx_phys_offset
@@ -12954,6 +13100,8 @@ class UnifiedPrefillMGKernel:
                                 dsv41_swa=False,
                                 dsv41_fp8=False,
                                 coherent_loads=self.use_pdl,
+                                valid_mask_dst_addr=idx_mask_base + phys1 * Int32(8),
+                                use_u64_valid_mask=dsv41_idx_u64_mask,
                             )
                         if num_extra_tiles > Int32(2):
                             phys2 = Int32(2) + idx_phys_offset
@@ -12983,6 +13131,8 @@ class UnifiedPrefillMGKernel:
                                 dsv41_swa=False,
                                 dsv41_fp8=False,
                                 coherent_loads=self.use_pdl,
+                                valid_mask_dst_addr=idx_mask_base + phys2 * Int32(8),
+                                use_u64_valid_mask=dsv41_idx_u64_mask,
                             )
                         if num_extra_tiles > Int32(3):
                             empty_bar = idx_empty_bar
@@ -13022,6 +13172,9 @@ class UnifiedPrefillMGKernel:
                                     dsv41_swa=False,
                                     dsv41_fp8=False,
                                     coherent_loads=self.use_pdl,
+                                    valid_mask_dst_addr=idx_mask_base
+                                    + phys_s * Int32(8),
+                                    use_u64_valid_mask=dsv41_idx_u64_mask,
                                 )
                                 io_slot = io_slot + Int32(1)
                                 if io_slot == Int32(3):
@@ -13807,7 +13960,8 @@ class UnifiedPrefillMGKernel:
                             cute.arch.fence_view_async_shared()
                             if cutlass.const_expr(hybrid_dsv41_kv):
                                 cute.arch.barrier(
-                                    barrier_id=1, number_of_threads=self.block_threads
+                                    barrier_id=1,
+                                    number_of_threads=self.io_barrier_threads,
                                 )
                             else:
                                 cute.arch.mbarrier_arrive(swa_empty_bar + buf_swa)
@@ -13815,7 +13969,8 @@ class UnifiedPrefillMGKernel:
                         if num_extra_tiles > Int32(0):
                             cute.arch.fence_view_async_shared()
                             cute.arch.barrier(
-                                barrier_id=1, number_of_threads=self.block_threads
+                                barrier_id=1,
+                                number_of_threads=self.io_barrier_threads,
                             )
 
                 # ---- Indexed NVFP4 3-stage register-recycled pipeline ----
@@ -13855,6 +14010,8 @@ class UnifiedPrefillMGKernel:
                             swa=False,
                             n_hg=n_hg,
                             qk_prmt=dsv41_qk_prmt,
+                            use_idx_u64_mask=dsv41_idx_u64_mask,
+                            idx_mask_addr=idx_mask_base + idx_phys_offset * Int32(8),
                         )
                         qk0_frag[0], qk0_frag[1], qk0_frag[2], qk0_frag[3] = (
                             qk0_p[0],
@@ -13962,6 +14119,11 @@ class UnifiedPrefillMGKernel:
                                     nvfp4_b2=dsv41_nvfp4_b2,
                                     qk_prmt=dsv41_qk_prmt,
                                     idx_interleave_32=dsv41_idx_interleave_32,
+                                    use_idx_u64_mask=dsv41_idx_u64_mask,
+                                    idx_mask_cur_addr=idx_mask_base
+                                    + phys_cur * Int32(8),
+                                    idx_mask_nxt_addr=idx_mask_base
+                                    + phys_nxt * Int32(8),
                                 )
                                 # Release cur_slot immediately for IO tile t+3.
                                 # #198 WAR fence: ensure generic SMEM reads complete before async TMA reuse.
@@ -14061,6 +14223,8 @@ class UnifiedPrefillMGKernel:
                             predeq_pv=dsv41_predeq_pv,
                             predeq_lop3=dsv41_predeq_lop3,
                             nvfp4_b2=dsv41_nvfp4_b2,
+                            use_idx_u64_mask=dsv41_idx_u64_mask,
+                            idx_mask_addr=idx_mask_base + phys_last * Int32(8),
                         )
                         for at in cutlass.range_constexpr(n_acc_tiles):
                             acc0_frag[at * 4 + 0] = acc0_ep[at][0]
@@ -15894,6 +16058,14 @@ def _sparse_mla_prefill_mg_flat_launch(
     direct_s7 = bool(contig_pv)
     swa32_ksplit = bool(swa32_pipe)
     idx_interleave_32 = bool(is_dsv41_bf16 and contig_pv)
+    idx_u64_mask = bool(
+        is_dsv41_bf16
+        and int(traits.bi) == 64
+        and int(layout.w_head_sc_bytes) >= 24
+        and int(layout.w_head_sc_off) % 8 == 0
+    )
+    blk320 = bool(is_dsv41_bf16)
+    htile1_first = bool(is_dsv41_bf16 and replicate_h > 1)
     balanced_s0 = bool(
         is_dsv41_bf16 and int(traits.d_nope) == 512 and int(traits.d_rope) == 0
     )
@@ -16240,6 +16412,9 @@ def _sparse_mla_prefill_mg_flat_launch(
         qk_prmt=qk_prmt,
         swa32_ksplit=swa32_ksplit,
         idx_interleave_32=idx_interleave_32,
+        idx_u64_mask=idx_u64_mask,
+        blk320=blk320,
+        htile1_first=htile1_first,
         fuse_mxfp8_out=fuse_mxfp8_out,
         fuse_mxfp8_wo=fuse_mxfp8_wo,
         mxfp8_heads_per_group=mxfp8_hpg,
@@ -16465,13 +16640,13 @@ def _sparse_mla_prefill_mg_flat_launch(
         )
     compile_spec = KernelCompileSpec.from_fields(
         "attention.mla.sm120.prefill_mg",
-        # Version 19 (Wave 32-32.1): SWA32 K-split QK (swa32_ksplit) and unified
-        # 32-step Indexed PV+QK interleave (idx_interleave_32) enabled cleanly by default.
         # Version 20: producer-warp sync_warp around per-warp leader expect_tx/arrives (#295).
         # Version 21: guard coalesced 128-bit output stores on output_stride_row % 8 == 0.
         # Version 22: guard empty-row 128-bit zero stores on output_stride_row % 8 == 0
         # and drop redundant alias key fields already determined by model_type/fp8_internal/contig_pv/swa32_pipe.
-        22,
+        # Version 23: enable lossless DSV4.1 BF16 idx_u64_mask, blk320 (240/24 reg budget, 0 B stack),
+        # and htile1_first head-tile scheduling cleanly by default.
+        23,
         key_field(
             "latent_scale_identity",
             int(float(latent_scale) == 1.0 or bool(latent_scale_per_token)),

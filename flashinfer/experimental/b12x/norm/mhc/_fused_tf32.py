@@ -83,8 +83,22 @@ def mhc_finalize_mxfp8_enabled() -> bool:
 
 
 def mhc_cs_store_enabled() -> bool:
-    """Return True when prefill _FusedPartial uses streaming .cs residual store when residual_bytes > 96 MiB."""
+    """Return True when prefill _FusedPartial may use streaming .cs residual stores."""
     return True
+
+
+def mhc_default_res_cs_store(residual_bytes: int, *, is_decode: bool) -> bool:
+    """Resolve default streaming ``.cs`` residual store policy for ``_FusedPartial``.
+
+    Decode always uses ``.cs`` stores; prefill enables ``.cs`` stores once
+    ``2 * residual_bytes > _MHC_L2_SIZE_BYTES`` (``residual_bytes > 48 MiB``,
+    e.g. ``T >= 1536`` at ``H = 5120``) to prevent L2 eviction of the live
+    working set.
+    """
+    return bool(
+        is_decode
+        or (mhc_cs_store_enabled() and 2 * int(residual_bytes) > _MHC_L2_SIZE_BYTES)
+    )
 
 
 @dsl_user_op
@@ -4899,7 +4913,9 @@ def partial(
     eff_fast_mma = mhc_fused_fast_mma_enabled() if fast_mma is None else bool(fast_mma)
     residual_bytes = int(residual.numel()) * int(residual.element_size())
     if res_cs_store is None:
-        eff_res_cs_store = bool(is_decode or (residual_bytes > _MHC_L2_SIZE_BYTES))
+        eff_res_cs_store = mhc_default_res_cs_store(
+            residual_bytes, is_decode=is_decode
+        )
     else:
         eff_res_cs_store = bool(res_cs_store)
     eff_dbuf_b = True if dbuf_b is None else bool(dbuf_b)

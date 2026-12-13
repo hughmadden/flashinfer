@@ -1119,6 +1119,7 @@ def _tuning_parameters(query, device):
             dense_configs += tuple(
                 DENSE_TUNING.config_payload(config)
                 for _, config in DENSE_TUNING.choices(inner, device)
+                if config.prefill_variant is None
             )
 
     from ._mxfp8_tc_gemv import mxfp8_tc_gemv_active_k
@@ -1228,6 +1229,9 @@ def _tuning_parameters(query, device):
         if parameters["mode"] != "a16":
             pv = parameters["prefill_variant"]
             if race_prefill_variants and _is_128x256_dense(parameters["dense_config"]):
+                dense_pv = parameters["dense_config"].get("prefill_variant")
+                if dense_pv is not None:
+                    return pv == dense_pv and pv in active_prefill_variants
                 return pv in active_prefill_variants
             return pv is None
         if parameters["a16_backend"] == "tc_gemv":
@@ -1385,46 +1389,108 @@ def _tuning_parameters(query, device):
     if tc_gemv:
         a16_backends = (*a16_backends, "tc_gemv")
 
+    values = {
+        "mode": ("quantized",)
+        if query.recipe == "mxfp4"
+        else ("a16",)
+        if query.recipe in BLOCK_CODECS
+        else ("a16", "quantized")
+        if query.activation_mode == "auto"
+        else (query.activation_mode,),
+        "mma_warps": ((2, 4, 8) if mxfp8_tc_gemv else (2, 4))
+        if query.recipe == "mxfp8"
+        else (None, 2, 4, 8)
+        if nvfp4_tc_gemv
+        else (None,),
+        "dense_config": dense_configs,
+        "fuse_swiglu": (False, True)
+        if query.source_activation == "swiglu_bf16"
+        else (False,),
+        "prefill_variant": (None, *active_prefill_variants)
+        if race_prefill_variants
+        else (None,),
+        "a16_backend": a16_backends,
+    }
+    preds = (
+        eligible,
+        lambda parameters: (
+            parameters["mode"] != "a16"
+            or parameters["tile_n"] != 4
+            or query.num_tokens <= 8
+        ),
+    )
+    eff_preds = (
+        row_padding,
+        narrow_output,
+        expanded_a16,
+        dense_tile_n,
+        prefer_tc_gemv,
+    )
+    dev_sms = None if device is None else getattr(device, "sm_count", None)
+    high_sm = (
+        getattr(device, "compute_capability", None) != (12, 1)
+        and (dev_sms is None or (type(dev_sms) is int and dev_sms >= 128))
+    )
+    if high_sm and query.recipe in ("nvfp4", "mxfp8"):
+        default_dense_payload = None
+        if len(dense_configs) > 1:
+            from b12x.gemm._tuning import TUNING as DENSE_TUNING
+
+            try:
+                inner = quantized_query(query, expected_m=quantized_expected_m(query))
+                default_dense_payload = DENSE_TUNING.config_payload(
+                    DENSE_TUNING.default_config(inner, device)
+                )
+            except ValueError:
+                default_dense_payload = None
+
+        def _dense_ok(dense) -> bool:
+            if dense is None:
+                return True
+            if query.recipe == "nvfp4":
+                if dense["tile_k"] == 512:
+                    return False
+                if dense["tile_n"] == 32:
+                    return False
+                if dense["target_occupancy"] in (3, 4):
+                    return False
+                return True
+            if dense["split_k_slices"] in (4, 8):
+                return False
+            if query.num_tokens >= 512:
+                if dense["swap_ab"] or dense["tile_m"] < 64 or dense["tile_n"] < 64:
+                    return False
+            return True
+
+        def compact_blockscaled(parameters):
+            if parameters["mode"] == "a16":
+                if parameters["a16_backend"] == "auto":
+                    if query.recipe == "nvfp4" and query.num_tokens > 32:
+                        return False
+                    if query.recipe == "mxfp8" and (
+                        query.out_features == 1536 or query.num_tokens > 28
+                    ):
+                        return False
+                return True
+            dense = parameters["dense_config"]
+            if dense is None:
+                return (
+                    True
+                    if default_dense_payload is None
+                    else _dense_ok(default_dense_payload)
+                )
+            return _dense_ok(dense)
+
+        default_payload = _default_config(query, device).to_dict()
+        if compact_blockscaled(default_payload):
+            eff_preds = (*eff_preds, compact_blockscaled)
+
     return ParameterSpace.create(
         TUNING.knobs,
-        values={
-            "mode": ("quantized",)
-            if query.recipe == "mxfp4"
-            else ("a16",)
-            if query.recipe in BLOCK_CODECS
-            else ("a16", "quantized")
-            if query.activation_mode == "auto"
-            else (query.activation_mode,),
-            "mma_warps": ((2, 4, 8) if mxfp8_tc_gemv else (2, 4))
-            if query.recipe == "mxfp8"
-            else (None, 2, 4, 8)
-            if nvfp4_tc_gemv
-            else (None,),
-            "dense_config": dense_configs,
-            "fuse_swiglu": (False, True)
-            if query.source_activation == "swiglu_bf16"
-            else (False,),
-            "prefill_variant": (None, *active_prefill_variants)
-            if race_prefill_variants
-            else (None,),
-            "a16_backend": a16_backends,
-        },
-        predicates=(
-            eligible,
-            lambda parameters: (
-                parameters["mode"] != "a16"
-                or parameters["tile_n"] != 4
-                or query.num_tokens <= 8
-            ),
-        ),
+        values=values,
+        predicates=preds,
         autotune_effort=query.autotune_effort,
-        efficiency_predicates=(
-            row_padding,
-            narrow_output,
-            expanded_a16,
-            dense_tile_n,
-            prefer_tc_gemv,
-        ),
+        efficiency_predicates=eff_preds,
     )
 
 
@@ -1475,10 +1541,14 @@ def _equivalence(query, device, config):
                     )
                     else "v15_421_dp"
                 )
+        dense_dict = None if dense is None else dense.to_dict()
+        if dense_dict is not None and pv is not None and "prefill_variant" in dense_dict:
+            dense_dict = dict(dense_dict)
+            dense_dict["prefill_variant"] = None
         return {
             "mode": "quantized",
             "fuse_swiglu": config.fuse_swiglu,
-            "dense_config": None if dense is None else dense.to_dict(),
+            "dense_config": dense_dict,
             "prefill_variant": pv,
         }
     if config.a16_backend == "tc_gemv":

@@ -396,6 +396,24 @@ def default_fused_config(query, device, *, ctas_per_row=None, sms: int | None = 
     )
 
 
+DEEP_CTX_QT11_C2_MIN_KV_LEN = 276480
+
+
+def query_tuning_width(query) -> int:
+    """Resolve effective KV width (keys) for deep-context kernel selection.
+
+    Prefers explicit graph ``max_kv_len`` (actual KV budget) over static KV pool
+    capacity shared across short and long prefill graphs.
+    """
+    static_width = int(
+        query.max_candidates or query.max_page_table_width * query.page_size
+    )
+    max_kv_len = int(getattr(query, "max_kv_len", 0) or 0)
+    if max_kv_len > 0:
+        return min(static_width, max_kv_len)
+    return static_width
+
+
 def _single_wave_prefill_q_tile(
     rows: int,
     sms: int,
@@ -406,16 +424,37 @@ def _single_wave_prefill_q_tile(
     compute_capability: tuple[int, int] | None = None,
 ) -> int:
     """Pick the best prefill q_tile balancing SM wave utilization and K-page reuse."""
+    is_sm121 = compute_capability == (12, 1)
     if heads <= 32:
-        # Wave 32 SM120 lock: unlock q_tile=11 ONLY for 1-wave ctas=1 shapes
-        # (rows <= 11 * sms, e.g. rows=2048 -> grid=188, +6-8% faster).
-        # Keep rows > 11 * sms (e.g. r3072, r6144) on q_tile=9, ctas=1 to avoid
-        # ctas=2 merge overhead (+6.3 ms on 128K C=1 prefill).
-        max_q = 11 if (sms > 0 and rows <= 11 * sms) else 9
+        # Unlock q_tile=11 for 1-wave ctas=1 shapes (rows <= 11 * sms) and for
+        # deep-context SM120 dense prefill (width >= DEEP_CTX_QT11_C2_MIN_KV_LEN),
+        # keeping shorter multi-wave prefill on q_tile=9, ctas=1 to avoid
+        # unnecessary ctas=2 merge overhead.
+        if sms > 0 and rows <= 11 * sms:
+            max_q = 11
+        elif (
+            not is_sm121
+            and not hierarchical
+            and sms > 0
+            and width >= DEEP_CTX_QT11_C2_MIN_KV_LEN
+        ):
+            max_q = 11
+        else:
+            max_q = 9
     else:
         max_q = 8
+    min_q = 5 if is_sm121 else 8
     if sms > 0 and 4 * sms < rows <= max_q * sms:
-        for candidate in range(5, max_q + 1):
+        if (
+            not is_sm121
+            and not hierarchical
+            and heads <= 32
+            and max_q == 11
+            and width >= DEEP_CTX_QT11_C2_MIN_KV_LEN
+            and rows > 5 * sms
+        ):
+            return max_q
+        for candidate in range(min_q, max_q + 1):
             if (rows + candidate - 1) // candidate <= sms:
                 return candidate
     if sms > 0 and max_q * sms < rows <= max_q * 2 * sms:
@@ -423,11 +462,11 @@ def _single_wave_prefill_q_tile(
             g_max = (rows + max_q - 1) // max_q
             if (11 * sms) // 4 <= g_max * 2 <= 3 * sms and g_max < (3 * sms) // 2:
                 return max_q
-        for candidate in range(5, max_q + 1):
+        for candidate in range(min_q, max_q + 1):
             if (rows + candidate - 1) // candidate <= 2 * sms:
                 return candidate
     if sms > 0 and rows > max_q * 2 * sms and heads <= 32:
-        if compute_capability == (12, 1) and not hierarchical and heads == 32:
+        if is_sm121 and not hierarchical and heads == 32:
             return _sm121_multiwave_prefill_q_tile(rows, sms, width)
         return max_q
     return 8

@@ -472,6 +472,7 @@ def _query(caps, invocation):
         candidate_topk_blocks=caps.candidate_topk_blocks,
         reserve_sms=caps.reserve_sms,
         active_sm_count=active_sm_count,
+        max_kv_len=int(getattr(caps, "max_kv_len", 0) or 0),
         operands=operands,
     )
 

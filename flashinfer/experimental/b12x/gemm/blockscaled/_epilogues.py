@@ -1115,6 +1115,23 @@ def compile_swiglu_down(
             "device_ordinal": ordinal,
             "prefill_streamk": False if tactic in _SWIGLU_DOWN_DP_TACTICS else None,
         }
+        if common["prefill_streamk"] is None and default_plan.mma_tiler_mn == (
+            128,
+            256,
+        ):
+            from b12x._lib.dense_gemm._prefill_128x256 import (
+                streamk_should_auto_enable,
+            )
+
+            common["prefill_streamk"] = streamk_should_auto_enable(
+                query.rows,
+                query.out_features,
+                1,
+                query.padded_k,
+                sm_count,
+                tile_m=default_plan.mma_tiler_mn[0],
+                tile_n=default_plan.mma_tiler_mn[1],
+            )
         dense = _get_compiled_dense_gemm(**common)
         dense_residual = None
         if (

@@ -17,6 +17,8 @@ from b12x.preparation.tuning import (
 _MHC_MULT = 4
 _MIXES = 24
 _DECODE_SPLIT_THREADS = 256
+_MHC_L2_SIZE_BYTES = 96 << 20
+_DEFAULT_SM_COUNT = 188
 # Off-effort fallback only. The native/TF32 crossover is measured by the race
 # at default and audit effort, so this single-part constant never decides a
 # tuned plan; it exists for `effort=off`, which runs no race at all.
@@ -70,11 +72,13 @@ class MhcConfig:
     projection_k_splits: int
     lagged_prepare: bool = False
     partials_per_cta: int = 4
+    fused_res_cs_store: int = -1
 
     @classmethod
     def from_config(cls, payload: FrozenMapping) -> "MhcConfig":
         expected = frozenset(cls.__dataclass_fields__)
-        if frozenset(payload) != expected:
+        keys = frozenset(payload)
+        if not (expected - {"fused_res_cs_store"} <= keys <= expected):
             raise ValueError(f"mHC config fields must be {sorted(expected)}")
         return cls(
             backend=str(payload["backend"]),
@@ -87,6 +91,7 @@ class MhcConfig:
             projection_k_splits=int(payload["projection_k_splits"]),
             lagged_prepare=payload["lagged_prepare"],
             partials_per_cta=int(payload["partials_per_cta"]),
+            fused_res_cs_store=int(payload.get("fused_res_cs_store", -1)),
         )
 
     def to_dict(self) -> dict[str, object]:
@@ -101,6 +106,7 @@ class MhcConfig:
             "projection_k_splits": self.projection_k_splits,
             "lagged_prepare": self.lagged_prepare,
             "partials_per_cta": self.partials_per_cta,
+            "fused_res_cs_store": self.fused_res_cs_store,
         }
 
 
@@ -266,9 +272,11 @@ def _sm121_fused_default_config(
         budget = sms // m_tiles
         fitting = [ks for ks in g4_splits if ks <= budget]
         if fitting:
-            return _fused_config(query, tile_m=64, k_splits=max(fitting))
+            return _fused_config(
+                query, tile_m=64, k_splits=max(fitting), device=device
+            )
     fallback_ks = 8 if total_steps % 8 == 0 else total_steps
-    return _fused_config(query, tile_m=64, k_splits=fallback_ks)
+    return _fused_config(query, tile_m=64, k_splits=fallback_ks, device=device)
 
 
 def _default_config(query, device):
@@ -354,6 +362,10 @@ def _validate(
         raise ValueError("partials_per_cta must be in [1, 25]")
     if not config.lagged_prepare and config.partials_per_cta != 4:
         raise ValueError("partial grouping requires the fused lagged producer")
+    if config.fused_res_cs_store not in (-1, 0, 1):
+        raise ValueError("fused_res_cs_store must be in (-1, 0, 1)")
+    if config.backend != "tf32_fused" and config.fused_res_cs_store != -1:
+        raise ValueError("fused_res_cs_store only applies to the tf32_fused backend")
     if config.backend == "tf32_gram_proj":
         if not _gram_proj_eligible(query):
             raise ValueError(
@@ -381,7 +393,10 @@ def _validate(
             )
             or config
             != _fused_config(
-                query, config.projection_tile_m, config.projection_k_splits
+                query,
+                config.projection_tile_m,
+                config.projection_k_splits,
+                config.fused_res_cs_store,
             )
         ):
             raise ValueError(
@@ -450,6 +465,53 @@ def mhc_wave_align_enabled(query: MhcQuery | None = None, device=None) -> bool:
     return True
 
 
+def _wave_aligned_k_splits(
+    query: MhcQuery,
+    sm_count: int | None = None,
+) -> tuple[int, ...]:
+    """Compute wave-aligned non-uniform k_splits candidates for tile_m=64 prefill.
+
+    For 188 SMs at H=5120 (total_steps=160, g_steps=4 -> 40 macro units):
+      - M=1024 (16 M-tiles): ks=11 -> 176 CTAs (0.94 waves)
+      - M=2048 (32 M-tiles): ks=11 (352=1.87w), ks=17 (544=2.89w)
+      - M=2560 (40 M-tiles): ks=9  (360=1.91w), ks=14 (560=2.98w)
+      - M=3072 (48 M-tiles): ks=11 (528=2.81w), ks=15 (720=3.83w)
+    """
+    total_steps = query.hidden_size // 32
+    if query.max_tokens < 1024 or total_steps % 4 != 0:
+        return ()
+    max_ks = min(17, total_steps // 4)
+    m_tiles = (query.max_tokens + 63) // 64
+    sms = int(sm_count) if sm_count and sm_count > 0 else _DEFAULT_SM_COUNT
+    found: set[int] = set()
+    for waves in (1, 2, 3, 4):
+        ks = (waves * sms) // m_tiles
+        if 8 <= ks <= max_ks:
+            found.add(ks)
+    return tuple(sorted(found))
+
+
+def _fused_res_cs_store_candidates(
+    query: MhcQuery,
+    device: DeviceIdentity | None = None,
+) -> tuple[int, ...]:
+    """Return fused_res_cs_store knob values (-1=auto, 0=off, 1=on).
+
+    At ``2 * residual_bytes > 96 MiB`` (e.g. ``T >= 1536`` at ``H = 5120``),
+    ``-1`` (auto) enables streaming ``.cs`` stores. At ``T >= 1024`` with
+    ``2 * residual_bytes <= 96 MiB`` (e.g. ``T = 1024`` at ``H = 5120``),
+    races both ``(0, 1)`` on non-SM121 devices so autotuning can select ``.cs``
+    when beneficial.
+    """
+    if _is_sm121(device):
+        return (-1,)
+    if query.max_tokens >= 1024:
+        residual_bytes = int(query.max_tokens) * _MHC_MULT * int(query.hidden_size) * 2
+        if 2 * residual_bytes <= _MHC_L2_SIZE_BYTES:
+            return (0, 1)
+    return (-1,)
+
+
 def _fused_k_splits_legal(
     total_steps: int,
     k_splits: int,
@@ -460,8 +522,8 @@ def _fused_k_splits_legal(
         return False
     if total_steps % k_splits == 0:
         return True
-    # Non-uniform k_splits=15 for H=5120 (total_steps=160 -> 10*12 + 5*8 with g_steps=4).
-    if k_splits == 15 and total_steps == 160:
+    # Non-uniform k_splits when macro units (g_steps=4) cover every split.
+    if total_steps % 4 == 0 and k_splits <= total_steps // 4:
         return True
     return False
 
@@ -484,14 +546,24 @@ def _fused_k_splits_candidates(query, device=None):
     else:
         pool = (8, 10, 16, 20, 40, 80)
     cands = tuple(ks for ks in pool if total_steps % ks == 0)
+    extra: list[int] = []
+    if (
+        query.max_tokens >= 1024
+        and not _is_sm121(device)
+        and mhc_wave_align_enabled(query, device)
+    ):
+        sms = None if device is None else device.sm_count
+        extra.extend(_wave_aligned_k_splits(query, sm_count=sms))
     if query.max_tokens >= 1024 and total_steps == 160:
-        cands = tuple(sorted(set(cands).union((15,))))
+        extra.append(15)
+    if extra:
+        cands = tuple(sorted(set(cands).union(extra)))
     if query.max_tokens < 1024:
         return (*cands, total_steps) if cands else (total_steps,)
     return cands if cands else (total_steps,)
 
 
-def _fused_config(query, tile_m=16, k_splits=None):
+def _fused_config(query, tile_m=16, k_splits=None, res_cs_store=None, device=None):
     total_steps = query.hidden_size // 32
     if query.max_tokens >= 1024 and total_steps % 10 == 0:
         default_ks = 10
@@ -500,6 +572,11 @@ def _fused_config(query, tile_m=16, k_splits=None):
     else:
         default_ks = total_steps
     resolved_splits = default_ks if k_splits is None else int(k_splits)
+    resolved_cs = (
+        _fused_res_cs_store_candidates(query, device)[0]
+        if res_cs_store is None
+        else int(res_cs_store)
+    )
     return MhcConfig(
         backend="tf32_fused",
         projection_tile_m=tile_m,
@@ -509,6 +586,7 @@ def _fused_config(query, tile_m=16, k_splits=None):
         projection_num_m_warps=tile_m // 16,
         projection_num_n_warps=3,
         projection_k_splits=resolved_splits,
+        fused_res_cs_store=resolved_cs,
     )
 
 
@@ -806,6 +884,7 @@ def _tuning_parameters(query: MhcQuery, device: DeviceIdentity | None):
             )
         ),
         "fused_k_splits": _fused_k_splits_candidates(query, device),
+        "fused_res_cs_store": _fused_res_cs_store_candidates(query, device),
         "lagged_prepare": (
             (False, True) if (query.lagged_mix and not decode_pin) else (False,)
         ),
@@ -821,9 +900,26 @@ def _tuning_parameters(query: MhcQuery, device: DeviceIdentity | None):
             if total_k % splits == 0
         ),
     }
+
+    def fused_prefill_tile_m(p):
+        # On prefill M >= 1024 with wave alignment on non-SM121 parts, tile_m=64
+        # unlocks fast_mma + dbuf_b and dominates smaller M tiles; audit lifts
+        # this predicate.
+        if (
+            p["backend"] == "tf32_fused"
+            and query.max_tokens >= 1024
+            and not _is_sm121(device)
+            and mhc_wave_align_enabled(query, device)
+        ):
+            return p["fused_tile_m"] == 64
+        return True
+
     if "tf32_tma" not in backends:
         return ParameterSpace.create(
-            TUNING.knobs, values=values, autotune_effort=_autotune_effort(query)
+            TUNING.knobs,
+            values=values,
+            efficiency_predicates=(fused_prefill_tile_m,),
+            autotune_effort=_autotune_effort(query),
         )
 
     from ._kernels import MHCPrefillTf32ProjectTmaKernel
@@ -983,6 +1079,7 @@ def _tuning_parameters(query: MhcQuery, device: DeviceIdentity | None):
         # devices whose SM count differs from the reference part.
         efficiency_predicates=(
             lagged_prefill_fused,
+            fused_prefill_tile_m,
             resident_grid,
             warp_layout,
             tile_shape,
@@ -998,12 +1095,19 @@ def _materialize_tuning(query, device, choice):
             choice["gram_proj_tile_m"], choice["gram_proj_k_splits"]
         )
     if choice["backend"] == "tf32_fused":
-        return _fused_config(query, choice["fused_tile_m"], choice["fused_k_splits"])
+        return _fused_config(
+            query,
+            choice["fused_tile_m"],
+            choice["fused_k_splits"],
+            choice["fused_res_cs_store"],
+            device=device,
+        )
     values = dict(choice)
     values.pop("gram_proj_tile_m", None)
     values.pop("gram_proj_k_splits", None)
     values.pop("fused_tile_m", None)
     values.pop("fused_k_splits", None)
+    values["fused_res_cs_store"] = -1
     # The production M tile is fixed by its MMA warp layout.
     values["projection_tile_m"] = 16 * values["projection_num_m_warps"]
     config = MhcConfig.from_config(FrozenMapping(values))
@@ -1013,7 +1117,7 @@ def _materialize_tuning(query, device, choice):
 TUNING = TuningContract(
     component_id="norm.mhc",
     query_schema_version=23,
-    config_schema_version=23,
+    config_schema_version=24,
     query_fields=frozenset(MhcQuery.__dataclass_fields__),
     config_fields=frozenset(MhcConfig.__dataclass_fields__),
     encode_query=_encode,
@@ -1022,7 +1126,7 @@ TUNING = TuningContract(
     default_config=_default_config,
     validate_query=_validate_query,
     validate_config=_validate,
-    candidate_contract_version=46,
+    candidate_contract_version=47,
     knobs=(
         Knob(
             name="backend",
@@ -1056,6 +1160,13 @@ TUNING = TuningContract(
             binding=ParameterBinding.COMPILE,
             when=FrozenMapping({"backend": "tf32_fused"}),
             otherwise=16,
+        ),
+        Knob(
+            name="fused_res_cs_store",
+            values=None,
+            binding=ParameterBinding.COMPILE,
+            when=FrozenMapping({"backend": "tf32_fused"}),
+            otherwise=-1,
         ),
         Knob(
             name="lagged_prepare",

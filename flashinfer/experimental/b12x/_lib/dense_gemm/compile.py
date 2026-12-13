@@ -74,6 +74,7 @@ from b12x._lib.dense_gemm._prefill_128x256 import (
     Prefill128x256SwiGLUQuantKernel,
     split_streamk_workspace,
     streamk_rem_tiles,
+    streamk_should_auto_enable,
 )
 from b12x._lib.dense_gemm.kernel import DenseGemmKernel
 from b12x._lib.dense_gemm.policy import _select_default_dense_gemm_plan
@@ -129,6 +130,7 @@ class _DenseGemmLaunch:
         prefill_v15: Optional[bool] = None,
         prefill_atom_241: Optional[bool] = None,
         prefill_streamk: Optional[bool] = None,
+        prefill_m: Optional[int] = None,
     ):
         self._weight_only = weight_only
         self._mma_warps = mma_warps
@@ -203,12 +205,25 @@ class _DenseGemmLaunch:
         self._prefill_128x256_v15 = (
             _prefill_128x256_v15_enabled() if prefill_v15 is None else bool(prefill_v15)
         )
-        self._prefill_128x256_streamk = (
-            (
+        self._prefill_streamk_explicit = prefill_streamk is not None
+        if prefill_streamk is None:
+            auto_streamk = (
                 _prefill_128x256_streamk_enabled()
-                if prefill_streamk is None
-                else bool(prefill_streamk)
+                and prefill_m is not None
+                and streamk_should_auto_enable(
+                    prefill_m,
+                    n,
+                    l,
+                    k,
+                    sm_count,
+                    tile_m=mma_tiler_mn[0],
+                    tile_n=mma_tiler_mn[1],
+                )
             )
+        else:
+            auto_streamk = bool(prefill_streamk)
+        self._prefill_128x256_streamk = (
+            auto_streamk
             and self._prefill_128x256_v15
             and (k >= STREAMK_MIN_K_TILES * 64)
         )
@@ -1297,7 +1312,7 @@ def _get_compiled_prefill_128x256_swiglu_quant(
         0,
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
-            "gemm.dense.p128x256_swiglu_quant", 4, compile_key
+            "gemm.dense.p128x256_swiglu_quant", 5, compile_key
         ),
     )
 
@@ -2831,7 +2846,7 @@ def _get_compiled_dense_gemm(
                 0,
                 current_cuda_stream(),
                 compile_spec=KernelCompileSpec.from_key(
-                    "gemm.dense.p128x256", 8, compile_key
+                    "gemm.dense.p128x256", 9, compile_key
                 ),
             )
         else:
@@ -2842,7 +2857,7 @@ def _get_compiled_dense_gemm(
                 0,
                 current_cuda_stream(),
                 compile_spec=KernelCompileSpec.from_key(
-                    "gemm.dense.p128x256", 7, compile_key
+                    "gemm.dense.p128x256", 8, compile_key
                 ),
             )
     elif strided_a:
@@ -2929,7 +2944,7 @@ def _get_compiled_dense_gemm(
             sk_locks = None
             max_sk_slots = 0
             if launch._prefill_128x256_streamk and streamk_workspace_gpu is not None:
-                rem_tiles = streamk_rem_tiles(
+                auto_ok = launch._prefill_streamk_explicit or streamk_should_auto_enable(
                     m,
                     n,
                     l,
@@ -2937,6 +2952,19 @@ def _get_compiled_dense_gemm(
                     launch._max_active_clusters,
                     tile_m=launch._mma_tiler_mn[0],
                     tile_n=launch._mma_tiler_mn[1],
+                )
+                rem_tiles = (
+                    streamk_rem_tiles(
+                        m,
+                        n,
+                        l,
+                        k,
+                        launch._max_active_clusters,
+                        tile_m=launch._mma_tiler_mn[0],
+                        tile_n=launch._mma_tiler_mn[1],
+                    )
+                    if auto_ok
+                    else 0
                 )
                 if rem_tiles > 0:
                     sk_partials, sk_locks, max_sk_slots = split_streamk_workspace(

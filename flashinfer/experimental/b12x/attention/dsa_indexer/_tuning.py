@@ -62,6 +62,7 @@ class DsaIndexerQuery:
     candidate_topk_blocks: int = 0
     reserve_sms: int = 0
     active_sm_count: int = 0
+    max_kv_len: int = 0
     autotune_effort: str = field(default_factory=capture_autotune_effort)
 
 
@@ -123,6 +124,8 @@ def _validate_query(query: DsaIndexerQuery, _device: DeviceIdentity | None) -> N
         raise ValueError("unsupported DSA route")
     if query.page_size <= 0 or query.max_q_rows <= 0 or query.top_k <= 0:
         raise ValueError("DSA capacities must be positive")
+    if int(query.max_kv_len) < 0:
+        raise ValueError("DSA max_kv_len must be non-negative")
     if not isinstance(query.operands, FrozenMapping):
         raise TypeError("DSA declarations require immutable operand metadata")
     if query.cache_format not in ("fp8", "mxfp4"):
@@ -422,10 +425,16 @@ def _partial_bytes_per_cta(query) -> int:
 def _parameters(query, device):
     choices = (None,)
     if query.cache_format == "mxfp4":
-        from ._mxfp4_tuning import default_ctas, multiquery_ctas, multiquery_q_tile
+        from ._mxfp4_tuning import (
+            default_ctas,
+            multiquery_ctas,
+            multiquery_q_tile,
+            query_tuning_width,
+        )
 
         eff_sms = effective_device_sms(query, device)
         width = query.max_candidates or query.max_page_table_width * query.page_size
+        tuning_width = query_tuning_width(query)
         tiles = max(1, (width + 511) // 512)
         def_c = default_ctas(query.max_q_rows, width, eff_sms)
         requires_mq_dense = _requires_multiquery_dense(query)
@@ -438,7 +447,7 @@ def _parameters(query, device):
             mq_qt = multiquery_q_tile(
                 query.max_q_rows,
                 query.num_q_heads,
-                width=width,
+                width=tuning_width,
                 sms=eff_sms,
                 num_requests=num_req,
                 request_aligned=req_aligned,
@@ -446,7 +455,7 @@ def _parameters(query, device):
             )
             mq_cap = multiquery_ctas(
                 query.max_q_rows,
-                width,
+                tuning_width,
                 eff_sms,
                 mq_qt,
                 num_groups=num_req if req_aligned and mq_qt <= 6 else None,
@@ -461,14 +470,14 @@ def _parameters(query, device):
             mq_qt = multiquery_q_tile(
                 query.max_q_rows,
                 query.num_q_heads,
-                width=width,
+                width=tuning_width,
                 hierarchical=bool(query.candidate_topk_blocks),
                 sms=eff_sms,
                 compute_capability=device_compute_capability(device),
             )
             mq_cap = multiquery_ctas(
                 query.max_q_rows,
-                width,
+                tuning_width,
                 eff_sms,
                 mq_qt,
                 hierarchical=bool(query.candidate_topk_blocks),
@@ -633,7 +642,7 @@ def _parameters(query, device):
                 default_qt = multiquery_q_tile(
                     query.max_q_rows,
                     query.num_q_heads,
-                    width=width,
+                    width=tuning_width,
                     hierarchical=False,
                     sms=eff_sms,
                     num_requests=_query_num_requests(query),
@@ -664,6 +673,45 @@ def _parameters(query, device):
             and fused["ordered_output"]
         )
 
+    eff_preds: list = [proven_variants]
+    if query.cache_format == "mxfp4" and not is_sm121_device(device):
+        multi_grid = len({c["ctas_per_row"] for c in choices if c is not None}) > 1
+
+        def _base_grid_layout(ctas: int) -> str:
+            if query.max_q_rows <= 65535:
+                return "row_major"
+            if ctas <= 65535:
+                return "slice_major"
+            return "flat"
+
+        def compact_variants(p):
+            fused = p["mxfp4"]
+            if fused is None or fused["mxfp4_small_output"]:
+                return True
+            ctas = fused["ctas_per_row"]
+            base_grid = _base_grid_layout(ctas)
+            if fused["grid_layout"] == "slice_major" and base_grid != "slice_major":
+                return False
+            if multi_grid and ctas != def_c and fused["grid_layout"] != base_grid:
+                return False
+            if fused["mxfp4_query_offset_mode"] in (1, 2):
+                return False
+            if fused["mxfp4_warp_weights"]:
+                return False
+            if fused["mxfp4_partition_count"] == 4:
+                return False
+            if fused["mxfp4_cutoff_strategy"] == "shared":
+                return False
+            if fused["mxfp4_threads"] == 512 and fused["mxfp4_coop_residency"] == 1:
+                return False
+            return True
+
+        if any(
+            proven_variants({"mxfp4": c}) and compact_variants({"mxfp4": c})
+            for c in choices
+        ):
+            eff_preds.append(compact_variants)
+
     return ParameterSpace.create(
         TUNING.knobs,
         values={
@@ -671,14 +719,14 @@ def _parameters(query, device):
             "fused_merge": (FUSED_MERGE_AUTO,),
             "mxfp4": choices,
         },
-        efficiency_predicates=(proven_variants,),
+        efficiency_predicates=tuple(eff_preds),
         autotune_effort=query.autotune_effort,
     )
 
 
 TUNING = TuningContract(
     component_id="attention.dsa_indexer",
-    query_schema_version=25,
+    query_schema_version=26,
     config_schema_version=25,
     query_fields=frozenset(DsaIndexerQuery.__dataclass_fields__),
     config_fields=frozenset(DsaIndexerConfig.__dataclass_fields__),
@@ -693,7 +741,7 @@ TUNING = TuningContract(
         Knob(name="fused_merge", values=None, binding=ParameterBinding.COMPILE),
         Knob(name="mxfp4", values=None, binding=ParameterBinding.COMPILE),
     ),
-    candidate_contract_version=18,
+    candidate_contract_version=19,
     equivalence_key=_equivalence,
     parameters=_parameters,
     materialize=lambda query, device, choice: DsaIndexerConfig.from_config(choice),

@@ -1,0 +1,554 @@
+"""Host-only CPU verification for lossless SM120 prefill tuning defaults and predicates."""
+
+from __future__ import annotations
+
+import inspect
+from dataclasses import replace
+
+import pytest
+
+from b12x.preparation import DeviceIdentity, FrozenMapping
+
+SM120 = DeviceIdentity("nvidia", (12, 0), 188, "Synthetic SM120")
+SM121 = DeviceIdentity("nvidia", (12, 1), 48, "Synthetic SM121")
+
+
+def test_dsa_min_qtile8_and_deep_ctx_max_kv_len() -> None:
+    from b12x.attention import dsa_indexer
+    from b12x.attention.dsa_indexer._mxfp4_preparation import (
+        _multiquery_dense_spec,
+        _multiquery_hierarchical_spec,
+    )
+    from b12x.attention.dsa_indexer._mxfp4_tuning import (
+        DEEP_CTX_QT11_C2_MIN_KV_LEN,
+        multiquery_ctas,
+        multiquery_q_tile,
+        query_tuning_width,
+    )
+    from b12x.attention.dsa_indexer._tuning import TUNING
+    from b12x.attention.dsa_indexer.mxfp4 import (
+        MultiQueryFusedMXFP4,
+        _FusedStateReset,
+    )
+
+    assert DEEP_CTX_QT11_C2_MIN_KV_LEN == 276480
+
+    # min_qtile=8 prevents q_tile=7 selection on 2304 / 2560 row prefill chunks.
+    assert multiquery_q_tile(2304, 32, width=8192, sms=188) == 8
+    assert multiquery_q_tile(2560, 32, width=32768, sms=188) == 8
+
+    # Bounded max_kv_len (< threshold) keeps q_tile=9, ctas=1 even on a 2.4M static pool.
+    caps_128k = dsa_indexer.Caps(
+        device="cpu",
+        num_q_heads=32,
+        max_q_rows=3072,
+        max_page_table_width=37500,
+        topk=512,
+        page_size=64,
+        cache_format="mxfp4",
+        max_kv_len=131072,
+    )
+    q_128k = dsa_indexer.plan(caps_128k).query
+    assert q_128k.max_kv_len == 131072
+    assert query_tuning_width(q_128k) == 131072
+    cfg_128k = TUNING.default_config(q_128k, SM120)
+    assert _multiquery_dense_spec(q_128k, cfg_128k, SM120) == (9, 1)
+
+    caps_256k = replace(caps_128k, max_kv_len=262144)
+    q_256k = dsa_indexer.plan(caps_256k).query
+    assert query_tuning_width(q_256k) == 262144
+    cfg_256k = TUNING.default_config(q_256k, SM120)
+    assert _multiquery_dense_spec(q_256k, cfg_256k, SM120) == (9, 1)
+
+    caps_below = replace(caps_128k, max_kv_len=DEEP_CTX_QT11_C2_MIN_KV_LEN - 1)
+    q_below = dsa_indexer.plan(caps_below).query
+    cfg_below = TUNING.default_config(q_below, SM120)
+    assert _multiquery_dense_spec(q_below, cfg_below, SM120) == (9, 1)
+
+    # Deep context (max_kv_len >= DEEP_CTX_QT11_C2_MIN_KV_LEN) unlocks (11, 2) for dense prefill.
+    caps_512k = replace(caps_128k, max_kv_len=524288)
+    q_512k = dsa_indexer.plan(caps_512k).query
+    assert query_tuning_width(q_512k) == 524288
+    cfg_512k = TUNING.default_config(q_512k, SM120)
+    assert _multiquery_dense_spec(q_512k, cfg_512k, SM120) == (11, 2)
+    assert multiquery_q_tile(3072, 32, width=DEEP_CTX_QT11_C2_MIN_KV_LEN, sms=188) == 11
+    assert multiquery_ctas(3072, DEEP_CTX_QT11_C2_MIN_KV_LEN, 188, 11) == 2
+
+    # Deep-context intermediate tail rows (e.g. 512k tail chunk rows=1408) prefer q_tile=11
+    # for +37.5% K-page reuse while mid-context and hierarchical stay on q_tile=8.
+    assert multiquery_q_tile(1408, 32, width=534528, sms=188) == 11
+    assert multiquery_ctas(1408, 534528, 188, 11) == 2
+    assert multiquery_q_tile(1024, 32, width=534528, sms=188) == 11
+    assert multiquery_ctas(1024, 534528, 188, 11) == 2
+    assert multiquery_q_tile(1408, 32, width=131072, sms=188) == 8
+    assert multiquery_q_tile(1408, 32, width=534528, sms=188, hierarchical=True) == 8
+
+    # Hierarchical prefill stays on q_tile=9 at deep context (no deep-ctx q_tile=11 unlock).
+    assert (
+        multiquery_q_tile(
+            3072, 32, width=524288, sms=188, hierarchical=True
+        )
+        == 9
+    )
+    caps_hier = dsa_indexer.Caps(
+        device="cpu",
+        num_q_heads=32,
+        max_q_rows=2048,
+        max_page_table_width=4096,
+        topk=512,
+        page_size=64,
+        cache_format="mxfp4",
+        candidate_topk_blocks=2048,
+        max_kv_len=262144,
+    )
+    q_hier = dsa_indexer.plan(caps_hier).query
+    cfg_hier = TUNING.default_config(q_hier, SM120)
+    assert _multiquery_hierarchical_spec(q_hier, cfg_hier, SM120)[:2] == (11, 1)
+
+    # Negative max_kv_len is rejected.
+    with pytest.raises(ValueError, match="max_kv_len"):
+        dsa_indexer.Caps(
+            device="cpu",
+            num_q_heads=32,
+            max_q_rows=16,
+            max_page_table_width=64,
+            topk=512,
+            page_size=64,
+            cache_format="mxfp4",
+            max_kv_len=-1,
+        )
+
+    # blk1024_kpref_batch activates cleanly when k_prefetch is gated off (q_tile 8/9 PDL or ctas>1).
+    k_q9_pdl = MultiQueryFusedMXFP4(32, 128, ctas=1, q_tile=9, use_pdl=True)
+    assert k_q9_pdl.k_prefetch is False
+    assert k_q9_pdl.blk1024_kpref_batch is True
+    assert "blk1024_kpref_batch" in k_q9_pdl.local_compile_key()
+
+    k_q11_pdl = MultiQueryFusedMXFP4(32, 128, ctas=1, q_tile=11, use_pdl=True)
+    assert k_q11_pdl.k_prefetch is True
+    assert k_q11_pdl.blk1024_kpref_batch is False
+
+    # _FusedStateReset accepts runtime groups (row-deduplicated).
+    sig = inspect.signature(_FusedStateReset.__init__)
+    assert "groups" not in sig.parameters
+    call_sig = inspect.signature(_FusedStateReset.__call__)
+    assert "groups" in call_sig.parameters
+
+
+def test_dsa_compact_efficiency_predicate_prunes_default_and_lifts_in_audit() -> None:
+    from b12x.attention import dsa_indexer
+    from b12x.attention.dsa_indexer._tuning import TUNING
+
+    caps = dsa_indexer.Caps(
+        device="cpu",
+        num_q_heads=32,
+        max_q_rows=4,
+        max_page_table_width=512,
+        topk=512,
+        page_size=64,
+        cache_format="mxfp4",
+    )
+    q_default = replace(dsa_indexer.plan(caps).query, autotune_effort="default")
+    q_audit = replace(q_default, autotune_effort="audit")
+    default_cfg = TUNING.default_config(q_default, SM120)
+
+    default_choices = {cfg for _, cfg in TUNING.choices(q_default, SM120)}
+    audit_choices = {cfg for _, cfg in TUNING.choices(q_audit, SM120)}
+    assert default_cfg in default_choices
+    assert default_choices < audit_choices
+    assert all(not c.mxfp4.mxfp4_warp_weights for c in default_choices)
+    assert all(c.mxfp4.mxfp4_partition_count != 4 for c in default_choices)
+    assert any(c.mxfp4.mxfp4_warp_weights for c in audit_choices)
+
+
+def test_mhc_wave_ksplits_cs_threshold_and_t1024_knob() -> None:
+    from b12x.norm.mhc import _fused_tf32, _tuning
+
+    # Lowered .cs threshold: 2 * residual_bytes > 96 MiB (residual_bytes > 48 MiB).
+    t1024_bytes = 1024 * 4 * 5120 * 2  # 40 MiB -> 2x = 80 MiB <= 96 MiB
+    t1536_bytes = 1536 * 4 * 5120 * 2  # 60 MiB -> 2x = 120 MiB > 96 MiB
+    assert _fused_tf32.mhc_default_res_cs_store(t1024_bytes, is_decode=False) is False
+    assert _fused_tf32.mhc_default_res_cs_store(t1536_bytes, is_decode=False) is True
+    assert _fused_tf32.mhc_default_res_cs_store(t1024_bytes, is_decode=True) is True
+
+    def make_mhc_query(max_tokens: int, effort: str = "default"):
+        return _tuning.MhcQuery(
+            operation="post_pre",
+            dtype="bfloat16",
+            max_tokens=max_tokens,
+            hidden_size=5120,
+            split_k=80,
+            block_k=256,
+            block_h=512,
+            sinkhorn_iters=20,
+            rms_eps=1e-6,
+            hc_eps=1e-6,
+            norm_eps=1e-6,
+            has_norm_weight=True,
+            norm_weight_dtype="bfloat16",
+            has_fn_bf16=False,
+            collapse_weighted=False,
+            bf16x2_eligible=True,
+            output_mode="provided",
+            lagged_mix=True,
+            smem_limit=101376,
+            controls=FrozenMapping({"B12X_AUTOTUNE_EFFORT": effort}),
+        )
+
+    # Wave-aligned non-uniform k_splits candidates at SM120 (188 SMs, H=5120).
+    for tokens, expected_ks in (
+        (1024, {11}),
+        (2048, {11, 17}),
+        (2560, {9, 14}),
+        (3072, {11, 15}),
+    ):
+        q = make_mhc_query(tokens)
+        cands = set(_tuning._fused_k_splits_candidates(q, SM120))
+        assert expected_ks <= cands, f"M={tokens}: expected {expected_ks} in {cands}"
+
+    # T=1024 races fused_res_cs_store in (0, 1) on SM120; T>=1536 uses auto (-1).
+    q1024 = make_mhc_query(1024)
+    q3072 = make_mhc_query(3072)
+    assert _tuning._fused_res_cs_store_candidates(q1024, SM120) == (0, 1)
+    assert _tuning._fused_res_cs_store_candidates(q3072, SM120) == (-1,)
+    # SM121 preserves auto (-1) fused_res_cs_store.
+    assert _tuning._fused_res_cs_store_candidates(q1024, SM121) == (-1,)
+
+    # Efficiency predicate locks fused_tile_m=64 in default effort and lifts in audit.
+    default_cfgs = {c for _, c in _tuning.TUNING.choices(q1024, SM120)}
+    audit_cfgs = {
+        c for _, c in _tuning.TUNING.choices(make_mhc_query(1024, "audit"), SM120)
+    }
+    assert _tuning.TUNING.default_config(q1024, SM120) in default_cfgs
+    assert default_cfgs < audit_cfgs
+    assert {c.fused_res_cs_store for c in default_cfgs} == {0, 1}
+    assert {c.projection_tile_m for c in default_cfgs} == {64}
+    assert {
+        c.projection_tile_m for c in audit_cfgs if c.backend == "tf32_fused"
+    } == {16, 32, 64}
+
+
+def test_dense_gemm_shortk_dp_swiglu_direct_and_compact_predicates() -> None:
+    from b12x._lib.dense_gemm._prefill_128x256 import (
+        Prefill128x256SwiGLUQuantKernel,
+        streamk_should_auto_enable,
+    )
+    from b12x._lib.dense_gemm.policy import _select_default_mma_tiler_mn
+    from b12x.gemm._tuning import TUNING as DENSE_TUNING, DenseGemmQuery
+    from b12x.gemm.blockscaled._tuning import (
+        TUNING as BS_TUNING,
+        BlockscaledQuery,
+    )
+    from b12x.gemm.wo_projection._tuning import (
+        TUNING as WO_TUNING,
+        WoProjectionQuery,
+    )
+
+    # Short-K multi-wave (full_waves >= 3, k_tiles < 16) prefers DP automatically.
+    for m in (4224, 6144, 7680):
+        assert streamk_should_auto_enable(m, 5120, 1, 768, 188) is False
+    # Deeper K (k_tiles >= 16) retains Stream-K eligibility.
+    assert streamk_should_auto_enable(4224, 5120, 1, 1024, 188) is True
+
+    # Direct BF16 SwiGLU helper is present on Prefill128x256SwiGLUQuantKernel.
+    assert hasattr(Prefill128x256SwiGLUQuantKernel, "_swiglu_exact_prod_f32")
+
+    # Engram M=25..48 (K=2048, N>=20480) selects (64, 64) on high-SM parts.
+    for m in (25, 36, 48):
+        assert (
+            _select_default_mma_tiler_mn(
+                m=m,
+                n=25600,
+                sm_count=188,
+                is_mxfp8=True,
+                expected_m=m,
+                k=2048,
+            )
+            == (64, 64)
+        )
+
+    # Compact efficiency predicates on dense, blockscaled, and wo_projection preserve
+    # default membership and off <= default <= audit while pruning dominated configs.
+    dq = DenseGemmQuery(
+        recipe="mxfp8",
+        entry_point="gemm.mm",
+        weight_storage="native",
+        max_rows=3072,
+        out_features=5120,
+        in_features=2048,
+        batch=1,
+        output_dtype="bfloat16",
+        expected_m=3072,
+        workspace_form="provided",
+        autotune_effort="default",
+    )
+    d_def = DENSE_TUNING.default_config(dq, SM120)
+    d_default = {c for _, c in DENSE_TUNING.choices(dq, SM120)}
+    d_audit = {
+        c for _, c in DENSE_TUNING.choices(replace(dq, autotune_effort="audit"), SM120)
+    }
+    assert d_def in d_default
+    assert d_default < d_audit
+
+    bq = BlockscaledQuery(
+        recipe="mxfp8",
+        num_tokens=3072,
+        out_features=5120,
+        in_features=2048,
+        padded_in_features=2048,
+        activation_mode="auto",
+        expected_m=3072,
+        workspace_form="provided",
+        autotune_effort="default",
+    )
+    b_default = {c for _, c in BS_TUNING.choices(bq, SM120)}
+    b_audit = {
+        c for _, c in BS_TUNING.choices(replace(bq, autotune_effort="audit"), SM120)
+    }
+    assert BS_TUNING.default_config(bq, SM120) in b_default
+    assert b_default < b_audit
+
+    wq = WoProjectionQuery(
+        dtype="bfloat16",
+        max_tokens=3072,
+        groups=4,
+        group_width=4096,
+        rank=1024,
+        hidden=5120,
+        autotune_effort="default",
+    )
+    w_default = {c for _, c in WO_TUNING.choices(wq, SM120)}
+    w_audit = {
+        c for _, c in WO_TUNING.choices(replace(wq, autotune_effort="audit"), SM120)
+    }
+    assert WO_TUNING.default_config(wq, SM120) in w_default
+    assert w_default < w_audit
+
+
+def test_sparse_mla_prefill_mg_idx_u64_blk320_htile1_first() -> None:
+    from b12x.attention._shared.mla.prefill_mg import UnifiedPrefillMGKernel
+    from b12x.attention._shared.mla.smem_mg import make_smem_layout_mg
+    from b12x.attention._shared.mla.traits import (
+        ComputeMode,
+        ModelType,
+        ScaleFormat,
+        make_unified_traits,
+    )
+
+    traits = make_unified_traits(
+        ModelType.DSV41,
+        ComputeMode.BF16,
+        ScaleFormat.NVFP4_E4M3,
+    )
+    layout = make_smem_layout_mg(traits, mg_n_hg=2)
+
+    kernel = UnifiedPrefillMGKernel(
+        traits,
+        layout,
+        page_block_size=64,
+        num_tiles=8,
+        replicate_h=2,
+        num_heads=64,
+        q_stride=(32768, 512, 1),
+        indices_stride0=512,
+        output_stride=(32768, 512, 1),
+        out_lse_stride=(64, 1),
+        has_sink=False,
+        topk=512,
+        idx_u64_mask=True,
+        blk320=True,
+        htile1_first=True,
+    )
+    assert kernel.idx_u64_mask is True
+    assert kernel.blk320 is True
+    assert kernel.htile1_first is True
+    assert kernel.block_threads == 384
+    assert kernel.io_threads == 64
+    assert kernel.io_barrier_threads == 320
+
+    # When replicate_h == 1, htile1_first automatically stays False.
+    kernel_r1 = UnifiedPrefillMGKernel(
+        traits,
+        layout,
+        page_block_size=64,
+        num_tiles=8,
+        replicate_h=1,
+        num_heads=32,
+        q_stride=(16384, 512, 1),
+        indices_stride0=512,
+        output_stride=(16384, 512, 1),
+        out_lse_stride=(32, 1),
+        has_sink=False,
+        topk=512,
+        idx_u64_mask=True,
+        blk320=True,
+        htile1_first=True,
+    )
+    assert kernel_r1.htile1_first is False
+    assert kernel_r1.blk320 is True
+    assert kernel_r1.idx_u64_mask is True
+
+
+def test_blockscaled_3d_preencoded_qb_races_prefill_variants_and_auto_sk_guard() -> None:
+    import cutlass
+    import torch
+
+    from b12x._lib.dense_gemm._prefill_128x256 import streamk_should_auto_enable
+    from b12x._lib.dense_gemm.compile import _DenseGemmLaunch
+    from b12x._lib.dense_gemm.config import _DenseGemmPolicy
+    from b12x.gemm import blockscaled
+    from b12x.gemm._tuning import TUNING as DENSE_TUNING, DenseGemmQuery
+    from b12x.gemm.blockscaled._tuning import TUNING as BS_TUNING, BlockscaledQuery
+
+    m, n, k, l = 3072, 32768, 1280, 1
+    assert streamk_should_auto_enable(m, n, l, k, 188) is False
+
+    # Construct 3D pre-encoded MXFP8 operands on meta matching q_b (3072x32768x1280).
+    a = torch.empty((m, k, l), dtype=torch.float8_e4m3fn, device="meta")
+    b = torch.empty((n, k, l), dtype=torch.float8_e4m3fn, device="meta")
+    k_blocks = k // 128
+    m_blocks = m // 128
+    n_blocks = n // 128
+    sfa = torch.empty_strided(
+        (32, 4, m_blocks, 4, k_blocks, l),
+        (16, 4, k_blocks * 512, 1, 512, m_blocks * k_blocks * 512),
+        dtype=torch.float8_e8m0fnu,
+        device="meta",
+    )
+    sfb = torch.empty_strided(
+        (32, 4, n_blocks, 4, k_blocks, l),
+        (16, 4, k_blocks * 512, 1, 512, n_blocks * k_blocks * 512),
+        dtype=torch.float8_e8m0fnu,
+        device="meta",
+    )
+    out = torch.empty((m, n, l), dtype=torch.bfloat16, device="meta")
+    q = blockscaled.query_from_call(
+        (a, sfa),
+        (b, sfb),
+        out=out,
+        expected_m=m,
+        ab_dtype="float8_e4m3fn",
+        sf_dtype="float8_e8m0fnu",
+        sf_vec_size=32,
+    )
+    assert isinstance(q, DenseGemmQuery)
+    assert q.entry_point == "gemm.blockscaled.mm"
+
+    choices = [cfg for _, cfg in DENSE_TUNING.choices(q, SM120)]
+    variants_128x256 = {
+        cfg.prefill_variant
+        for cfg in choices
+        if (cfg.tile_m, cfg.tile_n, cfg.tile_k) == (128, 256, 64)
+        and not cfg.swap_ab
+        and cfg.split_k_slices == 1
+    }
+    assert "v15_421_dp" in variants_128x256
+    assert "v15_241_dp" in variants_128x256
+
+    # _DenseGemmLaunch with prefill_streamk=None must respect streamk_should_auto_enable.
+    policy = _DenseGemmPolicy(False, False, False, 1, False, True, False)
+    launch_qb = _DenseGemmLaunch(
+        n=n,
+        k=k,
+        l=l,
+        c_l=l,
+        a_major="k",
+        b_major="k",
+        c_major="n",
+        ab_dtype=cutlass.Float8E4M3FN,
+        sf_dtype=cutlass.Float8E8M0FNU,
+        c_dtype=cutlass.BFloat16,
+        alpha_dtype=cutlass.Float32,
+        sf_vec_size=32,
+        mma_k=64,
+        tile_k=64,
+        mma_tiler_mn=(128, 256),
+        cluster_shape_mn=(1, 1),
+        policy=policy,
+        sm_count=188,
+        sm_version="sm_120",
+        load_path="tma",
+        swap_ab=False,
+        sfb_k_reuse=False,
+        prefill_streamk=None,
+        prefill_m=m,
+    )
+    assert launch_qb._prefill_128x256_streamk is False
+    assert launch_qb._prefill_128x256_atom241 is False
+
+    # Without prefill_m, prefill_streamk=None does not blindly force v15_241_sk.
+    launch_no_m = _DenseGemmLaunch(
+        n=n,
+        k=k,
+        l=l,
+        c_l=l,
+        a_major="k",
+        b_major="k",
+        c_major="n",
+        ab_dtype=cutlass.Float8E4M3FN,
+        sf_dtype=cutlass.Float8E8M0FNU,
+        c_dtype=cutlass.BFloat16,
+        alpha_dtype=cutlass.Float32,
+        sf_vec_size=32,
+        mma_k=64,
+        tile_k=64,
+        mma_tiler_mn=(128, 256),
+        cluster_shape_mn=(1, 1),
+        policy=policy,
+        sm_count=188,
+        sm_version="sm_120",
+        load_path="tma",
+        swap_ab=False,
+        sfb_k_reuse=False,
+        prefill_streamk=None,
+    )
+    assert launch_no_m._prefill_128x256_streamk is False
+    assert launch_no_m._prefill_128x256_atom241 is False
+
+    # Auto-eligible Stream-K shape (1024x5120x4096) enables Stream-K when prefill_m is provided.
+    assert streamk_should_auto_enable(1024, 5120, 1, 4096, 188) is True
+    launch_sk = _DenseGemmLaunch(
+        n=5120,
+        k=4096,
+        l=1,
+        c_l=1,
+        a_major="k",
+        b_major="k",
+        c_major="n",
+        ab_dtype=cutlass.Float8E4M3FN,
+        sf_dtype=cutlass.Float8E8M0FNU,
+        c_dtype=cutlass.BFloat16,
+        alpha_dtype=cutlass.Float32,
+        sf_vec_size=32,
+        mma_k=64,
+        tile_k=64,
+        mma_tiler_mn=(128, 256),
+        cluster_shape_mn=(1, 1),
+        policy=policy,
+        sm_count=188,
+        sm_version="sm_120",
+        load_path="tma",
+        swap_ab=False,
+        sfb_k_reuse=False,
+        prefill_streamk=None,
+        prefill_m=1024,
+    )
+    assert launch_sk._prefill_128x256_streamk is True
+    assert launch_sk._prefill_128x256_atom241 is True
+
+    # BlockscaledConfig keeps prefill_variant at BlockscaledConfig level with no duplicates.
+    bq = BlockscaledQuery(
+        recipe="mxfp8",
+        num_tokens=3072,
+        out_features=5120,
+        in_features=2048,
+        padded_in_features=2048,
+        activation_mode="auto",
+        expected_m=3072,
+        workspace_form="provided",
+        autotune_effort="default",
+    )
+    bs_choices = [cfg for _, cfg in BS_TUNING.choices(bq, SM120)]
+    for cfg in bs_choices:
+        if cfg.dense_config is not None:
+            assert cfg.dense_config.get("prefill_variant") is None
