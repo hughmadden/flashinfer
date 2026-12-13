@@ -508,18 +508,15 @@ class PcieIpcAllReduceWorkspace:
         )
 
     def _warn_stale_tuned_entry(self, tactic) -> None:
-        """Say once that the cache holds entries this build no longer accepts."""
+        """Say once that a measured tactic cannot serve the current shape."""
         if self._warned_stale_entry:
             return
         self._warned_stale_entry = True
         warnings.warn(
             f"PCIe IPC all-reduce ignored a tuned entry from {self._tune_cache}: "
-            f"tactic {tactic!r} is not launchable in this build, so this shape "
-            "falls back to a seed configuration. The cache key still matches, "
-            "so this is not a stale workspace -- it is a cache written before "
-            "the set of legal configurations narrowed. Re-tune to regain the "
-            "measured configurations; other shapes in the same file may still "
-            "be in use, so the loss is partial and otherwise unsignalled.",
+            f"tactic {tactic!r} cannot serve this shape, so it falls back to "
+            "the seed. Check the bucket's shard alignment or re-tune with "
+            "the current build.",
             UserWarning,
             stacklevel=4,
         )
@@ -669,18 +666,10 @@ class PcieIpcAllReduceWorkspace:
                 tuning_config,
                 inputs=[inp],
             )
-        config = resolve_tuned_config(seed, tactic, self.world_size, self.max_blocks)
+        config = resolve_tuned_config(
+            seed, tactic, self.world_size, self.max_blocks, inp.numel()
+        )
         if tactic != TABLE_TACTIC and config is seed:
-            # A matching key with an unusable value: world size, profile,
-            # max_blocks, max_numel, dtype and the tune version are all in the
-            # key, so the legal set narrowed without the version moving with it.
-            #
-            # Worth its own message because the two existing ones cannot reach
-            # it: both are gated on `_tuned_configs_loaded`, which is settled
-            # from the loaded *keys*, so they ask "did anyone tune this?" and
-            # not "is this value still legal?". The loss is otherwise silent
-            # and partial -- some shapes keep their tuned configuration, others
-            # quietly drop to the seed.
             self._warn_stale_tuned_entry(tactic)
 
         # Unconditional, even when the cache missed and `config is seed`. The

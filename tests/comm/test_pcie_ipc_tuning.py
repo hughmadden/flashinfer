@@ -536,7 +536,7 @@ def _synthesise_cache(monkeypatch, *entries) -> None:
 def test_original_and_memop_cache_namespaces_remain_loadable(
     memop_supported, monkeypatch, tmp_path
 ) -> None:
-    """Original v3 caches still hit; enabled SM120 keeps a separate v5 key."""
+    """Original v3 and slow-hop SM120 v5 caches still hit."""
     from flashinfer.autotuner import AutoTuner
 
     workspace_fields = dict(
@@ -544,7 +544,8 @@ def test_original_and_memop_cache_namespaces_remain_loadable(
     )
     # Literal persisted formats, independent of the current key builder.
     if memop_supported:
-        head = (5, 4, PROFILE_ROOTCPLX, 128, 6144 * 128, True, 0)
+        workspace_fields["slow_hops"] = 1
+        head = (5, 4, PROFILE_ROOTCPLX, 128, 6144 * 128, True, 1)
     else:
         head = (3, 4, PROFILE_ROOTCPLX, 128, 6144 * 128)
     extras = head + ("torch.bfloat16",)
@@ -583,6 +584,27 @@ def test_original_and_memop_cache_namespaces_remain_loadable(
     )
     assert hit and runner_id == 0
     assert loaded_tactic == tactic
+
+
+def test_folded_ring_does_not_reuse_neighbor_only_timings(monkeypatch):
+    # The v5 search never compared its winner against the folded route.
+    old = (5, 4, PROFILE_ROOTCPLX, 128, 6144 * 128, True, 0, "torch.bfloat16")
+    _synthesise_cache(monkeypatch, old)
+    assert not tuning.cache_covers_workspace(4, PROFILE_ROOTCPLX, 128, 6144 * 128, True)
+
+
+def test_folded_ring_bucket_requires_whole_live_shards():
+    # A legal four-row measurement can cover five rows of the same width.
+    # At H=4104 that fifth row leaves one extra pack outside the four shards.
+    hidden = 4104
+    tactic = (int(IpcVariant.COPY_ENGINE_RING_PIPED), 1, policy.CE_THREADS)
+    assert tactic in tuning.candidate_tactics(4, numel=4 * hidden, memop_supported=True)
+    for batch in (4, 5, 8):
+        numel = batch * hidden
+        seed = get_pcie_ipc_launch_config(4, numel, 2)
+        config = tuning.resolve_tuned_config(seed, tactic, 4, MAX_BLOCKS, numel)
+        assert _is_launchable(4, config, MAX_BLOCKS, numel)
+        assert config == (seed if batch == 5 else tuning.tactic_to_config(tactic))
 
 
 def test_a_cache_written_for_another_workspace_reads_as_uncovered(monkeypatch) -> None:
@@ -853,11 +875,7 @@ def test_memop_candidate_requires_group_capability_and_single_piece(world_size):
 
 @pytest.mark.parametrize("world_size", [2, 4, 8])
 def test_pipelined_ring_is_offered_at_every_depth_from_its_chunk_floor(world_size):
-    """Stream publication and a chunk of at least the floor, or no depth at all.
-
-    Below the floor every depth is still launchable -- only measuring it is
-    withheld -- so the shape tunes exactly as it did before the schedule existed.
-    """
+    """Only the single-piece TP4 fold can enter below the pipeline floor."""
     piped = int(IpcVariant.COPY_ENGINE_RING_PIPED)
     # Two-byte elements; at `floor` each rank's chunk is exactly the floor.
     floor = tuning.PIPED_MIN_CHUNK_BYTES * world_size // 2
@@ -875,7 +893,10 @@ def test_pipelined_ring_is_offered_at_every_depth_from_its_chunk_floor(world_siz
             )
             if v == piped
         }
-        assert depths == (every_depth if offered else set()), (numel, memop_supported)
+        expected = every_depth if offered else set()
+        if world_size == 4 and memop_supported and numel < floor:
+            expected = {1}
+        assert depths == expected, (numel, depths)
         if world_size in (4, 8):
             for depth in every_depth:
                 assert _is_launchable(
@@ -885,3 +906,14 @@ def test_pipelined_ring_is_offered_at_every_depth_from_its_chunk_floor(world_siz
                     numel,
                     2,
                 ), (numel, depth)
+
+    if world_size == 4:
+        # A marked ring edge rules out the opposite-rank shortcut, but not the
+        # original depth-one ring when the full pipeline grid is measured.
+        for numel in (floor // 2, floor):
+            tactics = tuning.candidate_tactics(
+                world_size, numel=numel, memop_supported=True, slow_hops=1
+            )
+            assert {b for v, b, _ in tactics if v == piped} == (
+                every_depth if numel == floor else set()
+            )
