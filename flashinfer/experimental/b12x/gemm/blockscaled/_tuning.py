@@ -1229,9 +1229,6 @@ def _tuning_parameters(query, device):
         if parameters["mode"] != "a16":
             pv = parameters["prefill_variant"]
             if race_prefill_variants and _is_128x256_dense(parameters["dense_config"]):
-                dense_pv = parameters["dense_config"].get("prefill_variant")
-                if dense_pv is not None:
-                    return pv == dense_pv and pv in active_prefill_variants
                 return pv in active_prefill_variants
             return pv is None
         if parameters["a16_backend"] == "tc_gemv":

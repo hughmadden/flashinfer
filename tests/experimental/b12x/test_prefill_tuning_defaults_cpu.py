@@ -166,26 +166,16 @@ def test_dsa_compact_efficiency_predicate_prunes_default_and_lifts_in_audit() ->
 def test_mhc_wave_ksplits_cs_threshold_and_t1024_knob() -> None:
     from b12x.norm.mhc import _fused_tf32, _tuning
 
-    # Lowered .cs threshold on SM120: 2 * residual_bytes > 96 MiB (residual_bytes > 48 MiB).
-    # SM121 preserves the prior residual_bytes > 96 MiB threshold.
-    t1024_bytes = 1024 * 4 * 5120 * 2  # 40 MiB -> 2x = 80 MiB <= 96 MiB
-    t1536_bytes = 1536 * 4 * 5120 * 2  # 60 MiB -> 2x = 120 MiB > 96 MiB
+    # Default .cs threshold matches main (residual_bytes > 96 MiB across SM120/SM121).
+    t1024_bytes = 1024 * 4 * 5120 * 2  # 40 MiB <= 96 MiB
+    t1536_bytes = 1536 * 4 * 5120 * 2  # 60 MiB <= 96 MiB
+    t2048_bytes = 2048 * 4 * 5120 * 2  # 80 MiB <= 96 MiB
     t3072_bytes = 3072 * 4 * 5120 * 2  # 120 MiB > 96 MiB
     assert _fused_tf32.mhc_default_res_cs_store(t1024_bytes, is_decode=False) is False
-    assert _fused_tf32.mhc_default_res_cs_store(t1536_bytes, is_decode=False) is True
+    assert _fused_tf32.mhc_default_res_cs_store(t1536_bytes, is_decode=False) is False
+    assert _fused_tf32.mhc_default_res_cs_store(t2048_bytes, is_decode=False) is False
+    assert _fused_tf32.mhc_default_res_cs_store(t3072_bytes, is_decode=False) is True
     assert _fused_tf32.mhc_default_res_cs_store(t1024_bytes, is_decode=True) is True
-    assert (
-        _fused_tf32.mhc_default_res_cs_store(
-            t1536_bytes, is_decode=False, is_sm121=True
-        )
-        is False
-    )
-    assert (
-        _fused_tf32.mhc_default_res_cs_store(
-            t3072_bytes, is_decode=False, is_sm121=True
-        )
-        is True
-    )
     # SM121 preserves prior non-uniform k_splits legality (only ks=15 at total_steps=160).
     assert _tuning._fused_k_splits_legal(160, 11, 64, device=SM120) is True
     assert _tuning._fused_k_splits_legal(160, 11, 64, device=SM121) is False
@@ -255,13 +245,17 @@ def test_mhc_wave_ksplits_cs_threshold_and_t1024_knob() -> None:
         cands = set(_tuning._fused_k_splits_candidates(q, SM120))
         assert expected_ks <= cands, f"M={tokens}: expected {expected_ks} in {cands}"
 
-    # T=1024 races fused_res_cs_store in (0, 1) on SM120; T>=1536 uses auto (-1).
+    # T>=1024 with residual_bytes <= 96 MiB races fused_res_cs_store in (0, 1) on SM120;
+    # residual_bytes > 96 MiB (e.g. T=3072) uses auto (-1).
     q1024 = make_mhc_query(1024)
+    q1536 = make_mhc_query(1536)
     q3072 = make_mhc_query(3072)
     assert _tuning._fused_res_cs_store_candidates(q1024, SM120) == (0, 1)
+    assert _tuning._fused_res_cs_store_candidates(q1536, SM120) == (0, 1)
     assert _tuning._fused_res_cs_store_candidates(q3072, SM120) == (-1,)
     # SM121 preserves auto (-1) fused_res_cs_store.
     assert _tuning._fused_res_cs_store_candidates(q1024, SM121) == (-1,)
+    assert _tuning._fused_res_cs_store_candidates(q1536, SM121) == (-1,)
 
     # Efficiency predicate locks fused_tile_m=64 in default effort and lifts in audit.
     default_cfgs = {c for _, c in _tuning.TUNING.choices(q1024, SM120)}
@@ -279,7 +273,7 @@ def test_mhc_wave_ksplits_cs_threshold_and_t1024_knob() -> None:
     }
 
 
-def test_dense_gemm_shortk_dp_swiglu_direct_and_compact_predicates() -> None:
+def test_dense_gemm_streamk_auto_swiglu_direct_and_compact_predicates() -> None:
     from b12x._lib.dense_gemm._prefill_128x256 import (
         Prefill128x256SwiGLUQuantKernel,
         streamk_should_auto_enable,
@@ -295,10 +289,10 @@ def test_dense_gemm_shortk_dp_swiglu_direct_and_compact_predicates() -> None:
         WoProjectionQuery,
     )
 
-    # Short-K multi-wave (full_waves >= 3, k_tiles < 16) prefers DP automatically.
-    for m in (4224, 6144, 7680):
-        assert streamk_should_auto_enable(m, 5120, 1, 768, 188) is False
-    # Deeper K (k_tiles >= 16) retains Stream-K eligibility.
+    # Stream-K auto-policy retains 2-wave and 1-wave eligibility for short-K shapes
+    # (e.g. 6144x5120x768 2-wave SK) while still gating tiny-tail multi-wave shapes.
+    for m in (4224, 6144):
+        assert streamk_should_auto_enable(m, 5120, 1, 768, 188) is True
     assert streamk_should_auto_enable(4224, 5120, 1, 1024, 188) is True
 
     # Direct BF16 SwiGLU helper is present on Prefill128x256SwiGLUQuantKernel.
@@ -495,73 +489,72 @@ def test_blockscaled_3d_preencoded_qb_races_prefill_variants_and_auto_sk_guard()
     assert "v15_421_dp" in variants_128x256
     assert "v15_241_dp" in variants_128x256
 
-    # _DenseGemmLaunch with prefill_streamk=None must respect streamk_should_auto_enable.
-    policy = _DenseGemmPolicy(False, False, False, 1, False, True, False)
-    launch_qb = _DenseGemmLaunch(
-        n=n,
-        k=k,
-        l=l,
-        c_l=l,
-        a_major="k",
-        b_major="k",
-        c_major="n",
-        ab_dtype=cutlass.Float8E4M3FN,
-        sf_dtype=cutlass.Float8E8M0FNU,
-        c_dtype=cutlass.BFloat16,
-        alpha_dtype=cutlass.Float32,
-        sf_vec_size=32,
-        mma_k=64,
-        tile_k=64,
-        mma_tiler_mn=(128, 256),
-        cluster_shape_mn=(1, 1),
-        policy=policy,
-        sm_count=188,
-        sm_version="sm_120",
-        load_path="tma",
-        swap_ab=False,
-        sfb_k_reuse=False,
-        prefill_streamk=None,
-        prefill_m=m,
-    )
-    assert launch_qb._prefill_128x256_streamk is False
-    assert launch_qb._prefill_128x256_atom241 is False
-
-    # Without prefill_m, prefill_streamk=None keeps auto Stream-K active for
-    # runtime gating in tensor_api (_prefill_streamk_explicit=False).
-    launch_no_m = _DenseGemmLaunch(
-        n=n,
-        k=k,
-        l=l,
-        c_l=l,
-        a_major="k",
-        b_major="k",
-        c_major="n",
-        ab_dtype=cutlass.Float8E4M3FN,
-        sf_dtype=cutlass.Float8E8M0FNU,
-        c_dtype=cutlass.BFloat16,
-        alpha_dtype=cutlass.Float32,
-        sf_vec_size=32,
-        mma_k=64,
-        tile_k=64,
-        mma_tiler_mn=(128, 256),
-        cluster_shape_mn=(1, 1),
-        policy=policy,
-        sm_count=188,
-        sm_version="sm_120",
-        load_path="tma",
-        swap_ab=False,
-        sfb_k_reuse=False,
-        prefill_streamk=None,
-    )
-    assert launch_no_m._prefill_128x256_streamk is True
-    assert launch_no_m._prefill_streamk_explicit is False
-
-    # _get_compiled_dense_gemm accepts prefill_m so callers can gate Stream-K at compile time.
+    # _DenseGemmLaunch honors explicit prefill_streamk=False/True and keeps
+    # prefill_streamk=None auto-gated at runtime in tensor_api (_prefill_streamk_explicit=False).
     from b12x._lib.dense_gemm.compile import _get_compiled_dense_gemm
 
-    assert "prefill_m" in inspect.signature(_get_compiled_dense_gemm).parameters
+    assert "prefill_m" not in inspect.signature(_DenseGemmLaunch.__init__).parameters
+    assert "prefill_m" not in inspect.signature(_get_compiled_dense_gemm).parameters
 
-    # Auto-eligible Stream-K shape (1024x5120x4096) enables Stream-K when prefill_m is provided.
+    policy = _DenseGemmPolicy(False, False, False, 1, False, True, False)
+    launch_dp = _DenseGemmLaunch(
+        n=n,
+        k=k,
+        l=l,
+        c_l=l,
+        a_major="k",
+        b_major="k",
+        c_major="n",
+        ab_dtype=cutlass.Float8E4M3FN,
+        sf_dtype=cutlass.Float8E8M0FNU,
+        c_dtype=cutlass.BFloat16,
+        alpha_dtype=cutlass.Float32,
+        sf_vec_size=32,
+        mma_k=64,
+        tile_k=64,
+        mma_tiler_mn=(128, 256),
+        cluster_shape_mn=(1, 1),
+        policy=policy,
+        sm_count=188,
+        sm_version="sm_120",
+        load_path="tma",
+        swap_ab=False,
+        sfb_k_reuse=False,
+        prefill_streamk=False,
+    )
+    assert launch_dp._prefill_128x256_streamk is False
+    assert launch_dp._prefill_128x256_atom241 is False
+    assert launch_dp._prefill_streamk_explicit is True
+
+    launch_auto = _DenseGemmLaunch(
+        n=n,
+        k=k,
+        l=l,
+        c_l=l,
+        a_major="k",
+        b_major="k",
+        c_major="n",
+        ab_dtype=cutlass.Float8E4M3FN,
+        sf_dtype=cutlass.Float8E8M0FNU,
+        c_dtype=cutlass.BFloat16,
+        alpha_dtype=cutlass.Float32,
+        sf_vec_size=32,
+        mma_k=64,
+        tile_k=64,
+        mma_tiler_mn=(128, 256),
+        cluster_shape_mn=(1, 1),
+        policy=policy,
+        sm_count=188,
+        sm_version="sm_120",
+        load_path="tma",
+        swap_ab=False,
+        sfb_k_reuse=False,
+        prefill_streamk=None,
+    )
+    assert launch_auto._prefill_128x256_streamk is True
+    assert launch_auto._prefill_streamk_explicit is False
+
+    # Explicit prefill_streamk=True enables Stream-K and selects the (2,4,1) warp atom.
     assert streamk_should_auto_enable(1024, 5120, 1, 4096, 188) is True
     launch_sk = _DenseGemmLaunch(
         n=5120,
@@ -586,11 +579,11 @@ def test_blockscaled_3d_preencoded_qb_races_prefill_variants_and_auto_sk_guard()
         load_path="tma",
         swap_ab=False,
         sfb_k_reuse=False,
-        prefill_streamk=None,
-        prefill_m=1024,
+        prefill_streamk=True,
     )
     assert launch_sk._prefill_128x256_streamk is True
     assert launch_sk._prefill_128x256_atom241 is True
+    assert launch_sk._prefill_streamk_explicit is True
 
     # BlockscaledConfig keeps prefill_variant at BlockscaledConfig level with no duplicates.
     bq = BlockscaledQuery(
@@ -665,41 +658,13 @@ def test_dsa_env_key_tracks_global_pdl_and_high_sm_helper_consistency(
     assert (
         _is_high_sm_sm120_device(DetectedDevice(ordinal=None, identity=None)) is False
     )
+    assert _is_high_sm_sm120_device(DetectedDevice(ordinal=0, identity=None)) is False
     assert _is_high_sm_sm120_device(torch.device("cpu")) is False
+    assert _is_high_sm_sm120_device(torch.device("cuda:0")) is False
+    assert _is_high_sm_sm120_device(0) is False
+    assert _is_high_sm_sm120_device("cuda:0") is False
     assert _is_high_sm_sm120_device(True) is False
     assert _is_high_sm_sm120_device(types.SimpleNamespace(sm_count=188)) is False
-
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
-    monkeypatch.setattr(
-        torch.cuda,
-        "get_device_properties",
-        lambda _idx: types.SimpleNamespace(
-            major=12, minor=0, multi_processor_count=188
-        ),
-    )
-    assert _is_high_sm_sm120_device(torch.device("cuda:0")) is True
-    assert _is_high_sm_sm120_device(0) is True
-
-    monkeypatch.setattr(
-        torch.cuda,
-        "get_device_properties",
-        lambda _idx: types.SimpleNamespace(
-            major=12, minor=1, multi_processor_count=188
-        ),
-    )
-    assert _is_high_sm_sm120_device(torch.device("cuda:0")) is False
-    assert _is_high_sm_sm120_device(0) is False
-
-    monkeypatch.setattr(
-        torch.cuda,
-        "get_device_properties",
-        lambda _idx: types.SimpleNamespace(
-            major=10, minor=3, multi_processor_count=188
-        ),
-    )
-    assert _is_high_sm_sm120_device(torch.device("cuda:0")) is False
-    assert _is_high_sm_sm120_device(0) is False
 
 
 def test_mhc_tuning_import_is_host_only_without_cutlass() -> None:

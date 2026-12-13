@@ -91,23 +91,17 @@ def mhc_default_res_cs_store(
     residual_bytes: int,
     *,
     is_decode: bool,
-    is_sm121: bool = False,
 ) -> bool:
     """Resolve default streaming ``.cs`` residual store policy for ``_FusedPartial``.
 
-    Decode always uses ``.cs`` stores; on SM120 prefill enables ``.cs`` stores
-    once ``2 * residual_bytes > _MHC_L2_SIZE_BYTES`` (``residual_bytes > 48 MiB``,
-    e.g. ``T >= 1536`` at ``H = 5120``) to prevent L2 eviction of the live
-    working set, while SM121 preserves the prior ``residual_bytes > 96 MiB``
-    threshold.
+    Decode always uses ``.cs`` stores; prefill enables ``.cs`` stores once
+    ``residual_bytes > _MHC_L2_SIZE_BYTES`` (96 MiB).
     """
     if is_decode:
         return True
     if not mhc_cs_store_enabled():
         return False
-    if is_sm121:
-        return int(residual_bytes) > _MHC_L2_SIZE_BYTES
-    return 2 * int(residual_bytes) > _MHC_L2_SIZE_BYTES
+    return int(residual_bytes) > _MHC_L2_SIZE_BYTES
 
 
 @dsl_user_op
@@ -4922,14 +4916,7 @@ def partial(
     eff_fast_mma = mhc_fused_fast_mma_enabled() if fast_mma is None else bool(fast_mma)
     residual_bytes = int(residual.numel()) * int(residual.element_size())
     if res_cs_store is None:
-        is_sm121 = False
-        if residual.device.type == "cuda":
-            from b12x._lib.intrinsics.arch import get_sm_version
-
-            is_sm121 = get_sm_version(residual.device) == 121
-        eff_res_cs_store = mhc_default_res_cs_store(
-            residual_bytes, is_decode=is_decode, is_sm121=is_sm121
-        )
+        eff_res_cs_store = mhc_default_res_cs_store(residual_bytes, is_decode=is_decode)
     else:
         eff_res_cs_store = bool(res_cs_store)
     eff_dbuf_b = True if dbuf_b is None else bool(dbuf_b)

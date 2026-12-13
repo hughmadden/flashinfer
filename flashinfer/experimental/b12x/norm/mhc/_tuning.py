@@ -499,17 +499,17 @@ def _fused_res_cs_store_candidates(
 ) -> tuple[int, ...]:
     """Return fused_res_cs_store knob values (-1=auto, 0=off, 1=on).
 
-    At ``2 * residual_bytes > 96 MiB`` (e.g. ``T >= 1536`` at ``H = 5120``),
+    At ``residual_bytes > 96 MiB`` (e.g. ``T >= 2560`` at ``H = 5120``),
     ``-1`` (auto) enables streaming ``.cs`` stores. At ``T >= 1024`` with
-    ``2 * residual_bytes <= 96 MiB`` (e.g. ``T = 1024`` at ``H = 5120``),
+    ``residual_bytes <= 96 MiB`` (e.g. ``T = 1024..2048`` at ``H = 5120``),
     races both ``(0, 1)`` on non-SM121 devices so autotuning can select ``.cs``
-    when beneficial.
+    when beneficial while keeping the default off (``0``).
     """
     if _is_sm121(device):
         return (-1,)
     if query.max_tokens >= 1024:
         residual_bytes = int(query.max_tokens) * _MHC_MULT * int(query.hidden_size) * 2
-        if 2 * residual_bytes <= _MHC_L2_SIZE_BYTES:
+        if residual_bytes <= _MHC_L2_SIZE_BYTES:
             return (0, 1)
     return (-1,)
 

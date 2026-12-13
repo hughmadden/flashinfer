@@ -446,9 +446,9 @@ def _single_wave_prefill_q_tile(
     min_q = 5 if is_sm121 else 8
     if sms > 0 and 4 * sms < rows <= max_q * sms:
         # Only force q_tile=11 on deep-context single-wave tails when the
-        # resulting split-K grid (2 CTAs/group) still fits inside a single SM
-        # wave; otherwise forcing q_tile=11 spills a 1-wave q_tile=8 shape
-        # (e.g. R=1408 on 188 SMs: 176 <= 188) into 2 waves (128*2 = 256 > 188).
+        # resulting split-K grid still fits inside a single SM wave; otherwise
+        # forcing q_tile=11 spills a 1-wave q_tile=8 shape (e.g. R=1408 on
+        # 188 SMs: 176 <= 188) into 2 waves (128*2 = 256 > 188).
         if (
             not is_sm121
             and not hierarchical
@@ -456,9 +456,11 @@ def _single_wave_prefill_q_tile(
             and max_q == 11
             and width >= DEEP_CTX_QT11_C2_MIN_KV_LEN
             and rows > 5 * sms
-            and ((rows + max_q - 1) // max_q) * 2 <= sms
         ):
-            return max_q
+            groups = (rows + max_q - 1) // max_q
+            ctas = multiquery_ctas(rows, width, sms, max_q, hierarchical=False)
+            if ctas > 1 and groups * ctas <= sms:
+                return max_q
         for candidate in range(min_q, max_q + 1):
             if (rows + candidate - 1) // candidate <= sms:
                 return candidate

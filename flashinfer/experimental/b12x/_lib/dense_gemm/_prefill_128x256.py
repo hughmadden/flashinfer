@@ -124,13 +124,6 @@ def streamk_should_auto_enable(
     total_tiles = ((m + tile_m - 1) // tile_m) * ((n + tile_n - 1) // tile_n) * l
     full_waves = total_tiles // sm_count
     rem_tiles = total_tiles % sm_count
-    k_tiles = k // 64
-    # Short-K multi-wave shapes (e.g. N=5120, K=768 -> k_tiles=12): 1-wave SK
-    # splits each short-K tile across multiple SMs so FP32 partial traffic
-    # outweighs DP tail waste. Prefer DP automatically while keeping explicit
-    # SK raceable.
-    if full_waves >= 3 and k_tiles < 16:
-        return False
     return full_waves <= 8 or (rem_tiles / total_tiles) >= 0.04
 
 

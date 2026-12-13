@@ -130,7 +130,6 @@ class _DenseGemmLaunch:
         prefill_v15: Optional[bool] = None,
         prefill_atom_241: Optional[bool] = None,
         prefill_streamk: Optional[bool] = None,
-        prefill_m: Optional[int] = None,
     ):
         self._weight_only = weight_only
         self._mma_warps = mma_warps
@@ -206,24 +205,11 @@ class _DenseGemmLaunch:
             _prefill_128x256_v15_enabled() if prefill_v15 is None else bool(prefill_v15)
         )
         self._prefill_streamk_explicit = prefill_streamk is not None
-        if prefill_streamk is None:
-            if prefill_m is None:
-                auto_streamk = _prefill_128x256_streamk_enabled()
-            else:
-                auto_streamk = (
-                    _prefill_128x256_streamk_enabled()
-                    and streamk_should_auto_enable(
-                        prefill_m,
-                        n,
-                        l,
-                        k,
-                        sm_count,
-                        tile_m=mma_tiler_mn[0],
-                        tile_n=mma_tiler_mn[1],
-                    )
-                )
-        else:
-            auto_streamk = bool(prefill_streamk)
+        auto_streamk = (
+            _prefill_128x256_streamk_enabled()
+            if prefill_streamk is None
+            else bool(prefill_streamk)
+        )
         self._prefill_128x256_streamk = (
             auto_streamk
             and self._prefill_128x256_v15
@@ -2638,7 +2624,6 @@ def _get_compiled_dense_gemm(
     prefill_v15: Optional[bool] = None,
     prefill_atom_241: Optional[bool] = None,
     prefill_streamk: Optional[bool] = None,
-    prefill_m: Optional[int] = None,
 ) -> Callable:
     def _make_runtime_pointers(
         input_tensors: Optional[List[torch.Tensor]],
@@ -2811,7 +2796,6 @@ def _get_compiled_dense_gemm(
         prefill_v15=prefill_v15,
         prefill_atom_241=prefill_atom_241,
         prefill_streamk=prefill_streamk,
-        prefill_m=prefill_m,
     )
     if weight_only is not None and torch.cuda.is_current_stream_capturing():
         raise RuntimeError("A16 dense GEMM must be prewarmed before CUDA graph capture")

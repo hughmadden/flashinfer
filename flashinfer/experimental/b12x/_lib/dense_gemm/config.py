@@ -61,7 +61,7 @@ def _use_low_sm_dense_tactics(sm_count: int) -> bool:
 def _extract_device_capability_and_sms(
     device,
 ) -> tuple[tuple[int, int] | None, int | None]:
-    """Extract ``((major, minor), sm_count)`` from a device identity, wrapper, stub, or CUDA handle."""
+    """Extract ``((major, minor), sm_count)`` from a device identity, wrapper, or stub."""
     if device is None:
         return None, None
     identity = getattr(device, "identity", None)
@@ -85,51 +85,6 @@ def _extract_device_capability_and_sms(
     parsed_sms: int | None = (
         sm_count if type(sm_count) is int and sm_count > 0 else None
     )
-
-    if parsed_cap is not None and parsed_sms is not None:
-        return parsed_cap, parsed_sms
-
-    cuda_handle = None
-    if type(device) is int and device >= 0:
-        cuda_handle = device
-    elif isinstance(device, str):
-        cuda_handle = device
-    elif hasattr(device, "ordinal") and identity is None:
-        ordinal = getattr(device, "ordinal", None)
-        if type(ordinal) is int and ordinal >= 0:
-            cuda_handle = ordinal
-    else:
-        import torch
-
-        if isinstance(device, torch.device):
-            cuda_handle = device
-
-    if cuda_handle is not None:
-        import torch
-
-        if torch.cuda.is_available():
-            try:
-                resolved = (
-                    torch.device("cuda", cuda_handle)
-                    if type(cuda_handle) is int
-                    else torch.device(cuda_handle)
-                )
-                if resolved.type == "cuda":
-                    idx = (
-                        int(torch.cuda.current_device())
-                        if resolved.index is None
-                        else resolved.index
-                    )
-                    props = torch.cuda.get_device_properties(idx)
-                    if parsed_cap is None:
-                        parsed_cap = (int(props.major), int(props.minor))
-                    if parsed_sms is None:
-                        sms = int(props.multi_processor_count)
-                        if sms > 0:
-                            parsed_sms = sms
-            except Exception:
-                pass
-
     return parsed_cap, parsed_sms
 
 
