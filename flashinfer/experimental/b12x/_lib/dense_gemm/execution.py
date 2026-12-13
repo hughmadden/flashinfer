@@ -59,6 +59,7 @@ from b12x._lib.dense_gemm.config import (
     _DENSE_LOAD_PATHS,
     _DenseGemmPolicy,
     _dense_gemm_policy_for,
+    _prefill_128x256_streamk_enabled,
     _use_direct_sfa_live16,
     logger,
 )
@@ -1123,6 +1124,7 @@ def dense_gemm(
                 else (
                     _split_k_workspace is not None
                     and mma_tiler_mn == (128, 256)
+                    and _prefill_128x256_streamk_enabled()
                     and streamk_should_auto_enable(
                         m,
                         n,
@@ -1371,6 +1373,7 @@ def dense_gemm(
                 else (
                     _split_k_workspace is not None
                     and mma_tiler_mn == (128, 256)
+                    and _prefill_128x256_streamk_enabled()
                     and streamk_should_auto_enable(
                         m,
                         n,

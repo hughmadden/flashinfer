@@ -799,9 +799,7 @@ def _launchers(query, config, native, programs):
         from . import _fused_tf32
 
         res_cs_store = (
-            None
-            if config.fused_res_cs_store < 0
-            else bool(config.fused_res_cs_store)
+            None if config.fused_res_cs_store < 0 else bool(config.fused_res_cs_store)
         )
         launchers = {
             "partial": attach_programs(

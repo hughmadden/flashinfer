@@ -14,11 +14,11 @@ from b12x.preparation.tuning import (
     TuningContract,
 )
 
+from ._fused_tf32 import _MHC_L2_SIZE_BYTES
+
 _MHC_MULT = 4
 _MIXES = 24
 _DECODE_SPLIT_THREADS = 256
-_MHC_L2_SIZE_BYTES = 96 << 20
-_DEFAULT_SM_COUNT = 188
 # Off-effort fallback only. The native/TF32 crossover is measured by the race
 # at default and audit effort, so this single-part constant never decides a
 # tuned plan; it exists for `effort=off`, which runs no race at all.
@@ -272,9 +272,7 @@ def _sm121_fused_default_config(
         budget = sms // m_tiles
         fitting = [ks for ks in g4_splits if ks <= budget]
         if fitting:
-            return _fused_config(
-                query, tile_m=64, k_splits=max(fitting), device=device
-            )
+            return _fused_config(query, tile_m=64, k_splits=max(fitting), device=device)
     fallback_ks = 8 if total_steps % 8 == 0 else total_steps
     return _fused_config(query, tile_m=64, k_splits=fallback_ks, device=device)
 
@@ -389,7 +387,10 @@ def _validate(
             config.projection_tile_m not in (16, 32, 64)
             or config.projection_k_splits <= 0
             or not _fused_k_splits_legal(
-                total_steps, config.projection_k_splits, config.projection_tile_m
+                total_steps,
+                config.projection_k_splits,
+                config.projection_tile_m,
+                device=device,
             )
             or config
             != _fused_config(
@@ -480,9 +481,11 @@ def _wave_aligned_k_splits(
     total_steps = query.hidden_size // 32
     if query.max_tokens < 1024 or total_steps % 4 != 0:
         return ()
+    if not sm_count or int(sm_count) <= 0:
+        return ()
     max_ks = min(17, total_steps // 4)
     m_tiles = (query.max_tokens + 63) // 64
-    sms = int(sm_count) if sm_count and sm_count > 0 else _DEFAULT_SM_COUNT
+    sms = int(sm_count)
     found: set[int] = set()
     for waves in (1, 2, 3, 4):
         ks = (waves * sms) // m_tiles
@@ -516,12 +519,17 @@ def _fused_k_splits_legal(
     total_steps: int,
     k_splits: int,
     tile_m: int,
+    *,
+    device: DeviceIdentity | None = None,
 ) -> bool:
     del tile_m
     if k_splits <= 0 or k_splits > total_steps:
         return False
     if total_steps % k_splits == 0:
         return True
+    if _is_sm121(device):
+        # Preserve prior SM121 non-uniform legality (k_splits=15 for H=5120).
+        return k_splits == 15 and total_steps == 160
     # Non-uniform k_splits when macro units (g_steps=4) cover every split.
     if total_steps % 4 == 0 and k_splits <= total_steps // 4:
         return True

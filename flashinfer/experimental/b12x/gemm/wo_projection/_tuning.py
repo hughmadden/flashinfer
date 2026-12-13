@@ -1195,9 +1195,10 @@ def _parameters(query, device):
             (False, True) if dense_geo is not None else (False,)
         ),
     }
+    from b12x._lib.dense_gemm.config import _is_high_sm_sm120_device
+
     eff_preds: list = [prefer_a16, compact_dense_search]
-    dev_sms = _device_sm_count(device)
-    high_sm = (dev_sms is None or dev_sms >= 128) and not _is_sm121(device)
+    high_sm = _is_high_sm_sm120_device(device)
     if high_sm and dense_geo is not None and query.max_tokens >= 512:
         compact_a_tiles = tuple(
             t for t in dense_geo["a_tiles"] if t in ((128, 128), (128, 256))

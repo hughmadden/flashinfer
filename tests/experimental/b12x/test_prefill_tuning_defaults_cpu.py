@@ -84,12 +84,7 @@ def test_dsa_min_qtile8_and_deep_ctx_max_kv_len() -> None:
     assert multiquery_q_tile(1408, 32, width=534528, sms=188, hierarchical=True) == 8
 
     # Hierarchical prefill stays on q_tile=9 at deep context (no deep-ctx q_tile=11 unlock).
-    assert (
-        multiquery_q_tile(
-            3072, 32, width=524288, sms=188, hierarchical=True
-        )
-        == 9
-    )
+    assert multiquery_q_tile(3072, 32, width=524288, sms=188, hierarchical=True) == 9
     caps_hier = dsa_indexer.Caps(
         device="cpu",
         num_q_heads=32,
@@ -164,12 +159,59 @@ def test_dsa_compact_efficiency_predicate_prunes_default_and_lifts_in_audit() ->
 def test_mhc_wave_ksplits_cs_threshold_and_t1024_knob() -> None:
     from b12x.norm.mhc import _fused_tf32, _tuning
 
-    # Lowered .cs threshold: 2 * residual_bytes > 96 MiB (residual_bytes > 48 MiB).
+    # Lowered .cs threshold on SM120: 2 * residual_bytes > 96 MiB (residual_bytes > 48 MiB).
+    # SM121 preserves the prior residual_bytes > 96 MiB threshold.
     t1024_bytes = 1024 * 4 * 5120 * 2  # 40 MiB -> 2x = 80 MiB <= 96 MiB
     t1536_bytes = 1536 * 4 * 5120 * 2  # 60 MiB -> 2x = 120 MiB > 96 MiB
+    t3072_bytes = 3072 * 4 * 5120 * 2  # 120 MiB > 96 MiB
     assert _fused_tf32.mhc_default_res_cs_store(t1024_bytes, is_decode=False) is False
     assert _fused_tf32.mhc_default_res_cs_store(t1536_bytes, is_decode=False) is True
     assert _fused_tf32.mhc_default_res_cs_store(t1024_bytes, is_decode=True) is True
+    assert (
+        _fused_tf32.mhc_default_res_cs_store(
+            t1536_bytes, is_decode=False, is_sm121=True
+        )
+        is False
+    )
+    assert (
+        _fused_tf32.mhc_default_res_cs_store(
+            t3072_bytes, is_decode=False, is_sm121=True
+        )
+        is True
+    )
+    # SM121 preserves prior non-uniform k_splits legality (only ks=15 at total_steps=160).
+    assert _tuning._fused_k_splits_legal(160, 11, 64, device=SM120) is True
+    assert _tuning._fused_k_splits_legal(160, 11, 64, device=SM121) is False
+    assert _tuning._fused_k_splits_legal(160, 15, 64, device=SM121) is True
+    # Unknown SM count does not synthesize 188-SM-specific wave splits.
+    assert (
+        _tuning._wave_aligned_k_splits(
+            _tuning.MhcQuery(
+                operation="post_pre",
+                dtype="bfloat16",
+                max_tokens=2048,
+                hidden_size=5120,
+                split_k=80,
+                block_k=256,
+                block_h=512,
+                sinkhorn_iters=20,
+                rms_eps=1e-6,
+                hc_eps=1e-6,
+                norm_eps=1e-6,
+                has_norm_weight=True,
+                norm_weight_dtype="bfloat16",
+                has_fn_bf16=False,
+                collapse_weighted=False,
+                bf16x2_eligible=True,
+                output_mode="provided",
+                lagged_mix=True,
+                smem_limit=101376,
+                controls=FrozenMapping({}),
+            ),
+            sm_count=None,
+        )
+        == ()
+    )
 
     def make_mhc_query(max_tokens: int, effort: str = "default"):
         return _tuning.MhcQuery(
@@ -223,9 +265,11 @@ def test_mhc_wave_ksplits_cs_threshold_and_t1024_knob() -> None:
     assert default_cfgs < audit_cfgs
     assert {c.fused_res_cs_store for c in default_cfgs} == {0, 1}
     assert {c.projection_tile_m for c in default_cfgs} == {64}
-    assert {
-        c.projection_tile_m for c in audit_cfgs if c.backend == "tf32_fused"
-    } == {16, 32, 64}
+    assert {c.projection_tile_m for c in audit_cfgs if c.backend == "tf32_fused"} == {
+        16,
+        32,
+        64,
+    }
 
 
 def test_dense_gemm_shortk_dp_swiglu_direct_and_compact_predicates() -> None:
@@ -255,17 +299,14 @@ def test_dense_gemm_shortk_dp_swiglu_direct_and_compact_predicates() -> None:
 
     # Engram M=25..48 (K=2048, N>=20480) selects (64, 64) on high-SM parts.
     for m in (25, 36, 48):
-        assert (
-            _select_default_mma_tiler_mn(
-                m=m,
-                n=25600,
-                sm_count=188,
-                is_mxfp8=True,
-                expected_m=m,
-                k=2048,
-            )
-            == (64, 64)
-        )
+        assert _select_default_mma_tiler_mn(
+            m=m,
+            n=25600,
+            sm_count=188,
+            is_mxfp8=True,
+            expected_m=m,
+            k=2048,
+        ) == (64, 64)
 
     # Compact efficiency predicates on dense, blockscaled, and wo_projection preserve
     # default membership and off <= default <= audit while pruning dominated configs.
@@ -389,7 +430,9 @@ def test_sparse_mla_prefill_mg_idx_u64_blk320_htile1_first() -> None:
     assert kernel_r1.idx_u64_mask is True
 
 
-def test_blockscaled_3d_preencoded_qb_races_prefill_variants_and_auto_sk_guard() -> None:
+def test_blockscaled_3d_preencoded_qb_races_prefill_variants_and_auto_sk_guard() -> (
+    None
+):
     import cutlass
     import torch
 
@@ -476,7 +519,8 @@ def test_blockscaled_3d_preencoded_qb_races_prefill_variants_and_auto_sk_guard()
     assert launch_qb._prefill_128x256_streamk is False
     assert launch_qb._prefill_128x256_atom241 is False
 
-    # Without prefill_m, prefill_streamk=None does not blindly force v15_241_sk.
+    # Without prefill_m, prefill_streamk=None keeps auto Stream-K active for
+    # runtime gating in tensor_api (_prefill_streamk_explicit=False).
     launch_no_m = _DenseGemmLaunch(
         n=n,
         k=k,
@@ -502,8 +546,13 @@ def test_blockscaled_3d_preencoded_qb_races_prefill_variants_and_auto_sk_guard()
         sfb_k_reuse=False,
         prefill_streamk=None,
     )
-    assert launch_no_m._prefill_128x256_streamk is False
-    assert launch_no_m._prefill_128x256_atom241 is False
+    assert launch_no_m._prefill_128x256_streamk is True
+    assert launch_no_m._prefill_streamk_explicit is False
+
+    # _get_compiled_dense_gemm accepts prefill_m so callers can gate Stream-K at compile time.
+    from b12x._lib.dense_gemm.compile import _get_compiled_dense_gemm
+
+    assert "prefill_m" in inspect.signature(_get_compiled_dense_gemm).parameters
 
     # Auto-eligible Stream-K shape (1024x5120x4096) enables Stream-K when prefill_m is provided.
     assert streamk_should_auto_enable(1024, 5120, 1, 4096, 188) is True
@@ -552,3 +601,24 @@ def test_blockscaled_3d_preencoded_qb_races_prefill_variants_and_auto_sk_guard()
     for cfg in bs_choices:
         if cfg.dense_config is not None:
             assert cfg.dense_config.get("prefill_variant") is None
+
+
+def test_dsa_env_key_tracks_global_pdl_and_high_sm_helper_consistency(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from b12x._lib.dense_gemm.config import _is_high_sm_sm120_device
+    from b12x.attention.dsa_indexer._mxfp4_preparation import _fused_mxfp4_env_key
+
+    monkeypatch.setattr("b12x._lib.utils.pdl.get_sm_version", lambda _dev: 120)
+    monkeypatch.delenv("B12X_DSA_INDEXER_PDL", raising=False)
+    monkeypatch.setenv("B12X_SM120_CONSUMER_PDL", "0")
+    key_off = _fused_mxfp4_env_key(None, None, 0)
+    monkeypatch.setenv("B12X_SM120_CONSUMER_PDL", "1")
+    key_on = _fused_mxfp4_env_key(None, None, 0)
+    assert key_off != key_on
+
+    sm120_84 = DeviceIdentity("nvidia", (12, 0), 84, "Synthetic RTX 5080")
+    assert _is_high_sm_sm120_device(SM120) is True
+    assert _is_high_sm_sm120_device(sm120_84) is False
+    assert _is_high_sm_sm120_device(SM121) is False
+    assert _is_high_sm_sm120_device(None) is True

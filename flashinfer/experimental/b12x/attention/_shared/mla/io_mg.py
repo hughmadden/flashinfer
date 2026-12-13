@@ -221,7 +221,7 @@ def io_issue_gather_glm_mg(
     ratio_dst_addr: Int32 = Int32(0),
     ratio_stride: cutlass.Constexpr = 0,
     coherent_loads: cutlass.Constexpr = False,
-    valid_mask_dst_addr: Int32 = Int32(0),
+    valid_mask_dst_addr: Int32 | None = None,
     use_u64_valid_mask: cutlass.Constexpr = False,
 ):
     """Gather one BI=64 GLM / NVFP4 / DSV4.1 prefill tile into MG smem."""
@@ -271,7 +271,12 @@ def io_issue_gather_glm_mg(
                 and not dsv41_swa
                 and bi == 64
                 and io_threads >= 64
+                and io_iters == 1
             ):
+                if cutlass.const_expr(valid_mask_dst_addr is None):
+                    raise ValueError(
+                        "valid_mask_dst_addr must be provided when use_u64_valid_mask=True"
+                    )
                 # Store the two 32-bit warp validity ballots directly into unused
                 # w_head_sc (8 B/slot * 3 slots = 24 B), replacing 64 per-row
                 # source_tag STS.32 writes with 2 STS.32.

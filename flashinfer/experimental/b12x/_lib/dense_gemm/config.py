@@ -49,12 +49,25 @@ import cutlass.utils as utils
 logger = logging.getLogger(__name__)
 
 _DENSE_LOW_SM_MAX_SMS = 64
+_DENSE_HIGH_SM_MIN_SMS = 128
 
 _WO_SPARK_MAX_SMS = _DENSE_LOW_SM_MAX_SMS
 
 
 def _use_low_sm_dense_tactics(sm_count: int) -> bool:
     return int(sm_count) <= _DENSE_LOW_SM_MAX_SMS
+
+
+def _is_high_sm_sm120_device(device) -> bool:
+    """Return True for high-SM SM120+ devices (>= 128 SMs, excluding SM121)."""
+    if device is None:
+        return True
+    if getattr(device, "compute_capability", None) == (12, 1):
+        return False
+    dev_sms = getattr(device, "sm_count", None)
+    return dev_sms is None or (
+        type(dev_sms) is int and dev_sms >= _DENSE_HIGH_SM_MIN_SMS
+    )
 
 
 def _dense_spark_policy_for_sm_count(sm_count: int) -> bool:

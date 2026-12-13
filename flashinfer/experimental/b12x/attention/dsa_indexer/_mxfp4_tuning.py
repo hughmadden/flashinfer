@@ -354,7 +354,7 @@ def _sm121_default_fused_config(
 
 def default_fused_config(query, device, *, ctas_per_row=None, sms: int | None = None):
     """Resolve a resource-based backup, including explicitly pinned CTA counts."""
-    width = query.max_candidates or query.max_page_table_width * query.page_size
+    width = query_tuning_width(query)
     if sms is None:
         sms = effective_device_sms(query, device)
     ctas = (

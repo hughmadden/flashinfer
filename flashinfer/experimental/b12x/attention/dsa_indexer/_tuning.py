@@ -436,7 +436,7 @@ def _parameters(query, device):
         width = query.max_candidates or query.max_page_table_width * query.page_size
         tuning_width = query_tuning_width(query)
         tiles = max(1, (width + 511) // 512)
-        def_c = default_ctas(query.max_q_rows, width, eff_sms)
+        def_c = default_ctas(query.max_q_rows, tuning_width, eff_sms)
         requires_mq_dense = _requires_multiquery_dense(query)
         cta_values = configuration_values(query, device, sms=eff_sms)
         if requires_mq_dense:

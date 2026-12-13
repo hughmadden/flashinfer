@@ -1299,19 +1299,7 @@ def _parameters(query, device):
         if constrained
         else ()
     )
-    dev_sms = None if device is None else getattr(device, "sm_count", None)
-    high_sm = (
-        getattr(device, "compute_capability", None) != (12, 1)
-        and (
-            dev_sms is None
-            or (
-                type(dev_sms) is int
-                and not _module__lib_dense_gemm_config._use_low_sm_dense_tactics(
-                    dev_sms
-                )
-            )
-        )
-    )
+    high_sm = _module__lib_dense_gemm_config._is_high_sm_sm120_device(device)
     if constrained and high_sm and query.recipe == "mxfp8":
         default_payload = asdict(default_config(query, device))
         if compact_mxfp8_search(default_payload):

@@ -2453,9 +2453,9 @@ def s1_qk_dsv41_source_mg2(
         mask_word = ld_shared_u32(
             idx_mask_addr + ((warp_first_cand >> Int32(5)) * Int32(4))
         )
-        warp_mask8 = (
-            mask_word >> (warp_first_cand & Int32(31)).to(Uint32)
-        ) & Uint32(0xFF)
+        warp_mask8 = (mask_word >> (warp_first_cand & Int32(31)).to(Uint32)) & Uint32(
+            0xFF
+        )
         all_valid = warp_mask8 == Uint32(0xFF)
         none_valid = warp_mask8 == Uint32(0)
         valid = ((warp_mask8 >> gid.to(Uint32)) & Uint32(1)) != Uint32(0)
@@ -3782,9 +3782,9 @@ def s6_s1_pv_qk_interleaved_indexed_mg2(
             nxt_word = ld_shared_u32(
                 idx_mask_nxt_addr + ((warp_first_cand >> Int32(5)) * Int32(4))
             )
-            nxt_mask8 = (
-                nxt_word >> (warp_first_cand & Int32(31)).to(Uint32)
-            ) & Uint32(0xFF)
+            nxt_mask8 = (nxt_word >> (warp_first_cand & Int32(31)).to(Uint32)) & Uint32(
+                0xFF
+            )
             all_valid_qk = nxt_mask8 == Uint32(0xFF)
             valid_ballot_qk = Int32(-1)
         else:
@@ -4262,16 +4262,18 @@ def s6_s1_pv_qk_interleaved_indexed_mg2(
         nxt_word = ld_shared_u32(
             idx_mask_nxt_addr + ((warp_first_cand >> Int32(5)) * Int32(4))
         )
-        nxt_mask8 = (
-            nxt_word >> (warp_first_cand & Int32(31)).to(Uint32)
-        ) & Uint32(0xFF)
+        nxt_mask8 = (nxt_word >> (warp_first_cand & Int32(31)).to(Uint32)) & Uint32(
+            0xFF
+        )
         all_valid_qk = nxt_mask8 == Uint32(0xFF)
         valid_ballot_qk = Int32(-1)
     else:
         valid_mask_pv2 = Uint32(0)
         for ks_off in cutlass.range_constexpr(2):
             ks_t = 2 + ks_off
-            t0 = ld_shared_u32(pv_row0_base + Int32(ks_t * 16 * kv_row_stride + tag_off))
+            t0 = ld_shared_u32(
+                pv_row0_base + Int32(ks_t * 16 * kv_row_stride + tag_off)
+            )
             t8 = ld_shared_u32(
                 pv_row0_base + Int32((ks_t * 16 + 8) * kv_row_stride + tag_off)
             )
@@ -11142,9 +11144,8 @@ class UnifiedPrefillMGKernel:
         self.qk_prmt = bool(qk_prmt)
         self.swa32_ksplit = bool(swa32_ksplit and self.swa32_pipe)
         self.idx_interleave_32 = bool(idx_interleave_32 and self.contig_pv)
-        _is_dsv41_bf16 = (
-            int(traits.model_type) == int(ModelType.DSV41)
-            and not bool(traits.fp8_internal)
+        _is_dsv41_bf16 = int(traits.model_type) == int(ModelType.DSV41) and not bool(
+            traits.fp8_internal
         )
         self.idx_u64_mask = bool(
             idx_u64_mask

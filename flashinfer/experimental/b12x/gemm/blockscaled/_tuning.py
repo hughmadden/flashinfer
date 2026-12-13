@@ -1426,11 +1426,9 @@ def _tuning_parameters(query, device):
         dense_tile_n,
         prefer_tc_gemv,
     )
-    dev_sms = None if device is None else getattr(device, "sm_count", None)
-    high_sm = (
-        getattr(device, "compute_capability", None) != (12, 1)
-        and (dev_sms is None or (type(dev_sms) is int and dev_sms >= 128))
-    )
+    from b12x._lib.dense_gemm.config import _is_high_sm_sm120_device
+
+    high_sm = _is_high_sm_sm120_device(device)
     if high_sm and query.recipe in ("nvfp4", "mxfp8"):
         default_dense_payload = None
         if len(dense_configs) > 1:
@@ -1542,7 +1540,11 @@ def _equivalence(query, device, config):
                     else "v15_421_dp"
                 )
         dense_dict = None if dense is None else dense.to_dict()
-        if dense_dict is not None and pv is not None and "prefill_variant" in dense_dict:
+        if (
+            dense_dict is not None
+            and pv is not None
+            and "prefill_variant" in dense_dict
+        ):
             dense_dict = dict(dense_dict)
             dense_dict["prefill_variant"] = None
         return {

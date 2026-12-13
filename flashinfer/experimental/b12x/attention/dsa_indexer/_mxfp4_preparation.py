@@ -341,7 +341,7 @@ def _multiquery_dense_spec(query, config, device, *, sms: int | None = None):
             compute_capability=device_compute_capability(device),
         )
     )
-    if fused.ctas_per_row == default_ctas(query.max_q_rows, width, sms):
+    if fused.ctas_per_row == default_ctas(query.max_q_rows, tuning_width, sms):
         ctas = multiquery_ctas(
             query.max_q_rows,
             tuning_width,
@@ -401,7 +401,7 @@ def _multiquery_hierarchical_spec(query, config, device, *, sms: int | None = No
             compute_capability=device_compute_capability(device),
         )
     )
-    if fused.ctas_per_row == default_ctas(query.max_q_rows, width, sms):
+    if fused.ctas_per_row == default_ctas(query.max_q_rows, tuning_width, sms):
         ctas = multiquery_ctas(
             query.max_q_rows,
             tuning_width,

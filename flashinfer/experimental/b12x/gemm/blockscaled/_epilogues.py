@@ -1122,15 +1122,19 @@ def compile_swiglu_down(
             from b12x._lib.dense_gemm._prefill_128x256 import (
                 streamk_should_auto_enable,
             )
+            from b12x._lib.dense_gemm.config import _prefill_128x256_streamk_enabled
 
-            common["prefill_streamk"] = streamk_should_auto_enable(
-                query.rows,
-                query.out_features,
-                1,
-                query.padded_k,
-                sm_count,
-                tile_m=default_plan.mma_tiler_mn[0],
-                tile_n=default_plan.mma_tiler_mn[1],
+            common["prefill_streamk"] = (
+                _prefill_128x256_streamk_enabled()
+                and streamk_should_auto_enable(
+                    query.rows,
+                    query.out_features,
+                    1,
+                    query.padded_k,
+                    sm_count,
+                    tile_m=default_plan.mma_tiler_mn[0],
+                    tile_n=default_plan.mma_tiler_mn[1],
+                )
             )
         dense = _get_compiled_dense_gemm(**common)
         dense_residual = None
