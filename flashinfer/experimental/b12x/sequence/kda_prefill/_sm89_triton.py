@@ -31,7 +31,7 @@ from b12x.preparation import (
 )
 from b12x.preparation.types import _owned_tensor_nbytes
 from .._shared.kda_math import KDA_HEAD_DIM
-from . import _impl, _tuning
+from . import _impl, _sm89_chunked, _tuning
 
 _LOG2E = tl.constexpr(1.4426950408889634)
 _BV = 4
@@ -383,6 +383,7 @@ class _Sm89PrefillState:
     layout: _impl._Layout
     programs: tuple
     parameter_dtypes: tuple
+    chunked_schedule: _sm89_chunked.Sm89ChunkedSchedule | None = None
 
     @property
     def __b12x_dependencies__(self):
@@ -427,6 +428,19 @@ class _Sm89PrefillState:
             if max_live_seqs is None
             else min(binding.seq_capacity, int(max_live_seqs))
         )
+        if self.chunked_schedule is not None:
+            _sm89_chunked.launch_sm89_chunked(
+                self.programs,
+                self.chunked_schedule,
+                binding,
+                lower_bound=lower_bound_v,
+                scale=scale_v,
+                eps=eps_v,
+                qk_l2norm=bool(self.layout.caps.qk_l2norm),
+                checkpoint_export=bool(self.layout.caps.checkpoint_export),
+                grid_seqs=grid_seqs,
+            )
+            return binding.output
         _launch_kda_kernel(
             self.programs[0],
             binding,
@@ -455,12 +469,18 @@ def make_sm89_plan(
     if set(inv) - _PARAMETER_FIELDS:
         raise ValueError("unknown delta-prefill invocation metadata")
     query = _impl._query(caps, inv)
+    use_chunked = int(caps.max_tokens) > _sm89_chunked.SERIAL_MAX_TOKENS
+    compile_target = (
+        "b12x.sequence.kda_prefill._sm89_chunked:compile_sm89_chunked"
+        if use_chunked
+        else "b12x.sequence.kda_prefill._sm89_triton:compile_sm89_prefill"
+    )
 
     def compile_jobs(config, device):
         del device
         return (
             CompileJob.create(
-                "b12x.sequence.kda_prefill._sm89_triton:compile_sm89_prefill",
+                compile_target,
                 replace(query, autotune_effort="default").to_dict(),
                 _tuning.TUNING.encode_config(config),
                 CompileJob.DEVICE_ORDINAL,
@@ -470,6 +490,8 @@ def make_sm89_plan(
     def memory(config, device):
         del device
         native_layout = _impl._materialize_layout(caps, config)
+        if use_chunked:
+            native_layout, _ = _sm89_chunked.ensure_chunked_layout(caps, native_layout)
         staging = _impl.staging_memory(caps)
         return MemoryRequirements(
             scratch=native_layout.scratch_specs(),
@@ -478,11 +500,24 @@ def make_sm89_plan(
 
     def materialize(selection, device):
         native_layout = _impl._materialize_layout(caps, selection.config)
-        programs = compile_sm89_prefill(
-            replace(query, autotune_effort="default").to_dict(),
-            _tuning.TUNING.encode_config(selection.config),
-            device.ordinal,
-        )
+        compile_query = replace(query, autotune_effort="default").to_dict()
+        compile_cfg = _tuning.TUNING.encode_config(selection.config)
+        chunked_schedule = None
+        if use_chunked:
+            native_layout, chunked_schedule = _sm89_chunked.ensure_chunked_layout(
+                caps, native_layout
+            )
+            programs = _sm89_chunked.compile_sm89_chunked(
+                compile_query,
+                compile_cfg,
+                device.ordinal,
+            )
+        else:
+            programs = compile_sm89_prefill(
+                compile_query,
+                compile_cfg,
+                device.ordinal,
+            )
         load_programs(programs)
         return _Sm89PrefillState(
             query=query,
@@ -496,6 +531,7 @@ def make_sm89_plan(
                     query.state_indices_dtype,
                 )
             ),
+            chunked_schedule=chunked_schedule,
         )
 
     return Plan(
