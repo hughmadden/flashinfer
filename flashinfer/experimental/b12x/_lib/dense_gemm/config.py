@@ -58,16 +58,87 @@ def _use_low_sm_dense_tactics(sm_count: int) -> bool:
     return int(sm_count) <= _DENSE_LOW_SM_MAX_SMS
 
 
-def _is_high_sm_sm120_device(device) -> bool:
-    """Return True for high-SM SM120+ devices (>= 128 SMs, excluding SM121)."""
+def _extract_device_capability_and_sms(
+    device,
+) -> tuple[tuple[int, int] | None, int | None]:
+    """Extract ``((major, minor), sm_count)`` from a device identity, wrapper, stub, or CUDA handle."""
     if device is None:
-        return True
-    if getattr(device, "compute_capability", None) == (12, 1):
-        return False
-    dev_sms = getattr(device, "sm_count", None)
-    return dev_sms is None or (
-        type(dev_sms) is int and dev_sms >= _DENSE_HIGH_SM_MIN_SMS
+        return None, None
+    identity = getattr(device, "identity", None)
+    target = identity if identity is not None else device
+
+    cap = getattr(target, "compute_capability", None)
+    if cap is None and target is not device:
+        cap = getattr(device, "compute_capability", None)
+    sm_count = getattr(target, "sm_count", None)
+    if sm_count is None and target is not device:
+        sm_count = getattr(device, "sm_count", None)
+
+    parsed_cap: tuple[int, int] | None = None
+    if (
+        isinstance(cap, (tuple, list))
+        and len(cap) == 2
+        and all(type(v) is int and v >= 0 for v in cap)
+    ):
+        parsed_cap = (cap[0], cap[1])
+
+    parsed_sms: int | None = (
+        sm_count if type(sm_count) is int and sm_count > 0 else None
     )
+
+    if parsed_cap is not None and parsed_sms is not None:
+        return parsed_cap, parsed_sms
+
+    cuda_handle = None
+    if type(device) is int and device >= 0:
+        cuda_handle = device
+    elif isinstance(device, str):
+        cuda_handle = device
+    elif hasattr(device, "ordinal") and identity is None:
+        ordinal = getattr(device, "ordinal", None)
+        if type(ordinal) is int and ordinal >= 0:
+            cuda_handle = ordinal
+    else:
+        import torch
+
+        if isinstance(device, torch.device):
+            cuda_handle = device
+
+    if cuda_handle is not None:
+        import torch
+
+        if torch.cuda.is_available():
+            try:
+                resolved = (
+                    torch.device("cuda", cuda_handle)
+                    if type(cuda_handle) is int
+                    else torch.device(cuda_handle)
+                )
+                if resolved.type == "cuda":
+                    idx = (
+                        int(torch.cuda.current_device())
+                        if resolved.index is None
+                        else resolved.index
+                    )
+                    props = torch.cuda.get_device_properties(idx)
+                    if parsed_cap is None:
+                        parsed_cap = (int(props.major), int(props.minor))
+                    if parsed_sms is None:
+                        sms = int(props.multi_processor_count)
+                        if sms > 0:
+                            parsed_sms = sms
+            except Exception:
+                pass
+
+    return parsed_cap, parsed_sms
+
+
+def _is_high_sm_sm120_device(device) -> bool:
+    """Return True only for high-SM SM120 devices (compute_capability == (12, 0), sm_count >= 128)."""
+    cap, sm_count = _extract_device_capability_and_sms(device)
+    if cap != (12, 0):
+        return False
+    return sm_count is not None and sm_count >= _DENSE_HIGH_SM_MIN_SMS
 
 
 def _dense_spark_policy_for_sm_count(sm_count: int) -> bool:

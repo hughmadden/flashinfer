@@ -14,8 +14,7 @@ from b12x.preparation.tuning import (
     TuningContract,
 )
 
-from ._fused_tf32 import _MHC_L2_SIZE_BYTES
-
+_MHC_L2_SIZE_BYTES = 96 << 20
 _MHC_MULT = 4
 _MIXES = 24
 _DECODE_SPLIT_THREADS = 256

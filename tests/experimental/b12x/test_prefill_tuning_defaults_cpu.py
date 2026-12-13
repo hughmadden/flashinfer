@@ -606,8 +606,13 @@ def test_blockscaled_3d_preencoded_qb_races_prefill_variants_and_auto_sk_guard()
 def test_dsa_env_key_tracks_global_pdl_and_high_sm_helper_consistency(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    import types
+
+    import torch
+
     from b12x._lib.dense_gemm.config import _is_high_sm_sm120_device
     from b12x.attention.dsa_indexer._mxfp4_preparation import _fused_mxfp4_env_key
+    from b12x.preparation import DetectedDevice
 
     monkeypatch.setattr("b12x._lib.utils.pdl.get_sm_version", lambda _dev: 120)
     monkeypatch.delenv("B12X_DSA_INDEXER_PDL", raising=False)
@@ -618,7 +623,121 @@ def test_dsa_env_key_tracks_global_pdl_and_high_sm_helper_consistency(
     assert key_off != key_on
 
     sm120_84 = DeviceIdentity("nvidia", (12, 0), 84, "Synthetic RTX 5080")
+    sm121_188 = DeviceIdentity("nvidia", (12, 1), 188, "Synthetic SM121 188-SM")
     assert _is_high_sm_sm120_device(SM120) is True
+    assert _is_high_sm_sm120_device(DetectedDevice(ordinal=0, identity=SM120)) is True
+    assert (
+        _is_high_sm_sm120_device(
+            types.SimpleNamespace(compute_capability=(12, 0), sm_count=128)
+        )
+        is True
+    )
+    assert (
+        _is_high_sm_sm120_device(
+            types.SimpleNamespace(compute_capability=(12, 0), sm_count=127)
+        )
+        is False
+    )
     assert _is_high_sm_sm120_device(sm120_84) is False
     assert _is_high_sm_sm120_device(SM121) is False
-    assert _is_high_sm_sm120_device(None) is True
+    assert _is_high_sm_sm120_device(sm121_188) is False
+    assert _is_high_sm_sm120_device(DetectedDevice(ordinal=0, identity=SM121)) is False
+    assert (
+        _is_high_sm_sm120_device(DetectedDevice(ordinal=0, identity=sm121_188)) is False
+    )
+
+    for cap in ((10, 3), (10, 0), (9, 0)):
+        non_sm120 = DeviceIdentity("nvidia", cap, 188, f"Synthetic SM{cap[0]}{cap[1]}")
+        assert _is_high_sm_sm120_device(non_sm120) is False
+        assert (
+            _is_high_sm_sm120_device(DetectedDevice(ordinal=0, identity=non_sm120))
+            is False
+        )
+
+    assert _is_high_sm_sm120_device(None) is False
+    assert (
+        _is_high_sm_sm120_device(DetectedDevice(ordinal=None, identity=None)) is False
+    )
+    assert _is_high_sm_sm120_device(torch.device("cpu")) is False
+    assert _is_high_sm_sm120_device(True) is False
+    assert _is_high_sm_sm120_device(types.SimpleNamespace(sm_count=188)) is False
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _idx: types.SimpleNamespace(
+            major=12, minor=0, multi_processor_count=188
+        ),
+    )
+    assert _is_high_sm_sm120_device(torch.device("cuda:0")) is True
+    assert _is_high_sm_sm120_device(0) is True
+
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _idx: types.SimpleNamespace(
+            major=12, minor=1, multi_processor_count=188
+        ),
+    )
+    assert _is_high_sm_sm120_device(torch.device("cuda:0")) is False
+    assert _is_high_sm_sm120_device(0) is False
+
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _idx: types.SimpleNamespace(
+            major=10, minor=3, multi_processor_count=188
+        ),
+    )
+    assert _is_high_sm_sm120_device(torch.device("cuda:0")) is False
+    assert _is_high_sm_sm120_device(0) is False
+
+
+def test_mhc_tuning_import_is_host_only_without_cutlass() -> None:
+    import ast
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    import b12x.norm.mhc._tuning as mhc_tuning
+
+    # Static AST guard: norm/mhc/_tuning.py must have zero top-level CuTe/CUDA imports.
+    tree = ast.parse(Path(mhc_tuning.__file__).read_text(encoding="utf-8"))
+    forbidden_roots = {"cutlass", "cuda", "torch", "_fused_tf32", "_kernels"}
+    for node in tree.body:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                assert alias.name.split(".")[0] not in forbidden_roots
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            assert mod.split(".")[0] not in forbidden_roots
+            for alias in node.names:
+                assert alias.name not in forbidden_roots
+
+    # Fresh-subprocess guard: importing b12x.norm.mhc._tuning must not pull in
+    # _fused_tf32, _kernels, cutlass, cuda, or torch.
+    env = os.environ.copy()
+    env["CUDA_VISIBLE_DEVICES"] = ""
+    code = (
+        "import sys\n"
+        "import b12x.preparation\n"
+        "before = set(sys.modules)\n"
+        "import b12x.norm.mhc._tuning as t\n"
+        "added = sorted(set(sys.modules) - before)\n"
+        "assert t._MHC_L2_SIZE_BYTES == (96 << 20)\n"
+        "assert 'b12x.norm.mhc._fused_tf32' not in sys.modules\n"
+        "assert 'b12x.norm.mhc._kernels' not in sys.modules\n"
+        "bad = [m for m in added if m == 'cutlass' or m.startswith(('cutlass.', 'cuda.', 'torch'))]\n"
+        "assert not bad, f'unexpected eager imports: {bad} (all added: {added})'\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"

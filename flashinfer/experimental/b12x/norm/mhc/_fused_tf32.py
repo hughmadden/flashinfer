@@ -60,7 +60,7 @@ from ._kernels import (
 )
 
 
-_MHC_L2_SIZE_BYTES = 96 << 20
+from ._tuning import _MHC_L2_SIZE_BYTES
 
 
 def _fused_pdl_enabled(device) -> bool:
