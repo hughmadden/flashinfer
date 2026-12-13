@@ -324,6 +324,7 @@ def resolve_attention(
     sm_count: int,
     max_shared_bytes: int,
     extra_row_stride_bytes: int = 0,
+    fixed_split_stride: bool = False,
 ) -> ExecutionPlan:
     metadata = (
         model,
@@ -347,6 +348,10 @@ def resolve_attention(
         extra_row_stride_bytes,
     )
     requested = _precision_code(precision)
-    return get_sparse_mla_sm120_module().resolve_attention(
-        metadata, requested, cpb, sm_count, max_shared_bytes
+    module = get_sparse_mla_sm120_module()
+    resolve = (
+        module.resolve_attention_fixed_stride
+        if fixed_split_stride
+        else module.resolve_attention
     )
+    return resolve(metadata, requested, cpb, sm_count, max_shared_bytes)

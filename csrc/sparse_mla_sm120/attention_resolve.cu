@@ -94,7 +94,7 @@ void prefill_resources(ExecutionPlan& p) {
 }
 
 ExecutionPlan resolve_attention(const AttentionMetadata& m, NumericRoute requested,
-                                int requested_cpb, DeviceCaps caps) {
+                                int requested_cpb, DeviceCaps caps, bool fixed_split_stride) {
   TVM_FFI_ICHECK(m.model >= 0 && m.model <= int(ModelType::DSV4_1_INLINE) && m.tokens > 0 &&
                  m.heads > 0 && m.heads <= DecodeMaxHeads && m.topk > 0)
       << "unsupported sparse-MLA attention metadata";
@@ -149,13 +149,16 @@ ExecutionPlan resolve_attention(const AttentionMetadata& m, NumericRoute request
     p.cpb =
         resolve_wave_cpb(m.tokens, p.head_blocks, p.chunk_capacity, requested_cpb, caps.sm_count);
     p.active_splits = (p.chunk_capacity + p.cpb - 1) / p.cpb;
-    p.scratch_split_stride = p.chunk_capacity;
+    // The grid and merge share the scratch stride. Beyond active_splits even a
+    // full-length row only writes an empty LSE. Standalone decode promises the
+    // caller a fixed per-chunk stride independent of the selected CPB.
+    p.scratch_split_stride = fixed_split_stride ? p.chunk_capacity : p.active_splits;
     p.scratch_heads = decode_scratch_heads(m.heads);
     p.merge = Merge::General;
     p.implementation = requested == NumericRoute::FullBF16 ? Implementation::FullBF16
                        : m.extra_fp4                       ? Implementation::MixedCache
                                                            : Implementation::Ordinary;
-    const size_t slots = size_t(m.tokens) * p.scratch_heads * p.chunk_capacity;
+    const size_t slots = size_t(m.tokens) * p.scratch_heads * p.scratch_split_stride;
     p.partial_bytes = slots * format.value_dim * sizeof(__nv_bfloat16);
     p.lse_bytes = slots * sizeof(float);
 #define RES(M)                         \
@@ -240,6 +243,7 @@ ExecutionPlan resolve_attention(const AttentionMetadata& m, NumericRoute request
   return p;
 }
 
+template <bool FixedSplitStride>
 ffi::Module resolve_descriptor(ffi::Array<int64_t> values, int64_t numeric, int64_t cpb,
                                int64_t sm_count, int64_t max_shared) {
   const auto m = unpack_metadata(values, 0);
@@ -247,7 +251,7 @@ ffi::Module resolve_descriptor(ffi::Array<int64_t> values, int64_t numeric, int6
                  sm_count <= INT_MAX && max_shared > 0)
       << "invalid resolver capabilities/route";
   return pack_plan(resolve_attention(m, static_cast<NumericRoute>(numeric), cpb,
-                                     {int(sm_count), size_t(max_shared)}));
+                                     {int(sm_count), size_t(max_shared)}, FixedSplitStride));
 }
 ffi::Array<int64_t> candidates(int64_t model, int64_t heads, int64_t topk, int64_t page, bool dual,
                                int64_t extra_page, ffi::String precision) {
@@ -401,4 +405,6 @@ TVM_FFI_DLL_EXPORT_TYPED_FUNC(main_page_sizes,
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(metadata_candidates,
                               flashinfer::sparse_mla_sm120::execution::metadata_candidates);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(resolve_attention,
-                              flashinfer::sparse_mla_sm120::execution::resolve_descriptor);
+                              flashinfer::sparse_mla_sm120::execution::resolve_descriptor<false>);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(resolve_attention_fixed_stride,
+                              flashinfer::sparse_mla_sm120::execution::resolve_descriptor<true>);

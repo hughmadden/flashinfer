@@ -381,7 +381,8 @@ void ExecuteAttentionPlan(ffi::Module descriptor, TensorView q, TensorView cache
   const size_t q_alignment = plan.numeric == execution::NumericRoute::QkBF16PvFP8       ? 2
                              : plan.implementation == execution::Implementation::SwapAB ? 8
                                                                                         : 16;
-  check_decode_tensors(q, cache, indices, mid, mlse, output, lse, plan.chunk_capacity, q_alignment);
+  const int splits = m.variant == 0 ? plan.scratch_split_stride : 1;
+  check_decode_tensors(q, cache, indices, mid, mlse, output, lse, splits, q_alignment);
   TVM_FFI_ICHECK(q.size(0) == m.tokens && q.size(1) == m.heads && indices.size(-1) == m.topk &&
                  indices.stride(0) == int64_t(m.indices_stride) &&
                  lse.stride(0) == int64_t(m.lse_stride))
@@ -408,7 +409,7 @@ void ExecuteAttentionPlan(ffi::Module descriptor, TensorView q, TensorView cache
   p.num_heads = m.heads;
   p.topk = m.topk;
   p.num_tokens = m.tokens;
-  p.allocated_splits = plan.chunk_capacity;
+  p.allocated_splits = splits;
   p.chunks_per_block = plan.cpb;
   p.sm_scale = scale;
   p.lse_scale = lse_scale;
@@ -455,7 +456,7 @@ void ExecuteAttentionPlan(ffi::Module descriptor, TensorView q, TensorView cache
                               ? static_cast<const int*>(extra_lengths.value().data_ptr())
                               : nullptr;
   }
-  if (m.variant == 0) check_decode_scratch_capacity(q, mid, mlse, plan.chunk_capacity);
+  if (m.variant == 0) check_decode_scratch_capacity(q, mid, mlse, splits);
   ffi::CUDADeviceGuard guard(q.device().device_id);
   if (m.variant != 0) {
     TVM_FFI_ICHECK(plan.numeric == execution::NumericRoute::FullBF16 ||
