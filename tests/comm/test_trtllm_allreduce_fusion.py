@@ -449,12 +449,18 @@ def _run_twoshot_growing_grid_worker(
             backend="trtllm",
             world_size=world_size,
             rank=rank,
-            max_token_num=MAX_TOKEN_NUM,
+            max_token_num=large_token_num,
             hidden_dim=hidden_dim,
             dtype=dtype,
             comm_backend=TorchDistBackend(),
         )
-        token_nums = [small_token_num, large_token_num, large_token_num] * 4
+        # Grow to the exact allocation limit, then move the shard boundaries.
+        token_nums = [
+            small_token_num,
+            large_token_num,
+            large_token_num,
+            large_token_num - 1,
+        ] * 4
         # Every rank generates every rank's input so it can build the reference.
         inputs = []
         for i, token_num in enumerate(token_nums):
@@ -484,6 +490,11 @@ def _run_twoshot_growing_grid_worker(
         torch.cuda.synchronize()
 
         for i, token_num in enumerate(token_nums):
+            # Default accumulation rounds in the input dtype in rank order.
+            ordered = inputs[i][0]
+            for peer_input in inputs[i][1:]:
+                ordered = ordered + peer_input
+            torch.testing.assert_close(outputs[i], ordered, rtol=0, atol=0)
             ref = torch.stack([x.float() for x in inputs[i]]).sum(0)
             torch.testing.assert_close(
                 outputs[i].float(),
@@ -554,8 +565,7 @@ def _run_fp32_twoshot_worker(
     max_token_num,
     gpu_offset=0,
 ):
-    # Two-shot at the workspace's max_token_num: the kernel writes
-    # 2 * token_num * hidden_dim elements into each rank's buffer.
+    # At maximum capacity even the last fp32 pack must fit in one payload.
     device = torch.device(f"cuda:{rank + gpu_offset}")
     torch.cuda.set_device(device)
     dist.init_process_group(
@@ -579,6 +589,10 @@ def _run_fp32_twoshot_worker(
         assert workspace.is_buffer_size_sufficient(
             world_size, max_token_num, hidden_dim, dtype
         )
+        payload = max_token_num * hidden_dim * dtype.itemsize
+        assert workspace.metadata["buffer_size"] == payload
+        if workspace.mem_handles:
+            assert workspace.mem_handles[0].buf_size == payload
         inputs = [
             torch.randn(
                 max_token_num,

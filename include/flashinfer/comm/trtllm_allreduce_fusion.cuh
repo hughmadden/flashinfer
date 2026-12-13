@@ -1721,7 +1721,6 @@ __global__ void allreduce_fusion_kernel_twoshot_sync(AllReduceFusionParams<T> pa
   int token_stride = index_helper.token_stride;
   int access_id = index_helper.access_id;
   int access_stride = index_helper.access_stride;
-  int tot_access = index_helper.tot_access;
 #if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
   cudaGridDependencySynchronize();
 #endif
@@ -1729,13 +1728,16 @@ __global__ void allreduce_fusion_kernel_twoshot_sync(AllReduceFusionParams<T> pa
   // kernel above.
   FusedOp<Pattern, T> fused_op(params, access_id, access_id_in_token);
   SyncComm<NRanks> comm(params.workspace);
+  auto* local = static_cast<T*>(comm.comm_bufs[params.rank]);
+  // Only other owners need an IPC copy. Keep the per-shard indexing: the barrier
+  // pairs matching CTAs, not the whole grids, even for uneven token counts.
 #pragma unroll
   for (int r = 0; r < NRanks; ++r) {
+    if (r == params.rank) continue;
     int comm_access_id = access_id + begin_tokens[r] * params.hidden_dim / VEC_SIZE;
     int comm_tot_access = (begin_tokens[r] + token_num_per_ranks[r]) * params.hidden_dim / VEC_SIZE;
     for (int idx = comm_access_id; idx < comm_tot_access; idx += access_stride) {
-      reinterpret_cast<float4*>(comm.comm_bufs[params.rank])[idx] =
-          reinterpret_cast<float4*>(params.allreduce_in)[idx];
+      reinterpret_cast<float4*>(local)[idx] = reinterpret_cast<float4*>(params.allreduce_in)[idx];
     }
   }
   Barrier<NRanks> barrier(params.rank, comm);
@@ -1747,12 +1749,15 @@ __global__ void allreduce_fusion_kernel_twoshot_sync(AllReduceFusionParams<T> pa
     vec_t<T, VEC_SIZE> vals[NRanks];
 #pragma unroll
     for (int r = 0; r < NRanks; ++r) {
-      vals[r].load(reinterpret_cast<T*>(comm.comm_bufs[r]) + idx * VEC_SIZE);
+      auto* src = static_cast<T*>(r == params.rank ? params.allreduce_in : comm.comm_bufs[r]);
+      vals[r].load(src + idx * VEC_SIZE);
     }
+    // This lane is the sole reader of every rank's input at idx. All operands
+    // have been consumed before the sum replaces them, so no second plane is needed.
     vec_t<T, VEC_SIZE> sum_val = allreduce_sum<T, VEC_SIZE, NRanks, Fp32Acc>(vals);
 #pragma unroll
     for (int r = 0; r < NRanks; ++r) {
-      sum_val.store(reinterpret_cast<T*>(comm.comm_bufs[r]) + (tot_access + idx) * VEC_SIZE);
+      sum_val.store(static_cast<T*>(comm.comm_bufs[r]) + idx * VEC_SIZE);
     }
   }
   barrier.sync();
@@ -1765,8 +1770,8 @@ __global__ void allreduce_fusion_kernel_twoshot_sync(AllReduceFusionParams<T> pa
          idx += access_stride, tidx += token_stride) {
       fused_op.update(idx);
       vec_t<T, VEC_SIZE> sum_val;
-      sum_val.load(reinterpret_cast<T*>(comm.comm_bufs[params.rank]) +
-                   (tot_access + idx) * VEC_SIZE);
+      // Reload after the second barrier: a peer may have replaced our input.
+      sum_val.load_global_volatile(local + idx * VEC_SIZE);
       fused_op(sum_val, tidx);
     }
   }

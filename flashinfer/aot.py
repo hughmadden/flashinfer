@@ -1695,7 +1695,7 @@ def main():
     parser.add_argument(
         "--add-comm",
         type=parse_bool,
-        help="Add communication kernels (trtllm_comm, vllm_comm, pcie_ipc_comm, pcie_ipc_ag_rs)",
+        help="Add communication kernels (trtllm_comm_v2, vllm_comm, pcie_ipc_comm, pcie_ipc_ag_rs)",
     )
     parser.add_argument(
         "--add-gemma",
