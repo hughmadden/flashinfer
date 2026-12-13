@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+from math import gcd
 
 import torch
 
@@ -318,13 +319,27 @@ def packed_gemm_scratch_elements(
     weight_layout: str = "packed",
 ) -> int:
     scratch_n = int(size_n)
-    if weight_layout == "modelopt":
-        # Native partials include masked columns; M8 also admits the N512 FC2 tile.
-        max_tile_n = 512 if int(moe_block_size) == 8 else 256
+    grid_columns = int(sms) * 4 * 256
+    max_tile_n = 512 if int(moe_block_size) == 8 else 256  # Wide FC2 is M8 only.
+    if weight_layout == "packed":
+        # Split-K stores one tile per stripe boundary, fewer than grid_x.
+        # Only M16 admits four packed CTAs in _determine_blocks_per_sm.
+        # N tiles divide N exactly and are powers of two because
+        # tile_n * tile_k = 64 * cta_threads (128 or 256 threads).
+        max_blocks = 4 if moe_block_size == 16 else 2
+        # EP plans with reserved SMs but checks scratch before subtracting
+        # them at launch. Intersect the old limit with a common ceiling over
+        # the 256-SM descriptor range in fused_launch and gemm_launch, not a
+        # tighter per-device limit that can invalidate a fitting capture.
+        grid_columns = min(
+            grid_columns, max(256, int(sms)) * max_blocks * gcd(scratch_n, max_tile_n)
+        )
+    elif weight_layout == "modelopt":
+        # Native partials include masked columns.
         scratch_n = ((scratch_n + max_tile_n - 1) // max_tile_n) * max_tile_n
     elements = min(
         scratch_n * int(route_slots),
-        int(sms) * 4 * int(moe_block_size) * 256,
+        int(moe_block_size) * grid_columns,
     )
     if moe_block_size == 8:
         elements *= 2
