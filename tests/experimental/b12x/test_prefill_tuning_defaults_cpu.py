@@ -74,12 +74,19 @@ def test_dsa_min_qtile8_and_deep_ctx_max_kv_len() -> None:
     assert multiquery_q_tile(3072, 32, width=DEEP_CTX_QT11_C2_MIN_KV_LEN, sms=188) == 11
     assert multiquery_ctas(3072, DEEP_CTX_QT11_C2_MIN_KV_LEN, 188, 11) == 2
 
-    # Deep-context intermediate tail rows (e.g. 512k tail chunk rows=1408) prefer q_tile=11
-    # for +37.5% K-page reuse while mid-context and hierarchical stay on q_tile=8.
-    assert multiquery_q_tile(1408, 32, width=534528, sms=188) == 11
-    assert multiquery_ctas(1408, 534528, 188, 11) == 2
+    # Deep-context single-wave tail guard:
+    # - R=1024 on 188 SMs: q_tile=11 packs 94*2=188 CTAs into 1 wave (vs 128*2=256 = 2 waves at q_tile=8).
+    # - R=1408 on 188 SMs: q_tile=8 already fits in 1 wave (176 CTAs, ctas=1), whereas q_tile=11
+    #   would spill into 2 waves (128*2=256 > 188); guard keeps (q_tile=8, ctas=1).
+    # - R=1024 on 170 SMs: q_tile=11 would spill (94*2=188 > 170); guard keeps (q_tile=8, ctas=1).
     assert multiquery_q_tile(1024, 32, width=534528, sms=188) == 11
     assert multiquery_ctas(1024, 534528, 188, 11) == 2
+    assert multiquery_q_tile(1408, 32, width=327680, sms=188) == 8
+    assert multiquery_ctas(1408, 327680, 188, 8) == 1
+    assert multiquery_q_tile(1408, 32, width=534528, sms=188) == 8
+    assert multiquery_ctas(1408, 534528, 188, 8) == 1
+    assert multiquery_q_tile(1024, 32, width=327680, sms=170) == 8
+    assert multiquery_ctas(1024, 327680, 170, 8) == 1
     assert multiquery_q_tile(1408, 32, width=131072, sms=188) == 8
     assert multiquery_q_tile(1408, 32, width=534528, sms=188, hierarchical=True) == 8
 

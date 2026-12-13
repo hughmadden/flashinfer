@@ -191,12 +191,29 @@ def test_multiquery_q_tile_requires_shared_pages_32_heads_and_wave_neutrality():
         )
 
     # On 188-SM SM120, M=2048 (<= 11*188) uses 1-wave q_tile=11, ctas=1;
-    # M=3072 (> 11*188) stays on q_tile=9, ctas=1 to avoid ctas=2 merge overhead.
+    # M=3072 (> 11*188) stays on q_tile=9, ctas=1 at mid-context (64K) to avoid
+    # ctas=2 merge overhead, and unlocks (11, 2) at deep context (320K >= 276K).
     for rows, expected in [(2048, (11, 1)), (3072, (9, 1))]:
         q = make_query(rows, heads=32, pt_rows=1)
         cfg = TUNING.default_config(q, dev188)
         assert (
             _multiquery_dense_spec(q, cfg, SimpleNamespace(identity=dev188)) == expected
+        )
+
+    # Deep-context (320K) wave-neutrality on 188-SM SM120:
+    # - R=3072 (> 11*188) unlocks (11, 2) for deep-context throughput.
+    # - R=1408 fits 1 wave at (8, 1) (176 <= 188) and must not spill to 2 waves via (11, 2) (256 > 188).
+    # - R=1024 compresses 2 waves at (8, 2) (256 CTAs) down to 1 wave at (11, 2) (188 <= 188).
+    for rows, expected in [
+        (3072, (11, 2)),
+        (1408, (8, 1)),
+        (1024, (11, 2)),
+    ]:
+        q_deep = make_query(rows, heads=32, width=327680, pt_rows=1)
+        cfg_deep = TUNING.default_config(q_deep, dev188)
+        assert (
+            _multiquery_dense_spec(q_deep, cfg_deep, SimpleNamespace(identity=dev188))
+            == expected
         )
 
     # H=64 caps max_q at 8.
