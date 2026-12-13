@@ -26,7 +26,7 @@ def test_all_gather_heads_uses_all_warps_staggered_push_and_cg_receive() -> None
 
     compile_src = inspect.getsource(kernels._get_compiled_all_gather_heads)
     assert '"comm.pcie.dcp_a2a.all_gather_heads",' in compile_src
-    assert "\n            21,\n" in compile_src
+    assert "\n            22,\n" in compile_src
 
 
 @pytest.mark.parametrize("world", [4, 8, 9, 10, 12, 16])

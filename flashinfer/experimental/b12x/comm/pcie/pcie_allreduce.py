@@ -663,15 +663,31 @@ class PCIeAllReduce:
             )
             if self._algorithm_override == "socket_pairs":
                 from dataclasses import replace
-                from ._socket_pairs import check_call
+                from ._socket_pairs import check_call, is_eligible
 
                 if operation != "all_reduce" or override is not None:
                     raise ValueError("socket pairs expose a fixed plain all-reduce")
-                check_call(query.call, self.world_size, target.eager_buffer_bytes)
-                paired = replace(
-                    query, call=FrozenMapping(dict(query.call, socket_pairs=True))
+                eager_bytes = target.eager_buffer_bytes
+                if is_eligible(query.call, self.world_size, eager_bytes):
+                    check_call(query.call, self.world_size, eager_bytes)
+                    paired = replace(
+                        query, call=FrozenMapping(dict(query.call, socket_pairs=True))
+                    )
+                    return plan(paired, runtime=target, invocation=invocation)
+                can_fallback_pull = (
+                    self.world_size == 8
+                    and bool(query.call.get("stage_input"))
+                    and not query.call.get("has_live_rows")
+                    and bool(eager_bytes)
+                    and eager_bytes % 64 == 0
+                    and 0 < query.call["size_packs"] * 16 <= eager_bytes
+                    and (
+                        query.call["size_packs"] % 4 != 0
+                        or query.call["dtype"] != "bfloat16"
+                    )
                 )
-                return plan(paired, runtime=target, invocation=invocation)
+                if not can_fallback_pull:
+                    check_call(query.call, self.world_size, eager_bytes)
             if query.call["stage_input"]:
                 alternatives = oneshot_alternatives(query, target)
                 default = query.call[

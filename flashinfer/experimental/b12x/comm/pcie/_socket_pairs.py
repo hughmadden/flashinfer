@@ -14,11 +14,12 @@ import torch
 
 # Measured crossover for staged traffic at 128 rows of 3584 BF16 values.
 FLAT_MIN_PACKS = 57344
+FLAT_MAX_PACKS = 524288
 
 
 def uses_flat(packs: int) -> bool:
-    """Use eight owners only for complete eighths above the measured PCIe crossover."""
-    return packs >= FLAT_MIN_PACKS and packs % 8 == 0
+    """Use eight owners only in the mid-bulk band below cross-socket paired saturation."""
+    return FLAT_MIN_PACKS <= packs < FLAT_MAX_PACKS and packs % 8 == 0
 
 
 def geometry(packs: int) -> tuple[int, int]:
@@ -46,12 +47,28 @@ def geometry(packs: int) -> tuple[int, int]:
     if stripe <= 4096:
         return 4, 256
     if stripe <= 16384:
-        return 2, 1024
+        return 16, 512
     if stripe <= 32768:
         return 24, 512
     # Sixteen full blocks reached the highest repeatable bandwidth
     # across three shuffled sweeps of the large staged payloads.
     return 16, 1024
+
+
+def is_eligible(call, world, capacity) -> bool:
+    """Return whether a plain call meets the TP8 staged BF16 socket-pair contract."""
+    packs = int(call.get("size_packs", 0))
+    return (
+        world == 8
+        and bool(call.get("stage_input"))
+        and call.get("dtype") == "bfloat16"
+        and not call.get("has_live_rows")
+        and bool(capacity)
+        and capacity % 64 == 0
+        and packs > 0
+        and packs % 4 == 0
+        and packs * 16 <= capacity
+    )
 
 
 def check_call(call, world, capacity):
