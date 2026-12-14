@@ -515,7 +515,7 @@ def _get_compiled_topk_stage(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "comm.pcie.dcp_topk.owner_stage",
-            8,
+            9,
             key,
             labels=("world_size", "rank", "topk", "threads", "length_aware"),
         ),

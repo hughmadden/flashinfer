@@ -152,6 +152,7 @@ class FusedMXFP4Runtime:
 def resolve_fused_mxfp4_kwargs(query, config, device, *, sms: int | None = None):
     """Map the typed configuration to concrete kernel constructor choices."""
     from .fused_indexer import KV_LAYOUT_PAGED
+    from ._mxfp4_tuning import _state_reset_pdl_supported
 
     fused = config.mxfp4
     has_persistent_merge_state = (getattr(query, "operands", None) or {}).get(
@@ -181,7 +182,11 @@ def resolve_fused_mxfp4_kwargs(query, config, device, *, sms: int | None = None)
         grid_layout=fused.grid_layout,
         ordered_output=fused.ordered_output,
         output_position_capacity=query.max_page_table_width * query.page_size,
-        state_reset_pdl=bool(fused.state_reset_pdl) and not self_reset,
+        state_reset_pdl=(
+            bool(fused.state_reset_pdl)
+            and not self_reset
+            and _state_reset_pdl_supported(device)
+        ),
         self_reset=self_reset,
         vector_output_pairs=fused.vector_output_pairs,
         mxfp4_warp_weights=fused.mxfp4_warp_weights,

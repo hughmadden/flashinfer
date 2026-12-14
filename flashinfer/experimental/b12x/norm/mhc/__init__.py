@@ -67,6 +67,7 @@ META = OpMeta(
         "compile_cluster_post_y_norm",
         "compile_nonlagged_allreduce_mhc",
         "compile_readonly_fn_sinkhorn",
+        "max_fused_allreduce_mhc_tokens",
         "mhc_posty_early_pdl_enabled",
         "mhc_ro_k_steps",
         "nonlagged_ar_mhc_partials_shape",

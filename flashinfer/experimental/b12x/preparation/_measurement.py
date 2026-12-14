@@ -7,6 +7,7 @@ import gc
 import math
 import os
 import statistics
+import threading
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 
@@ -16,7 +17,15 @@ from b12x._lib.compile_plan import (
     observe_programs,
     record_program,
 )
-from .types import _prime, _close_all, call_scope
+from .types import (
+    _close_all,
+    _confirm_drain,
+    _prime,
+    call_scope,
+    check_cuda_work,
+    cuda_work_quarantined,
+    quarantine_cuda_work,
+)
 
 # Surviving candidates complete three scored rounds within the leader margin.
 SURVIVOR_ROUNDS = 3
@@ -38,6 +47,32 @@ def rounds_for_race(rounds: int, *, collective: bool) -> int:
     return effective_collective_rounds(rounds) if collective else rounds
 
 
+# A callback must not wait on the device whose gate it must release. Only a
+# suspended collective job can resume or close through its own gate.
+_QUEUED_GATES: dict[tuple[int, int | None], object] = {}
+
+
+def _check_queued_gate(ordinal, *, allowed_owner=None, session_thread=None):
+    thread = threading.get_ident()
+    key = (thread, ordinal)
+    owner = _QUEUED_GATES.get(key)
+    if owner is None and session_thread is not None and thread != session_thread:
+        owner = _QUEUED_GATES.get((session_thread, ordinal))
+    if owner is not None and owner is not allowed_owner:
+        raise RuntimeError("close the queued measurement gate before waiting")
+    return key
+
+
+@contextmanager
+def _queued_gate(ordinal, owner):
+    key = _check_queued_gate(ordinal)
+    _QUEUED_GATES[key] = owner
+    try:
+        yield
+    finally:
+        del _QUEUED_GATES[key]
+
+
 def _collective_pair_separated(values):
     count = len(values[0])
     critical = _COLLECTIVE_T_CRITICAL.get(count)
@@ -50,43 +85,81 @@ def _collective_pair_separated(values):
     return abs(mean) > radius and mean * median_difference > 0
 
 
+@contextmanager
+def _drain_after(synchronize, *owners):
+    """Drain once, preserving a submission error if the wait also fails."""
+    check_cuda_work()
+    try:
+        yield
+    except BaseException:
+        # A failed release may have left a wait unsatisfiable. _close_all pins
+        # the closure and skips the wait if we are already quarantined.
+        _close_all((lambda: _confirm_drain(synchronize, *owners),))
+        raise
+    else:
+        _confirm_drain(synchronize, *owners)
+
+
 def capture_benchmark_call(call, *, repetitions=1):
     """Explicitly capture the timed operation, retaining live sample producers."""
     import torch
 
+    check_cuda_work()
     if type(repetitions) is not int or repetitions <= 0:
         raise ValueError("benchmark repetitions must be a positive integer")
+    source = torch.cuda.current_stream()
+    ordinal = source.device.index
+    _check_queued_gate(ordinal)
     graph = torch.cuda.CUDAGraph()
     stream = torch.cuda.Stream()
-    stream.wait_stream(torch.cuda.current_stream())
+
+    def restore():
+        if call.restore is not None:
+            with call_scope():
+                call.restore()
+
+    def close(*, failed=False):
+        _check_queued_gate(ordinal)
+        try:
+            _close_all((graph.reset,))
+            _close_all((restore if failed else None, call.close), independent=True)
+        finally:
+            if cuda_work_quarantined():
+                quarantine_cuda_work(call, graph, stream)
+
     try:
-        with torch.cuda.stream(stream):
-            for _ in range(2):
-                _prime(call)
-        stream.synchronize()
+        with _drain_after(stream.synchronize, call, graph, stream):
+            stream.wait_stream(source)
+            with torch.cuda.stream(stream):
+                for _ in range(2):
+                    _prime(call)
+    except BaseException:
+        close(failed=True)
+        raise
+
+    # torch.cuda.graph.__enter__ synchronizes internally. A failed context
+    # transition cannot be treated as a cleanly unwound recording callback.
+    primary = None
+    try:
         context = (
             nullcontext() if call.capture_context is None else call.capture_context()
         )
         with context, call_scope(), torch.cuda.graph(graph, stream=stream):
-            for _ in range(repetitions):
-                call.invoke()
-    except BaseException:
-        try:
-            graph.reset()
-            with call_scope():
-                if call.restore is not None:
-                    call.restore()
-        finally:
-            if call.close is not None:
-                call.close()
+            try:
+                for _ in range(repetitions):
+                    call.invoke()
+            except BaseException as error:
+                primary = error
+                raise
+    except BaseException as error:
+        if error is primary:
+            close(failed=True)
+        else:
+            quarantine_cuda_work(call, graph, stream)
+            if primary is not None:
+                primary.add_note(f"capture cleanup failed: {error!r}")
+                raise primary from None
         raise
-
-    def close():
-        try:
-            graph.reset()
-        finally:
-            if call.close is not None:
-                call.close()
 
     return replace(
         call,
@@ -197,31 +270,61 @@ class _StreamGate:
         return values[0] if values else None
 
     @contextmanager
-    def hold(self, stream):
+    def hold(self, stream, *, gate_scope=None):
+        check_cuda_work()
+        scope = (
+            gate_scope() if gate_scope is not None else _queued_gate(stream.device.index, self)
+        )
+        with _collection_paused(), scope, self._hold(stream):
+            yield
+
+    @contextmanager
+    def _hold(self, stream):
         self.streams[stream.cuda_stream] = stream
         self.sequence = (self.sequence + 1) & 0xFFFFFFFF
         target = self.sequence
-        self._check(
-            self.driver.cuStreamWaitValue32(
-                stream.cuda_stream,
-                self.device_pointer,
-                target,
-                int(self.driver.CUstreamWaitValue_flags.CU_STREAM_WAIT_VALUE_GEQ),
-            )
-        )
+        primary = None
         try:
+            # Submission itself can fail after the wait has been queued.
+            self._check(
+                self.driver.cuStreamWaitValue32(
+                    stream.cuda_stream,
+                    self.device_pointer,
+                    target,
+                    int(self.driver.CUstreamWaitValue_flags.CU_STREAM_WAIT_VALUE_GEQ),
+                )
+            )
             yield
+        except BaseException as error:
+            primary = error
+            raise
         finally:
-            # A later release must also satisfy an earlier, still queued wait.
-            self.flag.value = target
+            # Release even on quarantine, before any cleanup can wait for work.
+            try:
+                if self.pointer is not None:
+                    self.flag.value = target
+            except BaseException as error:
+                quarantine_cuda_work(self, stream)
+                if primary is None or isinstance(primary, GeneratorExit):
+                    raise
+                primary.add_note(f"gate release failed: {error!r}")
 
     def close(self):
         if self.pointer is None:
             return
-        self.flag.value = self.sequence
+        if cuda_work_quarantined():
+            quarantine_cuda_work(self)
+            return
         for stream in self.streams.values():
-            stream.synchronize()
-        self._check(self.driver.cuMemFreeHost(self.pointer))
+            _check_queued_gate(stream.device.index)
+        try:
+            self.flag.value = self.sequence
+            for stream in self.streams.values():
+                stream.synchronize()
+            self._check(self.driver.cuMemFreeHost(self.pointer))
+        except BaseException:
+            quarantine_cuda_work(self)
+            raise
         self.pointer = None
         self.streams.clear()
 
@@ -263,13 +366,19 @@ class _TimedCall:
             (torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True))
             for _ in range(samples * len(self.producers))
         )
-        for pair in self.events:
-            for event in pair:
-                event.record()
+        try:
+            for pair in self.events:
+                for event in pair:
+                    event.record()
+        except BaseException:
+            # Not in the race yet, and gate.streams is still empty.
+            quarantine_cuda_work(self)
+            raise
 
     def prepare_sample(self, index):
         from .types import call_scope
 
+        check_cuda_work()
         with call_scope():
             if index is not None and self.eviction is not None:
                 self.eviction()
@@ -298,7 +407,7 @@ class _TimedCall:
             self.enqueue_sample(None, stream)
         for index in range(len(self.events)):
             self.prepare_sample(index)
-            with _collection_paused(), self.gate.hold(stream):
+            with self.gate.hold(stream):
                 self.enqueue_sample(index, stream)
 
     def samples(self):
@@ -324,17 +433,24 @@ class PreparedRace:
     latest_round_us: tuple[float, ...] = ()
     gate: object = None
     collective_gate: object = None
+    device_ordinal: int | None = None
     _closed: bool = field(default=False, init=False)
 
     def close(self):
         if self._closed:
             return
+        if not cuda_work_quarantined():
+            _check_queued_gate(self.device_ordinal)
         self._closed = True
         closers = [] if self.collective_gate is None else [self.collective_gate.close]
         if self.gate is not None:
             closers.append(self.gate.close)
         closers.extend(timer.close for timer in self.timers)
-        _close_all(closers)
+        try:
+            _close_all(closers)
+        finally:
+            if cuda_work_quarantined():
+                quarantine_cuda_work(self)
 
 
 @dataclass(frozen=True)
@@ -438,6 +554,8 @@ def prepare_race_steps(
     """Prepare event pairs for asynchronous calls on the current CUDA stream."""
     import torch
 
+    check_cuda_work()
+    _check_queued_gate(device_ordinal)
     if cache_policy not in ("cold", "warm"):
         raise ValueError("cache_policy must be cold or warm")
     if not calls or type(samples) is not int or samples <= 0:
@@ -461,17 +579,20 @@ def prepare_race_steps(
                 eviction = _l2_flush_fn(
                     torch.device("cuda", device_ordinal), enabled=cache_policy == "cold"
                 )
-            try:
+            with _drain_after(
+                lambda: torch.cuda.current_stream(device_ordinal).synchronize(),
+                calls,
+                eviction,
+            ):
                 if eviction is not None:
                     eviction()
                 if not primed:
                     for call in calls:
                         _prime(call)
-            finally:
-                torch.cuda.current_stream(device_ordinal).synchronize()
             gate = _StreamGate()
         yield
         for call in calls:
+            check_cuda_work()
             with torch.cuda.device(device_ordinal), no_compilation():
                 timers.append(
                     _TimedCall(
@@ -483,25 +604,32 @@ def prepare_race_steps(
                     )
                 )
             yield
+        check_cuda_work()
         completed = True
-        return PreparedRace(tuple(timers), eviction, sample_count, gate=gate)
+        return PreparedRace(
+            tuple(timers), eviction, sample_count, gate=gate, device_ordinal=device_ordinal
+        )
     finally:
         if not completed:
-            PreparedRace(tuple(timers), None, sample_count, gate=gate).close()
+            if cuda_work_quarantined():
+                quarantine_cuda_work(calls, eviction, timers, gate)
+            else:
+                PreparedRace(tuple(timers), None, sample_count, gate=gate).close()
 
 
 def _replay_timers(timers, *, device_ordinal, sample_count=0, compilation_active=None):
     import torch
 
+    _check_queued_gate(device_ordinal)
     overlaps = 0
     with torch.cuda.device(device_ordinal), no_compilation():
-        try:
+        with _drain_after(
+            lambda: torch.cuda.current_stream(device_ordinal).synchronize(), timers
+        ):
             for timer in timers:
                 if compilation_active is not None and compilation_active():
                     overlaps += sample_count
                 timer.replay()
-        finally:
-            torch.cuda.current_stream(device_ordinal).synchronize()
     return overlaps
 
 
@@ -518,6 +646,7 @@ def measure_race_steps(
     adaptive_collective_pair=False,
     sample_exchange=None,
     launch_exchange=None,
+    gate_scope=None,
 ):
     """Balanced comparison; cancellation discards this generator's result.
 
@@ -529,6 +658,8 @@ def measure_race_steps(
     screening elimination. Smaller budgets and races without elimination time
     every timer in every round.
     """
+    check_cuda_work()
+    _check_queued_gate(device_ordinal)
     if type(rounds) is not int or rounds <= 0:
         raise ValueError("race rounds must be positive")
     requested_rounds = rounds
@@ -594,18 +725,21 @@ def measure_race_steps(
                         # Bound the work behind a closed gate. An untimed collective
                         # absorbs rank-release skew before the sample's start event.
                         for sample in range(len(timer.events)):
-                            timer.prepare_sample(None)
-                            with (
-                                _collection_paused(),
-                                prepared.collective_gate.hold(stream),
-                            ):
-                                timer.enqueue_sample(None, stream)
-                                timer.prepare_sample(sample)
-                                timer.enqueue_sample(sample, stream)
-                                yield from launch_exchange(
-                                    candidate_indices, turn, repetition, sample
-                                )
-                            stream.synchronize()
+                            # A peer can acquire the gate between yields. Reject before
+                            # even the alignment producer or its exception drain.
+                            _check_queued_gate(
+                                stream.device.index if gate_scope is None else device_ordinal
+                            )
+                            # GeneratorExit must leave hold() before any wait.
+                            with _drain_after(stream.synchronize, prepared, stream):
+                                timer.prepare_sample(None)
+                                with prepared.collective_gate.hold(stream, gate_scope=gate_scope):
+                                    timer.enqueue_sample(None, stream)
+                                    timer.prepare_sample(sample)
+                                    timer.enqueue_sample(sample, stream)
+                                    yield from launch_exchange(
+                                        candidate_indices, turn, repetition, sample
+                                    )
                         sample_groups = (prepared.timers[index].samples(),)
                         if sample_exchange is not None:
                             sample_groups = yield from sample_exchange(

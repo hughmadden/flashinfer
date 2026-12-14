@@ -100,6 +100,7 @@ from b12x._lib.intrinsics.sync import (
     threadfence,
 )
 from b12x._lib.intrinsics.mma import mxfp8_mma_m16n8k32_f32_e4m3
+from b12x._lib.sm80_pipeline import target_is_pre_hopper
 
 # Triage kill-switch: B12X_INDEXER_DIRECT_K=0 forces every variant back to
 # the staged pipeline (which also restores the v2 cache keys), so serving can
@@ -3314,7 +3315,7 @@ class DSAFusedIndexerKernel:
                 # planner also caps the default launch to one machine-wide wave.
                 min_blocks_per_mp=self.coop_resident_blocks,
                 stream=stream,
-                use_pdl=self.state_reset_pdl,
+                use_pdl=self.state_reset_pdl and not target_is_pre_hopper(),
                 cooperative=self.coop_merge_possible,
             )
 
@@ -5568,7 +5569,9 @@ class DSAFusedIndexerKernel:
                     c = Int32(0)
                     coop_possible = Int32(1 if self.coop_merge_possible else 0)
                     if run_merge:
-                        if cutlass.const_expr(self.state_reset_pdl):
+                        if cutlass.const_expr(
+                            self.state_reset_pdl and not target_is_pre_hopper()
+                        ):
                             cute.arch.griddepcontrol_wait()
                         # ---- in-kernel cross-CTA merge: runtime-selected strategy ----
                         # All CTAs in a group share the row's live K length (seq_len, from

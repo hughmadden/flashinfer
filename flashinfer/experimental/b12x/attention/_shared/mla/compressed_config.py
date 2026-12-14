@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from b12x._lib.intrinsics.arch import get_sm_version
 from b12x.attention._shared.workspace import (
     SparseMLASplitDecodeConfig,
 )
@@ -15,6 +16,12 @@ _COMPRESSED_SPARSE_MLA_DECODE_SPLIT_MAX_ROWS = 256
 _COMPRESSED_SPARSE_MLA_DECODE_WIDE_CHUNK_SIZE = 64
 _COMPRESSED_SPARSE_MLA_BATCHED_SPLIT_CHUNK_SIZE = 1024
 _COMPRESSED_SPARSE_MLA_SPLIT_MAX_CHUNKS = 256
+
+
+def _v41_decode_maps_in_grid(device, *, fp8: bool) -> bool:
+    # Keep the SM12x FP8 prepass: its producer overlaps bulk copies with scale
+    # staging only for physical indices. Ada's cp.async producer maps both modes.
+    return not fp8 or (device.type == "cuda" and get_sm_version(device) == 89)
 
 
 def compressed_sparse_mla_split_config_for_contract(

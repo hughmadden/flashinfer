@@ -45,6 +45,9 @@ from .pcie_oneshot import (
     SUPPORTED_WORLD_SIZES as ONESHOT_WORLD_SIZES,
     TP2_PLAIN_REMOTE_PUSH_AUTO_MAX_BYTES,
     PCIeOneshotAllReducePool,
+    _is_sm89_cuda_device,
+    _normalize_device,
+    _note_setup_failure,
     _tp2_plain_remote_push_enabled,
     _broadcast_gather_object,
     _run_collective_preallocation_setup,
@@ -72,7 +75,6 @@ PARTIAL_ISLAND_MAX_BYTES = 32 * 1024
 
 
 def _bf16_twoshot_supported(*, exchange_group, device, world_size) -> bool:
-    """Coordinate capability-query failures before exchanging SM counts."""
     visible_sms = _run_collective_preallocation_setup(
         owner="PCIe twoshot-bf16 capability query",
         exchange_group=exchange_group,
@@ -197,15 +199,46 @@ class PCIeAllReduce:
     ) -> "PCIeAllReduce":
         world_size = dist.get_world_size(group=exchange_group)
         algorithm = _algorithm_for_world_size(world_size)
-        if algorithm_override is None:
-            algorithm_override = _algorithm_override()
-        else:
-            algorithm_override = str(algorithm_override).strip().lower()
-            if algorithm_override not in ("auto", "hierarchical", "island_rs"):
+
+        def resolve_override() -> str:
+            if algorithm_override is None:
+                return _algorithm_override()
+            value = str(algorithm_override).strip().lower()
+            if value not in ("auto", "hierarchical", "island_rs"):
                 raise ValueError(
                     "algorithm_override must be auto, hierarchical or island_rs, "
-                    f"got {algorithm_override!r}"
+                    f"got {value!r}"
                 )
+            return value
+
+        allow_twoshot = True
+        if world_size == 8:
+            # All ranks participate, even if their local configuration would
+            # skip the optional capability exchange or reject an override.
+            def provisioning():
+                choice = resolve_override()
+                sm89 = _is_sm89_cuda_device(_normalize_device(device))
+                if sm89:
+                    from ._allreduce_policy import validate_sm89_tp8_overrides
+
+                    validate_sm89_tp8_overrides()
+                    if choice != "auto":
+                        raise ValueError(
+                            "SM89 TP8 requires the default precise pull algorithm"
+                        )
+                return choice, not sm89, bool(single_channel), int(max_size)
+
+            policy = _run_collective_preallocation_setup(
+                owner="PCIe TP8 provisioning",
+                exchange_group=exchange_group,
+                setup=provisioning,
+            )
+            votes = _broadcast_gather_object(policy, exchange_group)
+            if len(votes) != world_size or any(vote != policy for vote in votes):
+                raise RuntimeError("PCIe TP8 provisioning policy differs across ranks")
+            algorithm_override, allow_twoshot, single_channel, max_size = policy
+        else:
+            algorithm_override = resolve_override()
         qualify_direct = (
             world_size == 10 and single_channel and algorithm_override == "auto"
         )
@@ -281,6 +314,7 @@ class PCIeAllReduce:
                 algorithm == "oneshot"
                 and single_channel
                 and max_size >= 16
+                and allow_twoshot
                 and _bf16_twoshot_supported(
                     exchange_group=exchange_group,
                     device=runtime.device,
@@ -303,12 +337,15 @@ class PCIeAllReduce:
                     row_elems=8,
                     ipc=ipc,
                 )
-        except BaseException:
-            try:
-                if island_rs is not None:
-                    island_rs.close()
-            finally:
-                runtime.close()
+        except BaseException as setup_error:
+            # Keep the setup error and its retry ticket even if both closes fail.
+            for name, owner in (("island_rs", island_rs), ("runtime", runtime)):
+                if owner is None:
+                    continue
+                try:
+                    owner.close()
+                except BaseException as close_error:
+                    _note_setup_failure(setup_error, f"{name}.close()", close_error)
             raise
         return cls(
             runtime,
@@ -656,6 +693,7 @@ class PCIeAllReduce:
                     operation == "all_reduce"
                     and not has_live_rows
                     and twoshot is not None
+                    and "sm89_tp8_policy" not in query.setup
                     and twoshot.accepts(inp)
                     and (inplace or disjoint)
                 ):

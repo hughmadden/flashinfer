@@ -140,12 +140,88 @@ def test_dense_heuristic_respects_zero_split_workspace(recipe, sm_count, rows, k
     assert selected.split_k == 1
 
 
+def _check_a16_choices(query, device, *, packed, gemv, quantized=False):
+    """Check declared configs and their effective identities before compilation."""
+    from b12x.gemm.blockscaled import plan
+    from b12x.gemm.blockscaled._tuning import BlockscaledConfig, TUNING
+    from b12x.preparation import DetectedDevice
+
+    configs = [c for _, c in TUNING.eligible_plan(query, device).candidates]
+    expected_modes = {"a16", "quantized"} if quantized else {"a16"}
+    assert {c.mode for c in configs} == expected_modes
+    assert all(
+        c.mma_warps is None and c.a16_backend == "auto"
+        for c in configs
+        if c.mode == "quantized"
+    )
+    a16 = [c for c in configs if c.mode == "a16"]
+    assert set(a16) == {
+        BlockscaledConfig(
+            mode="a16", tile_m=m, tile_n=n, tile_k=k, split_k=s, mma_warps=w
+        )
+        for m, n, k, s, w in packed
+    } | {
+        BlockscaledConfig(
+            mode="a16",
+            a16_backend="tc_gemv",
+            tile_m=16,
+            tile_n=n,
+            tile_k=64,
+            split_k=s,
+            mma_warps=w,
+        )
+        for n, s, w in gemv
+    }
+    declaration = plan(query)
+    keys = set()
+    for config in a16:
+        assert BlockscaledConfig.from_config(FrozenMapping(config.to_dict())) == config
+        (job,) = declaration._compile_jobs(config, DetectedDevice(0, device))
+        assert job.args[0]["recipe"] == query.recipe
+        assert job.args[0]["activation_mode"] == query.activation_mode
+        assert job.args[1] == config.to_dict()
+        assert job.args[2:4] == (None, None)
+        key = TUNING.equivalence_key(query, device, config)
+        assert key["mode"] == "a16"
+        assert key["tile_n"] == config.tile_n
+        if config.a16_backend == "tc_gemv":
+            # Requested warps can collapse to a divisor of the K chunks per split.
+            assert key["backend"] == "tc_gemv"
+            assert key["split_k"] == config.split_k
+            assert (key["warps"], key.get("chunk_k")) == gemv[
+                config.tile_n, config.split_k, config.mma_warps
+            ]
+        else:
+            assert key["mma_warps"] == config.mma_warps
+            assert (key["tile_m"], key["tile_k"]) == (config.tile_m, config.tile_k)
+            # At K2560 a packed K256 launch can use only ten splits.
+            tiles = query.in_features // config.tile_k
+            assert key["split_k"] == min(config.split_k, tiles)
+        keys.add(FrozenMapping(key))
+    assert len(keys) == len(a16)
+
+
+def _nvfp4_packed_choices():
+    from itertools import product
+
+    # M128 requires N128. All five split requests fit the supplied workspaces.
+    return {
+        (m, width, depth, split, None)
+        for m, width, depth, split in product(
+            (16, 32, 64, 128), (64, 128), (64, 128, 256), (1, 2, 4, 8, 16)
+        )
+        if m != 128 or width == 128
+    }
+
+
 @pytest.mark.parametrize("k,n", ((4096, 18560), (8192, 4096)))
 @pytest.mark.parametrize("rows", (1, 2, 4, 8, 16, 256))
 def test_super3_mamba_tuning_can_select_wide_k_without_changing_precision(k, n, rows):
-    from itertools import product
-
-    from b12x.gemm.blockscaled._tuning import BlockscaledQuery, TUNING
+    from b12x.gemm.blockscaled._tuning import (
+        BlockscaledConfig,
+        BlockscaledQuery,
+        TUNING,
+    )
 
     query = BlockscaledQuery(
         recipe="nvfp4",
@@ -161,14 +237,36 @@ def test_super3_mamba_tuning_can_select_wide_k_without_changing_precision(k, n, 
         expected_m=rows if rows <= 16 else None,
     )
     device = DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10")
-    configs = [config for _, config in TUNING.eligible_plan(query, device).candidates]
-    assert {config.mode for config in configs} == {"a16"}
-    # Every production decode tile/K-split combination must survive filtering;
-    # prefill additionally admits the larger row tiles supported by this path.
-    row_tiles = (16,) if rows <= 16 else (16, 32, 64)
-    assert {(c.tile_m, c.tile_n, c.tile_k, c.split_k) for c in configs} == set(
-        product(row_tiles, (64, 128), (64, 128, 256), (1, 2, 4, 8))
+    packed = _nvfp4_packed_choices()
+    gemv = {}
+    if rows <= 16:
+        # TC-GEMV uses a K64 descriptor but processes K256 chunks here.
+        splits = {
+            18560: {16: (1,), 32: (1,), 64: (1, 2)},
+            4096: {16: (1, 2), 32: (1, 2, 4), 64: (1, 2, 4, 8)},
+        }[n]
+        gemv = {
+            (width, split, warps): (warps, 256)
+            for width, counts in splits.items()
+            for split in counts
+            for warps in ((4,) if width == 64 else (4, 8))
+        }
+    # Decode prefers TC-GEMV; audit also retains every packed wide-K choice.
+    _check_a16_choices(
+        replace(query, autotune_effort="default"),
+        device,
+        packed=() if rows <= 16 else packed,
+        gemv=gemv,
     )
+    _check_a16_choices(
+        replace(query, autotune_effort="audit"), device, packed=packed, gemv=gemv
+    )
+    with pytest.raises(ValueError, match="M128 tile requires N128"):
+        TUNING.validate_config(
+            query,
+            BlockscaledConfig(mode="a16", tile_m=128, tile_n=64, tile_k=64, split_k=1),
+            device,
+        )
 
 
 def _nvfp4_query():
@@ -473,7 +571,7 @@ def test_nvfp4_split_materialization_rejects_unsupported_contracts(changes):
 
 
 def test_compact_w4a8_has_only_its_supported_dynamic_routes():
-    from b12x.moe.fused_moe._tuning import TUNING
+    from b12x.moe.fused_moe._tuning import MoeDecodeConfig, TUNING
 
     query = replace(
         _nvfp4_query(),
@@ -483,17 +581,29 @@ def test_compact_w4a8_has_only_its_supported_dynamic_routes():
         intermediate_size=576,
     )
     configs = [config for _, config in TUNING.eligible_plan(query, DEVICE).candidates]
-    assert configs
-    assert {
-        (config.dynamic_tile_m, config.dynamic_route_mode, config.route_planner)
-        for config in configs
-        if config.backend == "dynamic"
-    } == {
-        (16, "grouped", "internal"),
-        (64, "grouped", "internal"),
+    assert {config.backend for config in configs} == {"dynamic", "micro"}
+    assert len({TUNING.config_payload(c) for c in configs}) == len(configs)
+    # This non-prequantized call exceeds the 256-route compact Triton limit.
+    # Check every tile at every eligible grid cap on the 188-SM device.
+    base = MoeDecodeConfig(
+        backend="dynamic",
+        route_planner="internal",
+        max_active_clusters=None,
+        dynamic_tile_m=16,
+        dynamic_route_mode="grouped",
+    )
+    assert {c for c in configs if c.backend == "dynamic"} == {
+        replace(base, dynamic_tile_m=tile, max_active_clusters=cap)
+        for tile in (16, 64, 128)
+        for cap in (None, 47, 64, 94, 128, 141, 164, 188)
     }
-    # The compact micro backend is a legal alternative to the dynamic routes.
-    assert {config.backend for config in configs} <= {"dynamic", "micro"}
+    for invalid in (
+        replace(base, dynamic_tile_m=32),
+        replace(base, dynamic_route_mode="direct"),
+        replace(base, route_planner="triton"),
+    ):
+        with pytest.raises(ValueError, match="compact N64|Triton route planner"):
+            TUNING.validate_config(query, invalid, DEVICE)
 
 
 @pytest.mark.parametrize("heads", (1, 12, 16, 20, 32))
@@ -585,6 +695,8 @@ def test_compressed_mla_rejects_unaligned_q_before_preparation(mode):
 
 
 def test_mxfp8_a16_races_compute_warps_without_merging_programs():
+    from itertools import product
+
     from b12x.gemm.blockscaled._tuning import (
         BlockscaledConfig,
         BlockscaledQuery,
@@ -599,26 +711,67 @@ def test_mxfp8_a16_races_compute_warps_without_merging_programs():
         out_features=512,
         activation_mode="auto",
     )
-    configs = [config for _, config in TUNING.eligible_plan(query, DEVICE).candidates]
-    a16 = [config for config in configs if config.mode == "a16"]
-    assert {config.mma_warps for config in a16} == {2, 4}
-    for config in a16:
-        assert replace(config, mma_warps=2) in a16
-        assert replace(config, mma_warps=4) in a16
-        assert BlockscaledConfig.from_config(FrozenMapping(config.to_dict())) == config
-    assert all(
-        config.mma_warps is None for config in configs if config.mode == "quantized"
+    # (CTA width, split, requested warps) -> (effective warps, NVFP4 chunk K).
+    # The 40 K64 chunks admit distinct 4/8-warp programs at split 5 and
+    # 2/4-warp programs at split 10. Other splits need not have a twin.
+    gemv = {
+        (16, 2, 4): (4, None),
+        (16, 4, 4): (2, None),
+        (16, 5, 4): (4, None),
+        (16, 5, 8): (8, None),
+        (16, 8, 4): (1, None),
+        (16, 10, 2): (2, None),
+        (16, 10, 4): (4, None),
+    }
+    _check_a16_choices(
+        replace(query, autotune_effort="default"),
+        DEVICE,
+        packed=product((16,), (32, 64, 128), (256,), (1,), (4,)),
+        gemv=gemv,
     )
-    for recipe in ("nvfp4", "mxfp4"):
-        restricted = replace(
-            query,
-            recipe=recipe,
-            global_scale_kind="multiplier" if recipe == "nvfp4" else "none",
+    # Audit lifts the decode preference, retaining both warp counts at every
+    # packed geometry and the separate quantized candidates.
+    _check_a16_choices(
+        replace(query, autotune_effort="audit"),
+        DEVICE,
+        packed=product((16,), (32, 64, 128), (64, 128, 256), (1, 2, 4, 8, 16), (2, 4)),
+        gemv=gemv,
+        quantized=True,
+    )
+    invalid = BlockscaledConfig(
+        mode="a16", tile_m=16, tile_n=64, tile_k=256, split_k=1, mma_warps=8
+    )
+    with pytest.raises(ValueError, match="explicit compute warps"):
+        TUNING.validate_config(query, invalid, DEVICE)
+
+    # Only TC-GEMV can set explicit NVFP4 warps. At split 8 the two requests
+    # both lower to one warp, so only the first survives deduplication.
+    nvfp4 = replace(query, recipe="nvfp4", global_scale_kind="multiplier")
+    nv_gemv = {
+        (width, split, requested): (effective, 64)
+        for width in (16, 32)
+        for split, requested, effective in (
+            (2, 4, 4), (2, 8, 5), (4, 4, 2), (4, 8, 5), (8, 2, 1)
         )
-        assert all(
-            config.mma_warps is None
-            for _, config in TUNING.eligible_plan(restricted, DEVICE).candidates
-        )
+    }
+    _check_a16_choices(
+        replace(nvfp4, autotune_effort="default"), DEVICE, packed=(), gemv=nv_gemv
+    )
+    _check_a16_choices(
+        replace(nvfp4, autotune_effort="audit"),
+        DEVICE,
+        packed=_nvfp4_packed_choices(),
+        gemv=nv_gemv,
+    )
+    with pytest.raises(ValueError, match="explicit compute warps"):
+        TUNING.validate_config(nvfp4, replace(invalid, mma_warps=4), DEVICE)
+    mxfp4 = replace(
+        query, recipe="mxfp4", global_scale_kind="none", autotune_effort="default"
+    )
+    assert all(
+        c.mode == "quantized" and c.mma_warps is None
+        for _, c in TUNING.eligible_plan(mxfp4, DEVICE).candidates
+    )
 
 
 def test_nvfp4_m16_races_compute_warps_with_the_same_route_choices():

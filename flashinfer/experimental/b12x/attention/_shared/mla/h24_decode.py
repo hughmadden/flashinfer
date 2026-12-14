@@ -80,6 +80,8 @@ from b12x._lib.intrinsics.packed import (
     mxfp8_pair_to_bf16x2_sm120,
     nvfp4_pair_to_bf16x2_sm120,
 )
+from b12x._lib import sm80_pipeline
+from b12x._lib.intrinsics.arch import get_sm_version
 from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 from b12x.attention._shared.cute.ops import LOG2_E
 from b12x.attention._shared.mla import decode_math as dm
@@ -445,6 +447,19 @@ def should_use_fused_merge(
     return s == 2 or (s == 3 and int(rows) >= int(s3_min_rows))
 
 
+def _is_sm12x_target(tensor: torch.Tensor) -> bool:
+    if sm80_pipeline.target_arch_major_minor() not in ((12, 0), (12, 1)):
+        return False
+    if (
+        tensor.is_cuda
+        and not hasattr(tensor, "fake_mode")
+        and not getattr(tensor, "is_meta", False)
+        and torch.cuda.is_available()
+    ):
+        return get_sm_version(tensor.device) in (120, 121)
+    return True
+
+
 def is_h24_decode_eligible(
     *,
     q_all: torch.Tensor,
@@ -463,7 +478,7 @@ def is_h24_decode_eligible(
     """Return True when SM120 DSV4.1 BF16 24-head decode should use ``H24DecodeKernel``."""
     from b12x.attention._shared.mla.traits import ComputeMode, ModelType, ScaleFormat
 
-    if not q_all.is_cuda:
+    if not q_all.is_cuda or not _is_sm12x_target(q_all):
         return False
     if float(latent_scale) != 1.0:
         return False
@@ -6687,13 +6702,25 @@ def _decode_runtime_args(
         else:
             table_width = int(indexed_page_table.shape[1])
             table_stride = int(indexed_page_table.stride(0))
-            table_flat = (
-                extra_indices_t.view(-1)
-                if table_width == 0
-                else indexed_page_table.as_strided((table_width,), (1,))
-                if table_stride == 0
-                else indexed_page_table.view(-1)
-            )
+            if table_width == 0:
+                table_flat = extra_indices_t.view(-1)
+            elif table_stride == 0:
+                table_flat = indexed_page_table.as_strided((table_width,), (1,))
+            elif indexed_page_table.is_contiguous():
+                table_flat = indexed_page_table.view(-1)
+            elif (
+                int(indexed_page_table.stride(1)) == 1 and table_stride >= table_width
+            ):
+                span = (
+                    (int(indexed_page_table.shape[0]) - 1) * table_stride + table_width
+                    if indexed_page_table.shape[0] > 0
+                    else 0
+                )
+                table_flat = indexed_page_table.as_strided((span,), (1,))
+            else:
+                raise ValueError(
+                    "indexed_page_table must be contiguous, row-shared, or have unit inner stride"
+                )
         args = base + (
             _to_cute(extra_kv_flat, cutlass.Uint8, align=16),
             _to_cute(extra_indices_t, cutlass.Int32, align=4, dynamic_layout=True),
@@ -6805,6 +6832,8 @@ def launch_h24_decode(
     rows = int(q_all.shape[0])
     if float(latent_scale) != 1.0:
         raise ValueError(f"H24 decode requires latent_scale == 1.0, got {latent_scale}")
+    if not _is_sm12x_target(q_all):
+        raise ValueError("Native H24 decode requires SM120/SM121")
     if tuple(q_all.shape[1:]) != (HEADS, D_NOPE) or int(q_all.stride(2)) != 1:
         raise ValueError(
             f"H24 decode needs q (rows, 24, 512) with unit dim stride, got {tuple(q_all.shape)}"

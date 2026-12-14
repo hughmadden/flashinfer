@@ -132,12 +132,44 @@ def _enough_split_work(query, splits):
     return query.max_tokens < 2048 or _MHC_MULT * query.hidden_size // splits >= 2048
 
 
+def _device_capability(device) -> tuple[int, int] | None:
+    if device is None:
+        return None
+    cap = getattr(device, "compute_capability", None)
+    if cap is not None:
+        return cap
+    identity = getattr(device, "identity", None)
+    if identity is not None:
+        return identity.compute_capability
+    import torch
+
+    if isinstance(device, torch.device):
+        return torch.cuda.get_device_capability(device)
+    return None
+
+
+def _device_sm_count(device) -> int | None:
+    if device is None:
+        return None
+    sms = getattr(device, "sm_count", None)
+    if sms is not None:
+        return sms
+    identity = getattr(device, "identity", None)
+    if identity is not None:
+        return identity.sm_count
+    import torch
+
+    if isinstance(device, torch.device):
+        return int(torch.cuda.get_device_properties(device).multi_processor_count)
+    return None
+
+
 def _grid_filling_splits(query, device, *, m_warps, tile_n, tile_k):
     """Largest legal K split whose grid fits the resident SMs."""
-    if device is None:
+    sms = _device_sm_count(device)
+    if sms is None:
         return 1
     total_k = _MHC_MULT * query.hidden_size
-    sms = device.sm_count
     m_tiles = (query.max_tokens + 16 * m_warps - 1) // (16 * m_warps)
     n_tiles = (_MIXES + tile_n - 1) // tile_n
     legal = [
@@ -176,19 +208,25 @@ def _projection_default_config(
             k_splits=1,
         )
     # Short M splits the N tile across two warps over 16- or 32-row M tiles;
-    # long M keeps one N warp over whole-quad M tiles covering every mix. Both
-    # keep three TMA stages in flight and fill the SMs through the K split.
+    # long M keeps one N warp over whole-quad M tiles covering every mix.
+    # On SM89 (100 KiB SMEM/SM, no TMA), 2 stages at tile_m=128/tile_k=64 use
+    # 44 KiB SMEM -> 2 CTAs/SM instead of 1 CTA/SM at 3 stages (66 KiB).
+    cap = _device_capability(device)
+    pre_hopper = cap is not None and cap[0] < 9
+    w10c = query.controls.get("B12X_MHC_SM89_W10C", "1") != "0"
     if tokens < _LONG_M_TOKENS:
         m_warps = 1 if tokens <= 64 else 2
         tile_n, n_warps, tile_k = 16, 2, 128
+        num_stages = 3
     else:
         m_warps = 4 if tokens < 2048 else 8
         tile_n, n_warps, tile_k = _MIXES, 1, 64
+        num_stages = 2 if (pre_hopper and w10c) else 3
     return _tf32_config(
         tile_m=16 * m_warps,
         tile_n=tile_n,
         tile_k=tile_k,
-        num_stages=3,
+        num_stages=num_stages,
         num_m_warps=m_warps,
         num_n_warps=n_warps,
         k_splits=_grid_filling_splits(
@@ -238,7 +276,7 @@ def _gram_proj_config(tile_m: int = 16, k_splits: int = 1) -> MhcConfig:
 
 
 def _is_sm121(device: DeviceIdentity | None) -> bool:
-    return getattr(device, "compute_capability", None) == (12, 1)
+    return _device_capability(device) == (12, 1)
 
 
 def _sm121_fused_g4_k_splits(total_steps: int) -> tuple[int, ...]:
@@ -271,32 +309,53 @@ def _sm121_fused_default_config(
     return _fused_config(query, tile_m=64, k_splits=fallback_ks)
 
 
+def _sm89_fused_default_config(query: MhcQuery) -> MhcConfig | None:
+    if not query.lagged_mix or not _fused_eligible(query) or _tf32_pin(query) is not None:
+        return None
+    w10c = query.controls.get("B12X_MHC_SM89_W10C", "1") != "0"
+    if _tf32_eligible(query) and query.max_tokens >= _LAGGED_TMA_MIN_TOKENS:
+        override = query.controls.get("B12X_MHC_SM89_FUSED_PREFILL")
+        if not w10c or override == "0":
+            return None
+        if override is None and (
+            query.max_tokens < 1024 or query.controls.get("B12X_MHC_SM89_W12B") == "0"
+        ):
+            return None
+    tile_m = 32 if w10c and query.max_tokens >= 128 else 16
+    return _fused_config(query, tile_m, query.hidden_size // 32)
+
+
 def _default_config(query, device):
-    if (
-        _fused_eligible(query)
-        and _tf32_pin(query) is None
-        and not _native_decode_pinned(query, device)
-    ):
-        if _is_sm121(device):
-            if query.lagged_mix or query.max_tokens >= _SM121_FUSED_MIN_TOKENS:
-                return _sm121_fused_default_config(query, device)
-        else:
-            if query.lagged_mix and (
-                not _tf32_eligible(query)
-                or query.max_tokens < _LAGGED_TMA_MIN_TOKENS
-                or (query.max_tokens >= 1024 and mhc_wave_align_enabled(query, device))
-            ):
-                tile_m = 64 if query.max_tokens >= 1024 else 16
-                return _fused_config(query, tile_m=tile_m)
-            if not query.lagged_mix and query.max_tokens >= _TF32_MIN_TOKENS:
-                tile_m = (
-                    64
-                    if query.max_tokens >= 256
-                    else 32
-                    if query.max_tokens >= 128
-                    else 16
-                )
-                return _fused_config(query, tile_m=tile_m)
+    cap = _device_capability(device)
+    if not _native_decode_pinned(query, device):
+        if cap == (8, 9):
+            fused = _sm89_fused_default_config(query)
+            if fused is not None:
+                return fused
+        elif _fused_eligible(query) and _tf32_pin(query) is None:
+            if cap == (12, 1):
+                if query.lagged_mix or query.max_tokens >= _SM121_FUSED_MIN_TOKENS:
+                    return _sm121_fused_default_config(query, device)
+            else:
+                if query.lagged_mix and (
+                    not _tf32_eligible(query)
+                    or query.max_tokens < _LAGGED_TMA_MIN_TOKENS
+                    or (
+                        query.max_tokens >= 1024
+                        and mhc_wave_align_enabled(query, device)
+                    )
+                ):
+                    tile_m = 64 if query.max_tokens >= 1024 else 16
+                    return _fused_config(query, tile_m=tile_m)
+                if not query.lagged_mix and query.max_tokens >= _TF32_MIN_TOKENS:
+                    tile_m = (
+                        64
+                        if query.max_tokens >= 256
+                        else 32
+                        if query.max_tokens >= 128
+                        else 16
+                    )
+                    return _fused_config(query, tile_m=tile_m)
     config = _projection_default_config(query, device)
     threshold = int(query.controls.get("B12X_MHC_PREFILL_MIN_TOKENS", "96"))
     prepared = query.lagged_mix and config.backend == "native"
@@ -315,12 +374,7 @@ def _default_config(query, device):
         raw = query.controls.get("B12X_MHC_PARTIALS_PER_CTA")
         if raw not in (None, ""):
             partials = int(raw)
-        elif (
-            query.operation == "pre"
-            and device is not None
-            and device.compute_capability == (12, 1)
-            and query.hidden_size == 4096
-        ):
+        elif query.operation == "pre" and cap == (12, 1) and query.hidden_size == 4096:
             partials = (
                 25 if query.max_tokens >= 8 else 9 if query.max_tokens >= 4 else 4
             )
@@ -346,6 +400,17 @@ def _validate(
         raise TypeError("projection geometry fields must be integers")
     if config.backend not in {"native", "tf32_tma", "tf32_fused", "tf32_gram_proj"}:
         raise ValueError(f"unsupported mHC backend {config.backend!r}")
+    if _device_capability(device) == (8, 9):
+        if config.backend == "tf32_gram_proj":
+            raise ValueError("combined Gram/Projection requires a Blackwell kernel")
+        if config.backend == "tf32_fused" and (
+            not query.lagged_mix
+            or config.projection_tile_m not in (16, 32)
+            or config.projection_k_splits != query.hidden_size // 32
+        ):
+            raise ValueError(
+                "SM89 fused mHC requires lagged 16/32-row tiles and full split-K"
+            )
     if type(config.lagged_prepare) is not bool:
         raise TypeError("lagged_prepare must be a boolean")
     if config.lagged_prepare and (not query.lagged_mix or config.backend != "native"):
@@ -444,7 +509,7 @@ def mhc_wave_align_enabled(query: MhcQuery | None = None, device=None) -> bool:
     """Return True when prefill fused mHC races wave-aligned k_splits on >=128-SM GPUs."""
     if query is not None and query.max_tokens < 1024:
         return False
-    sms = None if device is None else getattr(device, "sm_count", None)
+    sms = _device_sm_count(device)
     if sms is not None and int(sms) < 128:
         return False
     return True
@@ -468,6 +533,8 @@ def _fused_k_splits_legal(
 
 def _fused_k_splits_candidates(query, device=None):
     total_steps = query.hidden_size // 32
+    if _device_capability(device) == (8, 9):
+        return (total_steps,)
     if _is_sm121(device) and query.max_tokens < 1024:
         g4_splits = _sm121_fused_g4_k_splits(total_steps)
         pool = (8, 10, 16, 20) if query.max_tokens < 512 else (8, 10, 16, 20, 40, 80)
@@ -791,6 +858,14 @@ def _tuning_parameters(query: MhcQuery, device: DeviceIdentity | None):
                 backends = ("native",)
         elif decode_pin:
             backends = ("native",)
+    ada = _device_capability(device) == (8, 9)
+    if ada:
+        backends = tuple(
+            backend
+            for backend in backends
+            if backend != "tf32_gram_proj"
+            and (query.lagged_mix or backend != "tf32_fused")
+        )
     partials = query.controls.get("B12X_MHC_PARTIALS_PER_CTA")
     values = {
         "backend": backends,
@@ -801,7 +876,7 @@ def _tuning_parameters(query: MhcQuery, device: DeviceIdentity | None):
                 (16,)
                 if query.max_tokens < 128
                 else (16, 32)
-                if query.max_tokens < 256
+                if ada or query.max_tokens < 256
                 else (16, 32, 64)
             )
         ),
@@ -809,9 +884,9 @@ def _tuning_parameters(query: MhcQuery, device: DeviceIdentity | None):
         "lagged_prepare": (
             (False, True) if (query.lagged_mix and not decode_pin) else (False,)
         ),
-        "partials_per_cta": (int(partials),)
-        if partials not in (None, "")
-        else (4, 9, 13, 25),
+        "partials_per_cta": (
+            (int(partials),) if partials not in (None, "") else (4, 9, 13, 25)
+        ),
         "projection_tile_k": tuple(
             k for k in (8, 16, 32, 64, 128, 256) if total_k % k == 0
         ),
@@ -868,7 +943,7 @@ def _tuning_parameters(query: MhcQuery, device: DeviceIdentity | None):
             for smaller in m_warp_values
         )
 
-    sms = None if device is None else device.sm_count
+    sms = _device_sm_count(device)
 
     def resident_grid(p):
         # Winning grids fill at least 40% of the SMs unless no legal K split
@@ -926,17 +1001,17 @@ def _tuning_parameters(query: MhcQuery, device: DeviceIdentity | None):
             query, p["projection_k_splits"]
         )
 
+    # Wave alignment favors the single-pass fused prefill, but cannot prune
+    # the unfused heuristic selected by the SM89 prefill controls.
+    fused_only = (
+        query.lagged_mix
+        and pin is None
+        and mhc_wave_align_enabled(query, device)
+        and (not ada or _sm89_fused_default_config(query) is not None)
+    )
+
     def lagged_prefill_fused(p):
-        # On prefill M >= 1024, single-pass tf32_fused beats 3-kernel tf32_tma
-        # under cold L2, enables FusedFinalizeMxfp8, and uses less scratch.
-        if (
-            query.lagged_mix
-            and pin is None
-            and query.max_tokens >= 1024
-            and mhc_wave_align_enabled(query, device)
-        ):
-            return p["backend"] == "tf32_fused"
-        return True
+        return not fused_only or p["backend"] == "tf32_fused"
 
     return ParameterSpace.create(
         TUNING.knobs,

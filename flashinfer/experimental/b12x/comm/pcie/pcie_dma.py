@@ -27,7 +27,12 @@ from b12x.preparation.types import Plan, require_prepared
 
 from ._dma_kernels import DmaKernels, supports_stream_mem_ops
 from ._cuda_ipc import CudaRTLibrary
-from .pcie_oneshot import PCIeOneshotAllReduce, _normalize_device
+from .pcie_oneshot import (
+    PCIeOneshotAllReduce,
+    _normalize_device,
+    _require_collective_contract,
+    _run_collective_preallocation_setup,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -474,6 +479,45 @@ class PCIeDmaAllReduce:
         if self.device.type != "cuda":
             raise ValueError("PCIe ring allreduce requires a CUDA device")
         self.max_bytes = int(max_bytes)
+
+        def wire_mode() -> str:
+            if fp8 is not None:
+                # Compression remains an explicit API opt-in for separate experiments.
+                return _normalize_fp8_mode(fp8)
+            mode = _fp8_mode()
+            if self.world_size in (4, 8) and mode:
+                raise ValueError(
+                    "TP4/TP8 DMA requires B12X_PCIE_DMA_FP8=0 by default; "
+                    "compressed modes require explicit fp8= on every rank"
+                )
+            return mode
+
+        if self.world_size in (4, 8):
+            # Resolve the effective wire once. No rank may enter IPC allocation
+            # or the optional memop exchange if another rejected its policy.
+            self._fp8 = _run_collective_preallocation_setup(
+                owner="PCIe DMA wire policy",
+                exchange_group=exchange_group,
+                setup=wire_mode,
+            )
+            _require_collective_contract(
+                owner="PCIe DMA channel",
+                exchange_group=exchange_group,
+                contract=(
+                    self._fp8,
+                    self.max_bytes,
+                    all_reduce_capable,
+                    scratch_slots,
+                    half_slot_all_reduce,
+                    use_memop_sync,
+                    use_ag_phase_lock,
+                    use_ag_1hop,
+                    use_rs_1hop,
+                    sym_ag_fast_mode,
+                ),
+            )
+        else:
+            self._fp8 = wire_mode()
         # Callers may supply the shared-memory allocator, e.g. VMM storage
         # that an exporter retains at recorded addresses.
         if ipc is None:
@@ -491,9 +535,6 @@ class PCIeDmaAllReduce:
         self.shard_capacity = _align_up(
             (self.max_bytes + self.world_size - 1) // self.world_size, SCRATCH_ALIGN
         )
-        # Explicit argument wins over the environment so integrations can
-        # plumb the mode through their own configuration.
-        self._fp8 = _normalize_fp8_mode(fp8) if fp8 is not None else _fp8_mode()
         if self.world_size == 16 and self._fp8:
             raise ValueError(
                 "TP16 4x4 PCIe DMA ring supports lossless BF16/FP16/FP32 only; "

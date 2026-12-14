@@ -462,7 +462,9 @@ def test_capture_repeats_only_operation_and_retains_live_producer(monkeypatch):
     from b12x.preparation import PreparedCall
 
     operations, producers = [], []
-    stream = SimpleNamespace(wait_stream=lambda other: None, synchronize=lambda: None)
+    stream = SimpleNamespace(
+        device=torch.device("cuda", 0), wait_stream=lambda other: None, synchronize=lambda: None
+    )
     graph = SimpleNamespace(reset=lambda: None, replay=lambda: None)
 
     @contextmanager

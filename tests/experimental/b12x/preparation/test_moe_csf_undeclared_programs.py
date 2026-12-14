@@ -16,7 +16,7 @@ from types import MappingProxyType, SimpleNamespace
 import pytest
 import torch
 
-from b12x._lib import compile_plan, compile_pool
+from b12x._lib import compile_plan
 from b12x._lib.compile_plan import (
     CompiledCuTeProgram,
     ProgramKey,
@@ -25,12 +25,11 @@ from b12x._lib.compile_plan import (
     observe_programs,
     retain_compiled_programs,
 )
-from b12x._lib.compile_pool import CompilationPlan
-from b12x._lib.quant import csf_blocks_tuning
+from b12x._lib.quant import csf_blocks_tuning, nvfp4_csf
 from b12x._lib.quant.csf_blocks import CsfBlockPayload, Nvfp4CompactBlockPlane
 from b12x._lib.quant.nvfp4_csf import Nvfp4CsfDecoder
 from b12x.moe import fused_moe
-from b12x.moe.fused_moe import ExecutionCapacity, _preparation as moe_prep
+from b12x.moe.fused_moe import ExecutionCapacity, _impl, _preparation as moe_prep
 from b12x.moe.fused_moe._impl import (
     B12XFP4ExpertWeights,
     _PreparedWeightRepresentation,
@@ -71,20 +70,23 @@ from b12x.preparation import (
 from b12x.preparation._cache import SelectionCache
 from b12x.preparation import session as session_module
 
-
 GB10_IDENTITY = DeviceIdentity(
     vendor="nvidia",
     compute_capability=(12, 1),
     sm_count=48,
     product_name="NVIDIA GB10",
 )
+GB202_IDENTITY = DeviceIdentity("nvidia", (12, 0), 188, "NVIDIA GB202")
+AD102_IDENTITY = DeviceIdentity("nvidia", (8, 9), 128, "NVIDIA AD102")
+
+
+def _program_key(name: str, seed: object, *, dialect: str = "cute") -> ProgramKey:
+    digest = hashlib.sha256(repr((dialect, name, seed)).encode()).hexdigest()
+    return ProgramKey(dialect, digest, name)
 
 
 def _program(name: str, seed: object, *, dialect: str = "cute") -> CompiledCuTeProgram:
-    digest = hashlib.sha256(repr((dialect, name, seed)).encode()).hexdigest()
-    carrier = object.__new__(CompiledCuTeProgram)
-    carrier.__b12x_programs__ = (ProgramKey(dialect, digest, name),)
-    return carrier
+    return CompiledCuTeProgram(lambda: None, _program_key(name, seed, dialect=dialect))
 
 
 @dataclass(frozen=True)
@@ -270,85 +272,45 @@ def _fake_prepared_experts(
     return experts, untuned_keys
 
 
-def _patch_cpu_moe_session(monkeypatch, tmp_path):
+def _pair_key(first, second, ids64, *, mapped=False, fuse_tasks=False, plane_select=0):
+    seed = (first, second, ids64, mapped, fuse_tasks, plane_select)
+    return _program_key("quant.nvfp4_csf_pair", seed)
+
+
+def _patch_cpu_moe_session(monkeypatch, tmp_path, *, identity=GB10_IDENTITY):
     """Patch compile factories and GPU timing so PreparationSession runs on CPU."""
     compiled_store: dict[ProgramKey, CompiledCuTeProgram] = {}
 
     def register(carrier: CompiledCuTeProgram) -> CompiledCuTeProgram:
         key = carrier.__b12x_programs__[0]
-        compiled_store[key] = carrier
+        compile_plan.record_program(key)
+        if not compile_plan.planning():
+            compiled_store[key] = carrier
         return carrier
 
-    def fake_compile_expansion(query_payload, config_payload, ordinal):
-        first = query_payload["first"]
-        second = query_payload["second"]
-        cfg = (
-            config_payload["groups_per_task"],
-            config_payload["shared_exceptions"],
-            config_payload["bitmap_routes"],
-            config_payload["direct_routes"],
-        )
-        bitmap_experts = first[6] if config_payload["bitmap_routes"] else 0
-        programs = tuple(
-            register(
-                _program("quant.nvfp4_csf_pair", ("exp", first, second, cfg, ids64))
-            )
-            for ids64 in (False, True)
-        )
-        routing = tuple(
-            register(
-                _program(
-                    "quant.csf_active_experts", ("exp", ids64, bitmap_experts, False)
-                )
-            )
-            for ids64 in (False, True)
-        )
-        task_programs = tuple(
-            register(
-                _program(
-                    "quant.nvfp4_csf_pair", ("exp_task", first, second, cfg, ids64)
-                )
-            )
-            for ids64 in (False, True)
-        )
-        mapped_programs = tuple(
-            register(
-                _program(
-                    "quant.nvfp4_csf_pair", ("exp_mapped", first, second, cfg, ids64)
-                )
-            )
-            for ids64 in (False, True)
-        )
-        mapped_routing = tuple(
-            register(
-                _program(
-                    "quant.csf_active_experts", ("exp", ids64, bitmap_experts, True)
-                )
-            )
-            for ids64 in (False, True)
-        )
-        return programs, routing, task_programs, mapped_programs, mapped_routing
+    # Keep the real expansion and split factories: their geometry, ID widths,
+    # plane selection and mapping must agree between discovery and materialization.
+    def fake_pair(*args, **kwargs):
+        return register(CompiledCuTeProgram(lambda: None, _pair_key(*args, **kwargs)))
+
+    def fake_routing(ids64, bitmap_experts, *, mapped=False):
+        seed = (ids64, bitmap_experts, mapped)
+        return register(_program("quant.csf_active_experts", seed))
+
+    def fake_dynamic(*args, **kwargs):
+        seed = (args, tuple(sorted(kwargs.items())))
+        name = f"moe.split.{kwargs['split_phase_launch']}.{kwargs['topk_ids_dtype']}"
+        return register(_program(name, seed)), None
 
     def fake_compile_fused_moe(
         query_payload, config_payload, weight_payload, scale_counts, ordinal
     ):
+        compile_config = dict(config_payload)
+        del compile_config["max_active_clusters"]  # Runtime-only tuning knob.
         carrier = register(
             _program(
                 "moe.fused",
-                (
-                    query_payload["num_tokens"],
-                    config_payload["backend"],
-                    config_payload["dynamic_tile_m"],
-                    config_payload["csf_inline_scales"],
-                    config_payload["w4a16_route_mode"],
-                    config_payload["w4a16_tile_config"],
-                    config_payload["w4a16_block_size_m"],
-                    config_payload["w4a16_pipeline_stages"],
-                    config_payload["micro_fc1_tile_n"],
-                    config_payload["micro_fc1_max_copy_groups"],
-                    config_payload["micro_fc1_pipeline_stages"],
-                    config_payload["materialized_fc1_cta_budget"],
-                ),
+                (query_payload, compile_config, weight_payload, scale_counts, ordinal),
             )
         )
         return attach_programs(
@@ -363,6 +325,7 @@ def _patch_cpu_moe_session(monkeypatch, tmp_path):
                 nvfp4_decode_tc=None,
                 launchers=(carrier,),
                 trellismx=(),
+                sm89=carrier if identity == AD102_IDENTITY else None,
             ),
             carrier,
         )
@@ -385,51 +348,15 @@ def _patch_cpu_moe_session(monkeypatch, tmp_path):
             ),
         )
 
-    def fake_compile_csf_split_planes(first_geom, second_geom, ordinal):
-        return (
-            (register(_program("quant.csf_split_plane1", (first_geom, second_geom))),),
-            (register(_program("quant.csf_split_plane2", (first_geom, second_geom))),),
-            (
-                register(
-                    _program("quant.csf_mapped_split_plane1", (first_geom, second_geom))
-                ),
-            ),
-            (
-                register(
-                    _program("quant.csf_mapped_split_plane2", (first_geom, second_geom))
-                ),
-            ),
-        )
-
-    def fake_compile_fused_moe_split_phases(
-        query_payload, config_payload, weight_payload, ordinal
-    ):
-        return (
-            register(
-                _program(
-                    "moe.fused_split_phases",
-                    (
-                        query_payload["num_tokens"],
-                        config_payload["backend"],
-                        config_payload["dynamic_tile_m"],
-                    ),
-                )
-            ),
-        )
-
-    monkeypatch.setattr(csf_blocks_tuning, "compile_expansion", fake_compile_expansion)
+    monkeypatch.setattr(torch.cuda, "device", nullcontext)
+    monkeypatch.setattr(csf_blocks_tuning, "compile_nvfp4_csf_pair", fake_pair)
+    monkeypatch.setattr(csf_blocks_tuning, "compile_csf_active_experts", fake_routing)
+    monkeypatch.setattr(nvfp4_csf, "compile_nvfp4_csf_pair", fake_pair)
+    monkeypatch.setattr(_impl, "_get_dynamic_kernel", fake_dynamic)
     monkeypatch.setattr(moe_prep, "compile_fused_moe", fake_compile_fused_moe)
     monkeypatch.setattr(moe_prep, "compile_route_topk", fake_compile_route_topk)
     monkeypatch.setattr(
         moe_prep, "compile_dynamic_route_plan", fake_compile_dynamic_route_plan
-    )
-    monkeypatch.setattr(
-        moe_prep, "compile_csf_split_planes", fake_compile_csf_split_planes
-    )
-    monkeypatch.setattr(
-        moe_prep,
-        "compile_fused_moe_split_phases",
-        fake_compile_fused_moe_split_phases,
     )
     monkeypatch.setattr(
         moe_prep,
@@ -442,40 +369,9 @@ def _patch_cpu_moe_session(monkeypatch, tmp_path):
         lambda scratch, specs, owner="": scratch,
     )
 
-    factories = {
-        "b12x._lib.quant.csf_blocks_tuning:compile_expansion": fake_compile_expansion,
-        "b12x.moe.fused_moe._preparation:compile_fused_moe": fake_compile_fused_moe,
-        "b12x.moe.fused_moe._preparation:compile_route_topk": fake_compile_route_topk,
-        "b12x.moe.fused_moe._preparation:compile_dynamic_route_plan": fake_compile_dynamic_route_plan,
-        "b12x.moe.fused_moe._preparation:compile_csf_split_planes": fake_compile_csf_split_planes,
-        "b12x.moe.fused_moe._preparation:compile_fused_moe_split_phases": fake_compile_fused_moe_split_phases,
-    }
-
-    def _run_factory(job):
-        fn = factories[job.factory]
-        resolved_args = tuple(
-            0 if arg == compile_pool.CompileJob.DEVICE_ORDINAL else arg
-            for arg in job.args
-        )
-        return fn(*resolved_args)
-
-    def fake_describe_compilation(job):
-        result = _run_factory(job)
-        keys = tuple(
-            sorted(compile_plan.program_keys(result), key=lambda k: (k.dialect, k.key))
-        )
-        return CompilationPlan(job=job, programs=keys)
-
-    def fake_compile_in_process(plans):
-        for plan in plans:
-            _run_factory(plan.job)
-
-    monkeypatch.setattr(compile_pool, "describe_compilation", fake_describe_compilation)
-    monkeypatch.setattr(
-        session_module, "describe_compilation", fake_describe_compilation
-    )
-    monkeypatch.setattr(compile_pool, "compile_in_process", fake_compile_in_process)
-    monkeypatch.setattr(session_module, "compile_in_process", fake_compile_in_process)
+    # Exercise CompileJob.invoke and the real metadata/compile checks rather
+    # than maintaining a separate, incomplete dispatch table here.
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     monkeypatch.setattr(
         compile_plan,
         "compiled_program_available",
@@ -493,19 +389,20 @@ def _patch_cpu_moe_session(monkeypatch, tmp_path):
     monkeypatch.setattr(PreparationSession, "_gpu_scope", lambda self: nullcontext())
     monkeypatch.setattr(PreparationSession, "_synchronize", lambda self: None)
     monkeypatch.setattr(program_cache_module, "stack_limit_bytes", lambda: 1024)
-    gb10_props = SimpleNamespace(
-        name="NVIDIA GB10",
-        major=12,
-        minor=1,
-        multi_processor_count=48,
+
+    def capability(device=None):
+        return identity.compute_capability
+
+    props = SimpleNamespace(
+        name=identity.product_name,
+        major=identity.compute_capability[0],
+        minor=identity.compute_capability[1],
+        multi_processor_count=identity.sm_count,
         shared_memory_per_block_optin=101376,
     )
-    monkeypatch.setattr(
-        torch.cuda, "get_device_properties", lambda device=None: gb10_props
-    )
-    monkeypatch.setattr(
-        torch.cuda, "get_device_capability", lambda device=None: (12, 1)
-    )
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device=None: props)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", capability)
+    monkeypatch.setattr(_impl, "_device_compute_capability", capability)
 
     def fake_measure(self, trials, **kwargs):
         del self, kwargs
@@ -519,7 +416,7 @@ def _patch_cpu_moe_session(monkeypatch, tmp_path):
 
     monkeypatch.setattr(session_module.PreparationJob, "_measure", fake_measure)
 
-    device = DetectedDevice(ordinal=0, identity=GB10_IDENTITY)
+    device = DetectedDevice(ordinal=0, identity=identity)
     engine = PreparationSession(
         device=device,
         autotune=True,
@@ -530,26 +427,6 @@ def _patch_cpu_moe_session(monkeypatch, tmp_path):
     engine._cache = SelectionCache(
         tmp_path, {"schema_version": 23, "tuning_cache_version": 1}
     )
-    # Limit moe.decode's candidate count to a representative slice containing
-    # both csf_inline_scales=False and csf_inline_scales=True so the CPU race
-    # exercises real multi-candidate autotuning quickly.
-    from b12x.preparation.tuning import TuningContract
-
-    original_eligible_plan = TuningContract.eligible_plan
-
-    def bounded_eligible_plan(self, query, dev_identity):
-        plan = original_eligible_plan(self, query, dev_identity)
-        if self is not moe_prep.TUNING:
-            return plan
-        by_inline = {}
-        for assignment, cfg in plan.candidates:
-            bucket = by_inline.setdefault(cfg.csf_inline_scales, [])
-            if len(bucket) < 2:
-                bucket.append((assignment, cfg))
-        selected = tuple(item for bucket in by_inline.values() for item in bucket)
-        return replace(plan, candidates=selected)
-
-    monkeypatch.setattr(TuningContract, "eligible_plan", bounded_eligible_plan)
     return engine
 
 
@@ -559,6 +436,13 @@ def test_gb10_tp4_deepseek_v41_csf_prefill_autotune_has_no_undeclared_programs(
     tmp_path, monkeypatch, tokens, prequantized
 ):
     """GB10 TP4 DeepSeek-V4.1 8K/16K prefill with CSF must not leak untuned decoder carriers."""
+    with _patch_cpu_moe_session(monkeypatch, tmp_path) as engine:
+        _prepare_deepseek_csf(engine, tokens, prequantized)
+
+
+def _prepare_deepseek_csf(
+    engine, tokens, prequantized, *, override=None, skip_zero_scatter=False
+):
     experts, untuned_keys = _fake_prepared_experts(
         num_experts=384,
         hidden_size=5120,
@@ -579,7 +463,9 @@ def test_gb10_tp4_deepseek_v41_csf_prefill_autotune_has_no_undeclared_programs(
                 max_tokens=tokens,
                 top_k=6,
                 input_format="mxfp8" if prequantized else "bf16",
+                skip_zero_scatter=skip_zero_scatter,
             ),
+            override=override,
             scale_expansion=scale_plan,
         ),
         _device=torch.device("cuda", 0),
@@ -588,32 +474,101 @@ def test_gb10_tp4_deepseek_v41_csf_prefill_autotune_has_no_undeclared_programs(
     scale_name = f"prefill{tokens}.layer0.experts/scales"
     moe_name = f"prefill{tokens}.layer0.experts"
 
-    def scale_call(state):
-        return PreparedCall(run=lambda: None, produce=lambda: None, owners=(state,))
-
-    def moe_call(state):
+    def call(state):
         return PreparedCall(run=lambda: None, produce=lambda: None, owners=(state,))
 
     scale_req = scale_plan.request(
         name=scale_name,
-        prepare_call=scale_call,
-        benchmark_call=scale_call,
+        prepare_call=call,
+        benchmark_call=call,
     )
     moe_req = moe_plan.request(
         name=moe_name,
-        prepare_call=moe_call,
-        benchmark_call=moe_call,
+        prepare_call=call,
+        benchmark_call=call,
         dependencies=(scale_name,),
     )
 
-    with _patch_cpu_moe_session(monkeypatch, tmp_path) as engine:
-        engine.prepare((scale_req, moe_req))
-        state = moe_plan.prepared.state
-        assert isinstance(state, _FusedMoeState)
-        with retain_compiled_programs(), observe_programs() as observed:
-            load_materialized_programs(state)
-        assert observed.isdisjoint(untuned_keys)
-        assert moe_plan.prepared.programs
+    engine.prepare((scale_req, moe_req))
+    state = moe_plan.prepared.state
+    assert isinstance(state, _FusedMoeState)
+    with retain_compiled_programs(), observe_programs() as observed:
+        load_materialized_programs(state)
+    assert observed and observed.isdisjoint(untuned_keys)
+    declared = moe_plan.prepared.programs
+    assert declared.isdisjoint(untuned_keys)
+    # The scale dependency also declares task-fused programs not used by MoE.
+    tasks = set(compile_plan.program_keys(scale_plan.prepared.state.task_programs))
+    assert observed == declared - tasks
+    assert len(tasks) == 2 and tasks <= declared
+    return state, scale_plan.prepared, observed
+
+
+@pytest.mark.parametrize(
+    "arch, inline, asymmetric, skip_zero, nplanes, nphases",
+    [
+        pytest.param(GB10_IDENTITY, False, False, False, 8, 4, id="shared-sfb"),
+        pytest.param(GB10_IDENTITY, False, True, False, 8, 0, id="inline-fc2"),
+        pytest.param(GB10_IDENTITY, True, False, False, 0, 0, id="inline-both"),
+        pytest.param(GB202_IDENTITY, True, False, True, 0, 4, id="sm120-skip-zero"),
+        pytest.param(AD102_IDENTITY, False, False, False, 0, 0, id="sm89-expanded"),
+    ],
+)
+def test_csf_split_program_trace(
+    tmp_path, monkeypatch, arch, inline, asymmetric, skip_zero, nplanes, nphases
+):
+    """Pin each trace: a fully inline autotune winner can hide broken split jobs."""
+    config = MoeDecodeConfig(
+        backend="dynamic",
+        route_planner="internal",
+        max_active_clusters=None,
+        dynamic_tile_m=128,
+        dynamic_route_mode="grouped",
+        csf_inline_scales=inline,
+        csf_inline_phase2=asymmetric,
+    )
+    with _patch_cpu_moe_session(monkeypatch, tmp_path, identity=arch) as engine:
+        state, expansion, observed = _prepare_deepseek_csf(
+            engine,
+            8192,
+            prequantized=True,
+            override=config,
+            skip_zero_scatter=skip_zero,
+        )
+        assert state.config == config
+        expected_sm89 = state.launchers[0] if arch == AD102_IDENTITY else None
+        assert state.sm89_launches is expected_sm89
+        decoder = state.execution_experts.nvfp4_csf
+        geometry = (expansion.state.first.geometry, expansion.state.second.geometry)
+        assert (decoder.first.geometry, decoder.second.geometry) == geometry
+        assert geometry[0] != state.experts._impl.nvfp4_csf.first.geometry
+        expected = set()
+        for mapped, plane, programs in (
+            (False, 1, decoder.plane1_programs),
+            (False, 2, decoder.plane2_programs),
+            (True, 1, decoder.mapped_plane1_programs),
+            (True, 2, decoder.mapped_plane2_programs),
+        ):
+            if not nplanes:
+                assert programs is None
+                continue
+            keys = tuple(
+                _pair_key(*geometry, ids64, mapped=mapped, plane_select=plane)
+                for ids64 in (False, True)
+            )
+            assert compile_plan.program_keys(programs) == keys
+            expected.update(keys)
+        assert len(expected) == nplanes
+        assert {
+            k for k in observed - expansion.programs if k.name == "quant.nvfp4_csf_pair"
+        } == expected
+        split = [k.name for k in observed if k.name.startswith("moe.split.")]
+        assert len(split) == nphases
+        assert sorted(split) == [
+            f"moe.split.{phase}.{dtype}"
+            for phase in ((1, 2) if nphases else ())
+            for dtype in (torch.int32, torch.int64)
+        ]
 
 
 def test_gb10_tp2_qwen4_35b_csf_a16_prefill_autotune_has_no_undeclared_programs(
@@ -684,6 +639,7 @@ def test_fused_moe_state_and_capacity_dependencies_exclude_untuned_experts():
     route = _program("moe.route_topk", "route", dialect="triton")
     w4a16_packed = _program("moe.w4a16", "packed")
     trellis_prog = _program("moe.trellismx", "boundary")
+    sm89_prog = _program("moe.sm89", "fc1")
 
     @dataclass(frozen=True)
     class _StubExperts:
@@ -716,6 +672,7 @@ def test_fused_moe_state_and_capacity_dependencies_exclude_untuned_experts():
         w4a16_launches=w4a16_launches,
         execution_experts=_StubExperts(carrier=untuned),
         trellismx_programs=(trellis_prog,),
+        sm89_launches=sm89_prog,
     )
     capacity_state = _FusedMoeCapacityState(
         variants=MappingProxyType({16: state}), a16_max_tokens=0
@@ -726,6 +683,7 @@ def test_fused_moe_state_and_capacity_dependencies_exclude_untuned_experts():
         route.__b12x_programs__[0],
         w4a16_packed.__b12x_programs__[0],
         trellis_prog.__b12x_programs__[0],
+        sm89_prog.__b12x_programs__[0],
     }
     for target in (state, capacity_state):
         with retain_compiled_programs(), observe_programs() as observed:

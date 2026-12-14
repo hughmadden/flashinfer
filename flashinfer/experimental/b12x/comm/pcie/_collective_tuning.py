@@ -406,6 +406,17 @@ def _validate_query(query, device):
     for name, payload in query.alternatives.items():
         native = PcieQuery(**payload)
         NATIVE.validate_query(native, device)
+        if name == "hier4x2_sentinel_rsag":
+            raise ValueError("unqualified PCIe 4+4 transport")
+        if (
+            query.operation == "all_reduce"
+            and "sm89_tp8_policy" in native.setup
+            and (
+                tuple(query.alternatives) != ("pull",)
+                or query.default.implementation != "pull"
+            )
+        ):
+            raise ValueError("SM89 TP8 permits only the precise pull alternative")
         if (native.world_size, native.rank) != (query.world_size, query.rank):
             raise ValueError("native alternatives must use the same rank group")
         if name in ("dcp_route_separate", "dcp_route_row") and (
@@ -495,6 +506,7 @@ def _validate_query(query, device):
 
 @lru_cache(maxsize=1)
 def _legal_configs(query, device):
+    _validate_query(query, device)
     return frozenset(_configs(query, device))
 
 
@@ -633,6 +645,8 @@ def _bucket(query):
                 if field in setup
             },
         )
+        if "sm89_tp8_policy" in setup:
+            alternatives[name]["sm89_tp8_policy"] = setup["sm89_tp8_policy"]
         if call.get("has_addend", False):
             alternatives[name]["has_addend"] = True
         if call.get("has_live_rows", False):
@@ -661,7 +675,7 @@ def _bucket(query):
 TUNING = TuningContract(
     component_id="comm.pcie",
     query_schema_version=8,
-    candidate_contract_version=15,
+    candidate_contract_version=20,
     config_schema_version=2,
     query_fields=frozenset(
         ("operation", "world_size", "rank", "alternatives", "default", "inplace")
@@ -781,6 +795,7 @@ def plan(
 
 
 def oneshot_alternatives(query, runtime):
+    NATIVE.validate_query(query, None)
     alternatives = {}
     field = "transport" if query.surface.endswith(".all_reduce") else "mode"
     selected = query.call[field]
@@ -799,7 +814,7 @@ def oneshot_alternatives(query, runtime):
         sel_call["eager_blocks"] = wide_blocks
         query = replace(query, call=FrozenMapping(sel_call))
     alternatives[selected] = (query, runtime)
-    if not query.call["stage_input"]:
+    if not query.call["stage_input"] or "sm89_tp8_policy" in query.setup:
         return alternatives
     modes = ["pull"] if field == "transport" else ["stage_pull"]
     if field == "transport":

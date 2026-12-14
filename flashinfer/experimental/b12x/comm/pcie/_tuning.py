@@ -89,6 +89,10 @@ def _validate_query(query: PcieQuery, device) -> None:
         raise ValueError(f"{query.surface} supports world sizes {worlds}")
     if not 0 <= query.rank < query.world_size:
         raise ValueError("rank must belong to the caller's process group")
+    if query.surface.startswith(("OneshotAllReduce.", "OneshotAllReducePool.")):
+        from ._allreduce_policy import validate_oneshot_policy
+
+        validate_oneshot_policy(query, device)
     if query.surface in (
         "PCIeIslandRSAllReduce.all_reduce",
         "PCIeIslandRSAllReduce.reduce_scatter",

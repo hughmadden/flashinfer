@@ -11,12 +11,14 @@ ordering are part of the collective ABI, not compiler hints.
 
 from __future__ import annotations
 
+import functools
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
+import torch
 from cutlass import Float32, Int32, Int64, Uint8, Uint32
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
@@ -41,7 +43,11 @@ from b12x._lib.intrinsics.memory import (
 )
 from b12x._lib.intrinsics.packed import pack_f32x2_to_half2
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
-from b12x._lib.utils.device import current_cuda_stream, require_min_compute_sms
+from b12x._lib.utils.device import (
+    current_cuda_stream,
+    get_active_sm_count,
+    require_min_compute_sms,
+)
 from b12x._lib.utils.pointers import make_ptr
 
 
@@ -1546,6 +1552,58 @@ def _compiled_dequant_add_quant(codec: str, store_bf16: bool) -> Callable:
     )
 
 
+# Limit spinning CTAs on Ada so the sibling flag producer has room to run.
+# This bounds SM pressure, not queue ordering or independent stream progress.
+_SM89_WAIT_MAX_GRID = 48
+
+
+@functools.cache
+def _device_ordinal_is_pre_hopper(ordinal: int) -> bool:
+    major, _ = torch.cuda.get_device_capability(ordinal)
+    return int(major) < 9
+
+
+def _device_ordinal_sm_count(ordinal: int, *, stream=None) -> int:
+    # Different streams on one device may belong to different Green Contexts.
+    return get_active_sm_count(ordinal, stream=stream)
+
+
+def _wait_max_grid_cap(*, pre_hopper: bool, active_sms: int | None = None) -> int:
+    if not pre_hopper:
+        return _MAX_GRID
+    if active_sms is None:
+        active_sms = _device_ordinal_sm_count(torch.cuda.current_device())
+    if active_sms <= 0:
+        raise ValueError(
+            f"PCIe DMA wait_add requires positive co-resident SMs, got {active_sms}"
+        )
+    return max(1, min(_SM89_WAIT_MAX_GRID, (active_sms // 2) - 1))
+
+
+def _wait_add_grid(grid: int, stream: cuda.CUstream) -> int:
+    # current_cuda_stream() returns a raw handle for Torch's current device.
+    # Resolve that ordinal once for both the capability and partition checks.
+    ordinal = torch.cuda.current_device()
+    active_sms = None
+    required_sms = 1
+    if grid > 1 and _device_ordinal_is_pre_hopper(ordinal):
+        active_sms = _device_ordinal_sm_count(ordinal, stream=stream)
+        grid = min(grid, _wait_max_grid_cap(pre_hopper=True, active_sms=active_sms))
+        # Replay cannot shrink a captured grid. Preserve the launch headroom
+        # rule, not a full-grid barrier: the last CTA advances the counter
+        # without waiting for any other CTA to be resident.
+        if grid > 1:
+            required_sms = 2 * (grid + 1)
+    require_min_compute_sms(
+        required_sms,
+        device=ordinal,
+        stream=stream,
+        available_sms=active_sms,
+        owner="PCIe DMA wait_add",
+    )
+    return grid
+
+
 def _grid_for_packs(packs: int, *, max_grid: int = _MAX_GRID) -> int:
     return max(1, min(int(max_grid), (int(packs) + _THREADS - 1) // _THREADS))
 
@@ -1807,11 +1865,7 @@ class DmaKernels:
             grid = max(1, min(grid, int(grid_cap)))
         launch_stream = current_cuda_stream()
         if wait is not None:
-            require_min_compute_sms(
-                1,
-                stream=launch_stream,
-                owner="PCIe DMA wait_add",
-            )
+            grid = _wait_add_grid(grid, launch_stream)
         raw(
             _ptr(dtype, dst_ptr, 16),
             _ptr(dtype, a_ptr, 16),

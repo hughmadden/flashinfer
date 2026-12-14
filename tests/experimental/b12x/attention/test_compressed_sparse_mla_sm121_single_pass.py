@@ -961,7 +961,7 @@ def test_dsv4_dual_cache_prefill_widened_swa_width_with_q_angles_cpu() -> None:
         dsv4_single_pass_q_angles_supported(swa_width=1024, has_indexed=True) is False
     )
 
-    for dev in (SM121, SM120, SM103, None):
+    for dev in (SM121, SM120, None):
         for mode in ("extend", "verify", "draft_extend"):
             # Valid DSV4 BF16-QK containers: SWA-only 128 and dual-cache <= 512.
             valid_dsv4_specs = [
@@ -1719,7 +1719,7 @@ def test_fused_mxfp8_wo_does_not_advertise_or_drop_q_angles_cpu() -> None:
             mxfp8_heads_per_group=8,
         )
         h24_contract = contract_for_query(h24_plan.query)
-        for dev in (SM121, SM120, SM103, None):
+        for dev in (SM121, SM120, None):
             for effort in (AutotuneEffort.DEFAULT, AutotuneEffort.OFF):
                 h24_q = replace(h24_plan.query, autotune_effort=effort)
                 h24_contract.validate_query(h24_q, dev)
@@ -1730,6 +1730,8 @@ def test_fused_mxfp8_wo_does_not_advertise_or_drop_q_angles_cpu() -> None:
                 h24_choices = [c for _, c in h24_contract.choices(h24_q, dev)]
                 assert h24_cfg in h24_choices
                 assert not any(c.v41_compute_mode == "fp8" for c in h24_choices)
+        with pytest.raises(ValueError, match="requires SM89, SM120 or SM121"):
+            h24_contract.validate_query(h24_plan.query, SM103)
 
     h24_launch = H24PrefillLaunch(
         program=object(),
@@ -2785,7 +2787,7 @@ def test_tuning_contract_matrix_invariants_cpu() -> None:
                         except ValueError:
                             rejected += 1
                             continue
-                        for dev in (SM121, SM120, SM103, None):
+                        for dev in (SM121, SM120, None):
                             for effort in (AutotuneEffort.OFF, AutotuneEffort.DEFAULT):
                                 q = replace(q_proto, autotune_effort=effort)
                                 cfg = contract.default_config(q, dev)
@@ -2795,6 +2797,10 @@ def test_tuning_contract_matrix_invariants_cpu() -> None:
                                 if effort is AutotuneEffort.OFF:
                                     assert choices == [cfg]
                                 accepted += 1
+                        with pytest.raises(
+                            ValueError, match="requires SM89, SM120 or SM121"
+                        ):
+                            contract.validate_query(q_proto, SM103)
     assert accepted > 0
     assert rejected > 0
 

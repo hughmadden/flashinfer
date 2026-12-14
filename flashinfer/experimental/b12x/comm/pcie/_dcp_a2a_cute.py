@@ -3112,7 +3112,7 @@ def _get_compiled_lse_reduce_scatter(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "comm.pcie.dcp_a2a.lse_reduce_scatter",
-            45,
+            46,
             cache_key,
             labels=(
                 "world_size",
@@ -3319,7 +3319,7 @@ def _get_compiled_all_gather_heads(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "comm.pcie.dcp_a2a.all_gather_heads",
-            21,
+            22,
             key,
             labels=(
                 "world_size",
@@ -3484,7 +3484,7 @@ def _get_compiled_all_gather_pair(
                 if kimi_topk
                 else "comm.pcie.dcp_a2a.all_gather_pair"
             ),
-            5,
+            6,
             key,
             labels=(
                 "world_size",
