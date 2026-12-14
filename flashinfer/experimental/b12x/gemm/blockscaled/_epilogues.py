@@ -12,6 +12,7 @@ import torch
 from b12x._lib.compile_plan import attach_programs, load_programs
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
+from b12x._lib.dense_gemm._prefill_128x256 import prefill_128x256_pdl_enabled
 from b12x._lib.dense_gemm.buffers import _cached_alpha_one
 from b12x._lib.dense_gemm.compile import _get_compiled_dense_gemm
 from b12x._lib.dense_gemm.config import _dense_gemm_policy_for
@@ -1047,7 +1048,17 @@ class SwiGLUDownState:
             )
 
 
-@program_cache(scope="preparation")
+def _swiglu_down_pdl_context_key(
+    query_payload: dict[str, object],
+    device_ordinal: int,
+    sm_count: int,
+    tactic: str = "cutedsl",
+) -> tuple[bool]:
+    del query_payload, sm_count, tactic
+    return (prefill_128x256_pdl_enabled(int(device_ordinal)),)
+
+
+@program_cache(scope="preparation", context_key=_swiglu_down_pdl_context_key)
 def compile_swiglu_down(
     query_payload: dict[str, object],
     device_ordinal: int,

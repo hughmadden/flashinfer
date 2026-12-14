@@ -10,6 +10,7 @@ import b12x._lib.dense_gemm.preparation as _module__lib_dense_gemm_preparation
 
 from b12x._lib.quant.block_codec import BLOCK_CODECS, IQ2_CODECS, block_codec
 
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from types import MappingProxyType
 
@@ -18,6 +19,7 @@ import triton
 
 from b12x._lib.compile_plan import load_programs
 from b12x._lib.compile_pool import CompileJob
+from b12x._lib.dense_gemm._prefill_128x256 import prefill_128x256_pdl_enabled
 from b12x._lib.program_cache import program_cache
 from b12x._lib.scratch import scratch_buffer_spec
 from b12x._lib.utils.device import current_cuda_stream, cuda_stream_to_int
@@ -153,6 +155,7 @@ def _packed_pdl_key(
     return (
         sm120_consumer_pdl_enabled(ordinal, env_var="B12X_MXFP8_TC_GEMV_PDL"),
         sm120_consumer_pdl_enabled(ordinal, env_var="B12X_NVFP4_TC_GEMV_PDL"),
+        prefill_128x256_pdl_enabled(ordinal),
         sm120_dsmem_context_key(ordinal, env_var="B12X_TC_GEMV_DSMEM_SPLIT"),
     )
 
@@ -1283,7 +1286,19 @@ def _fixed_lowering(query, device):
     )
 
 
-@program_cache(scope="preparation")
+def _fixed_pdl_key(query_payload, lowering_payload, ordinal, sm_count):
+    del query_payload, sm_count
+    tiler = (
+        lowering_payload.get("mma_tiler_mn")
+        if isinstance(lowering_payload, Mapping)
+        else None
+    )
+    if tiler is not None and tuple(tiler) != (128, 256):
+        return ()
+    return (prefill_128x256_pdl_enabled(ordinal),)
+
+
+@program_cache(scope="preparation", context_key=_fixed_pdl_key)
 def compile_fixed(query_payload, lowering_payload, ordinal, sm_count):
     from ._tuning import FixedBlockscaledQuery
 

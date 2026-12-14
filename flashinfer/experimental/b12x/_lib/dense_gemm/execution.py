@@ -1117,6 +1117,7 @@ def dense_gemm(
             swizzle_cap=swizzle_cap,
             prefill_atom_241=_prefill_atom_241_override,
             prefill_streamk=_prefill_streamk_override,
+            device_ordinal=a_torch.device.index,
         )
         return compiled_quant_c(
             a_tensor_gpu=a_torch,
@@ -1220,6 +1221,7 @@ def dense_gemm(
             rope_dim=int(rope_dim),
             rope_split=bool(rope_split),
             rope_inverse=bool(rope_inverse),
+            device_ordinal=a_torch.device.index,
         )
         return compiled_ext(
             a_tensor_gpu=a_torch,
@@ -1349,6 +1351,7 @@ def dense_gemm(
             split_k_all_m=split_k_all_m,
             prefill_atom_241=_prefill_atom_241_override,
             prefill_streamk=_prefill_streamk_override,
+            device_ordinal=a_torch.device.index,
         )
         compiled_direct(
             a_tensor_gpu=a_torch,

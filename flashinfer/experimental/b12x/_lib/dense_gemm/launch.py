@@ -153,6 +153,7 @@ def _dense_gemm_launch_flat(
         target_occupancy_override=target_occupancy_override,
         swizzle_cap=swizzle_cap,
         split_k_all_m=split_k_all_m,
+        device_ordinal=a_tensor_gpu.device.index,
     )
     compiled(
         a_tensor_gpu=a_tensor_gpu,

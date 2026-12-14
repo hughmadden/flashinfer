@@ -84,6 +84,7 @@ from b12x._lib.intrinsics.sync import (
     spin_wait_global_ge_i32,
     st_global_release_i32,
 )
+from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 from b12x._lib.utils.scale_layout import (
     sm120_make_smem_layout_sfa,
     sm120_make_smem_layout_sfb,
@@ -181,6 +182,18 @@ def streamk_required_bytes(
     return sk_tiles * STREAMK_SLOT_BYTES + STREAMK_LOCKS_BYTES
 
 
+PREFILL_128X256_PDL_ENV = "B12X_PREFILL_128X256_PDL"
+
+
+def prefill_128x256_pdl_enabled(
+    device: int | torch.device | str | None = None,
+) -> bool:
+    """Return whether SM120 consumer PDL is enabled for Prefill128x256 Stream-K kernels (opt-in)."""
+    return sm120_consumer_pdl_enabled(
+        device, env_var=PREFILL_128X256_PDL_ENV, default=False
+    )
+
+
 def split_streamk_workspace(
     workspace: Optional[torch.Tensor],
     rem_tiles: int,
@@ -205,11 +218,8 @@ def split_streamk_workspace(
     ws_u8 = workspace.reshape(-1).view(torch.uint8)
     sk_partials = ws_u8.narrow(0, 0, partials_bytes).view(torch.float32)
     sk_locks = ws_u8.narrow(0, partials_bytes, STREAMK_LOCKS_BYTES).view(torch.int32)
-    max_sk_slots = min(
-        STREAMK_LOCKS_WORDS,
-        (ws_bytes - STREAMK_LOCKS_BYTES) // STREAMK_SLOT_BYTES,
-    )
-    return sk_partials, sk_locks, int(max_sk_slots)
+    max_sk_slots = int(rem_tiles)
+    return sk_partials, sk_locks, max_sk_slots
 
 
 @dsl_user_op
@@ -255,13 +265,19 @@ def _decode_strip_tile(
 
 
 @cute.kernel
-def _zero_streamk_locks_kernel(sk_locks: cute.Tensor, nwords: Int32):
+def _zero_streamk_locks_kernel(
+    sk_locks: cute.Tensor,
+    nwords: Int32,
+    use_pdl: cutlass.Constexpr = True,
+):
     """Zero Stream-K turn locks on the compute engine.
 
     Avoids emitting ``cuGraphAddMemsetNode`` (Copy Engine) inside captured
     multi-stream CUDA graphs where CE memsets can deadlock against concurrent
     P2P ``cuGraphAddMemcpyNode`` + ``FlagLaunch`` traffic on SM120.
     """
+    if cutlass.const_expr(use_pdl):
+        cute.arch.griddepcontrol_launch_dependents()
     tidx, _, _ = cute.arch.thread_idx()
     idx = tidx
     while idx < nwords:
@@ -292,6 +308,7 @@ class Prefill128x256Mxfp8Kernel:
         oob_tile_skip: bool = True,
         atom_shape_241: bool = False,
         use_streamk: bool = False,
+        use_pdl: Optional[bool] = None,
         quantize_c: bool = False,
         quantize_c_write_scale_rows: bool = True,
         b_pingpong: bool = True,
@@ -315,6 +332,10 @@ class Prefill128x256Mxfp8Kernel:
         self.oob_tile_skip = bool(oob_tile_skip)
         self.atom_shape_241 = bool(atom_shape_241)
         self.use_streamk = bool(use_streamk)
+        resolved_pdl = (
+            prefill_128x256_pdl_enabled() if use_pdl is None else bool(use_pdl)
+        )
+        self.use_pdl = bool(self.use_streamk and resolved_pdl)
         self.quantize_c = bool(quantize_c)
         self.quantize_c_write_scale_rows = bool(quantize_c_write_scale_rows)
         # Certified SM120 defaults:
@@ -626,7 +647,7 @@ class Prefill128x256Mxfp8Kernel:
             grid_x = Int32(1)
         if cutlass.const_expr(self.use_streamk):
             if sk_tiles > Int32(0):
-                _zero_streamk_locks_kernel(sk_locks, sk_tiles).launch(
+                _zero_streamk_locks_kernel(sk_locks, sk_tiles, self.use_pdl).launch(
                     grid=[1, 1, 1],
                     block=[256, 1, 1],
                     stream=stream,
@@ -663,6 +684,7 @@ class Prefill128x256Mxfp8Kernel:
             block=[self.threads_per_cta, 1, 1],
             cluster=[1, 1, 1],
             stream=stream,
+            use_pdl=self.use_pdl,
         )
 
     # -----------------------------------------------------------------------
@@ -2239,8 +2261,6 @@ class Prefill128x256Mxfp8Kernel:
         epi_smem_layout_staged: cute.ComposedLayout,
         alpha: cute.Tensor,
     ):
-        alpha_value = alpha[0].to(cutlass.Float32)
-
         tidx, _, _ = cute.arch.thread_idx()
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
 
@@ -2414,6 +2434,10 @@ class Prefill128x256Mxfp8Kernel:
         mainloop_consumer_state = pipeline.make_pipeline_state(
             pipeline.PipelineUserType.Consumer, self.ab_stage
         )
+
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_wait()
+        alpha_value = alpha[0].to(cutlass.Float32)
 
         if warp_idx < Int32(self.num_mma_warps):
             cute.arch.setmaxregister_increase(self.mma_register_requirement)
@@ -2773,6 +2797,7 @@ class Prefill128x256SwiGLUQuantKernel(Prefill128x256Mxfp8Kernel):
         swizzle_cap: int = 16,
         atom_shape_241: bool = False,
         use_streamk: bool = True,
+        use_pdl: Optional[bool] = None,
         quantize_c_write_scale_rows: bool = False,
         swiglu_limit: Optional[float] = None,
         swiglu_alpha: float = 1.0,
@@ -2786,6 +2811,7 @@ class Prefill128x256SwiGLUQuantKernel(Prefill128x256Mxfp8Kernel):
             swizzle_cap=swizzle_cap,
             atom_shape_241=atom_shape_241,
             use_streamk=use_streamk,
+            use_pdl=use_pdl,
             quantize_c=True,
             quantize_c_write_scale_rows=quantize_c_write_scale_rows,
         )
@@ -3622,7 +3648,7 @@ class Prefill128x256SwiGLUQuantKernel(Prefill128x256Mxfp8Kernel):
 
         if cutlass.const_expr(self.use_streamk):
             if sk_tiles > Int32(0):
-                _zero_streamk_locks_kernel(sk_locks, sk_tiles).launch(
+                _zero_streamk_locks_kernel(sk_locks, sk_tiles, self.use_pdl).launch(
                     grid=[1, 1, 1],
                     block=[256, 1, 1],
                     stream=stream,
@@ -3657,6 +3683,7 @@ class Prefill128x256SwiGLUQuantKernel(Prefill128x256Mxfp8Kernel):
             block=[self.threads_per_cta, 1, 1],
             cluster=[1, 1, 1],
             stream=stream,
+            use_pdl=self.use_pdl,
         )
 
     @cute.kernel
@@ -3687,8 +3714,6 @@ class Prefill128x256SwiGLUQuantKernel(Prefill128x256Mxfp8Kernel):
         epi_smem_layout_staged: cute.ComposedLayout,
         alpha: cute.Tensor,
     ):
-        alpha_value = alpha[0].to(cutlass.Float32)
-
         tidx, _, _ = cute.arch.thread_idx()
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
 
@@ -3867,6 +3892,10 @@ class Prefill128x256SwiGLUQuantKernel(Prefill128x256Mxfp8Kernel):
         mainloop_consumer_state = pipeline.make_pipeline_state(
             pipeline.PipelineUserType.Consumer, self.ab_stage
         )
+
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_wait()
+        alpha_value = alpha[0].to(cutlass.Float32)
 
         if warp_idx < Int32(self.num_mma_warps):
             cute.arch.setmaxregister_increase(self.mma_register_requirement)

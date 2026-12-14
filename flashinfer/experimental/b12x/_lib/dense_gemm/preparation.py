@@ -28,6 +28,7 @@
 
 """Dense GEMM tensor and launch preparation."""
 
+from collections.abc import Mapping
 from typing import Callable
 from typing import Literal
 from typing import Optional
@@ -44,6 +45,7 @@ import torch
 import triton
 
 from b12x._lib.compile_plan import load_programs
+from b12x._lib.dense_gemm._prefill_128x256 import prefill_128x256_pdl_enabled
 from b12x._lib.dense_gemm.buffers import _cached_alpha_one, _empty_dense_gemm_output
 from b12x._lib.dense_gemm.compile import (
     _cutlass_cos_sin_dtype,
@@ -938,7 +940,14 @@ def resolve_prefill_128x256_flags(
     return use_sk, use_241
 
 
-@program_cache(scope="preparation")
+def _dense_lowering_pdl_context_key(payload, device_ordinal):
+    tiler = payload.get("mma_tiler_mn") if isinstance(payload, Mapping) else None
+    if tiler is not None and tuple(tiler) != (128, 256):
+        return ()
+    return (prefill_128x256_pdl_enabled(device_ordinal),)
+
+
+@program_cache(scope="preparation", context_key=_dense_lowering_pdl_context_key)
 def _compile_dense_lowering(payload, device_ordinal):
     """Compile exact production launchers from metadata, without tensor storage."""
     p = _DenseLowering.from_dict(payload)
@@ -1003,6 +1012,7 @@ def _compile_dense_lowering(payload, device_ordinal):
                 split_k_all_m=p.split_k_all_m,
                 prefill_streamk=use_sk,
                 prefill_atom_241=use_241,
+                device_ordinal=device_ordinal,
             )
         programs = {"gemm": gemm}
         if split and not atomic:

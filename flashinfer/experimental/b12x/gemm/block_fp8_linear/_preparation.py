@@ -62,7 +62,13 @@ class _BlockFP8Compiled:
     dense: object | None = None
 
 
-@program_cache(scope="preparation")
+def _block_fp8_pdl_context_key(_query_payload, _config_payload, ordinal, _sm_count):
+    from b12x._lib.dense_gemm._prefill_128x256 import prefill_128x256_pdl_enabled
+
+    return (prefill_128x256_pdl_enabled(int(ordinal)),)
+
+
+@program_cache(scope="preparation", context_key=_block_fp8_pdl_context_key)
 def compile_block_fp8(query_payload, config_payload, ordinal, sm_count):
     """Compile the exact selected native branch from metadata."""
     from b12x._lib.quant.mxfp8_rows import _get_compiled_mxfp8_rows_quant
