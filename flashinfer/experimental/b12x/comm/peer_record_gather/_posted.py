@@ -642,7 +642,7 @@ def _posted_candidate_exchange_op(
         (1, 1, 1),
         stream,
         [
-            _ptr(peer_bases), rank_ptr, _u32(rank), _u64(step_off),
+            _ptr(peer_bases), rank_ptr, _u32(rank), _u32(world), _u64(step_off),
         ],
     )
 

@@ -483,8 +483,6 @@ def _k1_gram_kernel(
     off16 = tl.arange(0, 16)
     off_k = tl.arange(0, K)
     g_last = tl.load(gc_base + (BT - 1) * K + off_k).to(tl.float32)
-    sl16 = off16[:, None] > off16[None, :]
-    le16 = off16[:, None] >= off16[None, :]
 
     for si in range(0, 4):
         i_rows = si * 16 + off16
@@ -522,13 +520,24 @@ def _k1_gram_kernel(
             qi = tl.where(i_mask[:, None], qi, 0.0)
         tl.store(qt_base + gc_off_i, (qi * tl.exp2(gi) * scale).to(tl.bfloat16))
 
-        gm = tl.sum(tl.where(off16[:, None] == 7, gi, 0.0), axis=0)[None, :]
-        ki_inv = (ki * tl.exp2(gm - gi)).to(tl.bfloat16)
-        akk_ii = tl.dot((ki * tl.exp2(gi - gm)).to(tl.bfloat16), tl.trans(ki_inv))
-        aqk_ii = tl.dot((qi * scale * tl.exp2(gi - gm)).to(tl.bfloat16), tl.trans(ki_inv))
+        akk_ii = tl.zeros((16, 16), dtype=tl.float32)
+        aqk_ii = tl.zeros((16, 16), dtype=tl.float32)
+        for jj in range(0, 16):
+            row_j = off16[:, None] == jj
+            kj_row = tl.sum(tl.where(row_j, ki, 0.0), axis=0)[None, :]
+            gj_row = tl.sum(tl.where(row_j, gi, 0.0), axis=0)[None, :]
+            col_mask = off16[None, :] == jj
+            caus_eq = off16[:, None] >= jj
+            caus_gt = off16[:, None] > jj
+            decay = tl.where(caus_eq, tl.exp2(tl.minimum(gi - gj_row, 0.0)), 0.0)
+            kd = kj_row * decay
+            col_kk = tl.where(caus_gt, tl.sum(ki * kd, axis=1)[:, None], 0.0)
+            col_qk = tl.where(caus_eq, tl.sum(qi * kd, axis=1)[:, None], 0.0)
+            akk_ii = tl.where(col_mask, col_kk, akk_ii)
+            aqk_ii = tl.where(col_mask, col_qk, aqk_ii)
         p_ii = i_rows[:, None] * BT + i_rows[None, :]
-        tl.store(l_base + p_ii, tl.where(sl16, akk_ii, 0.0) * bi[:, None])
-        tl.store(aqk_base + p_ii, tl.where(le16, aqk_ii, 0.0).to(tl.bfloat16))
+        tl.store(l_base + p_ii, akk_ii * bi[:, None])
+        tl.store(aqk_base + p_ii, (aqk_ii * scale).to(tl.bfloat16))
 
         if si > 0:
             g_sub = tl.load(gc_base + (si * 16 - 1) * K + off_k)[None, :]

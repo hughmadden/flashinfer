@@ -23,6 +23,22 @@ __device__ __forceinline__ uint32_t ld_acquire_sys_u32(const uint32_t* ptr) {
     return out;
 }
 
+__device__ __forceinline__ void st_release_gpu_u32(uint32_t* ptr, uint32_t val) {
+    asm volatile("st.release.gpu.global.u32 [%0], %1;" :: "l"(ptr), "r"(val) : "memory");
+}
+
+__device__ __forceinline__ uint32_t ld_acquire_gpu_u32(const uint32_t* ptr) {
+    uint32_t out;
+    asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(out) : "l"(ptr) : "memory");
+    return out;
+}
+
+__device__ __forceinline__ uint32_t atomic_add_acq_rel_gpu_u32(uint32_t* ptr, uint32_t val) {
+    uint32_t prev;
+    asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], %2;" : "=r"(prev) : "l"(ptr), "r"(val) : "memory");
+    return prev;
+}
+
 __device__ __forceinline__ bool seq_reached(uint32_t cur, uint32_t target) {
     return static_cast<int32_t>(cur - target) >= 0;
 }
@@ -35,8 +51,8 @@ __device__ __forceinline__ void wait_seq_ge(const uint32_t* seq_ptr, uint32_t ta
     }
 }
 
-__device__ __forceinline__ void wait_local_u32_ge(const volatile uint32_t* ptr, uint32_t target) {
-    while (*ptr < target) {
+__device__ __forceinline__ void wait_local_u32_ge_acq(const uint32_t* ptr, uint32_t target) {
+    while (ld_acquire_gpu_u32(ptr) < target) {
 #if __CUDA_ARCH__ >= 700
         __nanosleep(32);
 #endif
@@ -178,6 +194,7 @@ posted_push_candidates(
     if (rank_ptr != nullptr) {
         rank = static_cast<uint32_t>(*rank_ptr);
     }
+    if (rank >= world) return;
     uint32_t w = blockIdx.x;
     uint32_t cta_k = blockIdx.y;
     uint32_t ctas_per_peer = gridDim.y;
@@ -324,15 +341,16 @@ posted_push_candidates(
         __syncthreads();
     }
 
-    // System fence ALL threads in this CTA before atomic arrival + st.release.sys
+    // System fence ALL threads in this CTA before gpu-scope acq/rel barrier + st.release.sys
     __threadfence_system();
     __syncthreads();
     if (tid == 0u) {
         uint32_t* local_arr = reinterpret_cast<uint32_t*>(const_cast<char*>(self_base) + arr_p1_off);
         uint32_t* slot_arr = &local_arr[bank * 16u + w];
-        uint32_t prev = atomicAdd(slot_arr, 1u);
+        uint32_t prev = atomic_add_acq_rel_gpu_u32(slot_arr, 1u);
         if ((prev + 1u) == ctas_per_peer) {
-            atomicExch(slot_arr, 0u);
+            st_release_gpu_u32(slot_arr, 0u);
+            __threadfence_system();
             uint32_t* dst_seq = reinterpret_cast<uint32_t*>(dst_base + p1_seq_off);
             st_release_sys_u32(&dst_seq[rank], epoch);
         }
@@ -394,6 +412,7 @@ fused_owner_topk_push_selected(
     if (rank_ptr != nullptr) {
         rank = static_cast<uint32_t>(*rank_ptr);
     }
+    if (rank >= world) return;
     uint32_t lr = blockIdx.x;
     uint32_t owner_rows = (rows + world - 1u) / world;
     uint32_t tid = threadIdx.x;
@@ -664,9 +683,10 @@ fused_owner_topk_push_selected(
     if (tid < world) {
         uint32_t* local_arr = reinterpret_cast<uint32_t*>(self_base + arr_p2_off);
         uint32_t* slot_arr = &local_arr[bank * 16u + tid];
-        uint32_t prev = atomicAdd(slot_arr, 1u);
+        uint32_t prev = atomic_add_acq_rel_gpu_u32(slot_arr, 1u);
         if ((prev + 1u) == owner_rows) {
-            atomicExch(slot_arr, 0u);
+            st_release_gpu_u32(slot_arr, 0u);
+            __threadfence_system();
             char* p_base = reinterpret_cast<char*>(peer_bases[tid]);
             uint32_t* dst_seq = reinterpret_cast<uint32_t*>(p_base + p2_seq_off);
             st_release_sys_u32(&dst_seq[rank], epoch);
@@ -697,6 +717,7 @@ wait_and_unpack_selected(
     if (rank_ptr != nullptr) {
         rank = static_cast<uint32_t>(*rank_ptr);
     }
+    if (rank >= world) return;
     uint32_t r = blockIdx.x;
     uint32_t tid = threadIdx.x;
 
@@ -767,11 +788,13 @@ advance_candidate_step(
     const int64_t* __restrict__ peer_bases,
     const int64_t* __restrict__ rank_ptr,
     uint32_t rank,
+    uint32_t world,
     uint64_t step_off
 ) {
     if (rank_ptr != nullptr) {
         rank = static_cast<uint32_t>(*rank_ptr);
     }
+    if (rank >= world) return;
     char* self_base = reinterpret_cast<char*>(peer_bases[rank]);
     uint32_t* step_ptr = reinterpret_cast<uint32_t*>(self_base + step_off);
     *step_ptr = (*step_ptr) + 1u;
@@ -1121,7 +1144,7 @@ dedup_commit_bucketed_tokens(
         uint64_t end = (*end_ptr > 0) ? static_cast<uint64_t>(*end_ptr) : 0ULL;
         if (static_cast<int32_t>(c) < cnt && tok >= 0) {
             uint64_t utok = static_cast<uint64_t>(tok);
-            if (utok < end && utok < max_tokens && (cache_map[utok] >> 20) != ctrl->epoch) {
+            if (utok < end && utok < max_tokens) {
                 uint64_t expected = (ctrl->slice_step << 20) | (0xFFFFFULL - static_cast<uint64_t>(pos));
                 if (winner_pos[utok] == expected) {
                     is_new = true;
@@ -1324,6 +1347,7 @@ posted_stage_records(
     if (rank_ptr != nullptr) {
         rank = static_cast<uint32_t>(*rank_ptr);
     }
+    if (rank >= world) return;
     uint32_t cta = blockIdx.x;
     uint32_t tid = threadIdx.x;
 
@@ -1364,7 +1388,7 @@ posted_stage_records(
     char* self_base = reinterpret_cast<char*>(peer_bases[rank]);
     uint32_t* stage_step_ptr = reinterpret_cast<uint32_t*>(self_base + stage_step_off);
     uint32_t base_epoch = *stage_step_ptr;
-    volatile uint32_t* local_arr = reinterpret_cast<volatile uint32_t*>(self_base + stage_arr_off);
+    uint32_t* local_arr = reinterpret_cast<uint32_t*>(self_base + stage_arr_off);
     uint32_t* local_seqA = reinterpret_cast<uint32_t*>(self_base + seqA_off);
     uint32_t* local_seqB = reinterpret_cast<uint32_t*>(self_base + seqB_off);
     uint32_t* local_can_send = reinterpret_cast<uint32_t*>(self_base + can_send_off);
@@ -1509,12 +1533,14 @@ posted_stage_records(
         }
 
         // Step 4: Ensure all local CTAs finished reading self_bank[bank] before releasing it to peers
+        __threadfence();
         __syncthreads();
         if (tid == 0u) {
             uint32_t arr_slot = epoch & 3u;
-            atomicAdd(const_cast<uint32_t*>(&local_arr[arr_slot]), 1u);
-            wait_local_u32_ge(&local_arr[arr_slot], world);
+            atomic_add_acq_rel_gpu_u32(&local_arr[arr_slot], 1u);
+            wait_local_u32_ge_acq(&local_arr[arr_slot], world);
             if (cta != rank) {
+                __threadfence_system();
                 char* dst_base = reinterpret_cast<char*>(peer_bases[cta]);
                 uint32_t* dst_can = reinterpret_cast<uint32_t*>(dst_base + can_send_off);
                 st_release_sys_u32(&dst_can[rank], epoch);
@@ -1523,8 +1549,7 @@ posted_stage_records(
         __syncthreads();
         if (cta == rank && tid == 0u) {
             uint32_t arr_prev_slot = (epoch - 2u) & 3u;
-            atomicExch(const_cast<uint32_t*>(&local_arr[arr_prev_slot]), 0u);
-            __threadfence();
+            st_release_gpu_u32(&local_arr[arr_prev_slot], 0u);
         }
         __syncthreads();
     }

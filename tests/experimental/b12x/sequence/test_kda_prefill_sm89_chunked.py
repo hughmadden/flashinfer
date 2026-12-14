@@ -1233,6 +1233,7 @@ def test_sm89_chunked_k1_wy_causality_and_null_slot_zero_cpu_interpret():
     import sys
 
     script = """
+import inspect
 import torch
 from b12x.sequence.kda_prefill import _sm89_chunked as mod
 
@@ -1288,6 +1289,34 @@ mod._k2_state_carry_kernel[(4, 2, 1)](
 assert float(sch_sc[0, 0].float().mean().item()) == 0.75
 assert float(state_sc[0, 0].mean().item()) > 0.75
 assert float(state_sc[1, 0].mean().item()) > 0.0
+
+# Verify strict sub-chunk causality in _k1_gram_kernel (perturbing row 7 with -500.0 leaves rows 0..6 unchanged & finite).
+assert "off16[:, None] == 7" not in inspect.getsource(mod._k1_gram_kernel.fn)
+q_g = torch.randn((BT, 1, K), dtype=torch.bfloat16)
+k_g = torch.randn((BT, 1, K), dtype=torch.bfloat16)
+gc0 = -0.1 * torch.arange(BT, dtype=torch.float32)[None, None, :, None].expand(1, 1, BT, K).contiguous()
+gc1 = gc0.clone()
+gc1[0, 0, 7, :] = -500.0
+qkd0 = torch.zeros((2, 1, BT, K), dtype=torch.bfloat16)
+qkd1 = torch.zeros_like(qkd0)
+ktb0 = torch.zeros((1, 1, BT, K), dtype=torch.bfloat16)
+ktb1 = torch.zeros_like(ktb0)
+aqk0 = torch.zeros((1, 1, BT, BT), dtype=torch.bfloat16)
+aqk1 = torch.zeros_like(aqk0)
+l0 = torch.zeros((1, 1, BT, BT), dtype=torch.float32)
+l1 = torch.zeros_like(l0)
+beta_g = torch.ones((BT, 1), dtype=torch.bfloat16)
+cu_g = torch.tensor([0, 16], dtype=torch.int32)
+nt_g = torch.tensor([16], dtype=torch.int32)
+for gc_t, qkd_t, ktb_t, aqk_t, l_t in ((gc0, qkd0, ktb0, aqk0, l0), (gc1, qkd1, ktb1, aqk1, l1)):
+    mod._k1_gram_kernel[(1, 1, 1)](
+        q_g, k_g, beta_g, gc_t, qkd_t, ktb_t, aqk_t, l_t, cu_g, nt_g, dummy, dummy, dummy,
+        q_g.stride(0), q_g.stride(1), k_g.stride(0), k_g.stride(1), beta_g.stride(0), beta_g.stride(1), cu_g.stride(0),
+        0, 1, 1, 1, 0.08838835, 1e-6, BT=BT, K=K, QK_L2NORM=True, MAX_SEQS_ONE=True,
+    )
+assert torch.isfinite(l1[0, 0, :16, :16]).all() and torch.isfinite(aqk1[0, 0, :16, :16]).all()
+assert torch.equal(l0[0, 0, :7, :7], l1[0, 0, :7, :7]), "g[7] perturbed earlier rows 0..6 in l"
+assert torch.equal(aqk0[0, 0, :7, :7], aqk1[0, 0, :7, :7]), "g[7] perturbed earlier rows 0..6 in aqk"
 """
     env = dict(os.environ, TRITON_INTERPRET="1")
     proc = subprocess.run([sys.executable, "-c", script], env=env, check=True, capture_output=True, text=True)
@@ -2084,6 +2113,37 @@ def test_sm89_chunked_gpu_causality_null_slot_zero_window1_and_short_on_large_pl
     )
     assert _rrmse(s_ref_out[:16], short_out[:16].cpu()) < 1e-3
     assert _rrmse(s_ref_pool[0], short_pool[0].cpu()) < 1e-3
+
+    # Sub-16 causality + extreme decay stability: perturbing g[7] = -500.0 leaves out[0..6] unchanged & finite.
+    g_orig = g_gpu.clone()
+    out_orig = torch.zeros_like(q_gpu)
+    out_pert = torch.zeros_like(q_gpu)
+    p_orig = pool_init.clone()
+    p_pert = pool_init.clone()
+    with PreparationSession(device=device, autotune=False, compile_workers=1) as session2:
+        session2.prepare((pl.request(name="kda-sub16-causal", prepare_call=_prep_large),))
+        scr2 = torch.empty(pl.memory_requirements().scratch[0].nbytes, dtype=torch.uint8, device=device)
+        b_orig = kda_bind(
+            pl, scratch=scr2, q=q_gpu, k=k_gpu, v=v_gpu, raw_g=g_orig, raw_beta=b_gpu,
+            A_log=a_gpu, dt_bias=dt_gpu, recurrent_state=p_orig, cu_seqlens=cu_gpu,
+            initial_state_indices=zero_i, final_state_indices=zero_i,
+            checkpoint_state_indices=zero_i, checkpoint_offsets=zero_i,
+            num_seqs=nseq, num_tokens=ntok, output=out_orig,
+        )
+        kda_run(b_orig, lower_bound=-5.0)
+        g_pert = g_orig.clone()
+        g_pert[7] = -500.0
+        b_pert = kda_bind(
+            pl, scratch=scr2, q=q_gpu, k=k_gpu, v=v_gpu, raw_g=g_pert, raw_beta=b_gpu,
+            A_log=a_gpu, dt_bias=dt_gpu, recurrent_state=p_pert, cu_seqlens=cu_gpu,
+            initial_state_indices=zero_i, final_state_indices=zero_i,
+            checkpoint_state_indices=zero_i, checkpoint_offsets=zero_i,
+            num_seqs=nseq, num_tokens=ntok, output=out_pert,
+        )
+        kda_run(b_pert, lower_bound=-5.0)
+        torch.cuda.synchronize()
+    assert torch.isfinite(out_pert[:65]).all()
+    assert torch.equal(out_orig[:7], out_pert[:7])
 
 
 @pytest.mark.skipif(

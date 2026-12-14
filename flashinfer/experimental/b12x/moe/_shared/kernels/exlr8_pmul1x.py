@@ -245,10 +245,11 @@ def _output_window(
     blocks: int,
     units: int,
 ) -> int:
-    # Keep routed FP32 partials bounded for Ada L2 locality while capping the
-    # sum of all routed scratch buffers at 144 MiB (e.g. T=4096 falls back from
-    # window=2/168.28 MiB to window=1/136.28 MiB, while T=2048 keeps window=4/
-    # 116.15 MiB <= 128 MiB).
+    # Keep routed FP32 partials bounded for Ada L2 locality while capping total
+    # routed scratch at 144 MiB whenever >= 1 block fits (e.g., K3.1 serving up
+    # to T=4096, blocks=28, units=3 at 136.28 MiB <= 144 MiB, and T=2048 keeps
+    # window=4 at 116.15 MiB <= 128 MiB), while preserving upstream's minimum
+    # 1-block fallback for extreme T > 4096 synthetic bounds.
     non_partial = (1 + 3 * ng + pairs + tokens * blocks * 128) * 4 + pairs * units * 128 * 2
     remaining = max(0, _ROUTED_TOTAL_SCRATCH_BUDGET - non_partial)
     budget = min((32 if pairs <= 512 * 16 else 64) << 20, remaining)
