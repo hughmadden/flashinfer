@@ -41,6 +41,7 @@ def test_v41_auto_precision_and_bf16_override(cap, expected, mode):
         indexed_page_size=16,
         indexed_cache_present=True,
         decode_row_capacity=32,
+        q_angles_present=False,
     )
     assert _tuning._default_config(query, device).v41_compute_mode == expected
     query.compute_mode = "bf16"
