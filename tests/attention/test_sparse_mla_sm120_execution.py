@@ -6,11 +6,14 @@ from flashinfer.mla._sparse_mla_sm120._execution import (
     resolve_attention,
 )
 from flashinfer.mla._sparse_mla_sm120 import _get_sparse_mla_sm120_decode_module
+from tests.attention import sparse_mla_test_utils
 from tests.attention.sparse_mla_test_utils import (
     quantize_kv_dsv4,
     quantize_kv_glm53_nope,
     require_sm12x,
 )
+
+sm120_module = sparse_mla_test_utils.sm120_module
 
 
 def test_wrapper_eager_scratch_peak_and_graph_pinning(sm12x):
@@ -235,7 +238,10 @@ def test_caller_entry_matches_dsv41_profile(monkeypatch, sm12x):
         if key[0] == 5 and key[5] and p.plan.inspect()["tokens"] == 4
     ]
     assert any(
-        p.plan.inspect()["cpb"] == 2 and p.plan.inspect()["variant"] == 0 for p in plans
+        p.plan.inspect()["cpb"] == 2
+        and p.plan.inspect()["variant"] == 0
+        and p.plan.inspect()["scratch_split_stride"] == 2
+        for p in plans
     )
     torch.testing.assert_close(out, expected, atol=0.005, rtol=0.05)
 
@@ -283,6 +289,108 @@ def _resolve(**kwargs):
     )
     metadata.update(kwargs)
     return resolve_attention(**metadata)
+
+
+@pytest.mark.parametrize(
+    "model,precision,heads,topk,extra,cpb,splits",
+    [
+        (3, "default", 32, 2176, 0, 17, 2),
+        (0, "default", 24, 2048, 0, 5, 7),
+        (1, "default", 13, 65, 129, 4, 2),
+        (4, "default", 8, 576, 0, 6, 3),
+        (5, "bf16", 13, 65, 129, 4, 2),
+        (6, "fp8", 16, 128, 512, 10, 1),
+        (5, "fp8", 16, 128, 512, 1, 10),
+    ],
+)
+def test_decode_split_workspace(
+    sm120_module, model, precision, heads, topk, extra, cpb, splits
+):
+    """Fit the grouped grid, including separately rounded main and extra tails."""
+    width = {0: 656, 1: 584, 3: 528, 4: 1160, 5: 528, 6: 528}[model]
+    mixed = model == 6
+    extra_width = 288 if mixed else width if extra else 0
+    plan = _resolve(
+        model=model,
+        precision=precision,
+        tokens=64,
+        heads=heads,
+        topk=topk,
+        indices_stride=topk,
+        lse_stride=heads,
+        row_stride_bytes=width,
+        page_stride_bytes=64 * width,
+        extra_topk=extra,
+        extra_indices_stride=extra,
+        extra_page_size=64 if extra else 0,
+        extra_row_stride_bytes=extra_width,
+        extra_page_stride_bytes=64 * extra_width,
+        extra_fp4=mixed,
+        cpb=cpb,
+    )
+    partial, split_lse, final_lse = plan.workspace()
+    padded_heads = 8 if heads == 8 else (heads + 15) // 16 * 16
+    slots = 64 * padded_heads * splits
+    assert partial[2] == slots * (1024 if model == 4 else 512) * 2
+    assert split_lse[2] == slots * 4
+    assert final_lse[2] == 64 * heads * 4
+    assert plan.inspect()["scratch_split_stride"] == splits
+
+
+def test_decode_grouped_scratch_replay(sm12x):
+    """Changing lengths can activate the last split of a captured dual-cache call."""
+    module = _get_sparse_mla_sm120_decode_module()
+    heads = 13
+    q = torch.zeros(4, heads, 512, dtype=torch.bfloat16, device="cuda")
+    latent = torch.ones(4, 64, 1, 512, dtype=q.dtype, device=q.device)
+    cache = quantize_kv_dsv4(latent)
+    extra = quantize_kv_dsv4(-latent)
+    idx = torch.zeros(4, 65, dtype=torch.int32, device=q.device)
+    ex_idx = torch.zeros(4, 129, dtype=torch.int32, device=q.device)
+    lengths = torch.tensor([0, 1, 64, 65], dtype=torch.int32, device=q.device)
+    ex_lengths = torch.zeros_like(lengths)
+    sink = torch.linspace(-1, 1, heads, device=q.device)
+    plan = _resolve(
+        model=1,
+        precision="default",
+        topk=65,
+        indices_stride=65,
+        row_stride_bytes=584,
+        page_stride_bytes=64 * 584,
+        extra_topk=129,
+        extra_indices_stride=129,
+        extra_page_size=64,
+        extra_row_stride_bytes=584,
+        extra_page_stride_bytes=64 * 584,
+        has_lengths=True,
+        has_extra_lengths=True,
+        has_sink=True,
+        cpb=4,
+    )
+    mid = torch.empty(4, 16, 2, 512, dtype=q.dtype, device=q.device)
+    mlse = torch.empty(4, 16, 2, device=q.device)
+    out, lse = torch.empty_like(q), torch.empty(4, heads, device=q.device)
+    args = (512**-0.5, lengths, sink, extra, ex_idx, ex_lengths)
+
+    def call():
+        module.execute_attention(plan, q, cache, idx, mid, mlse, out, lse, *args, 1.0)
+
+    call()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        call()
+    full = torch.empty(4, 16, 5, 512, dtype=q.dtype, device=q.device)
+    full_lse = torch.empty(4, 16, 5, device=q.device)
+    ref, ref_lse = torch.empty_like(out), torch.empty_like(lse)
+    for n in (129, 0):
+        ex_lengths[1:].fill_(n)
+        module.sparse_mla_sm120_decode_dsv4(
+            q, cache, idx, full, full_lse, ref, ref_lse, 5, *args, 1, 4, False, 1.0
+        )
+        mid.fill_(float("nan"))
+        mlse.fill_(float("nan"))
+        graph.replay()
+        assert torch.equal(out, ref) and torch.equal(lse, ref_lse)
 
 
 @pytest.mark.parametrize("precision", ["fp8", "bf16"])

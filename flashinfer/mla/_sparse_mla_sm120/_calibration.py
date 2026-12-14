@@ -35,8 +35,9 @@ available, with an L2-footprint guard for the head-tile reuse window
 
 The model prices a call as the exact list-scheduling makespan of its active
 blocks on ``sm_count`` SMs (see :func:`predict_time_s`): blocks of a split
-are identical, splits launch in z order, and the full ``num_splits`` grid's
-inactive splits early-exit at negligible cost. This replaces the previous
+are identical and splits launch in z order. Prepared attention launches only
+these splits. The standalone calibration helpers retain the fixed-stride grid
+and the model neglects its empty tail blocks. This replaces the previous
 ceil-wave form (``ceil(G/S) * (cpb*t_c + c0) + beta*splits``), which
 over-charged imbalanced mid-cpb candidates — at e.g. T=8/H=128/N=16 the
 7+7+2 split finishes in one heavy round while 8+8 pays a full extra chunk
@@ -316,9 +317,9 @@ def predict_time_s(
 ) -> float:
     """Predicted wall time (seconds) of one decode call at ``cpb``.
 
-    The launcher always fires the full ``T * H_b * num_splits`` grid; split z
-    owns chunks ``[z*cpb, z*cpb+cpb)`` and splits past ``ceil(N/cpb)``
-    early-exit. Blocks of one split are identical and launch in z order, so
+    Prepared attention launches ``T * H_b * ceil(N/cpb)`` blocks. Split z
+    owns chunks ``[z*cpb, z*cpb+cpb)`` clipped to the candidate list.
+    Blocks of one split are identical and launch in z order, so
     the stage-1 makespan is the Graham list schedule of the active blocks on
     ``sm_count`` SMs: ``m*(s-1)`` full blocks of ``cpb`` chunks followed by
     ``m`` tail blocks of the short last split, each block paying the fixed
