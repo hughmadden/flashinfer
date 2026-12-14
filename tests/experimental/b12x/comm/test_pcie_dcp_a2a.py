@@ -1545,3 +1545,68 @@ def test_pool_rejects_channel_rollback_during_capture():
 
     with pool.capture(7), pytest.raises(RuntimeError, match="during capture"):
         pool.rollback_channels(checkpoint)
+
+
+def test_sm89_tp8_all_gather_heads_avoids_slow_links_and_single_pass_step2():
+    from b12x.comm.pcie import _dcp_a2a_cute as kernels
+
+    source = inspect.getsource(kernels._AllGatherHeadsLaunch.gather)
+    sm89_section = source.split("elif cutlass.const_expr(self._world_size == 8 and target_is_pre_hopper()):", maxsplit=1)[1]
+    sm89_section = sm89_section.split("elif cutlass.const_expr(self._gather_pull):", maxsplit=1)[0]
+
+    assert "partner_map = (7, 4, 6, 5, 1, 3, 2, 0)" in sm89_section
+    assert "(4, 6, 5, 7, 0, 2, 1, 3)" not in sm89_section
+    assert "for d in cutlass.range_constexpr(1, 4):\n" not in sm89_section.split("# Step 3:", maxsplit=1)[0]
+
+    step2 = sm89_section.split("# Step 2:", maxsplit=1)[1].split("# Step 3:", maxsplit=1)[0]
+    assert "sync_threads()" not in step2
+
+    # Check involution, cross-socket placement, slow-link avoidance, and bit-exact staging.
+    partner_map = (7, 4, 6, 5, 1, 3, 2, 0)
+    gpu20_slow = {(5, 0), (5, 1), (5, 2), (6, 0), (6, 1), (7, 1), (7, 2), (7, 3)}
+    gpu19_slow = {(5, 1)}
+    for r in range(8):
+        p = partner_map[r]
+        assert partner_map[p] == r
+        assert (r < 4) != (p < 4)
+        assert (r, p) not in gpu20_slow and (p, r) not in gpu20_slow
+        assert (r, p) not in gpu19_slow and (p, r) not in gpu19_slow
+
+    batch = 3
+    local_packs = 84
+    g = torch.Generator().manual_seed(17)
+    inputs = [torch.randn(batch, local_packs, dtype=torch.bfloat16, generator=g) for _ in range(8)]
+    staging = [torch.full((batch, 7, local_packs), float("nan"), dtype=torch.bfloat16) for _ in range(8)]
+
+    # Step 1: cross-socket push to twin.
+    for r in range(8):
+        p = partner_map[r]
+        partner_slot = r if r < p else r - 1
+        staging[p][:, partner_slot, :] = inputs[r]
+
+    # Step 2: single-pass intra-socket push of self and twin shards.
+    for r in range(8):
+        p = partner_map[r]
+        own_partner_slot = p if p < r else p - 1
+        sock_base = 0 if r < 4 else 4
+        local_r = r & 3
+        self_vals = inputs[r]
+        partner_vals = staging[r][:, own_partner_slot, :].clone()
+        for d in (1, 2, 3):
+            dst_peer = sock_base + ((local_r + d) & 3)
+            dst_self_slot = r if r < dst_peer else r - 1
+            dst_partner_slot = p if p < dst_peer else p - 1
+            staging[dst_peer][:, dst_self_slot, :] = self_vals
+            staging[dst_peer][:, dst_partner_slot, :] = partner_vals
+
+    # Step 3: reconstruct all 8 ranks and compare bit-exactly.
+    ref = torch.stack(inputs, dim=1)
+    for r in range(8):
+        out = torch.empty((batch, 8, local_packs), dtype=torch.bfloat16)
+        for source in range(8):
+            if source == r:
+                out[:, source, :] = inputs[r]
+            else:
+                slot = source if source < r else source - 1
+                out[:, source, :] = staging[r][:, slot, :]
+        assert torch.equal(out, ref)

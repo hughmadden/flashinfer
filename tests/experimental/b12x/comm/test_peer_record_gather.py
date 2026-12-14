@@ -207,3 +207,115 @@ def test_128_rows_2048_records_16_peers_graph_replay():
             assert torch.equal(out.view(torch.uint8), expected)
         finally:
             graph.reset()
+
+
+def test_posted_kernels_compile_sm89_zero_spills():
+    """Verify posted_kernels.cu compiles cleanly for SM89 with zero stack/register spills."""
+    import re
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    nvcc = shutil.which("nvcc")
+    if nvcc is None:
+        pytest.skip("nvcc not present on PATH")
+    cu = (
+        Path(__file__).resolve().parents[4]
+        / "flashinfer/experimental/b12x/comm/peer_record_gather/posted_kernels.cu"
+    )
+    assert cu.is_file()
+    res = subprocess.run(
+        [nvcc, "-O3", "-arch=sm_89", "--cubin", "--ptxas-options=-v", str(cu), "-o", "/tmp/test_posted_sm89.cubin"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    info = res.stderr + "\n" + res.stdout
+    stack_matches = re.findall(r"(\d+)\s+bytes stack frame,\s+(\d+)\s+bytes spill stores,\s+(\d+)\s+bytes spill loads", info)
+    assert len(stack_matches) == 13
+    for stack, st, ld in stack_matches:
+        assert (int(stack), int(st), int(ld)) == (0, 0, 0)
+
+
+def test_posted_layout_twin_schedule_and_dedup_cpu_contract():
+    layout = peer_record_gather.build_published_layout(128, 2048, 8)
+    assert layout.total_bytes < 25 * (1 << 20)
+    twin, _ = peer_record_gather.twin_link_schedule(8)
+    assert peer_record_gather.sm89_slow_links_avoided(twin)
+
+    state = peer_record_gather.DedupSliceState(capacity=327_680, world=8, max_tokens=400_000)
+    tokens = torch.arange(2048, dtype=torch.int32).view(2, 1024) + 330_000
+    counts = torch.full((2,), 1024, dtype=torch.int32)
+    res = peer_record_gather.deduplicate_slice_tokens_reference(state, tokens, counts, end=340_000, first=True)
+    assert res.prefix_mode is False
+    assert res.new_unique_tokens.numel() == 2048
+    assert res.owner_offsets[-1].item() == 2048
+
+    # Second slice reusing all tokens should trigger zero additional unique records
+    res2 = peer_record_gather.deduplicate_slice_tokens_reference(state, tokens, counts, end=340_000, first=False)
+    assert res2.new_unique_tokens.numel() == 0
+    assert torch.equal(res2.remapped_pages, res.remapped_pages)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_posted_candidate_exchange_and_dedup_stage_single_rank_cuda_parity():
+    """Single-rank (world=1) GPU functional + CUDA-graph replay parity for Phase 3A."""
+    device = torch.device("cuda", 0)
+    rows, topk, world = 32, 256, 1
+    layout = peer_record_gather.build_published_layout(rows, topk, world)
+    pages = torch.zeros(layout.total_bytes, dtype=torch.uint8, device=device)
+    peer_bases = torch.tensor([pages.data_ptr()], dtype=torch.int64, device=device)
+
+    torch.manual_seed(42)
+    packed = torch.empty((rows, topk, 2), dtype=torch.float32, device=device)
+    scores = torch.randn((rows, topk), dtype=torch.float32, device=device)
+    scores[3, :10] = 5.0
+    scores[4, :] = -0.0
+    scores[4, 1::2] = 0.0
+    scores[5, 0] = float("nan")
+    packed[..., 0] = scores
+    packed.view(torch.int32)[..., 1] = torch.arange(topk, dtype=torch.int32, device=device).expand(rows, -1)
+    packed.view(torch.int32)[7, 100:] = -1
+    packed[7, 100:, 0] = -float("inf")
+    active = torch.ones(rows, dtype=torch.bool, device=device)
+    active[0] = False
+
+    out = torch.empty((rows, topk), dtype=torch.int32, device=device)
+    peer_record_gather.prepare_posted_kernels(device)
+    peer_record_gather.published_candidate_exchange(packed, active, peer_bases, out, rank=0, layout=layout)
+    torch.cuda.synchronize(device)
+    expected = peer_record_gather.ordered_topk_reference(packed.unsqueeze(0), active, topk=topk)
+    assert torch.equal(out.cpu(), expected)
+
+    # Dedup stage parity across <=capacity prefix and >capacity cliff inside CUDA graph
+    capacity, max_tokens, page_size, record_bytes = 4096, 10_000, 128, 576
+    kv_cache = torch.randint(-120, 120, (max_tokens // page_size + 1, page_size, record_bytes), dtype=torch.int8, device=device).view(torch.float8_e4m3fn)
+    table = torch.arange(max_tokens // page_size + 1, dtype=torch.int32, device=device)
+    slab = torch.empty((capacity, record_bytes), dtype=torch.float8_e4m3fn, device=device)
+    out_pages = torch.empty((rows, topk), dtype=torch.int32, device=device)
+    tokens = (torch.arange(rows * topk, dtype=torch.int32, device=device) % 4500).view(rows, topk)
+    counts = torch.full((rows,), topk, dtype=torch.int32, device=device)
+    end_t = torch.tensor([6000], dtype=torch.int64, device=device)
+
+    ctrl = torch.zeros(64, dtype=torch.int32, device=device)
+    cmap = torch.zeros(max_tokens, dtype=torch.int64, device=device)
+    wpos = torch.zeros(max_tokens, dtype=torch.int64, device=device)
+    bcnt = torch.zeros((rows * topk + 511) // 512, dtype=torch.int32, device=device)
+    bow = torch.zeros(((rows * topk + 511) // 512) * world, dtype=torch.int32, device=device)
+    newt = torch.zeros(rows * topk, dtype=torch.int32, device=device)
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        peer_record_gather.posted_dedup_stage_records(
+            kv_cache, table, tokens, counts, end_t, slab, out_pages, peer_bases,
+            dedup_ctrl=ctrl, cache_map=cmap, winner_pos=wpos,
+            block_counts=bcnt, block_owner_counts=bow, new_tokens=newt,
+            rank=0, layout=layout, page_size=page_size, capacity=capacity, first=True,
+        )
+    graph.replay()
+    torch.cuda.synchronize(device)
+    flat_cache = kv_cache.view(-1, record_bytes).cpu().view(torch.uint8)
+    mask = (torch.arange(topk)[None, :] < counts.cpu()[:, None]) & (tokens.cpu() >= 0)
+    assert torch.equal(slab.cpu().view(torch.uint8)[out_pages.cpu()[mask].long()], flat_cache[tokens.cpu()[mask].long()])
+    graph.reset()
+

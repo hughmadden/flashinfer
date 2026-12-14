@@ -14,6 +14,16 @@ using Pack = uint4;
 using Word = unsigned;
 constexpr int kPointerStride = 16;
 constexpr int kFlatMinPacks = 57344;
+constexpr int kFlatMaxPacks = 524288;
+
+__device__ __forceinline__ int twin_of(int rank) {
+    // Packed 4-bit LUT {7, 4, 6, 5, 1, 3, 2, 0} avoids slow 1->0 links on gpu19 & gpu20.
+    return int((0x02315647u >> ((rank & 7) * 4)) & 7u);
+}
+
+__device__ __forceinline__ int owner_of(int rank) {
+    return rank < 4 ? rank : twin_of(rank);
+}
 
 __device__ __forceinline__ Word add_pair(Word x, Word y) {
     Word out;
@@ -57,7 +67,7 @@ __device__ __forceinline__ void exchange(Word* const* flags, int rank, Word epoc
     __syncthreads();
     int n = int(threadIdx.x) + First;
     if (n < End) {
-        int other = rank ^ (n + 1);
+        int other = (End <= 4 && n == 3) ? twin_of(rank) : (rank ^ (n + 1));
         int offset = 64 * int(blockIdx.x) + 8 * (Phase + 1);
         Word* remote = flags[other] + offset + rank;
         Word* local = flags[rank] + offset + other;
@@ -159,7 +169,7 @@ extern "C" __global__ void __launch_bounds__(1024) socket_pairs_bf16(
         Pack* const* table, Word* const* flags, const Pack* src, const Pack* extra,
         Pack* out, int rank, int size, int capacity) {
     __shared__ Word sequence;
-    if (size >= kFlatMinPacks && (size & 7) == 0) {
+    if (size >= kFlatMinPacks && size < kFlatMaxPacks && (size & 7) == 0) {
         // Each rank owns one eighth and exchanges BF16 inputs and results with
         // all seven partners using its own per-block counter and phase flags.
         if (threadIdx.x == 0) sequence = ++flags[rank][64 * blockIdx.x + 1];
@@ -170,7 +180,7 @@ extern "C" __global__ void __launch_bounds__(1024) socket_pairs_bf16(
     if (threadIdx.x == 0) sequence = ++flags[rank][64 * blockIdx.x];
     __syncthreads();
     const Word epoch = sequence;
-    const int lane = rank & 3;
+    const int lane = owner_of(rank);
     const int first = blockIdx.x * blockDim.x + threadIdx.x;
     const int stride = gridDim.x * blockDim.x;
     const int width = size / 4;
@@ -180,12 +190,12 @@ extern "C" __global__ void __launch_bounds__(1024) socket_pairs_bf16(
         #pragma unroll
         for (int p = 0; p < 3; ++p) {
             int other = rank ^ (p + 1);
-            table[other][p * quarter + i] = input(src, extra, (other & 3) * width + i);
+            table[other][p * quarter + i] = input(src, extra, owner_of(other) * width + i);
         }
     }
     exchange<0, 0, 3>(flags, rank, epoch);
 
-    Pack* twin = table[kPointerStride + (rank ^ 4)];
+    Pack* twin = table[kPointerStride + twin_of(rank)];
     for (int i = first; i < width; i += stride) {
         Pack a = input(src, extra, lane * width + i);
         Pack b = local[i], c = local[quarter + i], d = local[2 * quarter + i];
@@ -219,7 +229,7 @@ extern "C" __global__ void __launch_bounds__(1024) socket_pairs_bf16(
     for (int i = first; i < width; i += stride) {
         #pragma unroll
         for (int p = 0; p < 3; ++p) {
-            out[(lane ^ (p + 1)) * width + i] = result(table, rank, p, quarter)[i];
+            out[owner_of(rank ^ (p + 1)) * width + i] = result(table, rank, p, quarter)[i];
         }
     }
     exchange<3, 0, 4>(flags, rank, epoch);

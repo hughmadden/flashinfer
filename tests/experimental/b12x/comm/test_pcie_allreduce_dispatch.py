@@ -613,3 +613,74 @@ def test_tp3_twoshot_capacity_capped_at_4mib(monkeypatch):
         single_channel=True,
     )
     assert seen == {"max_rows": (4 << 20) // 16, "row_elems": 8}
+
+
+
+def test_socket_pairs_override_routes_aligned_bf16_and_falls_back_for_small_signal_packs():
+    class _FakeNative(oneshot._CuTeOneshotBackend):
+        world_size = 8
+        rank = 0
+        device = torch.device("cpu")
+        eager_tables = (256, 512)
+        eager_buffer_bytes = 4 << 20
+        rank_data = torch.empty(4096, dtype=torch.uint8)
+        plain_remote_push_region_packs = 0
+        plain_payload_ready_region_packs = 0
+        transport_policy = (False, False, False, False, False)
+
+        @staticmethod
+        def _state(_ptr):
+            return _FakeNative
+
+        @staticmethod
+        def _device_index(device):
+            return 0 if device.index is None else int(device.index)
+
+    native = _FakeNative
+    primary = SimpleNamespace(
+        rank=0,
+        world_size=8,
+        device=torch.device("cpu"),
+        single_channel=True,
+        exchange_group=object(),
+        max_size=4 << 20,
+        eager_buffer_bytes=4 << 20,
+        _ptr=1,
+        _ext=native,
+        _sharded_eager_storage=False,
+        _sentinel_supported=False,
+        _transport_policy=native.transport_policy,
+        _stream_affine=False,
+        _prepared_channel_for_stream=lambda stream, channel_id=None: primary,
+        _owner_stream_key=None,
+        should_allreduce=lambda _inp: True,
+        rank_data=native.rank_data,
+        rank_data_bytes=native.rank_data.numel(),
+        _signal_ptrs=(128,) * 8,
+        _ipc=None,
+        _owned_buffers=(),
+    )
+    manager = dispatch.PCIeAllReduce(
+        primary, "oneshot", algorithm_override="socket_pairs"
+    )
+    def _aligned_bf16(*shape):
+        n = 1
+        for d in shape:
+            n *= d
+        buf = torch.empty(n + 8, dtype=torch.bfloat16)
+        off = (-buf.data_ptr() % 16) // 2
+        return buf[off : off + n].view(*shape)
+
+    aligned = _aligned_bf16(256, 64)
+    signal_1x8 = _aligned_bf16(1, 8)
+    out_aligned = _aligned_bf16(256, 64)
+    out_signal = _aligned_bf16(1, 8)
+
+    plan_aligned = manager.plan(aligned, out=out_aligned)
+    assert plan_aligned.query.call.get("socket_pairs") is True
+    plan_signal = manager.plan(signal_1x8, out=out_signal)
+    assert hasattr(plan_signal.query, "alternatives")
+    assert "socket_pairs" not in plan_signal.query.alternatives
+    assert not (
+        hasattr(plan_signal.query, "call") and plan_signal.query.call.get("socket_pairs")
+    )
