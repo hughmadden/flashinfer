@@ -392,28 +392,12 @@ def _equivalence(query, device, config):
 _MAX_PREFILL_PARTIAL_SCRATCH_BYTES = 128 * 1024 * 1024
 
 
-def _partial_bytes_per_cta(query) -> int:
-    from ._mxfp4_preparation import (
-        _MAX_MQ_HIER_BLOCKS,
-        _MAX_MQ_HIER_BLOCK_ELEMENTS,
-        _explicit_request_page_table,
-        _single_row_page_table,
-    )
+def _partial_bytes_per_cta(query, device=None) -> int:
+    from ._mxfp4_preparation import _multiquery_hierarchical_eligible
 
     rows = query.max_q_rows
     if query.candidate_topk_blocks:
-        width = query.max_page_table_width * query.page_size
-        max_blocks = max(1, (width + 7) // 8)
-        if (
-            max_blocks <= _MAX_MQ_HIER_BLOCKS
-            and rows * max_blocks <= _MAX_MQ_HIER_BLOCK_ELEMENTS
-            and rows >= 2
-            and not (
-                rows < 16
-                and _single_row_page_table(query)
-                and not _explicit_request_page_table(query)
-            )
-        ):
+        if _multiquery_hierarchical_eligible(query, device):
             return rows * (512 * 6 + 4)
         return rows * (2560 * 8 + 8)
     return rows * 512 * 8
@@ -481,7 +465,8 @@ def _parameters(query, device):
                     sorted({def_c, *prefill_splits, *(c for c in cta_values if c <= 8)})
                 )
         max_scratch_ctas = max(
-            1, _MAX_PREFILL_PARTIAL_SCRATCH_BYTES // _partial_bytes_per_cta(query)
+            1,
+            _MAX_PREFILL_PARTIAL_SCRATCH_BYTES // _partial_bytes_per_cta(query, device),
         )
         cta_values = tuple(
             c for c in cta_values if c in (1, def_c) or c <= max_scratch_ctas
@@ -693,7 +678,7 @@ TUNING = TuningContract(
         Knob(name="fused_merge", values=None, binding=ParameterBinding.COMPILE),
         Knob(name="mxfp4", values=None, binding=ParameterBinding.COMPILE),
     ),
-    candidate_contract_version=18,
+    candidate_contract_version=19,
     equivalence_key=_equivalence,
     parameters=_parameters,
     materialize=lambda query, device, choice: DsaIndexerConfig.from_config(choice),

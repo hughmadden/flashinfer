@@ -1206,7 +1206,7 @@ def test_sm121_fused_coop2_defaults_and_invariance():
             active_sm_count=active_sm_count,
         )
 
-    assert TUNING.candidate_contract_version == 18
+    assert TUNING.candidate_contract_version == 19
 
     # Case A: candidate-restricted single-CTA rows (sms < rows <= 2048, width in [1024, 16384]).
     for mc in (1024, 2048, 4096, 8192, 16384):
@@ -1520,3 +1520,143 @@ def test_sm121_fused_coop2_autotuner_reachability_and_validation():
             item[-1] if isinstance(item, tuple) else item
             for item in TUNING.choices(q_120_off, dev120)
         ] == [def_120]
+
+
+def test_sm120_hierarchical_multiquery_q1_to_15_gating_and_contracts():
+    from b12x.attention.dsa_indexer._mxfp4_preparation import (
+        _multiquery_dense_spec,
+        _multiquery_hierarchical_eligible,
+        _multiquery_hierarchical_spec,
+    )
+    from b12x.attention.dsa_indexer._mxfp4_tuning import (
+        is_sm120_device,
+        multiquery_q_tile,
+    )
+    from b12x.attention.dsa_indexer._tuning import (
+        TUNING,
+        DsaIndexerQuery,
+        _partial_bytes_per_cta,
+    )
+    from b12x.attention.dsa_indexer.hierarchical_fused import (
+        _MULTIQUERY_VALID_Q_TILES,
+        MultiQueryHierarchicalMXFP4,
+    )
+    from b12x.preparation import DeviceIdentity, FrozenMapping
+
+    dev120 = DeviceIdentity("nvidia", (12, 0), 188, "RTX PRO 6000")
+    dev121 = DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10")
+    dev103 = DeviceIdentity("nvidia", (10, 3), 160, "B300")
+    dev188_unknown = SimpleNamespace(sm_count=188)
+
+    assert is_sm120_device(dev120) is True
+    assert is_sm120_device(SimpleNamespace(identity=dev120)) is True
+    assert is_sm120_device(dev121) is False
+    assert is_sm120_device(dev103) is False
+    assert is_sm120_device(dev188_unknown) is False
+    assert is_sm120_device(None) is False
+
+    assert 1 in _MULTIQUERY_VALID_Q_TILES
+    assert (
+        multiquery_q_tile(
+            1, 32, hierarchical=True, num_requests=1, compute_capability=(12, 0)
+        )
+        == 1
+    )
+    assert (
+        multiquery_q_tile(
+            1, 32, hierarchical=True, num_requests=1, compute_capability=(12, 1)
+        )
+        == 2
+    )
+    assert (
+        multiquery_q_tile(
+            1, 32, hierarchical=True, num_requests=1, compute_capability=None
+        )
+        == 2
+    )
+
+    for heads in (32, 64):
+        for qt in (1, 2, 4, 5, 6):
+            k_on = MultiQueryHierarchicalMXFP4(heads=heads, page_size=128, q_tile=qt)
+            assert k_on.q_tile == qt
+            assert k_on.hier_port_w309 is True
+            assert k_on.cut_f32 is True
+            k_off = MultiQueryHierarchicalMXFP4(
+                heads=heads, page_size=128, q_tile=qt, hier_port_w309=False
+            )
+            assert k_off.hier_port_w309 is False
+            assert k_off.cut_f32 is False
+
+    def make_query(rows: int, pt_desc: dict, *, hier: bool, heads: int = 32):
+        return DsaIndexerQuery(
+            source_layout="paged",
+            mode="decode",
+            dtype="bfloat16",
+            kv_dtype="mxfp4",
+            num_q_heads=heads,
+            num_idx_heads=heads,
+            max_q_rows=rows,
+            max_k_rows=65536,
+            top_k=512,
+            page_size=128,
+            score_mode="relu",
+            shared_page_table=True,
+            max_page_table_width=512,
+            route="auto",
+            output_physical_slots=False,
+            supertile_k=0,
+            prefill_block_k=0,
+            reserve_paged_logits=False,
+            paged_logits_k_rows=0,
+            operands=FrozenMapping({"page_table": pt_desc}),
+            cache_format="mxfp4",
+            max_candidates=0,
+            candidate_topk_blocks=2048 if hier else 0,
+        )
+
+    expected_qt = {1: 1, 2: 2, 4: 4, 8: 8, 15: 4}
+    for rows, want_qt in expected_qt.items():
+        for pt_desc in (
+            {"shape": (1, 512), "strides": (512, 1)},
+            {"shape": (rows, 512), "strides": (0, 1)},
+        ):
+            qh = make_query(rows, pt_desc, hier=True)
+            cfg120 = TUNING.default_config(qh, dev120)
+            choices120 = [
+                c[-1] if isinstance(c, tuple) else c for c in TUNING.choices(qh, dev120)
+            ]
+            assert cfg120 in choices120
+            for choice in choices120:
+                TUNING.validate_config(qh, choice, dev120)
+            assert _multiquery_hierarchical_eligible(qh, dev120) is True
+            spec120 = _multiquery_hierarchical_spec(
+                qh, cfg120, SimpleNamespace(identity=dev120)
+            )
+            assert spec120 is not None
+            assert spec120[0] == want_qt
+            assert spec120[2] == 8192
+            assert _partial_bytes_per_cta(qh, dev120) == rows * (512 * 6 + 4)
+
+            # Dense single-row/broadcast Q < 16 stays on single-query fused path on SM120.
+            qd = make_query(rows, pt_desc, hier=False)
+            assert _multiquery_hierarchical_eligible(qd, dev120) is False
+            assert (
+                _multiquery_dense_spec(
+                    qd,
+                    TUNING.default_config(qd, dev120),
+                    SimpleNamespace(identity=dev120),
+                )
+                is None
+            )
+
+            # Non-SM120 architectures remain strictly unchanged.
+            for non_sm120 in (dev121, dev103, dev188_unknown):
+                assert _multiquery_hierarchical_eligible(qh, non_sm120) is False
+                cfg_other = TUNING.default_config(qh, non_sm120)
+                assert (
+                    _multiquery_hierarchical_spec(
+                        qh, cfg_other, SimpleNamespace(identity=non_sm120)
+                    )
+                    is None
+                )
+                assert _partial_bytes_per_cta(qh, non_sm120) == rows * (2560 * 8 + 8)

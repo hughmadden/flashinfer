@@ -352,24 +352,36 @@ def _multiquery_dense_spec(query, config, device, *, sms: int | None = None):
     return (q_tile, ctas)
 
 
-def _multiquery_hierarchical_spec(query, config, device, *, sms: int | None = None):
-    """Return ``(q_tile, ctas, max_blocks)`` for direct multi-query Layer-20 path."""
-    if not query.candidate_topk_blocks or query.max_q_rows < 2:
-        return None
+def _multiquery_hierarchical_eligible(query, device) -> bool:
+    """Return whether ``query`` qualifies for the direct multi-query Layer-20 path."""
+    from ._mxfp4_tuning import is_sm120_device
+
+    sm120_small_q = is_sm120_device(device)
+    if not query.candidate_topk_blocks or query.max_q_rows < (
+        1 if sm120_small_q else 2
+    ):
+        return False
     if (
-        query.max_q_rows < 16
+        not sm120_small_q
+        and query.max_q_rows < 16
         and _single_row_page_table(query)
         and not _explicit_request_page_table(query)
     ):
-        return None
+        return False
     width = query.max_page_table_width * query.page_size
     max_blocks = max(1, (width + 7) // 8)
     # Keep direct uint16 block-max buffer bounded (<= 1M context / 131072 blocks
     # and <= 128 MiB total uint16 scratch); larger capacities fall back to the
     # bounded streaming HierarchicalFusedMXFP4 path.
-    if max_blocks > _MAX_MQ_HIER_BLOCKS or (
-        query.max_q_rows * max_blocks > _MAX_MQ_HIER_BLOCK_ELEMENTS
-    ):
+    return (
+        max_blocks <= _MAX_MQ_HIER_BLOCKS
+        and query.max_q_rows * max_blocks <= _MAX_MQ_HIER_BLOCK_ELEMENTS
+    )
+
+
+def _multiquery_hierarchical_spec(query, config, device, *, sms: int | None = None):
+    """Return ``(q_tile, ctas, max_blocks)`` for direct multi-query Layer-20 path."""
+    if not _multiquery_hierarchical_eligible(query, device):
         return None
     from ._mxfp4_tuning import (
         default_ctas,
@@ -377,6 +389,9 @@ def _multiquery_hierarchical_spec(query, config, device, *, sms: int | None = No
         multiquery_ctas,
         multiquery_q_tile,
     )
+
+    width = query.max_page_table_width * query.page_size
+    max_blocks = max(1, (width + 7) // 8)
 
     if sms is None:
         sms = effective_device_sms(query, device)
@@ -1041,6 +1056,7 @@ def _compile_multiquery_hierarchical(
     p1_splits: int = 1,
     specialize_pool_vec_aligned: bool = False,
     hoist_qs_scales: bool = True,
+    hier_port_w309: bool | None = None,
 ):
     from .hierarchical_fused import (
         MultiQueryHierarchicalMXFP4,
@@ -1074,6 +1090,7 @@ def _compile_multiquery_hierarchical(
         long_ctx_uncap=long_ctx_uncap,
         specialize_pool_vec_aligned=specialize_pool_vec_aligned,
         hoist_qs_scales=hoist_qs_scales,
+        hier_port_w309=hier_port_w309,
     )
     dtypes = (
         Uint8,
@@ -1290,6 +1307,8 @@ def compile_fused_mxfp4(query_payload, config_payload, ordinal):
     with torch.cuda.device(ordinal), FakeTensorMode(), compile_only_launches():
         if query.candidate_topk_blocks:
             if mq_hier is not None:
+                from ._mxfp4_tuning import is_sm120_device
+
                 q_tile, _, _ = mq_hier
                 eff_ctas, weighted_split, launch_ctas, p1_splits = mq_dispatch
                 local, merge = _compile_multiquery_hierarchical(
@@ -1303,6 +1322,9 @@ def compile_fused_mxfp4(query_payload, config_payload, ordinal):
                     p1_splits=p1_splits,
                     specialize_pool_vec_aligned=mq_spec_pool_aligned,
                     hoist_qs_scales=mq_hoist_qs,
+                    hier_port_w309=None
+                    if (is_sm120_device(detected) or q_tile >= 5)
+                    else False,
                 )
             else:
                 local, merge = _compile_hierarchical(query, config, facts)

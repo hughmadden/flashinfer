@@ -1221,7 +1221,7 @@ def dsa_hier_port_w309_enabled() -> bool:
 
 
 _MULTIQUERY_MAX_SMEM_BYTES = 101_376
-_MULTIQUERY_VALID_Q_TILES = (2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14)
+_MULTIQUERY_VALID_Q_TILES = (1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14)
 
 
 def _multiquery_hierarchical_threads(q_tile: int, threads: int | None = None) -> int:
@@ -1359,7 +1359,7 @@ class MultiQueryHierarchicalMXFP4:
         )
         eff_threads = _multiquery_hierarchical_threads(q_tile, threads)
         eff_hier_w309 = bool(
-            5 <= int(q_tile) <= 6
+            1 <= int(q_tile) <= 6
             and (
                 dsa_hier_port_w309_enabled()
                 if hier_port_w309 is None

@@ -2,8 +2,10 @@
 
 Covers single-query decode (with optional ``persistent_merge_state``), page-block
 candidate decode, standard 1-query/request batched decode, speculative multi-query
-decode, dense prefill, hierarchical prefill (``candidate_topk_blocks=2048``), and
-MXFP4 Q quantization (with and without fused tail-64 interleaved Q-RoPE).
+decode, dense prefill, hierarchical prefill (``candidate_topk_blocks=2048``),
+small-Q hierarchical single-row decode (``--suite small-q-hier`` covering 64K
+``Q=1..15`` and 4K ``B1_W8`` checks), and MXFP4 Q quantization (with and without
+fused tail-64 interleaved Q-RoPE).
 
 Works against both ``main`` and feature branches (detecting optional
 ``Caps.persistent_merge_state`` and ``quantize_q_mxfp4(..., angles=...)`` at
@@ -92,20 +94,75 @@ DEFAULT_CASES: tuple[tuple[str, dict], ...] = (
     ),
 )
 
+SMALL_Q_HIER_CASES: tuple[tuple[str, dict], ...] = (
+    *(
+        (
+            f"hier_decode_h{heads}_Q{rows}_kv64k",
+            dict(
+                rows=rows,
+                kv_len=65536,
+                mode="decode",
+                num_heads=heads,
+                page_size=128,
+                candidate_topk_blocks=2048,
+                pass_qsl=False,
+                realistic_scales=True,
+            ),
+        )
+        for heads in (32, 64)
+        for rows in (1, 2, 4, 8, 15)
+    ),
+    *(
+        (
+            f"hier_decode_h{heads}_Q8_kv4k",
+            dict(
+                rows=8,
+                kv_len=4096,
+                mode="decode",
+                num_heads=heads,
+                page_size=128,
+                candidate_topk_blocks=2048,
+                pass_qsl=False,
+                realistic_scales=True,
+            ),
+        )
+        for heads in (32, 64)
+    ),
+)
 
-def _bench_median_us(fn, *, warmup: int, iters: int) -> float:
+SUITES: dict[str, tuple[tuple[str, dict], ...]] = {
+    "default": DEFAULT_CASES,
+    "small-q-hier": SMALL_Q_HIER_CASES,
+}
+
+
+def _bench_median_us(fn, *, warmup: int, iters: int, graph_replays: int = 0) -> float:
+    if graph_replays > 0:
+        for _ in range(3):
+            fn()
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            for _ in range(graph_replays):
+                fn()
+        torch.cuda.synchronize()
+        replay = graph.replay
+        scale = 1000.0 / graph_replays
+    else:
+        replay = fn
+        scale = 1000.0
     for _ in range(warmup):
-        fn()
+        replay()
     torch.cuda.synchronize()
     starts = [torch.cuda.Event(enable_timing=True) for _ in range(iters)]
     ends = [torch.cuda.Event(enable_timing=True) for _ in range(iters)]
     for i in range(iters):
         starts[i].record()
-        fn()
+        replay()
         ends[i].record()
     torch.cuda.synchronize()
     times_ms = sorted(s.elapsed_time(e) for s, e in zip(starts, ends, strict=True))
-    return times_ms[len(times_ms) // 2] * 1000.0
+    return times_ms[len(times_ms) // 2] * scale
 
 
 def run_case(
@@ -115,15 +172,18 @@ def run_case(
     kv_len: int,
     mode: str,
     num_requests: int = 1,
+    num_heads: int = 64,
+    page_size: int = 64,
     max_candidates: int = 0,
     candidate_topk_blocks: int = 0,
     persistent_ms: bool = False,
+    pass_qsl: bool = True,
+    realistic_scales: bool = False,
     warmup: int = 15,
     iters: int = 60,
-) -> tuple[str, float, float | None, float | None]:
+    graph_replays: int = 0,
+) -> tuple[str, float, float | None, float | None, dict]:
     device = torch.device("cuda:0")
-    page_size = 64
-    num_heads = 64
     head_dim = 128
     topk = 512
     pages = (kv_len + page_size - 1) // page_size
@@ -145,6 +205,15 @@ def run_case(
     k_cache = torch.randint(
         0, 255, (pages + 4, page_bytes), dtype=torch.uint8, device=device, generator=gen
     )
+    if realistic_scales:
+        k_cache[:, page_size * 64 : page_size * 68] = torch.randint(
+            122,
+            132,
+            (pages + 4, page_size * 4),
+            dtype=torch.uint8,
+            device=device,
+            generator=gen,
+        )
 
     if num_requests == 1:
         pt_rows = 1 if rows > 1 else rows
@@ -156,7 +225,7 @@ def run_case(
         )
         qsl = (
             torch.tensor([0, rows], dtype=torch.int32, device=device)
-            if rows > 1
+            if rows > 1 and pass_qsl
             else None
         )
     else:
@@ -266,7 +335,20 @@ def run_case(
         dsa.quantize_q_mxfp4(plan, q_bf16, q_mxfp4=q_mxfp4, q_scales=q_scales)
         state = holder["state"]
         binding = holder["binding"]
-        us = _bench_median_us(lambda: state.run(binding), warmup=warmup, iters=iters)
+        us = _bench_median_us(
+            lambda: state.run(binding),
+            warmup=warmup,
+            iters=iters,
+            graph_replays=graph_replays,
+        )
+        mq_hier = getattr(state, "multiquery_hierarchical", None)
+        mq_dispatch = getattr(state, "multiquery_dispatch", None)
+        meta = {
+            "multiquery_hierarchical": list(mq_hier) if mq_hier is not None else None,
+            "p1_splits": int(mq_dispatch[3])
+            if mq_hier is not None and mq_dispatch is not None
+            else None,
+        }
         q_us = None
         qr_us = None
         if name == "prefill_M2048_kv4k":
@@ -276,6 +358,7 @@ def run_case(
                 ),
                 warmup=warmup,
                 iters=iters,
+                graph_replays=graph_replays,
             )
             if "angles" in inspect.signature(dsa.quantize_q_mxfp4).parameters:
                 angles = torch.randn((rows, 64), dtype=torch.float32, device=device)
@@ -285,8 +368,9 @@ def run_case(
                     ),
                     warmup=warmup,
                     iters=iters,
+                    graph_replays=graph_replays,
                 )
-    return name, round(us, 2), q_us, qr_us
+    return name, round(us, 2), q_us, qr_us, meta
 
 
 def main() -> None:
@@ -294,8 +378,20 @@ def main() -> None:
     parser.add_argument(
         "--label", default="pr345", help="Label for printed/JSON output"
     )
+    parser.add_argument(
+        "--suite",
+        choices=tuple(SUITES),
+        default="default",
+        help="Named benchmark case suite to execute",
+    )
     parser.add_argument("--warmup", type=int, default=15)
     parser.add_argument("--iters", type=int, default=60)
+    parser.add_argument(
+        "--graph-replays",
+        type=int,
+        default=0,
+        help="Replays per captured CUDA graph (0 runs eager launches)",
+    )
     parser.add_argument(
         "--cases",
         nargs="*",
@@ -308,17 +404,34 @@ def main() -> None:
     selected = set(args.cases) if args.cases else None
     results = {
         "label": args.label,
+        "suite": args.suite,
+        "graph_replays": args.graph_replays,
         "gpu": torch.cuda.get_device_name(0),
         "dsa_module": dsa.__file__,
         "cases": {},
+        "dispatch": {},
     }
     print(f"[{args.label}] module={dsa.__file__}", flush=True)
-    for name, kw in DEFAULT_CASES:
+    for name, kw in SUITES[args.suite]:
         if selected is not None and name not in selected:
             continue
-        k, v, q_us, qr_us = run_case(name, warmup=args.warmup, iters=args.iters, **kw)
+        k, v, q_us, qr_us, meta = run_case(
+            name,
+            warmup=args.warmup,
+            iters=args.iters,
+            graph_replays=args.graph_replays,
+            **kw,
+        )
         results["cases"][k] = v
-        print(f"[{args.label}] {k:28s}: {v:8.2f} us", flush=True)
+        if meta["multiquery_hierarchical"] is not None:
+            results["dispatch"][k] = meta
+            dispatch_suffix = (
+                f"  mq_hier={tuple(meta['multiquery_hierarchical'])}"
+                f" p1_splits={meta['p1_splits']}"
+            )
+        else:
+            dispatch_suffix = ""
+        print(f"[{args.label}] {k:28s}: {v:8.2f} us{dispatch_suffix}", flush=True)
         if q_us is not None:
             results["cases"]["quantize_q_M2048"] = round(q_us, 2)
             print(

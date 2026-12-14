@@ -162,6 +162,10 @@ def device_compute_capability(device) -> tuple[int, int] | None:
     return (int(cap[0]), int(cap[1]))
 
 
+def is_sm120_device(device) -> bool:
+    return device_compute_capability(device) == (12, 0)
+
+
 def is_sm121_device(device) -> bool:
     return device_compute_capability(device) == (12, 1)
 
@@ -453,6 +457,8 @@ def multiquery_q_tile(
                 return 4
             return min(6, rows)
         return 2 if rows <= 2 else (4 if rows <= 4 else 6)
+    if hierarchical and rows == 1 and compute_capability == (12, 0):
+        return 1
     if num_requests == 1 and rows <= 8:
         if rows <= 2:
             return 2

@@ -1487,7 +1487,12 @@ def test_multiquery_q256_ctas32_repeated_merge_no_war_race(hierarchical: bool):
 def test_b1_w8_one_row_page_table_dispatches_fused_both_dense_and_hierarchical(
     hierarchical: bool, layout: str
 ):
-    """B1_W8 (rows=8, pt_rows=1 or stride0=0) stays on fused path for dense and Layer 20."""
+    """B1_W8 (rows=8, pt_rows=1 or stride0=0) dispatch for dense and Layer 20.
+
+    Dense stays on the single-query fused path on all architectures. Layer 20
+    hierarchical dispatches MultiQueryHierarchicalMXFP4 on SM120 and remains on
+    the single-query hierarchical path on non-SM120 architectures (such as SM121).
+    """
     device = torch.device("cuda:0")
     rows = 8
     heads = 64
@@ -1554,15 +1559,10 @@ def test_b1_w8_one_row_page_table_dispatches_fused_both_dense_and_hierarchical(
     )
     state, _, scratch = _prepare_and_run(caps, args, public_bind=True)
     assert state.multiquery_dense is None
-    assert state.multiquery_hierarchical is None
-
-    # Passing request_ids on a single-row/broadcast fused plan must raise cleanly.
-    with pytest.raises(ValueError, match="explicit request mapping requires"):
-        state.bind(
-            scratch=scratch,
-            request_ids=torch.zeros((rows,), dtype=torch.int32, device=device),
-            **args,
-        )
+    if hierarchical and torch.cuda.get_device_capability(device) == (12, 0):
+        assert state.multiquery_hierarchical == (8, 8, 512)
+    else:
+        assert state.multiquery_hierarchical is None
 
     ref = _reference_scores(
         q_mxfp4,
@@ -1584,3 +1584,240 @@ def test_b1_w8_one_row_page_table_dispatches_fused_both_dense_and_hierarchical(
             cache_lengths,
             int(active_width.item()),
         )
+
+    # Single-query fused plans reject request_ids on a single-row/broadcast page
+    # table; multi-query hierarchical plans accept runtime request_ids
+    # (request_mode 0->1) and must preserve exact parity.
+    if state.multiquery_hierarchical is None:
+        with pytest.raises(ValueError, match="explicit request mapping requires"):
+            state.bind(
+                scratch=scratch,
+                request_ids=torch.zeros((rows,), dtype=torch.int32, device=device),
+                **args,
+            )
+    else:
+        out_i_req = torch.full((rows, 512), -7, dtype=torch.int32, device=device)
+        out_v_req = torch.full(
+            (rows, 512), float("nan"), dtype=torch.float32, device=device
+        )
+        cand_i_req = torch.full((rows, 16384), -7, dtype=torch.int32, device=device)
+        cand_n_req = torch.full((rows,), -7, dtype=torch.int32, device=device)
+        req_args = {
+            **args,
+            "output_indices": out_i_req,
+            "output_scores": out_v_req,
+            "candidate_output": cand_i_req,
+            "candidate_output_lengths": cand_n_req,
+        }
+        req_binding = state.bind(
+            scratch=scratch,
+            request_ids=torch.zeros((rows,), dtype=torch.int32, device=device),
+            **req_args,
+        )
+        state.run(req_binding)
+        torch.cuda.synchronize()
+        _assert_topk512_exact(out_i_req, out_v_req, ref)
+        _assert_hierarchical_exact(
+            cand_i_req,
+            cand_n_req,
+            ref,
+            cache_lengths,
+            int(active_width.item()),
+        )
+
+
+@pytest.mark.parametrize("rows", [1, 2, 4, 8, 15])
+@pytest.mark.parametrize("layout", ["one_row", "broadcast"])
+def test_multiquery_hierarchical_small_q1_to_15_one_row_and_broadcast(
+    rows: int, layout: str
+):
+    """Verify 0-ULP top-512 and exact 2048-block parity for Q=1..15 Layer-20 decode."""
+    device = torch.device("cuda:0")
+    heads = 32
+    page_size = 128
+    page_width = 160  # width = 20480 (2560 blocks > 2048)
+    width = page_width * page_size
+    pool_pages = 64
+    q_mxfp4, q_scales, query_weights, pool = _make_mxfp4_inputs(
+        rows=rows,
+        heads=heads,
+        width=width,
+        page_size=page_size,
+        pool_pages=pool_pages,
+        seed=9500 + rows * 13 + (1 if layout == "broadcast" else 0),
+        device=device,
+    )
+    gen = torch.Generator(device=device).manual_seed(9600 + rows)
+    base_pt = torch.randint(
+        0,
+        pool_pages,
+        (1, page_width),
+        dtype=torch.int32,
+        device=device,
+        generator=gen,
+    )
+    base_pt[0, 3] = -1
+    page_table = base_pt if layout == "one_row" else base_pt.expand(rows, page_width)
+    edge_lengths = [
+        width - 3,
+        0,
+        1,
+        7,
+        511,
+        512,
+        513,
+        16385,
+        width,
+        8,
+        2049,
+        4096,
+        8193,
+        12288,
+        width - 1,
+    ]
+    cache_lengths = torch.tensor(edge_lengths[:rows], dtype=torch.int32, device=device)
+    active_width = torch.tensor([width], dtype=torch.int32, device=device)
+    out_i = torch.empty((rows, 512), dtype=torch.int32, device=device)
+    out_v = torch.empty((rows, 512), dtype=torch.float32, device=device)
+    cand_i = torch.empty((rows, 16384), dtype=torch.int32, device=device)
+    cand_n = torch.empty((rows,), dtype=torch.int32, device=device)
+
+    caps = api.Caps(
+        device=device,
+        num_q_heads=heads,
+        max_q_rows=rows,
+        max_page_table_width=page_width,
+        topk=512,
+        page_size=page_size,
+        cache_format="mxfp4",
+        mode="decode",
+        candidate_topk_blocks=2048,
+    )
+    args = dict(
+        q_mxfp4=q_mxfp4,
+        q_scales=q_scales,
+        query_weights=query_weights,
+        index_k_cache=pool,
+        page_table=page_table,
+        cache_lengths=cache_lengths,
+        active_width=active_width,
+        output_indices=out_i,
+        output_scores=out_v,
+        candidate_output=cand_i,
+        candidate_output_lengths=cand_n,
+    )
+    state, binding, _ = _prepare_and_run(caps, args, public_bind=True)
+    expected_qt = {1: 1, 2: 2, 4: 4, 8: 8, 15: 4}[rows]
+    if torch.cuda.get_device_capability(device) == (12, 0):
+        assert state.multiquery_hierarchical is not None
+        assert state.multiquery_hierarchical[0] == expected_qt
+        assert state.multiquery_hierarchical[2] == 2560
+        assert int(binding.runtime.scratch["state"].count_nonzero().item()) == 0
+    else:
+        assert state.multiquery_hierarchical is None
+
+    ref = _reference_scores(
+        q_mxfp4,
+        q_scales,
+        query_weights,
+        pool,
+        base_pt,
+        cache_lengths,
+        int(active_width.item()),
+        page_size,
+        width=width,
+    )
+    _assert_topk512_exact(out_i, out_v, ref)
+    _assert_hierarchical_exact(
+        cand_i, cand_n, ref, cache_lengths, int(active_width.item())
+    )
+
+
+@pytest.mark.parametrize("rows", [1, 15])
+def test_multiquery_hierarchical_small_q_heads64(rows: int):
+    """Verify 64-head Layer-20 parity at Q=1 (q_tile=1) and Q=15 (q_tile=4) on SM120."""
+    device = torch.device("cuda:0")
+    heads = 64
+    page_size = 128
+    page_width = 160
+    width = page_width * page_size
+    pool_pages = 32
+    q_mxfp4, q_scales, query_weights, pool = _make_mxfp4_inputs(
+        rows=rows,
+        heads=heads,
+        width=width,
+        page_size=page_size,
+        pool_pages=pool_pages,
+        seed=9700 + rows,
+        device=device,
+    )
+    gen = torch.Generator(device=device).manual_seed(9750 + rows)
+    page_table = torch.randint(
+        0,
+        pool_pages,
+        (1, page_width),
+        dtype=torch.int32,
+        device=device,
+        generator=gen,
+    )
+    cache_lengths = (
+        torch.full((1,), width - 3, dtype=torch.int32, device=device)
+        if rows == 1
+        else torch.linspace(
+            1, width, rows, dtype=torch.int32, device=device
+        ).contiguous()
+    )
+    active_width = torch.tensor([width], dtype=torch.int32, device=device)
+    out_i = torch.empty((rows, 512), dtype=torch.int32, device=device)
+    out_v = torch.empty((rows, 512), dtype=torch.float32, device=device)
+    cand_i = torch.empty((rows, 16384), dtype=torch.int32, device=device)
+    cand_n = torch.empty((rows,), dtype=torch.int32, device=device)
+
+    caps = api.Caps(
+        device=device,
+        num_q_heads=heads,
+        max_q_rows=rows,
+        max_page_table_width=page_width,
+        topk=512,
+        page_size=page_size,
+        cache_format="mxfp4",
+        mode="decode",
+        candidate_topk_blocks=2048,
+    )
+    args = dict(
+        q_mxfp4=q_mxfp4,
+        q_scales=q_scales,
+        query_weights=query_weights,
+        index_k_cache=pool,
+        page_table=page_table,
+        cache_lengths=cache_lengths,
+        active_width=active_width,
+        output_indices=out_i,
+        output_scores=out_v,
+        candidate_output=cand_i,
+        candidate_output_lengths=cand_n,
+    )
+    state, binding, _ = _prepare_and_run(caps, args, public_bind=True)
+    if torch.cuda.get_device_capability(device) == (12, 0):
+        assert state.multiquery_hierarchical is not None
+        assert state.multiquery_hierarchical[0] == (1 if rows == 1 else 4)
+        assert state.multiquery_hierarchical[2] == 2560
+        assert int(binding.runtime.scratch["state"].count_nonzero().item()) == 0
+    else:
+        assert state.multiquery_hierarchical is None
+
+    ref = _reference_scores(
+        q_mxfp4,
+        q_scales,
+        query_weights,
+        pool,
+        page_table,
+        cache_lengths,
+        int(active_width.item()),
+        page_size,
+        width=width,
+    )
+    _assert_topk512_exact(out_i, out_v, ref)
+    _assert_hierarchical_exact(
+        cand_i, cand_n, ref, cache_lengths, int(active_width.item())
+    )
