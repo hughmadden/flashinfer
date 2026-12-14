@@ -311,14 +311,16 @@ def _to_kernel_tensor(
     dtype: type[cutlass.Numeric],
     *,
     assumed_align: int = 16,
+    dynamic_1d: bool = False,
 ) -> cutlass.cute.Tensor:
+    min_dynamic_ndim = 1 if dynamic_1d else 2
     if compile_only_launches_enabled() and hasattr(tensor, "fake_mode"):
         # Shape-faithful CUDA FakeTensor inputs retain the exact production key
         # facts. Recreate only the descriptor's existing dynamic-layout ABI.
         from cutlass.cute.runtime import make_fake_tensor
 
         leading_dim = next((i for i, s in enumerate(tensor.stride()) if s == 1), None)
-        if leading_dim is not None and tensor.ndim >= 2:
+        if leading_dim is not None and tensor.ndim >= min_dynamic_ndim:
             shape = tuple(cute.sym_int(32) for _ in tensor.shape)
             strides = tuple(
                 1 if i == leading_dim else cute.sym_int(64) for i in range(tensor.ndim)
@@ -331,7 +333,7 @@ def _to_kernel_tensor(
     leading_dim = next(
         (idx for idx, stride in enumerate(tensor.stride()) if stride == 1), None
     )
-    if leading_dim is not None and tensor.ndim >= 2:
+    if leading_dim is not None and tensor.ndim >= min_dynamic_ndim:
         cute_tensor = cute_tensor.mark_layout_dynamic(leading_dim=leading_dim)
     return cute_tensor
 

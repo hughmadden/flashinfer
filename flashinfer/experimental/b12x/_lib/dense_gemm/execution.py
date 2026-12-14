@@ -44,6 +44,7 @@ from b12x._lib.utils.fp6_geometry import mxfp6_logical_k_from_packed_bytes
 from b12x._lib.utils.fp6_geometry import mxfp6_tile_k
 import time
 import torch
+from b12x._lib.dense_gemm._prefill_128x256 import streamk_should_auto_enable
 from b12x._lib.dense_gemm.buffers import _cached_alpha_one, _empty_dense_gemm_output
 from b12x._lib.dense_gemm.compile import (
     _get_compiled_dense_gemm,
@@ -58,6 +59,7 @@ from b12x._lib.dense_gemm.config import (
     _DENSE_LOAD_PATHS,
     _DenseGemmPolicy,
     _dense_gemm_policy_for,
+    _prefill_128x256_streamk_enabled,
     _use_direct_sfa_live16,
     logger,
 )
@@ -1116,7 +1118,24 @@ def dense_gemm(
             ),
             swizzle_cap=swizzle_cap,
             prefill_atom_241=_prefill_atom_241_override,
-            prefill_streamk=_prefill_streamk_override,
+            prefill_streamk=(
+                _prefill_streamk_override
+                if _prefill_streamk_override is not None
+                else (
+                    _split_k_workspace is not None
+                    and mma_tiler_mn == (128, 256)
+                    and _prefill_128x256_streamk_enabled()
+                    and streamk_should_auto_enable(
+                        m,
+                        n,
+                        l,
+                        k,
+                        sm_count,
+                        tile_m=mma_tiler_mn[0],
+                        tile_n=mma_tiler_mn[1],
+                    )
+                )
+            ),
             device_ordinal=a_torch.device.index,
         )
         return compiled_quant_c(
@@ -1350,7 +1369,24 @@ def dense_gemm(
             swizzle_cap=swizzle_cap,
             split_k_all_m=split_k_all_m,
             prefill_atom_241=_prefill_atom_241_override,
-            prefill_streamk=_prefill_streamk_override,
+            prefill_streamk=(
+                _prefill_streamk_override
+                if _prefill_streamk_override is not None
+                else (
+                    _split_k_workspace is not None
+                    and mma_tiler_mn == (128, 256)
+                    and _prefill_128x256_streamk_enabled()
+                    and streamk_should_auto_enable(
+                        m,
+                        n,
+                        l,
+                        k,
+                        sm_count,
+                        tile_m=mma_tiler_mn[0],
+                        tile_n=mma_tiler_mn[1],
+                    )
+                )
+            ),
             device_ordinal=a_torch.device.index,
         )
         compiled_direct(

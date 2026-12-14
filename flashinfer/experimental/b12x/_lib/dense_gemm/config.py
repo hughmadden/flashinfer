@@ -49,12 +49,51 @@ import cutlass.utils as utils
 logger = logging.getLogger(__name__)
 
 _DENSE_LOW_SM_MAX_SMS = 64
+_DENSE_HIGH_SM_MIN_SMS = 128
 
 _WO_SPARK_MAX_SMS = _DENSE_LOW_SM_MAX_SMS
 
 
 def _use_low_sm_dense_tactics(sm_count: int) -> bool:
     return int(sm_count) <= _DENSE_LOW_SM_MAX_SMS
+
+
+def _extract_device_capability_and_sms(
+    device,
+) -> tuple[tuple[int, int] | None, int | None]:
+    """Extract ``((major, minor), sm_count)`` from a device identity, wrapper, or stub."""
+    if device is None:
+        return None, None
+    identity = getattr(device, "identity", None)
+    target = identity if identity is not None else device
+
+    cap = getattr(target, "compute_capability", None)
+    if cap is None and target is not device:
+        cap = getattr(device, "compute_capability", None)
+    sm_count = getattr(target, "sm_count", None)
+    if sm_count is None and target is not device:
+        sm_count = getattr(device, "sm_count", None)
+
+    parsed_cap: tuple[int, int] | None = None
+    if (
+        isinstance(cap, (tuple, list))
+        and len(cap) == 2
+        and all(type(v) is int and v >= 0 for v in cap)
+    ):
+        parsed_cap = (cap[0], cap[1])
+
+    parsed_sms: int | None = (
+        sm_count if type(sm_count) is int and sm_count > 0 else None
+    )
+    return parsed_cap, parsed_sms
+
+
+def _is_high_sm_sm120_device(device) -> bool:
+    """Return True only for high-SM SM120 devices (compute_capability == (12, 0), sm_count >= 128)."""
+    cap, sm_count = _extract_device_capability_and_sms(device)
+    if cap != (12, 0):
+        return False
+    return sm_count is not None and sm_count >= _DENSE_HIGH_SM_MIN_SMS
 
 
 def _dense_spark_policy_for_sm_count(sm_count: int) -> bool:

@@ -94,7 +94,7 @@ def _require_sm121() -> torch.device:
 
 
 def test_candidate_contract_version():
-    assert TUNING.candidate_contract_version == 46
+    assert TUNING.candidate_contract_version == 47
 
 
 @pytest.mark.parametrize(

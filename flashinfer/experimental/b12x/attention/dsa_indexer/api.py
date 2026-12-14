@@ -48,6 +48,7 @@ class Caps:
     candidate_topk_blocks: int = 0
     reserve_sms: int = 0
     persistent_merge_state: bool = False
+    max_kv_len: int = 0
 
     def __post_init__(self):
         device = torch.device(self.device)
@@ -91,6 +92,10 @@ class Caps:
         object.__setattr__(
             self, "persistent_merge_state", bool(self.persistent_merge_state)
         )
+        max_kv_len = int(self.max_kv_len)
+        if max_kv_len < 0:
+            raise ValueError(f"max_kv_len must be non-negative, got {max_kv_len}")
+        object.__setattr__(self, "max_kv_len", max_kv_len)
         validate_reserve_sms(self.reserve_sms)
         if self.cache_format == "fp8":
             if self.page_size != PAGED_INDEX_PAGE_SIZE:

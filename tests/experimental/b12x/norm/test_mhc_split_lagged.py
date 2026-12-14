@@ -683,7 +683,7 @@ def test_readonly_fn_wide_grid_cap_and_lagged_tma_threshold():
     from b12x.norm.mhc import _tuning as mhc_tuning
 
     assert mhc_tuning._LAGGED_TMA_MIN_TOKENS == 256
-    assert mhc_tuning.TUNING.candidate_contract_version == 46
+    assert mhc_tuning.TUNING.candidate_contract_version == 47
 
     for hidden in (4096, 5120, 7168):
         assert split_lagged.readonly_fn_wide_grid_ctas(hidden, 48) == 40

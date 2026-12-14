@@ -236,7 +236,7 @@ def test_dsa_indexer_tuning_and_mxfp4_respect_reserve_sms() -> None:
     )
     assert _tuning_ctas(fp8_query, dev) == 47
     assert _tuning_ctas(replace(fp8_query, reserve_sms=28), dev) == 40
-    assert TUNING.query_schema_version == 25
+    assert TUNING.query_schema_version == 26
 
     mxfp4_query = DsaIndexerQuery(
         source_layout="paged",

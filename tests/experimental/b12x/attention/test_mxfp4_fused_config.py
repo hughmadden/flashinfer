@@ -168,13 +168,12 @@ def test_multiquery_q_tile_requires_shared_pages_32_heads_and_wave_neutrality():
             operands=FrozenMapping({"page_table": {"shape": (pt_rows, width // 64)}}),
         )
 
-    # Wave 32 _single_wave_prefill_q_tile unlocks q_tile=11 strictly for 1-wave
-    # rows <= 11 * sms (H <= 32), while keeping rows > 11 * sms capped at q_tile=9
-    # (and H=64 capped at 8).
+    # Prefill q_tile clamps to >= 8 on SM120, unlocks q_tile=11 for 1-wave
+    # rows <= 11*sms (and deep-context dense prefill), and caps H=64 at 8.
     for rows, expected in [
-        (1024, (7, 1)),
+        (1024, (8, 1)),
         (1536, (10, 1)),
-        (2048, (7, 1)),
+        (2048, (8, 1)),
         (4096, (9, 1)),
     ]:
         q = make_query(rows, heads=32, pt_rows=2)
@@ -192,12 +191,29 @@ def test_multiquery_q_tile_requires_shared_pages_32_heads_and_wave_neutrality():
         )
 
     # On 188-SM SM120, M=2048 (<= 11*188) uses 1-wave q_tile=11, ctas=1;
-    # M=3072 (> 11*188) stays on q_tile=9, ctas=1 to avoid ctas=2 merge overhead.
+    # M=3072 (> 11*188) stays on q_tile=9, ctas=1 at mid-context (64K) to avoid
+    # ctas=2 merge overhead, and unlocks (11, 2) at deep context (320K >= 276K).
     for rows, expected in [(2048, (11, 1)), (3072, (9, 1))]:
         q = make_query(rows, heads=32, pt_rows=1)
         cfg = TUNING.default_config(q, dev188)
         assert (
             _multiquery_dense_spec(q, cfg, SimpleNamespace(identity=dev188)) == expected
+        )
+
+    # Deep-context (320K) wave-neutrality on 188-SM SM120:
+    # - R=3072 (> 11*188) unlocks (11, 2) for deep-context throughput.
+    # - R=1408 fits 1 wave at (8, 1) (176 <= 188) and must not spill to 2 waves via (11, 2) (256 > 188).
+    # - R=1024 compresses 2 waves at (8, 2) (256 CTAs) down to 1 wave at (11, 2) (188 <= 188).
+    for rows, expected in [
+        (3072, (11, 2)),
+        (1408, (8, 1)),
+        (1024, (11, 2)),
+    ]:
+        q_deep = make_query(rows, heads=32, width=327680, pt_rows=1)
+        cfg_deep = TUNING.default_config(q_deep, dev188)
+        assert (
+            _multiquery_dense_spec(q_deep, cfg_deep, SimpleNamespace(identity=dev188))
+            == expected
         )
 
     # H=64 caps max_q at 8.
@@ -214,17 +230,17 @@ def test_multiquery_q_tile_requires_shared_pages_32_heads_and_wave_neutrality():
         q_bcast,
         TUNING.default_config(q_bcast, dev170),
         SimpleNamespace(identity=dev170),
-    ) == (7, 1)
+    ) == (8, 1)
     q_per_row = make_query(2048, heads=32, pt_rows=2048)
     assert _multiquery_dense_spec(
         q_per_row,
         TUNING.default_config(q_per_row, dev170),
         SimpleNamespace(identity=dev170),
-    ) == (7, 1)
+    ) == (8, 1)
     q_thin = make_query(1024, heads=32, pt_rows=512)
     assert _multiquery_dense_spec(
         q_thin, TUNING.default_config(q_thin, dev170), SimpleNamespace(identity=dev170)
-    ) == (7, 1)
+    ) == (8, 1)
     q_sm121 = make_query(1024, heads=32, pt_rows=2)
     assert _multiquery_dense_spec(
         q_sm121, TUNING.default_config(q_sm121, dev48), SimpleNamespace(identity=dev48)
@@ -520,7 +536,7 @@ def test_prefill_one_row_page_table_retains_multiquery_for_large_rows():
     )
     from b12x.attention.dsa_indexer._tuning import TUNING
 
-    for sm_count, expected_q_tile in ((170, 7), (188, 11)):
+    for sm_count, expected_q_tile in ((170, 8), (188, 11)):
         device = SimpleNamespace(sm_count=sm_count)
         for pt_desc in (
             {"shape": (1, 512), "strides": (512, 1)},
