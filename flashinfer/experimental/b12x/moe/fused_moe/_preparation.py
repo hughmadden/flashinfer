@@ -1492,6 +1492,7 @@ def _program_carriers(
                         device=plan.device,
                         topk_ids_dtype=dtype,
                         swiglu_limit=plan.swiglu_limit,
+                        deterministic_output=plan.deterministic_output,
                     )
                 )
         else:
