@@ -148,7 +148,7 @@ KERNEL_ID_CW32 = "attention.mla.sm120.decode_h24_cw32"
 KERNEL_ID_ROPE_CW32 = "attention.mla.sm120.decode_h24_rope_cw32"
 KERNEL_ID_SPLIT_CW32 = "attention.mla.sm120.decode_h24_split_swa_cw32"
 KERNEL_ID_ROPE_SPLIT_CW32 = "attention.mla.sm120.decode_h24_rope_split_swa_cw32"
-KERNEL_VERSION = 3
+KERNEL_VERSION = 5
 
 _SPLIT_ARRIVE_CONSTANT = "b12x.attention.mla.h24_decode.split_arrive"
 
@@ -3101,6 +3101,7 @@ class H24DecodeKernel:
         has_sink=False,
         output_stride=(0, 0, 1),
         use_pdl=False,
+        kv_ready_before_pdl=False,
         split_bounds=None,
         swa_history_tokens=128,
         cand_window=CAND_WINDOW,
@@ -3155,6 +3156,7 @@ class H24DecodeKernel:
             )
         self.has_sink = bool(has_sink)
         self.use_pdl = bool(use_pdl)
+        self.kv_ready_before_pdl = bool(kv_ready_before_pdl)
         if self.final_epilogue:
             self.output_stride_row, self.output_stride_head, self.output_stride_dim = (
                 int(v) for v in output_stride
@@ -5767,7 +5769,16 @@ class H24DecodeKernel:
         cute.arch.mbarrier_init_fence()
         cute.arch.barrier()
 
-        if cutlass.const_expr(self.use_pdl):
+        # When the caller explicitly guarantees all pure-SWA split-SWA IO inputs
+        # (history, compact KV staging, window_indices, window_lengths, history_rows)
+        # are already written and fenced before the preceding producer fires PDL
+        # launch_dependents() (``kv_ready_before_pdl=True``), defer
+        # griddepcontrol_wait() to the math warps (and the empty-split path) so the IO
+        # warp immediately issues cp.async.bulk SWA KV loads into SMEM during Q's tail.
+        defer_pdl_to_math = cutlass.const_expr(
+            self.use_pdl and self.kv_ready_before_pdl and split_swa and not has_extra
+        )
+        if cutlass.const_expr(self.use_pdl and not defer_pdl_to_math):
             cute.arch.griddepcontrol_wait()
 
         # Per-token section lengths (b12x _kernel_body, per_token_len).
@@ -5831,6 +5842,8 @@ class H24DecodeKernel:
                 extra_chunk_count = Int32(0)
         active_chunks = main_chunk_count + extra_chunk_count
         if active_chunks == Int32(0):
+            if cutlass.const_expr(defer_pdl_to_math):
+                cute.arch.griddepcontrol_wait()
             if cutlass.const_expr(final_epilogue):
                 if tid < Int32(MATH_THREADS):
                     if cutlass.const_expr(
@@ -6111,6 +6124,8 @@ class H24DecodeKernel:
                                 ex_stage = Int32(0)
                                 ex_rp = ex_rp ^ Int32(1)
             else:
+                if cutlass.const_expr(defer_pdl_to_math):
+                    cute.arch.griddepcontrol_wait()
                 if cutlass.const_expr(fuse_rope):
                     angles_row = cute.make_tensor(
                         angles.iterator
@@ -6770,6 +6785,7 @@ def launch_h24_decode(
     output: torch.Tensor | None = None,
     attn_sink: torch.Tensor | None = None,
     use_pdl: bool | None = None,
+    kv_ready_before_pdl: bool = False,
     balanced_splits: bool | None = None,
     split_swa: tuple[torch.Tensor, torch.Tensor] | None = None,
     swa_history_tokens: int = SPLIT_SWA_HISTORY_TOKENS,
@@ -6954,6 +6970,7 @@ def launch_h24_decode(
         if (final_epilogue or fused_merge)
         else (0, 0, 1),
         use_pdl=use_pdl,
+        kv_ready_before_pdl=bool(kv_ready_before_pdl),
         split_bounds=split_bounds,
         swa_history_tokens=int(swa_history_tokens),
         cand_window=cw_i,
@@ -6961,6 +6978,7 @@ def launch_h24_decode(
     spec_fields = [
         key_field("has_extra", int(has_extra)),
         key_field("use_pdl", int(use_pdl)),
+        key_field("kv_ready_before_pdl", int(bool(kv_ready_before_pdl))),
         key_field("balanced_splits", int(split_bounds is not None)),
         key_field(
             "split_bounds",
@@ -7210,6 +7228,7 @@ def run_h24_decode(
     balanced_splits: bool | None = None,
     fused_merge: bool | None = None,
     use_pdl: bool | None = None,
+    kv_ready_before_pdl: bool = False,
 ):
     """High-level typed eager entrypoint for native SM120 24-head DSV4.1 BF16 MLA decode."""
     import math
@@ -7370,6 +7389,7 @@ def run_h24_decode(
         output=output if (use_final or use_fused) else None,
         attn_sink=attn_sink if (use_final or use_fused) else None,
         use_pdl=use_pdl,
+        kv_ready_before_pdl=bool(kv_ready_before_pdl),
         balanced_splits=balanced_splits,
         split_swa=split_swa,
         swa_history_tokens=swa_history_tokens,

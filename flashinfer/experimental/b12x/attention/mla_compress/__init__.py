@@ -7,6 +7,7 @@ META = OpMeta(
     group="attention",
     api_style="planned",
     entry_points=(
+        "SUPPORTS_STRIDED_VG",
         "Caps",
         "Plan",
         "Binding",
@@ -18,6 +19,7 @@ META = OpMeta(
         "run_ratio2",
         "reference",
         "is_supported",
+        "supports_strided_vg",
     ),
     dtypes=("bf16",),
     requires=("cutlass",),

@@ -404,3 +404,215 @@ def test_released_query_encoding_feeds_public_prepared_gemm_bases():
                 assert torch.count_nonzero(output[0]) == 0
         finally:
             graph.reset()
+
+
+def test_fused_grid_pdl_wiring_and_no_env_vars_cpu(monkeypatch):
+    """CPU-only verification of FusedMlaNormMxfp8Kernel PDL wiring, default compile_norm, and zero env vars."""
+    import ast
+    import contextlib
+    import inspect
+    import torch
+
+    from b12x.quantization.mla_norm_mxfp8 import _kernels, _preparation
+
+    # No env-var toggle should exist in _kernels or _preparation.
+    assert not hasattr(_kernels, "mla_norm_fused_grid_enabled")
+    for mod in (_kernels, _preparation):
+        src = inspect.getsource(mod)
+        assert "B12X_" not in src
+        assert "os.getenv" not in src
+        assert "os.environ" not in src
+
+    # Non-FMA helpers and div_rn_f32 must be wired into FusedMlaNormMxfp8Kernel.
+    kernel_src = inspect.getsource(_kernels.FusedMlaNormMxfp8Kernel)
+    assert "div_rn_f32(" in kernel_src
+    assert "_mul_rn_f32(" in kernel_src
+    assert "_add_rn_f32(" in kernel_src
+    assert "_sub_rn_f32(" in kernel_src
+    assert "use_pdl=self.incoming_pdl" in kernel_src
+
+    # Verify wait precedes launch_dependents in FusedMlaNormMxfp8Kernel.kernel.
+    import textwrap
+
+    tree = ast.parse(
+        textwrap.dedent(inspect.getsource(_kernels.FusedMlaNormMxfp8Kernel.kernel))
+    )
+    wait_line = launch_line = None
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            if node.func.attr == "griddepcontrol_wait":
+                wait_line = node.lineno
+            elif node.func.attr == "griddepcontrol_launch_dependents":
+                launch_line = node.lineno
+    assert wait_line is not None and launch_line is not None
+    assert wait_line < launch_line
+
+    # Verify compile_norm keeps fused_grid=False by default and opt-in fused_grid=True
+    # forwards SWA/PDL/RoPE metadata to compile_fused_mla_norm_mxfp8.
+    assert (
+        inspect.signature(_preparation.compile_norm).parameters["fused_grid"].default
+        is False
+    )
+    compiled_calls: list[dict[str, object]] = []
+    monkeypatch.setattr(torch.cuda, "device", lambda _ordinal: contextlib.nullcontext())
+    monkeypatch.setattr(
+        _kernels,
+        "compile_fused_mla_norm_mxfp8",
+        lambda **kwargs: compiled_calls.append(kwargs) or "fused-program",
+    )
+    _preparation.compile_norm.cache_clear()
+    try:
+        q = query(rows=8, affine=True, release=True)
+        q_swa = replace(q, quantize_swa_kv=True, write_kv_bf16=False, kv_rope_dim=64)
+        prog = _preparation.compile_norm(
+            TUNING.encode_query(q_swa), True, 0, fused_grid=True
+        )
+        assert prog == "fused-program"
+        assert len(compiled_calls) == 1
+        assert compiled_calls[0]["incoming_pdl"] is True
+        assert compiled_calls[0]["release_dependents"] is True
+        assert compiled_calls[0]["quantize_swa_kv"] is True
+        assert compiled_calls[0]["write_kv_bf16"] is False
+        assert compiled_calls[0]["kv_rope_dim"] == 64
+    finally:
+        _preparation.compile_norm.cache_clear()
+
+    # Verify State.run dispatches to launch_fused_mla_norm_mxfp8 when fused_grid=True.
+    launched: list[tuple[tuple[object, ...], dict[str, object]]] = []
+    monkeypatch.setattr(
+        _kernels,
+        "launch_fused_mla_norm_mxfp8",
+        lambda *args, **kwargs: launched.append((args, kwargs)),
+    )
+    cpu = torch.device("cpu")
+    q_run = replace(query(rows=4), quantize_swa_kv=True)
+    state = _preparation.State(q_run, cpu, False, "fused-program", fused_grid=True)
+    from b12x.quantization import mxfp8
+
+    v_shape, r_shape, m_shape = mxfp8.dense_rows_storage_shapes(4, 1280)
+
+    # Allocate 16-byte aligned CPU buffers via storage slice helper.
+    def _aligned(shape, dtype):
+        t = torch.empty(shape, dtype=dtype, device=cpu)
+        assert t.data_ptr() % 16 == 0
+        return t
+
+    state.run(
+        _aligned((4, 1792), torch.bfloat16),
+        _aligned((1280,), torch.bfloat16),
+        _aligned((512,), torch.bfloat16),
+        _aligned((4, 1280), torch.bfloat16),
+        _aligned((4, 512), torch.bfloat16),
+        _aligned(v_shape, torch.float8_e4m3fn),
+        _aligned(r_shape, torch.uint8),
+        _aligned(m_shape, torch.uint8),
+        kv_swa_out=_aligned((4, 528), torch.uint8),
+    )
+    assert len(launched) == 1
+    assert launched[0][0][0] == "fused-program"
+    assert launched[0][1]["kv_swa_out"] is not None
+
+
+@pytest.mark.parametrize(
+    ("rows", "kv_rope_dim", "quantize_swa_kv"),
+    [
+        (8, 0, False),
+        (8, 64, True),
+        (128, 64, True),
+    ],
+)
+def test_fused_mla_norm_mxfp8_prepared_1280_512_gpu_parity(
+    rows: int, kv_rope_dim: int, quantize_swa_kv: bool
+):
+    """GPU parity on prepared 1280+512 (eps=1e-20, min_amax=1e-4) comparing CuTe vs Triton."""
+    import torch
+
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    pytest.importorskip("cutlass")
+
+    from b12x.quantization import mxfp8
+    from b12x.quantization.mla_norm_mxfp8 import _preparation
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    ordinal = device.index or 0
+    q = replace(
+        query(rows=rows),
+        kv_rope_dim=kv_rope_dim,
+        quantize_swa_kv=quantize_swa_kv,
+        write_kv_bf16=True,
+    )
+    encoded = TUNING.encode_query(q)
+    prog_triton = _preparation.compile_norm(encoded, False, ordinal, fused_grid=False)
+    prog_cute = _preparation.compile_norm(encoded, False, ordinal, fused_grid=True)
+    st_triton = _preparation.State(q, device, False, prog_triton, fused_grid=False)
+    st_cute = _preparation.State(q, device, False, prog_cute, fused_grid=True)
+
+    gen = torch.Generator(device=device).manual_seed(4760 + rows + kv_rope_dim)
+    projected = torch.randn(
+        (rows, q.query_features + q.kv_features),
+        generator=gen,
+        device=device,
+        dtype=torch.bfloat16,
+    )
+    qw = torch.randn(
+        (q.query_features,),
+        generator=gen,
+        device=device,
+        dtype=getattr(torch, q.query_weight_dtype),
+    )
+    kw = torch.randn(
+        (q.kv_features,),
+        generator=gen,
+        device=device,
+        dtype=getattr(torch, q.kv_weight_dtype),
+    )
+    cos = sin = None
+    if kv_rope_dim > 0:
+        ang = torch.randn(
+            (rows, kv_rope_dim // 2), generator=gen, device=device, dtype=torch.float32
+        )
+        cos = torch.cos(ang).contiguous()
+        sin = torch.sin(ang).contiguous()
+
+    v_shape, r_shape, m_shape = mxfp8.dense_rows_storage_shapes(rows, 1280)
+
+    def _run(state):
+        q_out = torch.empty((rows, 1280), device=device, dtype=torch.bfloat16)
+        kv_out = torch.empty((rows, 512), device=device, dtype=torch.bfloat16)
+        vals = torch.empty(v_shape, device=device, dtype=torch.float8_e4m3fn)
+        s_rows = torch.empty(r_shape, device=device, dtype=torch.uint8)
+        s_mma = torch.empty(m_shape, device=device, dtype=torch.uint8)
+        swa = (
+            torch.empty((rows, 528), device=device, dtype=torch.uint8)
+            if quantize_swa_kv
+            else None
+        )
+        state.run(
+            projected,
+            qw,
+            kw,
+            q_out,
+            kv_out,
+            vals,
+            s_rows,
+            s_mma,
+            cos=cos,
+            sin=sin,
+            kv_swa_out=swa,
+        )
+        return q_out, kv_out, vals, s_rows, s_mma, swa
+
+    q_t, kv_t, v_t, sr_t, sm_t, swa_t = _run(st_triton)
+    q_c, kv_c, v_c, sr_c, sm_c, swa_c = _run(st_cute)
+    torch.cuda.synchronize(device)
+
+    torch.testing.assert_close(q_c, q_t, rtol=1e-2, atol=1e-2)
+    torch.testing.assert_close(kv_c, kv_t, rtol=1e-2, atol=1e-2)
+    assert (sr_c[:rows] == sr_t[:rows]).float().mean().item() >= 0.999
+    assert (
+        v_c.view(torch.uint8)[:rows] == v_t.view(torch.uint8)[:rows]
+    ).float().mean().item() >= 0.995
+    if quantize_swa_kv:
+        assert swa_c is not None and swa_t is not None
+        assert (swa_c == swa_t).float().mean().item() >= 0.995

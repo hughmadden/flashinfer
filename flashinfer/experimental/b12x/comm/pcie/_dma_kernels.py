@@ -34,15 +34,21 @@ from b12x._lib.intrinsics.conversion import (
 from b12x._lib.intrinsics.math import div_rn_f32, fabs_f32, fmax_f32
 from b12x._lib.intrinsics.memory import (
     get_ptr_as_int64,
+    ld_global_cs_v4_u32,
     ld_global_v4_f32,
     ld_global_v4_u32,
+    st_global_cs_v4_u32 as _st_global_cs_v4_u32,
     st_global_v4_f32,
     st_global_v4_u32,
+    u32_as_f32,
 )
-from b12x._lib.intrinsics.packed import pack_f32x2_to_half2
+from b12x._lib.intrinsics.packed import f32_to_raw_bits, pack_f32x2_to_half2
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
 from b12x._lib.utils.device import current_cuda_stream, require_min_compute_sms
 from b12x._lib.utils.pointers import make_ptr
+
+from ._cute_intrinsics import ld_relaxed_sys_global_v4_u32
+from ._dcp_cute_common import _fence_acquire_sys
 
 
 _THREADS = 256
@@ -230,7 +236,7 @@ def _publish_flag_sys(
             st.relaxed.sys.global.u32 [$0], value;
         }
         """,
-        "l,l",
+        "l,l,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -264,7 +270,7 @@ def _wait_flag_sys(flag_addr: Int64, counter_addr: Int64, *, loc=None, ip=None) 
             @pending bra dma_wait_again;
         }
         """,
-        "l,l",
+        "l,l,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -296,7 +302,7 @@ def _wait_flag_read_sys(
             setp.lt.s32 pending, delta, 0;
             @pending bra wait_reduce_again;
         }""",
-            "=r,l,l",
+            "=r,l,l,~{memory}",
             has_side_effects=True,
             is_align_stack=False,
             asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -327,7 +333,7 @@ def _finish_wait_reduce(
             @last st.global.u32 [$0], 0;
             @last st.global.u32 [$1], $2;
         }""",
-        "l,l,r,r",
+        "l,l,r,r,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -697,13 +703,32 @@ class _AddLaunch:
                     get_ptr_as_int64(_one_tensor(wait_pointers[1]), Int64(0)),
                 )
             cute.arch.sync_threads()
+            # Establish CTA-wide system-scope acquire ordering for Warps 1..7
+            # that did not participate in thread 0's ld.acquire.sys poll loop.
+            _fence_acquire_sys()
         idx = Int64(bidx) * Int64(_THREADS) + Int64(tidx)
         step = Int64(gdim) * Int64(_THREADS)
         while idx < packs:
             if cutlass.const_expr(self._dtype_name == "fp32"):
                 elem0 = idx * Int64(4)
-                av = ld_global_v4_f32(get_ptr_as_int64(a_src, elem0))
-                bv = ld_global_v4_f32(get_ptr_as_int64(b_src, elem0))
+                if cutlass.const_expr(self.wait):
+                    aw = ld_relaxed_sys_global_v4_u32(get_ptr_as_int64(a_src, elem0))
+                    bw = ld_relaxed_sys_global_v4_u32(get_ptr_as_int64(b_src, elem0))
+                    av = (
+                        u32_as_f32(aw[0]),
+                        u32_as_f32(aw[1]),
+                        u32_as_f32(aw[2]),
+                        u32_as_f32(aw[3]),
+                    )
+                    bv = (
+                        u32_as_f32(bw[0]),
+                        u32_as_f32(bw[1]),
+                        u32_as_f32(bw[2]),
+                        u32_as_f32(bw[3]),
+                    )
+                else:
+                    av = ld_global_v4_f32(get_ptr_as_int64(a_src, elem0))
+                    bv = ld_global_v4_f32(get_ptr_as_int64(b_src, elem0))
                 st_global_v4_f32(
                     get_ptr_as_int64(dst, elem0),
                     av[0] + bv[0],
@@ -713,8 +738,12 @@ class _AddLaunch:
                 )
             else:
                 elem0 = idx * Int64(8)
-                aw = ld_global_v4_u32(get_ptr_as_int64(a_src, elem0))
-                bw = ld_global_v4_u32(get_ptr_as_int64(b_src, elem0))
+                if cutlass.const_expr(self.wait):
+                    aw = ld_relaxed_sys_global_v4_u32(get_ptr_as_int64(a_src, elem0))
+                    bw = ld_relaxed_sys_global_v4_u32(get_ptr_as_int64(b_src, elem0))
+                else:
+                    aw = ld_global_v4_u32(get_ptr_as_int64(a_src, elem0))
+                    bw = ld_global_v4_u32(get_ptr_as_int64(b_src, elem0))
                 out = cute.make_rmem_tensor((4,), Uint32)
                 for word in cutlass.range_constexpr(4):
                     if cutlass.const_expr(self._dtype_name == "bf16"):
@@ -795,10 +824,21 @@ class _SmCopyLaunch:
 
 
 class _Add3Launch:
-    """Fused 3-input elementwise reduction with FP32 accumulation and one final round."""
+    """Fused 3-input elementwise reduction with FP32 accumulation and one final round.
 
-    def __init__(self, dtype_name: str) -> None:
+    Supports opt-in streaming (.cs / evict-first) global loads and stores when
+    ``load_cs`` or ``store_cs`` is enabled.
+    """
+
+    def __init__(
+        self,
+        dtype_name: str,
+        load_cs: bool = False,
+        store_cs: bool = False,
+    ) -> None:
         self._dtype_name = dtype_name
+        self._load_cs = bool(load_cs)
+        self._store_cs = bool(store_cs)
 
     @cute.jit
     def __call__(
@@ -841,21 +881,43 @@ class _Add3Launch:
         while idx < packs:
             if cutlass.const_expr(self._dtype_name == "fp32"):
                 elem0 = idx * Int64(4)
-                av = ld_global_v4_f32(get_ptr_as_int64(a_src, elem0))
-                bv = ld_global_v4_f32(get_ptr_as_int64(b_src, elem0))
-                cv = ld_global_v4_f32(get_ptr_as_int64(c_src, elem0))
-                st_global_v4_f32(
-                    get_ptr_as_int64(dst, elem0),
-                    (av[0] + bv[0]) + cv[0],
-                    (av[1] + bv[1]) + cv[1],
-                    (av[2] + bv[2]) + cv[2],
-                    (av[3] + bv[3]) + cv[3],
-                )
+                if cutlass.const_expr(self._load_cs):
+                    aw = ld_global_cs_v4_u32(get_ptr_as_int64(a_src, elem0))
+                    bw = ld_global_cs_v4_u32(get_ptr_as_int64(b_src, elem0))
+                    cw = ld_global_cs_v4_u32(get_ptr_as_int64(c_src, elem0))
+                    av = tuple(u32_as_f32(w) for w in aw)
+                    bv = tuple(u32_as_f32(w) for w in bw)
+                    cv = tuple(u32_as_f32(w) for w in cw)
+                else:
+                    av = ld_global_v4_f32(get_ptr_as_int64(a_src, elem0))
+                    bv = ld_global_v4_f32(get_ptr_as_int64(b_src, elem0))
+                    cv = ld_global_v4_f32(get_ptr_as_int64(c_src, elem0))
+                if cutlass.const_expr(self._store_cs):
+                    _st_global_cs_v4_u32(
+                        get_ptr_as_int64(dst, elem0),
+                        f32_to_raw_bits((av[0] + bv[0]) + cv[0]),
+                        f32_to_raw_bits((av[1] + bv[1]) + cv[1]),
+                        f32_to_raw_bits((av[2] + bv[2]) + cv[2]),
+                        f32_to_raw_bits((av[3] + bv[3]) + cv[3]),
+                    )
+                else:
+                    st_global_v4_f32(
+                        get_ptr_as_int64(dst, elem0),
+                        (av[0] + bv[0]) + cv[0],
+                        (av[1] + bv[1]) + cv[1],
+                        (av[2] + bv[2]) + cv[2],
+                        (av[3] + bv[3]) + cv[3],
+                    )
             else:
                 elem0 = idx * Int64(8)
-                aw = ld_global_v4_u32(get_ptr_as_int64(a_src, elem0))
-                bw = ld_global_v4_u32(get_ptr_as_int64(b_src, elem0))
-                cw = ld_global_v4_u32(get_ptr_as_int64(c_src, elem0))
+                if cutlass.const_expr(self._load_cs):
+                    aw = ld_global_cs_v4_u32(get_ptr_as_int64(a_src, elem0))
+                    bw = ld_global_cs_v4_u32(get_ptr_as_int64(b_src, elem0))
+                    cw = ld_global_cs_v4_u32(get_ptr_as_int64(c_src, elem0))
+                else:
+                    aw = ld_global_v4_u32(get_ptr_as_int64(a_src, elem0))
+                    bw = ld_global_v4_u32(get_ptr_as_int64(b_src, elem0))
+                    cw = ld_global_v4_u32(get_ptr_as_int64(c_src, elem0))
                 out = cute.make_rmem_tensor((4,), Uint32)
                 for word in cutlass.range_constexpr(4):
                     if cutlass.const_expr(self._dtype_name == "bf16"):
@@ -868,13 +930,22 @@ class _Add3Launch:
                         b0, b1 = f16x2_to_f32x2(bw[word])
                         c0, c1 = f16x2_to_f32x2(cw[word])
                         out[word] = pack_f32x2_to_half2((a0 + b0) + c0, (a1 + b1) + c1)
-                st_global_v4_u32(
-                    get_ptr_as_int64(dst, elem0),
-                    out[0],
-                    out[1],
-                    out[2],
-                    out[3],
-                )
+                if cutlass.const_expr(self._store_cs):
+                    _st_global_cs_v4_u32(
+                        get_ptr_as_int64(dst, elem0),
+                        out[0],
+                        out[1],
+                        out[2],
+                        out[3],
+                    )
+                else:
+                    st_global_v4_u32(
+                        get_ptr_as_int64(dst, elem0),
+                        out[0],
+                        out[1],
+                        out[2],
+                        out[3],
+                    )
             idx += step
 
 
@@ -1456,13 +1527,28 @@ def _compiled_sm_copy() -> Callable:
     )
 
 
+def _add3_compile_key(
+    dtype_name: str, load_cs: bool = False, store_cs: bool = False
+) -> tuple[object, ...]:
+    key: list[object] = [dtype_name]
+    if load_cs:
+        key.append("load_cs")
+    if store_cs:
+        key.append("store_cs")
+    return tuple(key)
+
+
 @program_cache
-def _compiled_add3(dtype_name: str) -> Callable:
+def _compiled_add3(
+    dtype_name: str, load_cs: bool = False, store_cs: bool = False
+) -> Callable:
     dtype = _dtype_type(dtype_name)
-    launch = _Add3Launch(dtype_name)
+    load_cs_flag = bool(load_cs)
+    store_cs_flag = bool(store_cs)
+    launch = _Add3Launch(dtype_name, load_cs=load_cs_flag, store_cs=store_cs_flag)
     return _compile(
         "comm.pcie_dma.add3",
-        (dtype_name,),
+        _add3_compile_key(dtype_name, load_cs_flag, store_cs_flag),
         launch,
         _fake_ptr(dtype, 16),
         _fake_ptr(dtype, 16),
@@ -1600,7 +1686,13 @@ class DmaLaunchers:
         return program_keys(self.__b12x_dependencies__)
 
 
-def compile_launchers(*, world_size: int, wire_mode: str) -> DmaLaunchers:
+def compile_launchers(
+    *,
+    world_size: int,
+    wire_mode: str,
+    add3_load_cs: bool = False,
+    add3_store_cs: bool = False,
+) -> DmaLaunchers:
     """Resolve the primitive programs reachable by declaration metadata."""
 
     if int(world_size) not in (2, 3, 4, 6, 8, 10, 16):
@@ -1609,12 +1701,16 @@ def compile_launchers(*, world_size: int, wire_mode: str) -> DmaLaunchers:
     codec = "i8" if mode.startswith("i8") else "mx" if mode.startswith("mx") else "e4m3"
     compressed = bool(mode)
     a2a = mode == "a2a" or mode.endswith("a2a")
+    use_load_cs = bool(add3_load_cs)
+    use_store_cs = bool(add3_store_cs)
     return DmaLaunchers(
         set_flag=_compiled_flag(False),
         wait_flag=_compiled_flag(True),
         add=tuple(_compiled_add(dtype) for dtype in _DTYPES),
         wait_add=tuple(_compiled_add(dtype, True) for dtype in _DTYPES),
-        add3=tuple(_compiled_add3(dtype) for dtype in _DTYPES),
+        add3=tuple(
+            _compiled_add3(dtype, use_load_cs, use_store_cs) for dtype in _DTYPES
+        ),
         sm_copy=_compiled_sm_copy(),
         quant=_compiled_quant(codec) if compressed else None,
         dequant_store=_compiled_dequant_store(codec) if compressed else None,
@@ -1737,7 +1833,7 @@ class DmaKernels:
         *,
         max_grid: int | None = None,
     ) -> None:
-        """Local D2D 16-byte SM copy (capped at DMA_COPY_MAX_GRID=64 to avoid preempting compute)."""
+        """Local D2D 16-byte SM copy (capped at DMA_COPY_MAX_GRID=128 to avoid preempting compute)."""
         nbytes = int(bytes_)
         if nbytes <= 0:
             return

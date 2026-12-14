@@ -61,6 +61,8 @@ class _Compress:
         out: cute.Pointer,
         emitted: cute.Pointer,
         emitted_slots: cute.Pointer,
+        val_row_stride: Int32,
+        gate_row_stride: Int32,
         stream: cuda.CUstream,
     ):
         self.kernel(
@@ -78,6 +80,8 @@ class _Compress:
             out,
             emitted,
             emitted_slots,
+            val_row_stride,
+            gate_row_stride,
         ).launch(grid=(self.max_tokens, 1, 1), block=(128, 1, 1), stream=stream)
         if cutlass.const_expr(self.ratio == 2):
             # A launch boundary is required: the first token of a request may
@@ -92,6 +96,8 @@ class _Compress:
                 pending_values,
                 pending_gates,
                 pending_position,
+                val_row_stride,
+                gate_row_stride,
             ).launch(grid=(self.max_requests, 1, 1), block=(128, 1, 1), stream=stream)
 
     @cute.kernel
@@ -111,6 +117,8 @@ class _Compress:
         out: cute.Pointer,
         emitted: cute.Pointer,
         emitted_slots: cute.Pointer,
+        val_row_stride: Int32,
+        gate_row_stride: Int32,
     ):
         token, _, _ = cute.arch.block_idx()
         tid, _, _ = cute.arch.thread_idx()
@@ -186,14 +194,29 @@ class _Compress:
             pg_addr = Int64(pending_gates.toint())
             w_addr = Int64(weight.toint())
             out_addr = Int64(out.toint())
+            val_stride = Int64(val_row_stride)
+            gate_stride = Int64(gate_row_stride)
+            val_stride_b = val_stride * Int64(4)
+            gate_stride_b = gate_stride * Int64(4)
             vec_ok = cutlass.const_expr(self.ratio == 2) and (
-                (val_addr | gate_addr | pv_addr | pg_addr | w_addr | out_addr)
+                (
+                    val_addr
+                    | gate_addr
+                    | val_stride_b
+                    | gate_stride_b
+                    | pv_addr
+                    | pg_addr
+                    | w_addr
+                    | out_addr
+                )
                 & Int64(15)
             ) == Int64(0)
             if vec_ok:
-                row_off_b = Int64(token) * Int64(2048) + Int64(tid) * Int64(16)
-                v1_0, v1_1, v1_2, v1_3 = ld_global_nc_v4_u32(val_addr + row_off_b)
-                g1_0, g1_1, g1_2, g1_3 = ld_global_nc_v4_u32(gate_addr + row_off_b)
+                tid_off_b = Int64(tid) * Int64(16)
+                val_row_off_b = Int64(token) * val_stride_b + tid_off_b
+                gate_row_off_b = Int64(token) * gate_stride_b + tid_off_b
+                v1_0, v1_1, v1_2, v1_3 = ld_global_nc_v4_u32(val_addr + val_row_off_b)
+                g1_0, g1_1, g1_2, g1_3 = ld_global_nc_v4_u32(gate_addr + gate_row_off_b)
                 v0_0 = Uint32(0)
                 v0_1 = Uint32(0)
                 v0_2 = Uint32(0)
@@ -203,15 +226,15 @@ class _Compress:
                 g0_2 = Uint32(0)
                 g0_3 = Uint32(0)
                 if use_pending:
-                    old_off_b = state_id * Int64(2048) + Int64(tid) * Int64(16)
+                    old_off_b = state_id * Int64(2048) + tid_off_b
                     v0_0, v0_1, v0_2, v0_3 = ld_global_nc_v4_u32(pv_addr + old_off_b)
                     g0_0, g0_1, g0_2, g0_3 = ld_global_nc_v4_u32(pg_addr + old_off_b)
                 else:
                     v0_0, v0_1, v0_2, v0_3 = ld_global_nc_v4_u32(
-                        val_addr + row_off_b - Int64(2048)
+                        val_addr + val_row_off_b - val_stride_b
                     )
                     g0_0, g0_1, g0_2, g0_3 = ld_global_nc_v4_u32(
-                        gate_addr + row_off_b - Int64(2048)
+                        gate_addr + gate_row_off_b - gate_stride_b
                     )
                 for item in cutlass.range_constexpr(4):
                     if cutlass.const_expr(item == 0):
@@ -275,10 +298,11 @@ class _Compress:
             else:
                 for item in cutlass.range_constexpr(4):
                     col = Int64(tid + item * 128)
-                    offset = Int64(token) * Int64(512) + col
-                    value = Float32(values[offset])
+                    val_offset = Int64(token) * val_stride + col
+                    value = Float32(values[val_offset])
                     if cutlass.const_expr(self.ratio == 2):
-                        gate1 = Float32(gates[offset])
+                        gate_offset = Int64(token) * gate_stride + col
+                        gate1 = Float32(gates[gate_offset])
                         value0 = Float32(0.0)
                         gate0 = Float32(0.0)
                         if use_pending:
@@ -286,8 +310,8 @@ class _Compress:
                             value0 = Float32(pending_values[old_offset])
                             gate0 = Float32(pending_gates[old_offset])
                         else:
-                            value0 = Float32(values[offset - Int64(512)])
-                            gate0 = Float32(gates[offset - Int64(512)])
+                            value0 = Float32(values[val_offset - val_stride])
+                            gate0 = Float32(gates[gate_offset - gate_stride])
                         maximum = fmax_f32(gate0, gate1)
                         e0 = cute.math.exp(gate0 - maximum, fastmath=True)
                         e1 = cute.math.exp(gate1 - maximum, fastmath=True)
@@ -323,6 +347,8 @@ class _Compress:
         pending_values: cute.Pointer,
         pending_gates: cute.Pointer,
         pending_position: cute.Pointer,
+        val_row_stride: Int32,
+        gate_row_stride: Int32,
     ):
         request, _, _ = cute.arch.block_idx()
         tid, _, _ = cute.arch.thread_idx()
@@ -344,12 +370,15 @@ class _Compress:
                         tag = Int64(-1)
                         if last_position % Int64(2) == 0:
                             tag = last_position
+                            val_stride = Int64(val_row_stride)
+                            gate_stride = Int64(gate_row_stride)
                             for item in cutlass.range_constexpr(4):
                                 col = Int64(tid + item * 128)
-                                src = Int64(end - 1) * Int64(512) + col
+                                val_src = Int64(end - 1) * val_stride + col
+                                gate_src = Int64(end - 1) * gate_stride + col
                                 dst = sid * Int64(512) + col
-                                pending_values[dst] = values[src]
-                                pending_gates[dst] = gates[src]
+                                pending_values[dst] = values[val_src]
+                                pending_gates[dst] = gates[gate_src]
                         if tid == 0:
                             pending_position[sid] = tag
 
@@ -411,6 +440,8 @@ class _CompressNoCommit(_Compress):
         out: cute.Pointer,
         emitted: cute.Pointer,
         emitted_slots: cute.Pointer,
+        val_row_stride: Int32,
+        gate_row_stride: Int32,
         stream: cuda.CUstream,
     ):
         self.kernel(
@@ -428,6 +459,8 @@ class _CompressNoCommit(_Compress):
             out,
             emitted,
             emitted_slots,
+            val_row_stride,
+            gate_row_stride,
         ).launch(grid=(self.max_tokens, 1, 1), block=(128, 1, 1), stream=stream)
 
 
@@ -478,9 +511,11 @@ def _compile_compress_no_commit(
         return compile_cute(
             entry,
             *fake,
+            Int32(512),
+            Int32(512),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "attention.mla_compress.cute_no_commit", 1, key
+                "attention.mla_compress.cute_no_commit", 2, key
             ),
         )
 
@@ -503,9 +538,11 @@ def compile_compress(ratio, max_tokens, max_requests, max_states, device_index):
         full = compile_cute(
             entry,
             *fake,
+            Int32(512),
+            Int32(512),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "attention.mla_compress.cute", 2, key
+                "attention.mla_compress.cute", 3, key
             ),
         )
     if ratio != 2:
@@ -519,5 +556,11 @@ def compile_compress(ratio, max_tokens, max_requests, max_states, device_index):
 def launch(binding):
     with torch.cuda.device(binding._state.caps.device):
         run_compiled(
-            binding._state.compiled, (*binding._pointers, current_cuda_stream())
+            binding._state.compiled,
+            (
+                *binding._pointers,
+                Int32(binding.val_row_stride),
+                Int32(binding.gate_row_stride),
+                current_cuda_stream(),
+            ),
         )

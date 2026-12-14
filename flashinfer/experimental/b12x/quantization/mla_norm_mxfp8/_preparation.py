@@ -11,10 +11,30 @@ from ._tuning import Query, Config, TUNING
 
 
 @program_cache(scope="preparation")
-def compile_norm(payload, pdl, ordinal):
-    from ._kernels import mla_norm_mxfp8_kernel
+def compile_norm(payload, pdl, ordinal, fused_grid: bool = False):
+    from ._kernels import compile_fused_mla_norm_mxfp8, mla_norm_mxfp8_kernel
 
     query = Query(**dict(payload))
+    if fused_grid:
+        with torch.cuda.device(ordinal):
+            return compile_fused_mla_norm_mxfp8(
+                q_features=query.query_features,
+                kv_features=query.kv_features,
+                epsilon=query.epsilon,
+                min_amax=query.min_amax,
+                qw_is_bf16=(query.query_weight_dtype == "bfloat16"),
+                kw_is_bf16=(query.kv_weight_dtype == "bfloat16"),
+                incoming_pdl=bool(pdl),
+                release_dependents=bool(query.release_dependents),
+                fuse_kv_rope=bool(query.fuse_kv_rope),
+                split_angles=bool(query.split_angles),
+                write_qbf=bool(query.write_qbf),
+                write_scale_rows=bool(query.write_scale_rows),
+                kv_rope_dim=int(query.kv_rope_dim),
+                quantize_swa_kv=bool(query.quantize_swa_kv),
+                write_kv_bf16=bool(query.write_kv_bf16),
+                rows=int(query.rows),
+            )
     q_weight_dtype = getattr(torch, query.query_weight_dtype)
     kv_weight_dtype = getattr(torch, query.kv_weight_dtype)
     rope_args = (
@@ -69,6 +89,7 @@ class State:
     device: torch.device
     programmatic_serialization: bool
     program: object
+    fused_grid: bool = False
 
     def run(
         self,
@@ -205,6 +226,26 @@ class State:
                     "MLA normalization cos/sin requires kv_rope_dim > 0 in Query"
                 )
             cos_stride = sin_stride = 0
+        if self.fused_grid:
+            from ._kernels import launch_fused_mla_norm_mxfp8
+
+            launch_fused_mla_norm_mxfp8(
+                self.program,
+                projected,
+                qw,
+                kw,
+                query,
+                kv,
+                values_base,
+                scale_rows_base,
+                scale_mma_base,
+                angles=angles if q.fuse_kv_rope else None,
+                cos=cos,
+                sin=sin,
+                kv_rope_dim=q.kv_rope_dim,
+                kv_swa_out=kv_swa_out if q.quantize_swa_kv else None,
+            )
+            return
         self.program[(q.rows, 2, 1)](
             projected,
             qw,
@@ -255,6 +296,7 @@ def plan(query, *, invocation=FrozenMapping(), override=None):
                 torch.device("cuda", device.ordinal),
                 selection.config.programmatic_serialization,
                 program,
+                fused_grid=False,
             ),
             program,
         )

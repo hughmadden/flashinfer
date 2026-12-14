@@ -7,6 +7,14 @@ from b12x.preparation import Plan
 from b12x.preparation.types import plan_from_handle, require_prepared
 from b12x.sequence.ple_hash._contracts import _require_mutation_alias_contract
 
+SUPPORTS_STRIDED_VG = True
+
+
+def supports_strided_vg() -> bool:
+    """Return True when ``mla_compress`` accepts 2D row-strided ``values`` and ``gates`` views."""
+    return SUPPORTS_STRIDED_VG
+
+
 try:
     from ._cute import (
         _CompiledCompressPair,
@@ -87,15 +95,25 @@ class _State:
             )
         use_skip_commit = bool(skip_commit) and self.caps.ratio == 2
         if isinstance(self.compiled, _CompiledCompressPair):
+            from cutlass import Int32
             from b12x._lib.compiler import run_compiled
             from b12x._lib.utils.device import current_cuda_stream
 
             target = self.compiled.no_commit if use_skip_commit else self.compiled.full
             with torch.cuda.device(self.caps.device):
-                run_compiled(target, (*binding._pointers, current_cuda_stream()))
+                run_compiled(
+                    target,
+                    (
+                        *binding._pointers,
+                        Int32(binding.val_row_stride),
+                        Int32(binding.gate_row_stride),
+                        current_cuda_stream(),
+                    ),
+                )
         elif use_skip_commit:
             if not _HAS_CUTE_NO_COMMIT:
                 raise RuntimeError("MLA compression skip_commit requires CuTe DSL")
+            from cutlass import Int32
             from b12x._lib.compiler import run_compiled
             from b12x._lib.utils.device import current_cuda_stream
 
@@ -104,7 +122,15 @@ class _State:
                 c.ratio, c.max_tokens, c.max_requests, c.max_states, c.device.index
             )
             with torch.cuda.device(c.device):
-                run_compiled(compiled_nc, (*binding._pointers, current_cuda_stream()))
+                run_compiled(
+                    compiled_nc,
+                    (
+                        *binding._pointers,
+                        Int32(binding.val_row_stride),
+                        Int32(binding.gate_row_stride),
+                        current_cuda_stream(),
+                    ),
+                )
         else:
             from ._cute import launch
 
@@ -131,6 +157,8 @@ class Binding:
     emitted_slots: torch.Tensor
     _pointers: tuple
     plan: Plan | None
+    val_row_stride: int = 512
+    gate_row_stride: int = 512
 
 
 def _need(name, tensor, shape, dtype, device):
@@ -141,6 +169,23 @@ def _need(name, tensor, shape, dtype, device):
         or tensor.dtype != dtype
         or tensor.device != device
         or not tensor.is_contiguous()
+    ):
+        raise ValueError(f"invalid {name} tensor contract")
+
+
+def _need_2d_row_strided(name, tensor, shape, dtype, device):
+    if not isinstance(tensor, torch.Tensor):
+        raise TypeError(f"{name} must be a tensor")
+    rows, cols = shape
+    if (
+        tuple(tensor.shape) != shape
+        or tensor.dtype != dtype
+        or tensor.device != device
+        or tensor.ndim != 2
+        or int(tensor.stride(1)) != 1
+        or int(tensor.stride(0)) < 0
+        or (rows > 1 and int(tensor.stride(0)) < cols)
+        or int(tensor.stride(0)) >= 2**31
     ):
         raise ValueError(f"invalid {name} tensor contract")
 
@@ -165,7 +210,7 @@ def _bind_state(
     plan: Plan | None = None,
 ):
     c = state.caps
-    _need(
+    _need_2d_row_strided(
         "values",
         values,
         (c.max_tokens, 512),
@@ -186,7 +231,9 @@ def _bind_state(
     _need("emitted", emitted, (c.max_tokens,), torch.bool, c.device)
     _need("emitted_slots", emitted_slots, (c.max_tokens,), torch.int64, c.device)
     if c.ratio == 2:
-        _need("gates", gates, (c.max_tokens, 512), torch.float32, c.device)
+        _need_2d_row_strided(
+            "gates", gates, (c.max_tokens, 512), torch.float32, c.device
+        )
         _need(
             "pending_values",
             pending_values,
@@ -245,6 +292,12 @@ def _bind_state(
         emitted,
         emitted_slots,
     )
+    val_row_stride = int(values.stride(0)) if c.max_tokens > 1 else 512
+    gate_row_stride = (
+        int(gates.stride(0))
+        if (gates is not None and c.max_tokens > 1)
+        else val_row_stride
+    )
     return Binding(
         state,
         values,
@@ -263,6 +316,8 @@ def _bind_state(
         emitted_slots,
         pointers(tensors),
         plan,
+        val_row_stride,
+        gate_row_stride,
     )
 
 

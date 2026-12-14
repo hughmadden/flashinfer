@@ -57,7 +57,14 @@ def _byte_interval(tensor: torch.Tensor) -> tuple[int, int]:
     start = int(tensor.untyped_storage().data_ptr()) + int(
         tensor.storage_offset()
     ) * int(tensor.element_size())
-    return start, start + int(tensor.numel()) * int(tensor.element_size())
+    if tensor.numel() == 0:
+        return start, start
+    max_offset = sum(
+        (int(size) - 1) * int(stride)
+        for size, stride in zip(tensor.shape, tensor.stride())
+        if int(size) > 1
+    )
+    return start, start + (max_offset + 1) * int(tensor.element_size())
 
 
 def _overlaps(left: torch.Tensor, right: torch.Tensor) -> bool:

@@ -1156,7 +1156,7 @@ def test_snapshot_cache_writer_pdl_on_and_off_gpu(monkeypatch) -> None:
 
     outputs = {}
     for pdl_val in ("1", "0"):
-        monkeypatch.setenv("B12X_MLA_CACHE_WRITER_PDL", pdl_val)
+        monkeypatch.setenv("B12X_SM120_CONSUMER_PDL", pdl_val)
         cache = torch.zeros((1, page_size * 528), device=device, dtype=torch.uint8)
         q = CacheWriterQuery(
             max_rows=append_rows,
@@ -1537,3 +1537,57 @@ def test_dynamic_sm_count_scales_cw32_and_c1_fast_merge() -> None:
         plan = plan_reg_direct_launch(8, 24, 20, sm_count=sm_count)
         assert plan["total_ctas"] <= sm_count
         assert plan["heads_per_cta"] >= 1
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("num_splits", [1, 4])
+def test_h24_decode_kv_ready_before_pdl_split_swa_gpu_parity(num_splits: int) -> None:
+    """GPU parity for pure-SWA split_swa kv_ready_before_pdl=True vs False (incl. empty row)."""
+    from b12x.attention._shared.mla.h24_decode import run_h24_decode
+
+    device = torch.device("cuda")
+    page_size = 64
+    swa_w = 512
+    rows = 8
+    gen = torch.Generator(device=device).manual_seed(4762 + num_splits)
+    swa_cache, _ = _make_dsv41_caches(
+        device, gen, swa_len=swa_w, idx_len=64, page_size=page_size
+    )
+    num_blocks = swa_w // 128
+    swa_u8_blocks = swa_cache[: swa_w // page_size].view(num_blocks, 2, page_size, 528)
+    hist_cache = swa_u8_blocks[:, 0].contiguous().view(num_blocks, page_size * 528)
+    tail_cache = swa_u8_blocks[:, 1].contiguous().view(num_blocks, page_size * 528)
+    hist_rows = torch.arange(num_blocks, device=device, dtype=torch.int64)
+
+    q = (torch.randn((rows, 24, 512), device=device, generator=gen) * 0.25).bfloat16()
+    sink = torch.randn((24,), device=device, dtype=torch.float32, generator=gen) * 0.1
+    swa_indices = (
+        torch.arange(swa_w, device=device, dtype=torch.int32)
+        .unsqueeze(0)
+        .expand(rows, -1)
+        .contiguous()
+    )
+    swa_lengths = torch.full((rows,), swa_w, device=device, dtype=torch.int32)
+    # Row 0 exercises the active_chunks == 0 empty-split path; row 1 exercises partial chunks.
+    swa_lengths[0] = 0
+    swa_lengths[1] = 128
+
+    common = dict(
+        q=q,
+        swa_k_cache=tail_cache,
+        swa_indices=swa_indices,
+        swa_topk_lengths=swa_lengths,
+        sm_scale=_SM_SCALE,
+        swa_page_size=page_size,
+        attn_sink=sink,
+        return_lse=False,
+        swa_history=hist_cache,
+        swa_history_rows=hist_rows,
+        swa_history_tokens=page_size,
+        num_splits=num_splits,
+        use_pdl=True,
+    )
+    out_default = run_h24_decode(**common, kv_ready_before_pdl=False)
+    out_deferred = run_h24_decode(**common, kv_ready_before_pdl=True)
+    torch.cuda.synchronize(device)
+    assert torch.equal(out_deferred, out_default)

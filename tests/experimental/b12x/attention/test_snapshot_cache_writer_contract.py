@@ -152,17 +152,17 @@ def test_cache_writer_pdl_gating_and_compile_spec_keys(monkeypatch):
 
     # Mock SM120 device capability so we can test PDL ON vs OFF on CPU CI.
     monkeypatch.setattr(pdl_mod, "get_sm_version", lambda _dev: 120)
+    real_cache_writer_pdl = writer._cache_writer_pdl_enabled
     monkeypatch.setattr(
         writer,
         "_cache_writer_pdl_enabled",
-        lambda _dev: pdl_mod.sm120_consumer_pdl_enabled(
-            "cuda:0", env_var="B12X_MLA_CACHE_WRITER_PDL", default=True
+        lambda _dev, *, num_tokens=None: real_cache_writer_pdl(
+            "cuda:0", num_tokens=num_tokens
         ),
     )
 
     # 1. Snapshot writer: PDL toggle flips kernel.use_pdl and KernelCompileSpec hash_key.
     monkeypatch.setenv("B12X_SM120_CONSUMER_PDL", "1")
-    monkeypatch.delenv("B12X_MLA_CACHE_WRITER_PDL", raising=False)
     k_snap_on, _, spec_snap_on = writer._snapshot_cache_writer_launch(
         kv, cache, slots, history, rows, 136, 128
     )
@@ -176,6 +176,30 @@ def test_cache_writer_pdl_gating_and_compile_spec_keys(monkeypatch):
     assert k_glm_on.use_pdl is True
     assert spec_glm_on.version == 2
     assert spec_comp_on.version == 3
+
+    # 1b. Large prefill grids (> 256 tokens) disable consumer PDL even on SM120.
+    kv_prefill = torch.empty((257, 512), dtype=torch.bfloat16)
+    slots_prefill = torch.arange(257, dtype=torch.int64)
+    k_comp_prefill, _, _ = writer._compressed_cache_writer_launch(
+        kv_prefill, cache, slots_prefill, 136, "swa", "deepseek_v41"
+    )
+    k_glm_prefill, _, _ = writer._glm_next_cache_writer_launch(
+        kv_prefill, kv_3d, slots_prefill
+    )
+    assert k_comp_prefill.use_pdl is False
+    assert k_glm_prefill.use_pdl is False
+
+    # Decode boundary (256 tokens) keeps PDL enabled.
+    kv_decode_edge = torch.empty((256, 512), dtype=torch.bfloat16)
+    slots_decode_edge = torch.arange(256, dtype=torch.int64)
+    k_comp_edge, _, _ = writer._compressed_cache_writer_launch(
+        kv_decode_edge, cache, slots_decode_edge, 136, "swa", "deepseek_v41"
+    )
+    k_glm_edge, _, _ = writer._glm_next_cache_writer_launch(
+        kv_decode_edge, kv_3d, slots_decode_edge
+    )
+    assert k_comp_edge.use_pdl is True
+    assert k_glm_edge.use_pdl is True
 
     monkeypatch.setenv("B12X_SM120_CONSUMER_PDL", "0")
     k_snap_off, _, spec_snap_off = writer._snapshot_cache_writer_launch(
@@ -192,14 +216,36 @@ def test_cache_writer_pdl_gating_and_compile_spec_keys(monkeypatch):
     assert spec_comp_on.hash_key != spec_comp_off.hash_key
     assert spec_glm_on.hash_key != spec_glm_off.hash_key
 
-    # 2. compile_cache_writer context_key distinguishes PDL state for SWA/snapshot writers.
+    # 2. compile_cache_writer context_key distinguishes PDL state for decode vs prefill.
     q_snap = snapshot_query().to_dict()
+    q_prefill = {**q_snap, "max_rows": 9216}
     monkeypatch.setenv("B12X_SM120_CONSUMER_PDL", "1")
     key_on = cw_mod._cache_writer_pdl_key(q_snap, 0)
+    key_prefill = cw_mod._cache_writer_pdl_key(q_prefill, 0)
     monkeypatch.setenv("B12X_SM120_CONSUMER_PDL", "0")
     key_off = cw_mod._cache_writer_pdl_key(q_snap, 0)
     assert key_on == (True,)
-    assert key_off == (False,)
+    assert key_prefill == (False,)
+    # 2b. Flat GLM_NEXT cache-writer signature stays constant across <=256 and >256 tokens
+    # (preventing CUDA-graph capture misses), while prepared max_tokens gates PDL on capacity.
+    monkeypatch.setenv("B12X_SM120_CONSUMER_PDL", "1")
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    sig_flat_dec = writer._glm_next_cache_writer_signature(
+        kv, kv_3d, slots, max_tokens=None
+    )
+    sig_flat_pre = writer._glm_next_cache_writer_signature(
+        kv_prefill, kv_3d, slots_prefill, max_tokens=None
+    )
+    assert sig_flat_dec == sig_flat_pre
+    assert sig_flat_dec[3] is True
+    sig_prep_dec = writer._glm_next_cache_writer_signature(
+        kv, kv_3d, slots, max_tokens=4
+    )
+    sig_prep_pre = writer._glm_next_cache_writer_signature(
+        kv_prefill, kv_3d, slots_prefill, max_tokens=257
+    )
+    assert sig_prep_dec[3] is True
+    assert sig_prep_pre[3] is False
 
 
 def test_h24_latent_scale_gating_and_mxfp8_inv_rope_query_validation():
@@ -716,9 +762,91 @@ def test_prepared_unified_decode_validates_h24_q_rope_and_split_swa_metadata() -
             prepared=_make_prepared(h24_q_rope=False, h24_split_swa=True),
         )
 
-    # Structural verification of all Round-3 row-stride guards and shared cache-writer PDL predicate.
+    # Structural verification of row-stride guards, explicit kv_ready_before_pdl gate,
+    # u64 valid-mask bounds guard, and shared cache-writer PDL predicate.
     assert h24_prefill.KERNEL_VERSION == 3
-    assert h24_decode.KERNEL_VERSION == 3
+    assert h24_decode.KERNEL_VERSION == 5
+    body_src = inspect.getsource(h24_decode.H24DecodeKernel._kernel_body)
+    assert body_src.count("cute.arch.barrier()") == 1
+    assert body_src.index("cute.arch.barrier()") < body_src.index("defer_pdl_to_math")
+    assert "self.kv_ready_before_pdl" in body_src
+    assert body_src.index("if is_io:") < body_src.index(
+        "if cutlass.const_expr(defer_pdl_to_math):\n                    cute.arch.griddepcontrol_wait()"
+    )
+    for fn in (
+        h24_decode.H24DecodeKernel.__init__,
+        h24_decode.launch_h24_decode,
+        h24_decode.run_h24_decode,
+    ):
+        sig = inspect.signature(fn)
+        assert "kv_ready_before_pdl" in sig.parameters
+        assert sig.parameters["kv_ready_before_pdl"].default is False
+
+    # Verify kv_ready_before_pdl is folded into KernelCompileSpec cache keys.
+    from b12x._lib import compiler as b12x_compiler
+
+    captured_specs = []
+
+    def _capture_launch(_entry, *, compile_spec, compile_args, runtime_args):
+        captured_specs.append(compile_spec)
+        return compile_spec
+
+    orig_launch = b12x_compiler.launch
+    orig_runtime_args = h24_decode._decode_runtime_args
+    b12x_compiler.launch = _capture_launch
+    h24_decode._decode_runtime_args = lambda *a, **k: ()
+    try:
+        mid_out = torch.empty((4, 24, 1, 512), dtype=torch.bfloat16)
+        mid_lse = torch.empty((4, 24, 1), dtype=torch.float32)
+        for kv_ready in (False, True):
+            h24_decode.launch_h24_decode(
+                q,
+                swa_cache.reshape(-1),
+                swa_idx,
+                mid_out,
+                mid_lse,
+                swa_len,
+                swa_cache.reshape(-1),
+                swa_idx,
+                swa_len,
+                1.0,
+                1.0,
+                64,
+                64,
+                0,
+                1,
+                1,
+                1,
+                64 * 528,
+                1,
+                0,
+                None,
+                0,
+                has_extra=False,
+                use_pdl=True,
+                kv_ready_before_pdl=kv_ready,
+                split_swa=(hist, hist_rows),
+            )
+    finally:
+        b12x_compiler.launch = orig_launch
+        h24_decode._decode_runtime_args = orig_runtime_args
+    assert len(captured_specs) == 2
+    assert captured_specs[0].hash_key != captured_specs[1].hash_key
+    assert '["kv_ready_before_pdl",0]' in captured_specs[0].json_key
+    assert '["kv_ready_before_pdl",1]' in captured_specs[1].json_key
+
+    # Verify io_mg u64 valid-mask SMEM store is guarded against io_lane >= 64 OOB.
+    from b12x.attention._shared.mla import io_mg
+
+    io_mg_src = inspect.getsource(io_mg.io_issue_gather_glm_mg)
+    assert "if io_lane < Int32(64) and (io_lane & Int32(31)) == Int32(0):" in io_mg_src
+    assert (
+        inspect.signature(io_mg.io_issue_gather_glm_mg)
+        .parameters["valid_mask_dst_addr"]
+        .default
+        is None
+    )
+    assert "io_iters == 1" in io_mg_src
     split_src = inspect.getsource(h24_prefill.H24PrefillSplitKernel._split_kernel_body)
     assert split_src.count("self.output_stride_row % 8 == 0") >= 2
     assert split_src.count("self.mid_out_stride_row % 8 == 0") >= 2
@@ -860,3 +988,17 @@ def test_h24_normalize_mxfp8_outputs_strided_2d_and_validation() -> None:
     scratch_src = inspect.getsource(_scratch._h24_prefill_splits)
     assert "import " not in scratch_src
     assert ".h24_decode" not in scratch_src and ".h24_prefill" not in scratch_src
+
+
+def test_pcie_dma_copy_max_grid_and_mla_cache_writer_pdl_decode_gate() -> None:
+    import inspect
+
+    from b12x.attention._shared.mla import kv_cache
+    from b12x.comm.pcie import _dma_kernels
+
+    assert _dma_kernels.DMA_COPY_MAX_GRID == 64
+    assert _dma_kernels._SM_COPY_MAX_GRID == 64
+    assert kv_cache._CACHE_WRITER_PDL_MAX_TOKENS == 256
+    assert "B12X_MLA_CACHE_WRITER_PDL" not in inspect.getsource(
+        kv_cache._cache_writer_pdl_enabled
+    )

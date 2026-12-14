@@ -23,6 +23,8 @@ from .pcie_dcp_topk import (
 )
 from .pcie_dma import (
     PCIeDmaAllReduce as DmaAllReduce,
+    SUPPORTS_DATA_DONE_EVENT,
+    SUPPORTS_DIRECT_DST_TARGETS,
     supports_segmented_all_gather,
 )
 from .pcie_oneshot import (
@@ -117,6 +119,8 @@ __all__ = [
     "OneshotAllReduce",
     "OneshotAllReducePool",
     "DmaAllReduce",
+    "SUPPORTS_DIRECT_DST_TARGETS",
+    "SUPPORTS_DATA_DONE_EVENT",
     "supports_segmented_all_gather",
     "PCIeTwoShotBF16",
     "WireMxfp8RSAG",

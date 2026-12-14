@@ -130,7 +130,17 @@ def compile_sparse_mla(caps, ordinal, prefill_mg_enabled=True):
     return state.prepared
 
 
-@program_cache(scope="preparation")
+def _glm_next_writer_pdl_key(payload, ordinal):
+    from b12x.attention._shared.mla.kv_cache import _cache_writer_pdl_enabled
+
+    if bool(payload.get("nvfp4", False)):
+        return (False,)
+    slots_shape = payload.get("slots_shape")
+    max_tokens = int(slots_shape[0]) if slots_shape else None
+    return (_cache_writer_pdl_enabled(ordinal, num_tokens=max_tokens),)
+
+
+@program_cache(scope="preparation", context_key=_glm_next_writer_pdl_key)
 def compile_cache_writer(payload, ordinal):
     """Compile the exact cache writer from shape-faithful FakeTensor metadata."""
     from torch._subclasses.fake_tensor import FakeTensorMode
@@ -157,7 +167,11 @@ def compile_cache_writer(payload, ordinal):
                     kv_c, kv_c, cache, slots, True, False
                 )
             }
-        return {"writer": writer._compile_glm_next_mla_cache_writer(kv_c, cache, slots)}
+        return {
+            "writer": writer._compile_glm_next_mla_cache_writer(
+                kv_c, cache, slots, max_tokens=int(slots.shape[0])
+            )
+        }
 
 
 def _query_from_caps(caps: Caps, invocation: FrozenMapping) -> SparseMlaQuery:
@@ -419,9 +433,7 @@ class _WriterState:
                 kv_c, kv_c, kv_cache, slot_mapping, True, False
             )
         else:
-            _, args, _ = writer._glm_next_cache_writer_launch(
-                kv_c, kv_cache, slot_mapping
-            )
+            args = writer._glm_next_cache_writer_args(kv_c, kv_cache, slot_mapping)
         writer.run_compiled(self.compiled, args)
 
 
@@ -486,7 +498,7 @@ def plan_cache_writer(
             )
         else:
             compiled = writer._compile_glm_next_mla_cache_writer(
-                kv_c, kv_cache, slot_mapping
+                kv_c, kv_cache, slot_mapping, max_tokens=int(slot_mapping.shape[0])
             )
         load_programs(compiled)
         return _WriterState(kv_cache, slot_mapping, compiled, record_bytes == 304)

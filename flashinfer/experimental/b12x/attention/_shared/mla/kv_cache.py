@@ -112,12 +112,14 @@ from b12x._lib.utils.device import current_cuda_stream
 from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 
 
-def _cache_writer_pdl_enabled(device) -> bool:
-    return bool(
-        sm120_consumer_pdl_enabled(
-            device, env_var="B12X_MLA_CACHE_WRITER_PDL", default=True
-        )
-    )
+_CACHE_WRITER_PDL_MAX_TOKENS = 256
+
+
+def _cache_writer_pdl_enabled(device, *, num_tokens: int | None = None) -> bool:
+    """Gate SM120 consumer PDL on small decode grids so large prefill grids avoid PDL overhead."""
+    if num_tokens is not None and int(num_tokens) > _CACHE_WRITER_PDL_MAX_TOKENS:
+        return False
+    return bool(sm120_consumer_pdl_enabled(device, default=True))
 
 
 def cache_writer_uses_pdl(
@@ -1010,6 +1012,8 @@ def _glm_next_cache_writer_signature(
     kv_c: torch.Tensor,
     kv_cache: torch.Tensor,
     slot_mapping: torch.Tensor,
+    *,
+    max_tokens: int | None = None,
 ) -> tuple[int, int, torch.dtype, bool]:
     device_index = kv_c.device.index
     if device_index is None:
@@ -1018,21 +1022,19 @@ def _glm_next_cache_writer_signature(
         int(device_index),
         int(kv_cache.shape[1]),
         slot_mapping.dtype,
-        _cache_writer_pdl_enabled(kv_c.device),
+        _cache_writer_pdl_enabled(kv_c.device, num_tokens=max_tokens),
     )
 
 
-def _glm_next_cache_writer_launch(
+def _glm_next_cache_writer_args(
     kv_c: torch.Tensor,
     kv_cache: torch.Tensor,
     slot_mapping: torch.Tensor,
-) -> tuple[object, tuple[object, ...], KernelCompileSpec]:
+) -> tuple[object, ...]:
     num_tokens = int(slot_mapping.shape[0])
     block_size = int(kv_cache.shape[1])
     slot_capacity = int(kv_cache.shape[0]) * block_size
-    use_pdl = _cache_writer_pdl_enabled(kv_c.device)
-    kernel = _build_concat_and_cache_glm_next_mla_kernel(block_size, use_pdl=use_pdl)
-    args = (
+    return (
         _to_kernel_tensor(kv_c, assumed_align=4, leading_dim=1),
         _to_kernel_tensor(kv_cache, assumed_align=16, leading_dim=2),
         _to_kernel_tensor(
@@ -1047,6 +1049,26 @@ def _glm_next_cache_writer_launch(
         Int32(num_tokens),
         current_cuda_stream(),
     )
+
+
+def _glm_next_cache_writer_launch(
+    kv_c: torch.Tensor,
+    kv_cache: torch.Tensor,
+    slot_mapping: torch.Tensor,
+    *,
+    use_pdl: bool | None = None,
+) -> tuple[object, tuple[object, ...], KernelCompileSpec]:
+    num_tokens = int(slot_mapping.shape[0])
+    block_size = int(kv_cache.shape[1])
+    resolved_pdl = (
+        _cache_writer_pdl_enabled(kv_c.device, num_tokens=num_tokens)
+        if use_pdl is None
+        else bool(use_pdl)
+    )
+    kernel = _build_concat_and_cache_glm_next_mla_kernel(
+        block_size, use_pdl=resolved_pdl
+    )
+    args = _glm_next_cache_writer_args(kv_c, kv_cache, slot_mapping)
     cache_key = (
         tensor_compile_fact("kv_c", kv_c, dynamic_dims=(0,), dynamic_strides=(0,)),
         tensor_compile_fact(
@@ -1057,7 +1079,7 @@ def _glm_next_cache_writer_launch(
         ),
         tensor_compile_fact("slot_mapping", slot_mapping, dynamic_dims=(0,)),
         block_size,
-        int(use_pdl),
+        int(resolved_pdl),
     )
     spec = KernelCompileSpec.from_key(
         "attention.mla.glm_next_kv_cache",
@@ -1072,12 +1094,18 @@ def _compile_glm_next_mla_cache_writer(
     kv_c: torch.Tensor,
     kv_cache: torch.Tensor,
     slot_mapping: torch.Tensor,
+    *,
+    max_tokens: int | None = None,
 ) -> object:
-    signature = _glm_next_cache_writer_signature(kv_c, kv_cache, slot_mapping)
+    signature = _glm_next_cache_writer_signature(
+        kv_c, kv_cache, slot_mapping, max_tokens=max_tokens
+    )
     with _GLM_NEXT_WRITER_LOCK:
         compiled = _GLM_NEXT_WRITER_COMPILED.get(signature)
     if compiled is None:
-        kernel, args, spec = _glm_next_cache_writer_launch(kv_c, kv_cache, slot_mapping)
+        kernel, args, spec = _glm_next_cache_writer_launch(
+            kv_c, kv_cache, slot_mapping, use_pdl=signature[3]
+        )
         compiled = compile_cute(kernel, *args, compile_spec=spec)
         with _GLM_NEXT_WRITER_LOCK:
             _GLM_NEXT_WRITER_COMPILED[signature] = compiled
@@ -1091,7 +1119,11 @@ def _concat_and_cache_glm_next_mla_flat_launch(
 ) -> None:
     if int(slot_mapping.shape[0]) == 0:
         return
-    signature = _glm_next_cache_writer_signature(kv_c, kv_cache, slot_mapping)
+    # Flat op keeps use_pdl device-constant (max_tokens=None) so warming up on
+    # one batch size and capturing a CUDA graph at another never misses cache.
+    signature = _glm_next_cache_writer_signature(
+        kv_c, kv_cache, slot_mapping, max_tokens=None
+    )
     with _GLM_NEXT_WRITER_LOCK:
         compiled = _GLM_NEXT_WRITER_COMPILED.get(signature)
     if compiled is None:
@@ -1100,8 +1132,10 @@ def _concat_and_cache_glm_next_mla_flat_launch(
                 "GLM_NEXT cache-writer compile miss during CUDA graph capture; "
                 "prepare its exact writer specialization before capture"
             )
-        compiled = _compile_glm_next_mla_cache_writer(kv_c, kv_cache, slot_mapping)
-    _, args, _ = _glm_next_cache_writer_launch(kv_c, kv_cache, slot_mapping)
+        compiled = _compile_glm_next_mla_cache_writer(
+            kv_c, kv_cache, slot_mapping, max_tokens=None
+        )
+    args = _glm_next_cache_writer_args(kv_c, kv_cache, slot_mapping)
     run_compiled(compiled, args)
 
 
@@ -1679,7 +1713,7 @@ def _compressed_cache_writer_launch(
     kv, cache, slot_mapping, page_size, cache_kind, cache_format
 ):
     use_pdl = (
-        _cache_writer_pdl_enabled(kv.device)
+        _cache_writer_pdl_enabled(kv.device, num_tokens=int(slot_mapping.shape[0]))
         if cache_writer_uses_pdl(cache_format=cache_format, cache_kind=cache_kind)
         else False
     )
@@ -1802,7 +1836,7 @@ def _snapshot_cache_writer_args(kv, cache, slots, history, history_rows, page_si
 def _snapshot_cache_writer_launch(
     kv, cache, slots, history, history_rows, page_size, snapshot_tokens
 ):
-    use_pdl = _cache_writer_pdl_enabled(kv.device)
+    use_pdl = _cache_writer_pdl_enabled(kv.device, num_tokens=int(slots.shape[0]))
     kernel = _build_snapshot_cache_writer(page_size, snapshot_tokens, use_pdl=use_pdl)
     args = _snapshot_cache_writer_args(
         kv, cache, slots, history, history_rows, page_size

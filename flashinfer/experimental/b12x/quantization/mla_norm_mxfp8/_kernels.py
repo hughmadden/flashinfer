@@ -227,7 +227,7 @@ from b12x._lib.compiler import (
     run_compiled,
 )
 from b12x._lib.intrinsics.conversion import cvt_f32x4_to_e4m3x4
-from b12x._lib.intrinsics.math import fabs_f32, fmax_f32
+from b12x._lib.intrinsics.math import div_rn_f32, fabs_f32, fmax_f32
 from b12x._lib.intrinsics.memory import (
     ld_global_v4_f32,
     ld_global_v4_u32,
@@ -249,6 +249,69 @@ register_program_cache(_FUSED_MLA_NORM_CACHE, lock=_FUSED_MLA_NORM_LOCK)
 
 def _add_f32(a: Float32, b: Float32) -> Float32:
     return a + b
+
+
+@dsl_user_op
+def _mul_rn_f32(a: Float32, b: Float32, *, loc=None, ip=None) -> Float32:
+    """Non-FMA IEEE RN multiply matching Triton enable_fp_fusion=False."""
+    return Float32(
+        llvm.inline_asm(
+            T.f32(),
+            [
+                Float32(a).ir_value(loc=loc, ip=ip),
+                Float32(b).ir_value(loc=loc, ip=ip),
+            ],
+            "mul.rn.f32 $0, $1, $2;",
+            "=f,f,f",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _add_rn_f32(a: Float32, b: Float32, *, loc=None, ip=None) -> Float32:
+    """Non-FMA IEEE RN add matching Triton enable_fp_fusion=False."""
+    return Float32(
+        llvm.inline_asm(
+            T.f32(),
+            [
+                Float32(a).ir_value(loc=loc, ip=ip),
+                Float32(b).ir_value(loc=loc, ip=ip),
+            ],
+            "add.rn.f32 $0, $1, $2;",
+            "=f,f,f",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _sub_rn_f32(a: Float32, b: Float32, *, loc=None, ip=None) -> Float32:
+    """Non-FMA IEEE RN subtract matching Triton enable_fp_fusion=False."""
+    return Float32(
+        llvm.inline_asm(
+            T.f32(),
+            [
+                Float32(a).ir_value(loc=loc, ip=ip),
+                Float32(b).ir_value(loc=loc, ip=ip),
+            ],
+            "sub.rn.f32 $0, $1, $2;",
+            "=f,f,f",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
 
 
 @dsl_user_op
@@ -568,7 +631,7 @@ class FusedMlaNormMxfp8Kernel:
             for w_idx in cutlass.range_constexpr(self.q_warps):
                 q_tot = q_tot + Float32(red_smem[Int32(w_idx)])
             inv_rms = cute.math.rsqrt(
-                q_tot / Float32(self.q_features) + Float32(self.epsilon),
+                div_rn_f32(q_tot, Float32(self.q_features)) + Float32(self.epsilon),
                 fastmath=False,
             )
             p0 = _pack_bf16_pair_mla(x0 * inv_rms * w0, x1 * inv_rms * w1)
@@ -615,7 +678,7 @@ class FusedMlaNormMxfp8Kernel:
             for w_idx in cutlass.range_constexpr(self.kv_warps):
                 kv_tot = kv_tot + Float32(red_smem[Int32(self.q_warps + w_idx)])
             inv_rms = cute.math.rsqrt(
-                kv_tot / Float32(self.kv_features) + Float32(self.epsilon),
+                div_rn_f32(kv_tot, Float32(self.kv_features)) + Float32(self.epsilon),
                 fastmath=False,
             )
             kp0 = _pack_bf16_pair_mla(x0 * inv_rms * w0, x1 * inv_rms * w1)
@@ -644,10 +707,22 @@ class FusedMlaNormMxfp8Kernel:
                     b2 = u32_as_f32(kp2 & Uint32(0xFFFF0000))
                     a3 = u32_as_f32(kp3 << Uint32(16))
                     b3 = u32_as_f32(kp3 & Uint32(0xFFFF0000))
-                    kp0 = _pack_bf16_pair_mla(a0 * c0 - b0 * s0, a0 * s0 + b0 * c0)
-                    kp1 = _pack_bf16_pair_mla(a1 * c1 - b1 * s1, a1 * s1 + b1 * c1)
-                    kp2 = _pack_bf16_pair_mla(a2 * c2 - b2 * s2, a2 * s2 + b2 * c2)
-                    kp3 = _pack_bf16_pair_mla(a3 * c3 - b3 * s3, a3 * s3 + b3 * c3)
+                    kp0 = _pack_bf16_pair_mla(
+                        _sub_rn_f32(_mul_rn_f32(a0, c0), _mul_rn_f32(b0, s0)),
+                        _add_rn_f32(_mul_rn_f32(a0, s0), _mul_rn_f32(b0, c0)),
+                    )
+                    kp1 = _pack_bf16_pair_mla(
+                        _sub_rn_f32(_mul_rn_f32(a1, c1), _mul_rn_f32(b1, s1)),
+                        _add_rn_f32(_mul_rn_f32(a1, s1), _mul_rn_f32(b1, c1)),
+                    )
+                    kp2 = _pack_bf16_pair_mla(
+                        _sub_rn_f32(_mul_rn_f32(a2, c2), _mul_rn_f32(b2, s2)),
+                        _add_rn_f32(_mul_rn_f32(a2, s2), _mul_rn_f32(b2, c2)),
+                    )
+                    kp3 = _pack_bf16_pair_mla(
+                        _sub_rn_f32(_mul_rn_f32(a3, c3), _mul_rn_f32(b3, s3)),
+                        _add_rn_f32(_mul_rn_f32(a3, s3), _mul_rn_f32(b3, c3)),
+                    )
             elif const_expr(self.fuse_kv_rope):
                 nope_dim = self.kv_features - 64
                 kcol0 = local_tid * Int32(8)
@@ -676,10 +751,22 @@ class FusedMlaNormMxfp8Kernel:
                     b2 = u32_as_f32(kp2 & Uint32(0xFFFF0000))
                     a3 = u32_as_f32(kp3 << Uint32(16))
                     b3 = u32_as_f32(kp3 & Uint32(0xFFFF0000))
-                    kp0 = _pack_bf16_pair_mla(a0 * c0 - b0 * s0, a0 * s0 + b0 * c0)
-                    kp1 = _pack_bf16_pair_mla(a1 * c1 - b1 * s1, a1 * s1 + b1 * c1)
-                    kp2 = _pack_bf16_pair_mla(a2 * c2 - b2 * s2, a2 * s2 + b2 * c2)
-                    kp3 = _pack_bf16_pair_mla(a3 * c3 - b3 * s3, a3 * s3 + b3 * c3)
+                    kp0 = _pack_bf16_pair_mla(
+                        _sub_rn_f32(_mul_rn_f32(a0, c0), _mul_rn_f32(b0, s0)),
+                        _add_rn_f32(_mul_rn_f32(a0, s0), _mul_rn_f32(b0, c0)),
+                    )
+                    kp1 = _pack_bf16_pair_mla(
+                        _sub_rn_f32(_mul_rn_f32(a1, c1), _mul_rn_f32(b1, s1)),
+                        _add_rn_f32(_mul_rn_f32(a1, s1), _mul_rn_f32(b1, c1)),
+                    )
+                    kp2 = _pack_bf16_pair_mla(
+                        _sub_rn_f32(_mul_rn_f32(a2, c2), _mul_rn_f32(b2, s2)),
+                        _add_rn_f32(_mul_rn_f32(a2, s2), _mul_rn_f32(b2, c2)),
+                    )
+                    kp3 = _pack_bf16_pair_mla(
+                        _sub_rn_f32(_mul_rn_f32(a3, c3), _mul_rn_f32(b3, s3)),
+                        _add_rn_f32(_mul_rn_f32(a3, s3), _mul_rn_f32(b3, c3)),
+                    )
 
             if const_expr(self.write_kv_bf16):
                 kv_base = Int64(kv_ptr.toint())
@@ -699,6 +786,233 @@ class FusedMlaNormMxfp8Kernel:
                     st_global_u32(
                         swa_row_base + Int64(512) + Int64(kv_g0), kv_packed_sf
                     )
+
+
+def _fused_mla_norm_spec_key(
+    *,
+    q_features: int,
+    kv_features: int,
+    epsilon: float,
+    min_amax: float,
+    qw_is_bf16: bool,
+    kw_is_bf16: bool,
+    incoming_pdl: bool,
+    release_dependents: bool,
+    fuse_kv_rope: bool,
+    split_angles: bool,
+    write_qbf: bool,
+    write_scale_rows: bool,
+    kv_rope_dim: int,
+    quantize_swa_kv: bool,
+    write_kv_bf16: bool,
+) -> tuple[object, ...]:
+    """Device-independent compile key for ``FusedMlaNormMxfp8Kernel``."""
+    return (
+        int(q_features),
+        int(kv_features),
+        float(epsilon),
+        float(min_amax),
+        bool(qw_is_bf16),
+        bool(kw_is_bf16),
+        bool(incoming_pdl),
+        bool(release_dependents),
+        bool(fuse_kv_rope),
+        bool(split_angles),
+        bool(write_qbf),
+        bool(write_scale_rows),
+        int(kv_rope_dim),
+        bool(quantize_swa_kv),
+        bool(write_kv_bf16),
+    )
+
+
+def _fused_mla_norm_compile_spec(spec_key: tuple[object, ...]) -> KernelCompileSpec:
+    return KernelCompileSpec.from_key(
+        "quantization.mla_norm_mxfp8.fused_grid",
+        3,
+        spec_key,
+        labels=(
+            "q_features",
+            "kv_features",
+            "epsilon",
+            "min_amax",
+            "qw_is_bf16",
+            "kw_is_bf16",
+            "incoming_pdl",
+            "release_dependents",
+            "fuse_kv_rope",
+            "split_angles",
+            "write_qbf",
+            "write_scale_rows",
+            "kv_rope_dim",
+            "quantize_swa_kv",
+            "write_kv_bf16",
+        ),
+    )
+
+
+def compile_fused_mla_norm_mxfp8(
+    *,
+    q_features: int,
+    kv_features: int,
+    epsilon: float,
+    min_amax: float,
+    qw_is_bf16: bool,
+    kw_is_bf16: bool,
+    incoming_pdl: bool = False,
+    release_dependents: bool = False,
+    fuse_kv_rope: bool = False,
+    split_angles: bool = False,
+    write_qbf: bool = True,
+    write_scale_rows: bool = True,
+    kv_rope_dim: int = 0,
+    quantize_swa_kv: bool = False,
+    write_kv_bf16: bool = True,
+    rows: int = 1,
+) -> object:
+    """Compile ``FusedMlaNormMxfp8Kernel`` from metadata only (offline-worker safe)."""
+    spec_key = _fused_mla_norm_spec_key(
+        q_features=q_features,
+        kv_features=kv_features,
+        epsilon=epsilon,
+        min_amax=min_amax,
+        qw_is_bf16=qw_is_bf16,
+        kw_is_bf16=kw_is_bf16,
+        incoming_pdl=incoming_pdl,
+        release_dependents=release_dependents,
+        fuse_kv_rope=fuse_kv_rope,
+        split_angles=split_angles,
+        write_qbf=write_qbf,
+        write_scale_rows=write_scale_rows,
+        kv_rope_dim=kv_rope_dim,
+        quantize_swa_kv=quantize_swa_kv,
+        write_kv_bf16=write_kv_bf16,
+    )
+    kernel = FusedMlaNormMxfp8Kernel(
+        q_features=q_features,
+        kv_features=kv_features,
+        epsilon=epsilon,
+        min_amax=min_amax,
+        qw_is_bf16=qw_is_bf16,
+        kw_is_bf16=kw_is_bf16,
+        incoming_pdl=incoming_pdl,
+        release_dependents=release_dependents,
+        fuse_kv_rope=fuse_kv_rope,
+        split_angles=split_angles,
+        write_qbf=write_qbf,
+        write_scale_rows=write_scale_rows,
+        kv_rope_dim=kv_rope_dim,
+        quantize_swa_kv=quantize_swa_kv,
+        write_kv_bf16=write_kv_bf16,
+    )
+    qw_dt = BFloat16 if qw_is_bf16 else Float32
+    kw_dt = BFloat16 if kw_is_bf16 else Float32
+    dummy_args = (
+        make_ptr(BFloat16, 0, cute.AddressSpace.gmem, assumed_align=16),
+        make_ptr(qw_dt, 0, cute.AddressSpace.gmem, assumed_align=16),
+        make_ptr(kw_dt, 0, cute.AddressSpace.gmem, assumed_align=16),
+        make_ptr(BFloat16, 0, cute.AddressSpace.gmem, assumed_align=16),
+        make_ptr(BFloat16, 0, cute.AddressSpace.gmem, assumed_align=16),
+        make_ptr(Uint8, 0, cute.AddressSpace.gmem, assumed_align=16),
+        make_ptr(Uint8, 0, cute.AddressSpace.gmem, assumed_align=4),
+        make_ptr(Uint8, 0, cute.AddressSpace.gmem, assumed_align=16),
+        make_ptr(Float32, 0, cute.AddressSpace.gmem, assumed_align=16),
+        make_ptr(Float32, 0, cute.AddressSpace.gmem, assumed_align=16),
+        make_ptr(Float32, 0, cute.AddressSpace.gmem, assumed_align=16),
+        make_ptr(Uint8, 0, cute.AddressSpace.gmem, assumed_align=16),
+        Int64(0),
+        Int64(0),
+        Int32(rows),
+        current_cuda_stream(),
+    )
+    spec = _fused_mla_norm_compile_spec(spec_key)
+    return compile_cute(kernel, *dummy_args, compile_spec=spec)
+
+
+def _fused_mla_norm_runtime_args(
+    projected: torch.Tensor,
+    qw: torch.Tensor,
+    kw: torch.Tensor,
+    query: torch.Tensor | None,
+    kv: torch.Tensor | None,
+    values_base: torch.Tensor,
+    scale_rows_base: torch.Tensor | None,
+    scale_mma_base: torch.Tensor,
+    *,
+    angles: torch.Tensor | None = None,
+    cos: torch.Tensor | None = None,
+    sin: torch.Tensor | None = None,
+    kv_rope_dim: int = 0,
+    kv_swa_out: torch.Tensor | None = None,
+) -> tuple[object, ...]:
+    def _p(t: torch.Tensor | None, dtype, fallback: torch.Tensor, align: int = 16):
+        src = fallback if t is None else t
+        return make_ptr(
+            dtype, src.data_ptr(), cute.AddressSpace.gmem, assumed_align=align
+        )
+
+    qw_dt = BFloat16 if qw.dtype == torch.bfloat16 else Float32
+    kw_dt = BFloat16 if kw.dtype == torch.bfloat16 else Float32
+    cos_stride = int(cos.stride(0)) if (kv_rope_dim > 0 and cos is not None) else 0
+    sin_stride = int(sin.stride(0)) if (kv_rope_dim > 0 and sin is not None) else 0
+    return (
+        _p(projected, BFloat16, projected, 16),
+        _p(qw, qw_dt, qw, 16),
+        _p(kw, kw_dt, kw, 16),
+        _p(query, BFloat16, projected, 16),
+        _p(kv, BFloat16, projected, 16),
+        _p(values_base, Uint8, values_base, 16),
+        _p(scale_rows_base, Uint8, scale_mma_base, 4),
+        _p(scale_mma_base, Uint8, scale_mma_base, 16),
+        _p(angles, Float32, projected, 16),
+        _p(cos, Float32, projected, 16),
+        _p(sin, Float32, projected, 16),
+        _p(kv_swa_out, Uint8, scale_mma_base, 16),
+        Int64(cos_stride),
+        Int64(sin_stride),
+        Int32(int(projected.shape[0])),
+        current_cuda_stream(),
+    )
+
+
+def launch_fused_mla_norm_mxfp8(
+    compiled: object,
+    projected: torch.Tensor,
+    qw: torch.Tensor,
+    kw: torch.Tensor,
+    query: torch.Tensor | None,
+    kv: torch.Tensor | None,
+    values_base: torch.Tensor,
+    scale_rows_base: torch.Tensor | None,
+    scale_mma_base: torch.Tensor,
+    *,
+    angles: torch.Tensor | None = None,
+    cos: torch.Tensor | None = None,
+    sin: torch.Tensor | None = None,
+    kv_rope_dim: int = 0,
+    kv_swa_out: torch.Tensor | None = None,
+) -> None:
+    """Launch a pre-compiled ``FusedMlaNormMxfp8Kernel`` on live tensors."""
+    rows = int(projected.shape[0])
+    if rows == 0:
+        return
+    with torch.cuda.device(projected.device):
+        args = _fused_mla_norm_runtime_args(
+            projected,
+            qw,
+            kw,
+            query,
+            kv,
+            values_base,
+            scale_rows_base,
+            scale_mma_base,
+            angles=angles,
+            cos=cos,
+            sin=sin,
+            kv_rope_dim=kv_rope_dim,
+            kv_swa_out=kv_swa_out,
+        )
+        run_compiled(compiled, args)
 
 
 def mla_norm_mxfp8_fused_grid(
@@ -729,7 +1043,7 @@ def mla_norm_mxfp8_fused_grid(
     quantize_swa_kv: bool = False,
     write_kv_bf16: bool = True,
 ) -> None:
-    """Launch ``FusedMlaNormMxfp8Kernel`` (1 CTA/token, grid=(M, 1, 1), blk=256)."""
+    """Launch ``FusedMlaNormMxfp8Kernel`` (1 CTA/token, grid=(M, 1, 1), blk=224/256)."""
     rows = int(projected.shape[0])
     if rows == 0:
         return
@@ -738,53 +1052,39 @@ def mla_norm_mxfp8_fused_grid(
         device_index = torch.cuda.current_device()
     qw_is_bf16 = qw.dtype == torch.bfloat16
     kw_is_bf16 = kw.dtype == torch.bfloat16
-    spec_key = (
-        int(q_features),
-        int(kv_features),
-        float(epsilon),
-        float(min_amax),
-        qw_is_bf16,
-        kw_is_bf16,
-        bool(incoming_pdl),
-        bool(release_dependents),
-        bool(fuse_kv_rope),
-        bool(split_angles),
-        bool(write_qbf),
-        bool(write_scale_rows),
-        int(kv_rope_dim),
-        bool(quantize_swa_kv),
-        bool(write_kv_bf16),
+    spec_key = _fused_mla_norm_spec_key(
+        q_features=q_features,
+        kv_features=kv_features,
+        epsilon=epsilon,
+        min_amax=min_amax,
+        qw_is_bf16=qw_is_bf16,
+        kw_is_bf16=kw_is_bf16,
+        incoming_pdl=incoming_pdl,
+        release_dependents=release_dependents,
+        fuse_kv_rope=fuse_kv_rope,
+        split_angles=split_angles,
+        write_qbf=write_qbf,
+        write_scale_rows=write_scale_rows,
+        kv_rope_dim=kv_rope_dim,
+        quantize_swa_kv=quantize_swa_kv,
+        write_kv_bf16=write_kv_bf16,
     )
     cache_key = (int(device_index), *spec_key)
-
-    def _p(t: torch.Tensor | None, dtype, fallback: torch.Tensor, align: int = 16):
-        src = fallback if t is None else t
-        return make_ptr(
-            dtype, src.data_ptr(), cute.AddressSpace.gmem, assumed_align=align
-        )
-
-    qw_dt = BFloat16 if qw_is_bf16 else Float32
-    kw_dt = BFloat16 if kw_is_bf16 else Float32
-    cos_stride = int(cos.stride(0)) if (kv_rope_dim > 0 and cos is not None) else 0
-    sin_stride = int(sin.stride(0)) if (kv_rope_dim > 0 and sin is not None) else 0
     with torch.cuda.device(device_index):
-        args = (
-            _p(projected, BFloat16, projected, 16),
-            _p(qw, qw_dt, qw, 16),
-            _p(kw, kw_dt, kw, 16),
-            _p(query, BFloat16, projected, 16),
-            _p(kv, BFloat16, projected, 16),
-            _p(values_base, Uint8, values_base, 16),
-            _p(scale_rows_base, Uint8, scale_mma_base, 4),
-            _p(scale_mma_base, Uint8, scale_mma_base, 16),
-            _p(angles, Float32, projected, 16),
-            _p(cos, Float32, projected, 16),
-            _p(sin, Float32, projected, 16),
-            _p(kv_swa_out, Uint8, scale_mma_base, 16),
-            Int64(cos_stride),
-            Int64(sin_stride),
-            Int32(rows),
-            current_cuda_stream(),
+        args = _fused_mla_norm_runtime_args(
+            projected,
+            qw,
+            kw,
+            query,
+            kv,
+            values_base,
+            scale_rows_base,
+            scale_mma_base,
+            angles=angles,
+            cos=cos,
+            sin=sin,
+            kv_rope_dim=kv_rope_dim,
+            kv_swa_out=kv_swa_out,
         )
         with _FUSED_MLA_NORM_LOCK:
             compiled = _FUSED_MLA_NORM_CACHE.get(cache_key)
@@ -806,9 +1106,7 @@ def mla_norm_mxfp8_fused_grid(
                 quantize_swa_kv=quantize_swa_kv,
                 write_kv_bf16=write_kv_bf16,
             )
-            spec = KernelCompileSpec.from_key(
-                "quantization.mla_norm_mxfp8.fused_grid", 2, spec_key
-            )
+            spec = _fused_mla_norm_compile_spec(spec_key)
             compiled = compile_cute(kernel, *args, compile_spec=spec)
             with _FUSED_MLA_NORM_LOCK:
                 _FUSED_MLA_NORM_CACHE[cache_key] = compiled

@@ -430,6 +430,129 @@ def _emit_segmented_dma_copy(
         )
 
 
+SUPPORTS_DIRECT_DST_TARGETS = True
+SUPPORTS_DATA_DONE_EVENT = True
+PCIE_DMA_AG_SUPPORTS_DIRECT_DST_TARGETS = SUPPORTS_DIRECT_DST_TARGETS
+PCIE_DMA_AG_SUPPORTS_DATA_DONE_EVENT = SUPPORTS_DATA_DONE_EVENT
+
+
+def _normalize_dst_targets(
+    dst_targets: Sequence[
+        tuple[torch.Tensor, Sequence[int], Sequence[int], Sequence[int]]
+    ],
+    *,
+    device: torch.device,
+    world_size: int,
+    active_bytes: tuple[int, ...],
+    src_ranges: Sequence[tuple[int, int]],
+) -> tuple[tuple[int, tuple[int, ...], tuple[int, ...], tuple[int, ...]], ...]:
+    """Validate and lower multi-target direct-dst all-gather specs.
+
+    Each entry in ``dst_targets`` is ``(dst_tensor, src_offsets, dst_offsets, nbytes_per_rank)``,
+    mapping logical byte slice ``[src_offsets[r], src_offsets[r] + nbytes_per_rank[r])`` of rank
+    ``r``'s gathered shard directly into ``dst_tensor`` at byte offset ``dst_offsets[r]``.
+    """
+    specs = tuple(dst_targets)
+    if not specs:
+        raise ValueError("dst_targets must be a non-empty sequence")
+    resolved: list[tuple[int, tuple[int, ...], tuple[int, ...], tuple[int, ...]]] = []
+    for idx, spec in enumerate(specs):
+        if len(spec) != 4:
+            raise ValueError(
+                f"dst_targets[{idx}] must be a 4-tuple (dst, src_offs, dst_offs, nbytes)"
+            )
+        dst, src_offs, dst_offs, lengths = spec
+        if not isinstance(dst, torch.Tensor):
+            raise TypeError(f"dst_targets[{idx}][0] must be a torch.Tensor")
+        if dst.device != device or not dst.is_contiguous():
+            raise ValueError(
+                f"dst_targets[{idx}] must be contiguous on channel device {device}, "
+                f"got device={dst.device} contiguous={dst.is_contiguous()}"
+            )
+        if (
+            len(src_offs) != world_size
+            or len(dst_offs) != world_size
+            or len(lengths) != world_size
+        ):
+            raise ValueError(
+                f"dst_targets[{idx}] offset/length tuples must have length {world_size}"
+            )
+        s_t = tuple(int(v) for v in src_offs)
+        d_t = tuple(int(v) for v in dst_offs)
+        n_t = tuple(int(v) for v in lengths)
+        dst_ptr = int(dst.data_ptr())
+        dst_nbytes = int(dst.numel()) * int(dst.element_size())
+        for src_ptr, src_nbytes in src_ranges:
+            if (
+                src_nbytes > 0
+                and dst_nbytes > 0
+                and src_ptr < dst_ptr + dst_nbytes
+                and dst_ptr < src_ptr + src_nbytes
+            ):
+                raise ValueError(f"dst_targets[{idx}] overlaps source storage")
+        for r in range(world_size):
+            if n_t[r] < 0 or s_t[r] < 0 or d_t[r] < 0:
+                raise ValueError(
+                    f"dst_targets[{idx}] rank {r} has negative offset/length"
+                )
+            if s_t[r] + n_t[r] > active_bytes[r]:
+                raise ValueError(
+                    f"dst_targets[{idx}] rank {r} source span [{s_t[r]}, {s_t[r] + n_t[r]}) "
+                    f"exceeds active_bytes[{r}]={active_bytes[r]}"
+                )
+            if d_t[r] + n_t[r] > dst_nbytes:
+                raise ValueError(
+                    f"dst_targets[{idx}] rank {r} dst span [{d_t[r]}, {d_t[r] + n_t[r]}) "
+                    f"exceeds dst_nbytes={dst_nbytes}"
+                )
+        resolved.append((dst_ptr, s_t, d_t, n_t))
+    written_intervals: list[tuple[int, int, int, int]] = []
+    for idx, (dst_ptr, _s_t, d_t, n_t) in enumerate(resolved):
+        for r in range(world_size):
+            if n_t[r] > 0:
+                written_intervals.append(
+                    (dst_ptr + d_t[r], dst_ptr + d_t[r] + n_t[r], idx, r)
+                )
+    written_intervals.sort(key=lambda item: (item[0], item[1]))
+    for prev, curr in zip(written_intervals, written_intervals[1:]):
+        if curr[0] < prev[1]:
+            raise ValueError(
+                f"dst_targets[{prev[2]}] rank {prev[3]} and dst_targets[{curr[2]}] "
+                f"rank {curr[3]} write overlapping destination slices "
+                f"[{prev[0]}, {prev[1]}) and [{curr[0]}, {curr[1]})"
+            )
+    return tuple(resolved)
+
+
+def _emit_piece_to_targets(
+    copy_fn,
+    piece_scratch_ptr: int,
+    piece_off: int,
+    piece_len: int,
+    rank_idx: int,
+    targets: Sequence[tuple[int, tuple[int, ...], tuple[int, ...], tuple[int, ...]]],
+) -> None:
+    """Clip a received logical piece ``[piece_off, piece_off + piece_len)`` of ``rank_idx``
+    against each direct destination target and issue 0-SM ``copy_fn`` transfers."""
+    if piece_len <= 0:
+        return
+    p_end = piece_off + piece_len
+    for dst_base, src_offs, dst_offs, lengths in targets:
+        t_len = lengths[rank_idx]
+        if t_len <= 0:
+            continue
+        t_start = src_offs[rank_idx]
+        t_end = t_start + t_len
+        ov_start = piece_off if piece_off >= t_start else t_start
+        ov_end = p_end if p_end <= t_end else t_end
+        if ov_end > ov_start:
+            copy_fn(
+                dst_base + dst_offs[rank_idx] + (ov_start - t_start),
+                piece_scratch_ptr + (ov_start - piece_off),
+                ov_end - ov_start,
+            )
+
+
 class PCIeDmaAllReduce:
     """Single-channel ring allreduce over IPC scratch buffers.
 
@@ -437,6 +560,9 @@ class PCIeDmaAllReduce:
     multiple CUDA streams needs separate channels (same contract as the
     oneshot runtime).
     """
+
+    SUPPORTS_DIRECT_DST_TARGETS = SUPPORTS_DIRECT_DST_TARGETS
+    SUPPORTS_DATA_DONE_EVENT = SUPPORTS_DATA_DONE_EVENT
 
     def __init__(
         self,
@@ -827,11 +953,14 @@ class PCIeDmaAllReduce:
         *,
         use_memop: bool,
         extra_streams: Sequence[torch.cuda.Stream] = (),
+        data_done_event: Optional[torch.cuda.Event] = None,
     ) -> None:
         """Drain auxiliary streams and complete the end-of-collective credit handshake."""
         main.wait_stream(self._copy_stream)
         for stream in extra_streams:
             main.wait_stream(stream)
+        if data_done_event is not None:
+            data_done_event.record(main)
         if use_memop:
             # Flush all local scratch reads and 1 -> 0 flag resets at system
             # scope on `main` before signaling peers that scratch is reusable.
@@ -1081,13 +1210,19 @@ class PCIeDmaAllReduce:
 
     def all_gather(
         self,
-        inp: torch.Tensor,
+        inp: Optional[torch.Tensor],
         *,
         plan: Plan,
         out: Optional[torch.Tensor] = None,
         shard_bytes_per_rank: Optional[Sequence[int]] = None,
         segments: Optional[Sequence[torch.Tensor]] = None,
-    ) -> torch.Tensor:
+        dst_targets: Optional[
+            Sequence[tuple[torch.Tensor, Sequence[int], Sequence[int], Sequence[int]]]
+        ] = None,
+        shard_shape: Optional[Sequence[int]] = None,
+        dtype: Optional[torch.dtype] = None,
+        data_done_event: Optional[torch.cuda.Event] = None,
+    ) -> Optional[torch.Tensor]:
         """Experimental Copy-Engine all-gather `[shape] -> [world_size, *shape]`.
 
         Experimental API: opt in by preparing a DMA plan for this channel via
@@ -1107,6 +1242,10 @@ class PCIeDmaAllReduce:
             - Optional ``segments`` supplies disjoint contiguous local source slices
               (e.g., ``(vals_slice, sc_slice)``) sent via back-to-back ``dma_copy``
               transfers into contiguous offsets on peers with zero pack buffer.
+            - Optional ``dst_targets`` lands gathered slices directly into disjoint
+              destination tensors via 0-SM Copy-Engine D2D writes instead of ``out``.
+            - Optional ``data_done_event`` is recorded once all local destination
+              writes complete and before the all-peer exit barrier.
             - Channel submissions must be serialized across invocations and graphs.
         """
 
@@ -1116,22 +1255,43 @@ class PCIeDmaAllReduce:
         ):
             raise TypeError("plan does not contain a prepared DMA channel")
         state.require_runtime(self)
-        if not self.should_all_gather(inp):
+        if dst_targets is not None:
+            if out is not None:
+                raise ValueError("DMA all_gather cannot combine out and dst_targets")
+            return state.run_all_gather(
+                inp,
+                out=None,
+                shard_bytes_per_rank=shard_bytes_per_rank,
+                segments=segments,
+                dst_targets=dst_targets,
+                shard_shape=shard_shape,
+                dtype=dtype,
+                data_done_event=data_done_event,
+            )
+        if inp is None or not self.should_all_gather(inp):
+            shape_desc = None if inp is None else tuple(inp.shape)
+            dtype_desc = None if inp is None else inp.dtype
             raise ValueError(
                 "input does not satisfy ring allgather requirements "
-                f"(shape={tuple(inp.shape)}, dtype={inp.dtype})"
+                f"(shape={shape_desc}, dtype={dtype_desc})"
             )
         if out is None:
             out = torch.empty(
                 (self.world_size, *inp.shape), dtype=inp.dtype, device=inp.device
             )
-        if shard_bytes_per_rank is None and segments is None:
+        if (
+            shard_bytes_per_rank is None
+            and segments is None
+            and data_done_event is None
+        ):
             return state.run_all_gather(inp, out=out)
         kwargs = {}
         if shard_bytes_per_rank is not None:
             kwargs["shard_bytes_per_rank"] = shard_bytes_per_rank
         if segments is not None:
             kwargs["segments"] = segments
+        if data_done_event is not None:
+            kwargs["data_done_event"] = data_done_event
         return state.run_all_gather(inp, out=out, **kwargs)
 
     def all_gather_to_dst(
@@ -1142,6 +1302,7 @@ class PCIeDmaAllReduce:
         out: Optional[torch.Tensor] = None,
         shard_bytes_per_rank: Optional[Sequence[int]] = None,
         segments: Optional[Sequence[torch.Tensor]] = None,
+        data_done_event: Optional[torch.cuda.Event] = None,
     ) -> torch.Tensor:
         """Zero-SM Copy-Engine all-gather directly into ``out`` (0 ``CopyLaunch`` SMs).
 
@@ -1172,6 +1333,46 @@ class PCIeDmaAllReduce:
             shard_bytes_per_rank=shard_bytes_per_rank,
             segments=segments,
             zero_sm_copy=True,
+            data_done_event=data_done_event,
+        )
+
+    def all_gather_to_dst_targets(
+        self,
+        inp: Optional[torch.Tensor],
+        dst_targets: Sequence[
+            tuple[torch.Tensor, Sequence[int], Sequence[int], Sequence[int]]
+        ],
+        *,
+        plan: Plan,
+        shard_bytes_per_rank: Optional[Sequence[int]] = None,
+        segments: Optional[Sequence[torch.Tensor]] = None,
+        shard_shape: Optional[Sequence[int]] = None,
+        dtype: Optional[torch.dtype] = None,
+        data_done_event: Optional[torch.cuda.Event] = None,
+    ) -> None:
+        """Zero-SM multi-target Copy-Engine all-gather landing directly into disjoint
+        destination slices ``[(dst_tensor, src_offs, dst_offs, nbytes_per_rank), ...]``.
+
+        Pipelines per-piece Copy-Engine D2D writes directly into final rank slices on
+        ``_ag_copy_stream`` with zero SM unpack launches and zero extra VRAM.
+        """
+        state = require_prepared(plan, "comm.pcie", self.device)
+        if not hasattr(state, "require_runtime") or not hasattr(
+            state, "run_all_gather"
+        ):
+            raise TypeError("plan does not contain a prepared DMA channel")
+        state.require_runtime(self)
+        self._run_prepared_all_gather(
+            inp,
+            out=None,
+            state=state,
+            shard_bytes_per_rank=shard_bytes_per_rank,
+            segments=segments,
+            zero_sm_copy=True,
+            dst_targets=dst_targets,
+            shard_shape=shard_shape,
+            dtype=dtype,
+            data_done_event=data_done_event,
         )
 
     def all_gather_to_scratch(
@@ -1783,53 +1984,84 @@ class PCIeDmaAllReduce:
 
     def _run_prepared_all_gather(
         self,
-        inp: torch.Tensor,
+        inp: Optional[torch.Tensor],
         *,
         out: Optional[torch.Tensor],
         state,
         shard_bytes_per_rank: Optional[Sequence[int]] = None,
         segments: Optional[Sequence[torch.Tensor]] = None,
         zero_sm_copy: bool = False,
-    ) -> torch.Tensor:
+        dst_targets: Optional[
+            Sequence[tuple[torch.Tensor, Sequence[int], Sequence[int], Sequence[int]]]
+        ] = None,
+        shard_shape: Optional[Sequence[int]] = None,
+        dtype: Optional[torch.dtype] = None,
+        data_done_event: Optional[torch.cuda.Event] = None,
+    ) -> Optional[torch.Tensor]:
         state.require_runtime(self)
         torch.cuda.set_device(self.device)
-        if not self.should_all_gather(inp):
-            raise ValueError(
-                "input does not satisfy ring allgather requirements "
-                f"(shape={tuple(inp.shape)}, dtype={inp.dtype})"
-            )
-        expected_shape = (self.world_size, *inp.shape)
-        if (
-            out is None
-            or tuple(out.shape) != expected_shape
-            or out.dtype != inp.dtype
-            or out.device != self.device
-            or not out.is_contiguous()
-        ):
-            raise ValueError(
-                f"DMA all_gather output must be contiguous {expected_shape} {inp.dtype}"
-            )
-        in_bytes = inp.numel() * inp.element_size()
-        if (
-            inp.data_ptr() < out.data_ptr() + out.nbytes
-            and out.data_ptr() < inp.data_ptr() + in_bytes
-        ):
-            raise ValueError(
-                "DMA all_gather requires disjoint input and output storage"
-            )
+        if inp is not None:
+            if not self.should_all_gather(inp):
+                raise ValueError(
+                    "input does not satisfy ring allgather requirements "
+                    f"(shape={tuple(inp.shape)}, dtype={inp.dtype})"
+                )
+            elem = inp.element_size()
+            shard_elems = inp.numel()
+            in_base = inp.data_ptr()
+            in_shape = tuple(inp.shape)
+            in_dtype = inp.dtype
+        else:
+            if self._closed:
+                raise ValueError("PCIe DMA channel is closed")
+            if (
+                dst_targets is None
+                or segments is None
+                or shard_shape is None
+                or dtype is None
+            ):
+                raise ValueError(
+                    "inp=None requires dst_targets, segments, shard_shape, and dtype"
+                )
+            if dtype not in ALL_TO_ALL_DTYPES:
+                raise ValueError(f"unsupported DMA all_gather dtype={dtype}")
+            in_shape = tuple(int(d) for d in shard_shape)
+            in_dtype = dtype
+            elem = int(dtype.itemsize)
+            shard_elems = 1
+            for d in in_shape:
+                if d < 0:
+                    raise ValueError(f"invalid shard_shape={in_shape}")
+                shard_elems *= d
+            if (
+                shard_elems <= 0
+                or shard_elems % 8 != 0
+                or (shard_elems * elem) % 16 != 0
+            ):
+                raise ValueError(
+                    f"shard_shape={in_shape} numel={shard_elems} bytes={shard_elems * elem} "
+                    "must be positive, divisible by 8 elements, and 16-byte aligned"
+                )
+            if shard_elems * elem > self.shard_capacity:
+                raise ValueError(
+                    f"shard bytes ({shard_elems * elem}) exceeds channel shard_capacity ({self.shard_capacity})"
+                )
+            in_base = 0
         if self.world_size == 16:
-            if segments is not None or shard_bytes_per_rank is not None or zero_sm_copy:
+            if (
+                segments is not None
+                or shard_bytes_per_rank is not None
+                or zero_sm_copy
+                or dst_targets is not None
+                or data_done_event is not None
+            ):
                 raise ValueError(
                     "4x4 TP=16 DMA all_gather does not support segments, "
-                    "shard_bytes_per_rank, or zero_sm_copy"
+                    "shard_bytes_per_rank, zero_sm_copy, dst_targets, or data_done_event"
                 )
-            return self._run_prepared_all_gather_4x4(inp, out=out)
-        kernels = self._kernels
         world = self.world_size
         rank = self.rank
         nxt = (rank + 1) % world
-        elem = inp.element_size()
-        shard_elems = inp.numel()
         shard_bytes = shard_elems * elem
         active_bytes = _normalize_shard_bytes_per_rank(
             shard_bytes_per_rank, world_size=world, shard_bytes=shard_bytes
@@ -1841,13 +2073,48 @@ class PCIeDmaAllReduce:
             local_bytes=local_bytes,
             shard_bytes=shard_bytes,
         )
+        resolved_targets = None
+        if dst_targets is not None:
+            src_ranges = (
+                src_segments if src_segments is not None else ((in_base, shard_bytes),)
+            )
+            resolved_targets = _normalize_dst_targets(
+                dst_targets,
+                device=self.device,
+                world_size=world,
+                active_bytes=active_bytes,
+                src_ranges=src_ranges,
+            )
+            base = 0
+        else:
+            expected_shape = (self.world_size, *in_shape)
+            if (
+                out is None
+                or tuple(out.shape) != expected_shape
+                or out.dtype != in_dtype
+                or out.device != self.device
+                or not out.is_contiguous()
+            ):
+                raise ValueError(
+                    f"DMA all_gather output must be contiguous {expected_shape} {in_dtype}"
+                )
+            if (
+                inp is not None
+                and in_base < out.data_ptr() + out.nbytes
+                and out.data_ptr() < in_base + shard_bytes
+            ):
+                raise ValueError(
+                    "DMA all_gather requires disjoint input and output storage"
+                )
+            base = out.data_ptr()
+        if self.world_size == 16:
+            return self._run_prepared_all_gather_4x4(inp, out=out)
+        kernels = self._kernels
         pieces = self._pick_ag_pieces(shard_elems, shard_bytes)
         piece_elems = shard_elems // pieces
         piece_bytes = piece_elems * elem
         steps = world - 1
 
-        base = out.data_ptr()
-        in_base = inp.data_ptr()
         main = torch.cuda.current_stream(self.device)
         copy_stream = self._copy_stream
         flag_stream = self._flag_stream
@@ -1875,15 +2142,34 @@ class PCIeDmaAllReduce:
         is_sym_tp3 = use_1hop and active_bytes[0] == active_bytes[1] == active_bytes[2]
         sym_skip_phase_lock = is_sym_tp3 and sym_ag_mode in (1, 3)
         sym_ce_copy = is_sym_tp3 and sym_ag_mode in (2, 3)
-        eff_zero_sm_copy = bool(zero_sm_copy or sym_ce_copy)
+        eff_zero_sm_copy = bool(
+            zero_sm_copy or sym_ce_copy or resolved_targets is not None
+        )
         local_copy = kernels.dma_copy if eff_zero_sm_copy else kernels.dma_sm_copy
         self._input_ready.record(main)
         local_stream.wait_event(self._input_ready)
-        # Copy local shard into output[rank] on local_stream via SM copy by default
-        # (or Copy-Engine dma_copy when zero_sm_copy=True or sym_ag_fast_mode in (2, 3)).
+        # Copy local shard into output[rank] (or direct targets) on local_stream via SM copy by default
+        # (or Copy-Engine dma_copy when zero_sm_copy=True, dst_targets is set, or sym_ag_fast_mode in (2, 3)).
         if local_bytes > 0:
             with torch.cuda.stream(local_stream):
-                if src_segments is not None:
+                if resolved_targets is not None:
+                    for dst_base, src_offs, dst_offs, lengths in resolved_targets:
+                        s_off = src_offs[rank]
+                        d_off = dst_offs[rank]
+                        n = lengths[rank]
+                        if n <= 0:
+                            continue
+                        if src_segments is not None:
+                            _emit_segmented_dma_copy(
+                                kernels.dma_copy,
+                                dst_base + d_off,
+                                src_segments,
+                                s_off,
+                                n,
+                            )
+                        else:
+                            kernels.dma_copy(dst_base + d_off, in_base + s_off, n)
+                elif src_segments is not None:
                     local_copy_fn = (
                         kernels.dma_copy
                         if eff_zero_sm_copy
@@ -2020,11 +2306,21 @@ class PCIeDmaAllReduce:
                         if src_len > 0:
                             with torch.cuda.stream(local_stream):
                                 local_stream.wait_event(lev)
-                                local_copy(
-                                    base + src_peer * shard_bytes + src_off,
-                                    self._scratch_ptr(rank, k) + src_off,
-                                    src_len,
-                                )
+                                if resolved_targets is not None:
+                                    _emit_piece_to_targets(
+                                        kernels.dma_copy,
+                                        self._scratch_ptr(rank, k) + src_off,
+                                        src_off,
+                                        src_len,
+                                        src_peer,
+                                        resolved_targets,
+                                    )
+                                else:
+                                    local_copy(
+                                        base + src_peer * shard_bytes + src_off,
+                                        self._scratch_ptr(rank, k) + src_off,
+                                        src_len,
+                                    )
                         if (k + 1 < steps) or (p + 1 < pieces):
                             self._tp3_phase_lock_step(
                                 main=main,
@@ -2092,17 +2388,29 @@ class PCIeDmaAllReduce:
                         if p_len > 0:
                             with torch.cuda.stream(local_stream):
                                 local_stream.wait_event(lev)
-                                local_copy(
-                                    base + src_peer * shard_bytes + p_off,
-                                    self._scratch_ptr(rank, k) + p_off,
-                                    p_len,
-                                )
+                                if resolved_targets is not None:
+                                    _emit_piece_to_targets(
+                                        kernels.dma_copy,
+                                        self._scratch_ptr(rank, k) + p_off,
+                                        p_off,
+                                        p_len,
+                                        src_peer,
+                                        resolved_targets,
+                                    )
+                                else:
+                                    local_copy(
+                                        base + src_peer * shard_bytes + p_off,
+                                        self._scratch_ptr(rank, k) + p_off,
+                                        p_len,
+                                    )
 
             # All-peer exit barrier guarantees both peers finished reading their
             # scratch slots and resetting data flags before any rank enters a
             # subsequent collective or graph replay.
             main.wait_stream(copy_stream)
             main.wait_stream(local_stream)
+            if data_done_event is not None:
+                data_done_event.record(main)
             if use_memop:
                 kernels.dma_memop_barrier_sys()
                 for k in range(steps):
@@ -2182,14 +2490,27 @@ class PCIeDmaAllReduce:
                 if recv_len > 0:
                     with torch.cuda.stream(local_stream):
                         local_stream.wait_event(add_done[p])
-                        local_copy(
-                            piece_ptr(recv_chunk, p),
-                            scratch_piece(rank, k, p),
-                            recv_len,
-                        )
+                        if resolved_targets is not None:
+                            _emit_piece_to_targets(
+                                kernels.dma_copy,
+                                scratch_piece(rank, k, p),
+                                p * piece_bytes,
+                                recv_len,
+                                recv_chunk,
+                                resolved_targets,
+                            )
+                        else:
+                            local_copy(
+                                piece_ptr(recv_chunk, p),
+                                scratch_piece(rank, k, p),
+                                recv_len,
+                            )
 
         self._finish_done_barrier(
-            main, use_memop=use_memop, extra_streams=(local_stream,)
+            main,
+            use_memop=use_memop,
+            extra_streams=(local_stream,),
+            data_done_event=data_done_event,
         )
         return out
 
@@ -3871,6 +4192,8 @@ __all__ = [
     "PCIE_DMA_A2A_SUPPORTS_SM_LOCAL_COPY",
     "PCIE_DMA_AG_SUPPORTS_1HOP",
     "PCIE_DMA_AG_SUPPORTS_ASYMMETRIC_SHARDS",
+    "PCIE_DMA_AG_SUPPORTS_DATA_DONE_EVENT",
+    "PCIE_DMA_AG_SUPPORTS_DIRECT_DST_TARGETS",
     "PCIE_DMA_AG_SUPPORTS_SCRATCH_VIEWS",
     "PCIE_DMA_AG_SUPPORTS_TO_DST",
     "PCIE_DMA_RS_SUPPORTS_1HOP",
@@ -3878,5 +4201,7 @@ __all__ = [
     "PCIE_DMA_SUPPORTS_PHASE_LOCK",
     "PCIE_DMA_SUPPORTS_RS_AG_SLOTS",
     "PCIeDmaAllReduce",
+    "SUPPORTS_DATA_DONE_EVENT",
+    "SUPPORTS_DIRECT_DST_TARGETS",
     "supports_segmented_all_gather",
 ]

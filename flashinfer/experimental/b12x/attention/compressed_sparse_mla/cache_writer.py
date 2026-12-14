@@ -139,13 +139,16 @@ def _cache_writer_pdl_key(query_payload, ordinal):
     cache_kind = (
         query_payload.get("cache_kind") if isinstance(query_payload, Mapping) else None
     )
+    max_rows = (
+        query_payload.get("max_rows") if isinstance(query_payload, Mapping) else None
+    )
     if not cache_writer_uses_pdl(
         cache_format=cache_format,
         cache_kind=cache_kind,
         snapshot_tokens=snapshot_tokens,
     ):
         return (False,)
-    return (_cache_writer_pdl_enabled(ordinal),)
+    return (_cache_writer_pdl_enabled(ordinal, num_tokens=max_rows),)
 
 
 @program_cache(scope="preparation", context_key=_cache_writer_pdl_key)

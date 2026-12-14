@@ -282,3 +282,130 @@ def test_prepared_compressor_high_state_id_uses_int64_offsets():
     finally:
         result.close()
         session.close()
+
+
+def test_strided_vg_capability_and_binding_cpu(monkeypatch):
+    """CPU-only contract check for SUPPORTS_STRIDED_VG and strided values/gates binding."""
+    import types
+
+    pytest.importorskip("cutlass")
+    pytest.importorskip("cuda.bindings.driver")
+
+    assert op.SUPPORTS_STRIDED_VG is True
+    assert op.supports_strided_vg() is True
+    assert _impl.SUPPORTS_STRIDED_VG is True
+    assert _impl.supports_strided_vg() is True
+
+    cpu = torch.device("cpu")
+    fused_vg = torch.empty((4, 1024), dtype=torch.float32, device=cpu)
+    values = fused_vg[:, :512]
+    gates = fused_vg[:, 512:]
+    assert not values.is_contiguous() and not gates.is_contiguous()
+    assert values.stride() == (1024, 1) and gates.stride() == (1024, 1)
+
+    _impl._need_2d_row_strided("values", values, (4, 512), torch.float32, cpu)
+    _impl._need_2d_row_strided("gates", gates, (4, 512), torch.float32, cpu)
+
+    # Reject non-unit inner stride or overlapping row stride.
+    with pytest.raises(ValueError, match="invalid values"):
+        _impl._need_2d_row_strided(
+            "values", values.transpose(0, 1), (512, 4), torch.float32, cpu
+        )
+    overlapping = torch.as_strided(fused_vg, (4, 512), (256, 1))
+    with pytest.raises(ValueError, match="invalid values"):
+        _impl._need_2d_row_strided("values", overlapping, (4, 512), torch.float32, cpu)
+
+    # Verify _bind_state captures strided row strides and rejects aliased mutable output
+    # even when overlap occurs strictly in upper rows beyond numel() * element_size().
+    fake_caps = types.SimpleNamespace(
+        device=cpu, max_tokens=4, max_requests=2, max_states=2, ratio=2, head_dim=512
+    )
+    fake_state = types.SimpleNamespace(caps=fake_caps, compiled=object())
+    monkeypatch.setattr(
+        "b12x.attention.mla_compress._cute.pointers",
+        lambda tensors: tuple(t.data_ptr() for t in tensors),
+    )
+    common = dict(
+        values=values,
+        gates=gates,
+        weight=torch.ones(512, dtype=torch.float32, device=cpu),
+        query_start_loc=torch.zeros(3, dtype=torch.int32, device=cpu),
+        positions=torch.zeros(2, dtype=torch.int64, device=cpu),
+        state_ids=torch.zeros(2, dtype=torch.int64, device=cpu),
+        destination_slots=torch.zeros(4, dtype=torch.int64, device=cpu),
+        live_counts=torch.zeros(2, dtype=torch.int32, device=cpu),
+        pending_values=torch.zeros((2, 512), dtype=torch.float32, device=cpu),
+        pending_gates=torch.zeros((2, 512), dtype=torch.float32, device=cpu),
+        pending_position=torch.zeros(2, dtype=torch.int64, device=cpu),
+        out=torch.zeros((4, 512), dtype=torch.bfloat16, device=cpu),
+        emitted=torch.zeros(4, dtype=torch.bool, device=cpu),
+        emitted_slots=torch.zeros(4, dtype=torch.int64, device=cpu),
+    )
+    binding = _impl._bind_state(fake_state, **common)
+    assert binding.val_row_stride == 1024
+    assert binding.gate_row_stride == 1024
+
+    # Upper-row overlap counterexample: out at bytes [10240, 14336) overlaps gates[2] & values[3].
+    raw_u8 = fused_vg.view(torch.uint8).reshape(-1)
+    aliased_out = raw_u8[10240:14336].view(torch.bfloat16).view(4, 512)
+    with pytest.raises(ValueError, match="must not overlap"):
+        _impl._bind_state(fake_state, **{**common, "out": aliased_out})
+
+    # pending_values overlapping upper rows of strided values/gates must also be rejected.
+    aliased_pending = raw_u8[12288:16384].view(torch.float32).view(2, 512)
+    with pytest.raises(ValueError, match="must not overlap"):
+        _impl._bind_state(fake_state, **{**common, "pending_values": aliased_pending})
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize(
+    ("ratio", "row_stride"),
+    [
+        (2, 1024),  # 16B-aligned vectorized fused V/G view
+        (2, 513),  # unaligned row stride -> scalar fallback path
+        (1, 640),  # ratio-1 strided BF16 view
+    ],
+)
+def test_strided_vg_compress_and_commit_gpu_parity(ratio: int, row_stride: int):
+    """GPU parity for strided values/gates across aligned, scalar-fallback, and ratio-2 carry."""
+    session, result, plan, owned = _prepared(ratio=ratio)
+    device = owned["values"].device
+    try:
+        if ratio == 2:
+            if row_stride == 1024:
+                fused_vg = torch.empty((12, 1024), dtype=torch.float32, device=device)
+                owned["values"] = fused_vg[:, :512]
+                owned["gates"] = fused_vg[:, 512:]
+            else:
+                v_backing = torch.empty(
+                    (12, row_stride), dtype=torch.float32, device=device
+                )
+                g_backing = torch.empty(
+                    (12, row_stride), dtype=torch.float32, device=device
+                )
+                owned["values"] = v_backing[:, :512]
+                owned["gates"] = g_backing[:, :512]
+        else:
+            v_backing = torch.empty(
+                (12, row_stride), dtype=torch.bfloat16, device=device
+            )
+            owned["values"] = v_backing[:, :512]
+
+        binding = op.bind(plan, **owned)
+        assert binding.val_row_stride == row_stride
+        state = {}
+        # Two sequential steps exercise both odd-length carry stash and cross-step commit.
+        for step, (lengths, positions, ids, seed) in enumerate(
+            (
+                ([3, 2, 1], [0, 1, 2], [0, 1, 2], 101 + ratio * 10 + row_stride),
+                ([2, 3, 2], [3, 3, 3], [0, 1, 2], 202 + ratio * 10 + row_stride),
+            )
+        ):
+            kwargs = _prepare(binding, lengths, positions, ids, seed)
+            expected = streaming_reference(**kwargs, state=state)
+            op.run(binding)
+            torch.cuda.synchronize(device)
+            _assert_result(binding, expected)
+    finally:
+        result.close()
+        session.close()
