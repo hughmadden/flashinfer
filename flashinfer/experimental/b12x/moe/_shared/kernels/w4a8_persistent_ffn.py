@@ -2144,17 +2144,26 @@ class W4A8PersistentFFNMegakernel:
                     * Int64(2)
                 )
 
-        if cutlass.const_expr(self.use_pdl):
-            cute.arch.griddepcontrol_wait()
-
-        # Load epoch and build 96-bit valid token bitmask + tight live prefix m_live
-        if tid == Int32(0):
-            if cutlass.const_expr(self.world_size > 1):
+        # Hoist only truly immutable peer_ptrs setup ahead of griddepcontrol_wait().
+        # Mutable/dynamic reads (epoch, num_valid_tokens, positions) stay after
+        # griddepcontrol_wait() to avoid stale-RO / RAW hazards against preceding
+        # PDL producers.
+        self_inbox_base = Int64(0)
+        if cutlass.const_expr(self.world_size > 1):
+            if tid == Int32(0):
                 pp_base = get_ptr_as_int64(peer_ptrs, Int64(0))
                 pb0, pb1, pb2, pb3 = load_peer_bases(pp_base)
                 self_inbox_base = select_peer_base(
                     rank, pb0, pb1, pb2, pb3, world_size=self.world_size
                 )
+
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_wait()
+
+        # Load persistent epoch and mutable prologue metadata after PDL wait, then
+        # publish all prologue SMEM state.
+        if tid == Int32(0):
+            if cutlass.const_expr(self.world_size > 1):
                 ep_u = ld_relaxed_gpu_u32(
                     self_inbox_base
                     + Int64(self.inbox_ctrl_off + PUSH_V2_CTRL_EPOCH_W1_OFF)
@@ -6497,8 +6506,9 @@ class W4A8PersistentFFNMegakernel:
 
         # =====================================================================
         # PHASE 5 (optional): Fused Post-FFN RMSNorm + MXFP8 Quant (`J_PN`)
-        # Multi-tile (16 tok/CTA) lock-free bid dispatch; idle CTAs (bid >= total_pn)
-        # skip xf_all_done spin-wait completely (cta_done_count enforces global completion)!
+        # Dynamic pn_cursor work-stealing: the first total_pn CTAs to finish
+        # Phase 3 claim J_PN chunks without stalling on static bid 0..total_pn-1;
+        # surplus CTAs skip the global atomic via a read-only fast-path check.
         # =====================================================================
         if cutlass.const_expr(self.fuse_post_mhc):
             pn_tiles = (
@@ -6507,8 +6517,9 @@ class W4A8PersistentFFNMegakernel:
                 else ((m_tokens + Int32(15)) >> Int32(4))
             )
             total_pn = Int32(PUSH_V2_CHUNKS) * pn_tiles
-            if bid < total_pn:
-                tid_pn = read_tid_x_barrier()
+            tid_pn = read_tid_x_barrier()
+            pn_idx = self._claim_pn_task(tid_pn, ws_base, smem_task0, total_pn)
+            if pn_idx < total_pn:
                 if tid_pn == Int32(0):
                     spin_wait_ge_u32(
                         ws_base + Int64(self._ws_off_xf_all_done),
@@ -6519,7 +6530,6 @@ class W4A8PersistentFFNMegakernel:
                 pm_next_norm_out_base = get_ptr_as_int64(pm_next_norm_out, Int64(0))
                 pm_next_a_vals_base = get_ptr_as_int64(pm_next_a_vals, Int64(0))
                 pm_next_a_smma_base = get_ptr_as_int64(pm_next_a_smma, Int64(0))
-                pn_idx = bid
                 while pn_idx < total_pn:
                     pn_k = pn_idx % Int32(PUSH_V2_CHUNKS)
                     pn_t = pn_idx // Int32(PUSH_V2_CHUNKS)
@@ -6542,7 +6552,33 @@ class W4A8PersistentFFNMegakernel:
                         pm_emit_mxfp8,
                         pm_mma_tile_m_stride,
                     )
-                    pn_idx = pn_idx + Int32(self.grid_ctas)
+                    if total_pn <= Int32(self.grid_ctas):
+                        pn_idx = total_pn
+                    else:
+                        pn_idx = self._claim_pn_task(
+                            tid_pn, ws_base, smem_task0, total_pn
+                        )
+
+    @cute.jit
+    def _claim_pn_task(
+        self,
+        tid_pn: Int32,
+        ws_base: Int64,
+        smem_task0: Int32,
+        total_pn: Int32,
+    ) -> Int32:
+        cute.arch.sync_threads()
+        if tid_pn == Int32(0):
+            pn_next = total_pn
+            if ld_relaxed_gpu_u32(
+                ws_base + Int64(self._ws_off_pn_cursor)
+            ) < total_pn.to(Uint32):
+                pn_next = atom_add_acq_rel_gpu_i32(
+                    ws_base + Int64(self._ws_off_pn_cursor), Int32(1)
+                )
+            st_shared_i32(smem_task0, pn_next)
+        cute.arch.sync_threads()
+        return ld_shared_i32(smem_task0)
 
     @cute.jit
     def _final_cta_reset(
@@ -6558,10 +6594,12 @@ class W4A8PersistentFFNMegakernel:
         ctrl_reset_words: cutlass.Constexpr,
     ):
         # =====================================================================
-        # Final CTA Self-Reset + Epoch Advance + PDL Launch Dependents
+        # Final CTA Self-Reset + Epoch Advance + Early PDL Launch Dependents
         # =====================================================================
         cute.arch.sync_threads()
         if tid == Int32(0):
+            # atom.acq_rel.gpu releases all CTA output stores prior to sync_threads()
+            # at GPU scope as cta_done_count elects the final CTA.
             prev_cta = atom_add_acq_rel_gpu_i32(
                 ws_base + Int64(self._ws_off_cta_done_count), Int32(1)
             )
@@ -6570,6 +6608,12 @@ class W4A8PersistentFFNMegakernel:
                 Int32(1) if prev_cta == Int32(self.grid_ctas - 1) else Int32(0),
             )
         cute.arch.sync_threads()
+        # Every CTA has completed and released all output stores; fire PDL BEFORE
+        # the final CTA's internal workspace reset so the dependent grid's
+        # prologue overlaps workspace counter/table zeroing. Non-last CTAs exit
+        # immediately.
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_launch_dependents()
 
         if ld_shared_i32(smem_flag) == Int32(1):
             # Read num_groups BEFORE zeroing _ws_off_ctrl!
@@ -6666,9 +6710,6 @@ class W4A8PersistentFFNMegakernel:
                     ep_next = ld_shared_i32(smem_epoch_w1).to(Uint32) + Uint32(1)
                     st_global_cg_u32(ws_base + Int64(self._ws_off_epoch), ep_next)
                 cute.arch.fence_acq_rel_gpu()
-        cute.arch.sync_threads()
-        if cutlass.const_expr(self.use_pdl):
-            cute.arch.griddepcontrol_launch_dependents()
 
 
 # -----------------------------------------------------------------------------
@@ -6779,7 +6820,7 @@ def _compile_w4a8_persistent_ffn_cached(
             Float32(1e-6),  # pm_norm_eps
             Float32(0.0),  # pm_min_amax
             current_cuda_stream(),
-            compile_spec=KernelCompileSpec.from_key("moe.w4a8.persistent_ffn", 33, key),
+            compile_spec=KernelCompileSpec.from_key("moe.w4a8.persistent_ffn", 34, key),
         )
         # Eagerly materialize device CUDA module on this rank's context so concurrent
         # multi-GPU Push-v2 launches never trigger lazy cuModuleLoadData context syncs.

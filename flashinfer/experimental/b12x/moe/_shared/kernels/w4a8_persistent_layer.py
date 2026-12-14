@@ -732,17 +732,26 @@ class W4A8PersistentLayerMegakernel(W4A8PersistentFFNMegakernel):
                     * Int64(2)
                 )
 
-        if cutlass.const_expr(self.use_pdl):
-            cute.arch.griddepcontrol_wait()
-
-        # Load persistent epoch(s) and build 96-bit valid token bitmask + tight m_live
-        if tid == Int32(0):
-            if cutlass.const_expr(self.world_size > 1):
+        # Hoist only truly immutable peer_ptrs setup ahead of griddepcontrol_wait().
+        # Mutable/dynamic reads (epoch, num_valid_tokens, positions) stay after
+        # griddepcontrol_wait() to avoid stale-RO / RAW hazards against preceding
+        # PDL producers.
+        self_inbox_base = Int64(0)
+        if cutlass.const_expr(self.world_size > 1):
+            if tid == Int32(0):
                 pp_base = get_ptr_as_int64(peer_ptrs, Int64(0))
                 pb0, pb1, pb2, pb3 = load_peer_bases(pp_base)
                 self_inbox_base = select_peer_base(
                     rank, pb0, pb1, pb2, pb3, world_size=self.world_size
                 )
+
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_wait()
+
+        # Load persistent epoch(s) and mutable prologue metadata after PDL wait,
+        # then publish all prologue SMEM state.
+        if tid == Int32(0):
+            if cutlass.const_expr(self.world_size > 1):
                 if cutlass.const_expr(self.full_tail):
                     ep_w0 = ld_relaxed_gpu_u32(
                         self_inbox_base
@@ -1772,7 +1781,7 @@ def _compile_w4a8_persistent_layer_cached(
             Float32(0.0),  # pm_min_amax
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "moe.w4a8.persistent_layer", 35, key
+                "moe.w4a8.persistent_layer", 36, key
             ),
         )
         # Eagerly materialize CUDA module on this device before multi-GPU collective launch

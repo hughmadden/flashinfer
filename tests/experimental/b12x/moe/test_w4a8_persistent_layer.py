@@ -2016,3 +2016,257 @@ def test_real_2gpu_tp2_persistent_ffn_1152(csf_inline: bool, m_tokens: int):
     assert cos_mlp > 0.998, (
         f"2-GPU TP=2 FFN cos={cos_mlp:.6f} (M={m_tokens}, csf={csf_inline})"
     )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_full_tail_fused_post_mhc_pn_reclaim_loop_gpu() -> None:
+    """Exercise the Phase 5 `total_pn > grid_ctas` pn_cursor re-claim loop on GPU."""
+    from b12x.moe._shared.kernels.persistent_layer._push_v2 import PUSH_V2_CHUNKS
+
+    device = _require_sm120_188sm()
+    m_tokens = 96
+    ctas_per_sm = 1
+    sm_count = int(torch.cuda.get_device_properties(device).multi_processor_count)
+    pn_tiles = (m_tokens + 15) // 16
+    total_pn = PUSH_V2_CHUNKS * pn_tiles
+    grid_ctas = sm_count * ctas_per_sm
+    assert total_pn > grid_ctas, (
+        f"Expected total_pn ({total_pn}) > grid_ctas ({grid_ctas}) to exercise re-claim loop"
+    )
+
+    b = _get_bundle(384, 768, device)
+    oa = b["oa"]
+    max_rows = resolve_layer_max_rows(m_tokens)
+    inp = _make_runtime_inputs(m_tokens, oa, device, seed=6960)
+    ffn_norm = b["ffn_norm_bf16"]
+    next_norm = (
+        torch.randn((H,), dtype=torch.bfloat16, device=device) * 0.25 + 1.0
+    ).contiguous()
+
+    ws = torch.zeros(
+        persistent_layer_workspace_nbytes(
+            768, max_rows=max_rows, oa=oa, full_tail=True
+        ),
+        dtype=torch.uint8,
+        device=device,
+    )
+    out = torch.empty((m_tokens, H), dtype=torch.bfloat16, device=device)
+    r1 = torch.empty((m_tokens, LAYER_HC, H), dtype=torch.bfloat16, device=device)
+    fp = torch.empty((m_tokens, LAYER_HC), dtype=torch.float32, device=device)
+    fpo = torch.empty((m_tokens, LAYER_HC), dtype=torch.float32, device=device)
+    fc = torch.empty((m_tokens, LAYER_HC, LAYER_HC), dtype=torch.float32, device=device)
+    next_resid = torch.empty(
+        (m_tokens, LAYER_HC, H), dtype=torch.bfloat16, device=device
+    )
+    next_norm_out = torch.empty((m_tokens, H), dtype=torch.bfloat16, device=device)
+    next_a_vals = torch.empty((m_tokens, H), dtype=torch.float8_e4m3fn, device=device)
+    m_tiles = (m_tokens + 127) // 128
+    next_a_smma = torch.zeros(
+        (m_tiles * (H // 128) * 512,), dtype=torch.uint8, device=device
+    )
+
+    rep = b["rep"]
+    # Run twice back-to-back on the same workspace to verify both the re-claim loop
+    # and _final_cta_reset clearing pn_cursor cleanly across launches.
+    for _ in range(2):
+        launch_w4a8_persistent_layer(
+            mode="full_tail",
+            o_attn=inp["o_attn"],
+            cos_sin=inp["cos_sin"],
+            wo_a_vals=b["wo_a_vals"],
+            wo_a_scale_mma=b["wo_a_scale_mma"],
+            wo_b_vals=b["wo_b_vals"],
+            wo_b_scale_mma=b["wo_b_scale_mma"],
+            resid0=inp["resid0"],
+            attn_post=inp["attn_post"],
+            attn_comb=inp["attn_comb"],
+            attn_pre=inp["attn_pre"],
+            fn=b["fn"],
+            hc_scale=b["hc_scale"],
+            hc_base=b["hc_base"],
+            ffn_norm=ffn_norm,
+            resid1=r1,
+            ffn_pre=fp,
+            ffn_post=fpo,
+            ffn_comb=fc,
+            w_router=b["w_router"],
+            correction_bias=b["cb"],
+            w13_rp=rep.w13_rp,
+            w13_sfb=b["csf_w13_sfb"],
+            w2_rp=rep.w2_rp,
+            w2_sfb=b["csf_w2_sfb"],
+            sh_gu_vals=b["sh_gu_w"].weight.values,
+            sh_gu_scale_mma=b["sh_gu_w"].weight.scale_mma,
+            sh_dn_vals=b["sh_dn_w"].weight.values,
+            sh_dn_scale_mma=b["sh_dn_w"].weight.scale_mma,
+            ws=ws,
+            combined_out=out,
+            num_experts=384,
+            top_k=6,
+            intermediate=768,
+            oa=oa,
+            max_rows=max_rows,
+            routed_scaling_factor=ROUTED_SCALE,
+            swiglu_limit=SWIGLU_LIMIT,
+            norm_eps=NORM_EPS,
+            hc_eps=HC_EPS,
+            ctas_per_sm=ctas_per_sm,
+            csf_inline=True,
+            pm_next_norm=next_norm,
+            pm_next_resid=next_resid,
+            pm_next_norm_out=next_norm_out,
+            pm_next_a_vals=next_a_vals,
+            pm_next_a_smma=next_a_smma,
+        )
+    torch.cuda.synchronize(device)
+
+    ref_next_resid = mhc_ref.post_reference(out, r1, fpo, fc)
+    assert _cos_sim(next_resid, ref_next_resid) > 0.99999
+    ref_y = (fp.unsqueeze(-1) * ref_next_resid.float()).sum(dim=1).to(torch.bfloat16)
+    inv_rms = torch.rsqrt(ref_y.float().square().mean(dim=-1, keepdim=True) + NORM_EPS)
+    ref_next_norm = (next_norm.float() * (ref_y.float() * inv_rms)).to(torch.bfloat16)
+    assert _cos_sim(next_norm_out, ref_next_norm) > 0.9999
+
+    deq_a = _dequant_mxfp8_mma_input(next_a_vals, next_a_smma)
+    assert _cos_sim(deq_a, next_norm_out) > 0.999
+
+
+def test_persistent_pn_cursor_and_smem_layout_contract_cpu() -> None:
+    """Host-only contract check for SMEM occupancy cap, early PDL, guarded pn_cursor, and prologue hoisting."""
+    import ast
+    import inspect
+    import textwrap
+
+    from b12x.moe._shared.kernels import w4a8_persistent_ffn as ffn_mod
+    from b12x.moe._shared.kernels.persistent_layer._layout import (
+        CTRL_PN_CURSOR,
+        CTRL_WORDS,
+    )
+    from b12x.moe._shared.kernels.w4a8_persistent_ffn import (
+        W4A8PersistentFFNMegakernel,
+    )
+    from b12x.moe._shared.kernels.w4a8_persistent_layer import (
+        W4A8PersistentLayerMegakernel,
+    )
+
+    for inter in (576, 768, 1152):
+        for max_rows in (8, 16, 96):
+            for csf_inline in (False, True):
+                ffn = W4A8PersistentFFNMegakernel(
+                    num_experts=384,
+                    top_k=6,
+                    intermediate=inter,
+                    max_rows=max_rows,
+                    sm_count=188,
+                    csf_inline=csf_inline,
+                    fuse_post_mhc=True,
+                )
+                assert ffn._smem_meta_end == ffn._smem_union_bytes + 128
+                assert ffn._smem_meta_end % 128 == 0
+                assert ffn._smem_csf_bounds_p0_off == ffn._smem_meta_end
+                # 2 CTAs/SM must fit in the 48 KiB SMEM carve-out (<= 24 KiB / CTA)
+                assert ffn.smem_total_words * 4 <= 24576
+                # pn_cursor sits inside ctrl[0.._CTRL_WORDS-2] cleared by _final_cta_reset
+                assert (
+                    ffn._ws_off_ctrl
+                    <= ffn._ws_off_pn_cursor
+                    < ffn._ws_off_ctrl + (ffn_mod._CTRL_WORDS - 1) * 4
+                )
+
+                for mode in ("full_tail", "ffn_only"):
+                    layer = W4A8PersistentLayerMegakernel(
+                        mode=mode,
+                        num_experts=384,
+                        top_k=6,
+                        intermediate=inter,
+                        max_rows=max_rows,
+                        sm_count=188,
+                        csf_inline=csf_inline,
+                        fuse_post_mhc=True,
+                    )
+                    assert layer._smem_meta_end == layer._smem_union_bytes + 128
+                    assert layer._smem_meta_end % 128 == 0
+                    assert layer._smem_csf_bounds_p0_off == layer._smem_meta_end
+                    assert layer.smem_total_words * 4 <= 24576
+                    assert (
+                        layer._ws_off_pn_cursor
+                        == layer._ws_off_ctrl + CTRL_PN_CURSOR * 4
+                    )
+                    assert CTRL_PN_CURSOR < CTRL_WORDS - 1
+
+    # Verify _run_ffn_body keeps pm_* params and routes both pn_cursor claims through _claim_pn_task.
+    body_params = set(
+        inspect.signature(W4A8PersistentFFNMegakernel._run_ffn_body).parameters
+    )
+    assert {"pm_resid1", "pm_next_norm", "pm_norm_eps", "pm_min_amax"} <= body_params
+
+    claim_src = textwrap.dedent(
+        inspect.getsource(W4A8PersistentFFNMegakernel._claim_pn_task)
+    )
+    claim_tree = ast.parse(claim_src)
+    guarded_if_found = False
+    for node in ast.walk(claim_tree):
+        if isinstance(node, ast.If):
+            test_src = ast.unparse(node.test)
+            body_calls = [
+                ast.unparse(sub.func)
+                for sub in ast.walk(node)
+                if isinstance(sub, ast.Call)
+            ]
+            if (
+                "ld_relaxed_gpu_u32" in test_src
+                and "_ws_off_pn_cursor" in test_src
+                and "atom_add_acq_rel_gpu_i32" in body_calls
+            ):
+                guarded_if_found = True
+                break
+    assert guarded_if_found, (
+        "_claim_pn_task must guard atom_add_acq_rel_gpu_i32 behind ld_relaxed_gpu_u32 on _ws_off_pn_cursor"
+    )
+
+    body_src = textwrap.dedent(
+        inspect.getsource(W4A8PersistentFFNMegakernel._run_ffn_body)
+    )
+    body_tree = ast.parse(body_src)
+    claim_calls = [
+        node
+        for node in ast.walk(body_tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "_claim_pn_task"
+    ]
+    assert len(claim_calls) == 2, (
+        f"Expected 2 _claim_pn_task calls (initial + re-claim loop), found {len(claim_calls)}"
+    )
+
+    # Verify early PDL fires after cta_done_count election and before the final-CTA workspace reset branch.
+    reset_src = inspect.getsource(W4A8PersistentFFNMegakernel._final_cta_reset)
+    assert reset_src.index("atom_add_acq_rel_gpu_i32") < reset_src.index(
+        "griddepcontrol_launch_dependents()"
+    )
+    assert reset_src.index("griddepcontrol_launch_dependents()") < reset_src.index(
+        "if ld_shared_i32(smem_flag) == Int32(1):"
+    )
+
+    # Verify only truly immutable peer_ptrs setup is hoisted ahead of griddepcontrol_wait(),
+    # while mutable/dynamic prologue reads (epoch, num_valid_tokens, positions) stay after
+    # griddepcontrol_wait() to avoid stale-RO / RAW hazards.
+    for cls in (W4A8PersistentLayerMegakernel, W4A8PersistentFFNMegakernel):
+        ksrc = inspect.getsource(cls.kernel)
+        wait_pos = ksrc.index("cute.arch.griddepcontrol_wait()")
+        sync_pos = ksrc.index("cute.arch.sync_threads()", wait_pos)
+        assert ksrc.index("load_peer_bases(pp_base)") < wait_pos
+        syms = [
+            "PUSH_V2_CTRL_EPOCH_W1_OFF",
+            "self._ws_off_epoch",
+            "get_ptr_as_int64(num_valid_tokens",
+            "get_ptr_as_int64(positions",
+            "st_shared_i32(smem_mlive, tight_live)",
+        ]
+        if cls is W4A8PersistentLayerMegakernel:
+            syms.append("PUSH_V2_CTRL_EPOCH_W0_OFF")
+        for sym in syms:
+            pos = ksrc.index(sym)
+            assert wait_pos < pos < sync_pos, (
+                f"{cls.__name__}: {sym} must be after wait and before sync"
+            )
