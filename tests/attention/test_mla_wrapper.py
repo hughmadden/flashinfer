@@ -1826,6 +1826,100 @@ def test_batch_mla_plan_reuses_cuda_graph_buffers(monkeypatch):
     )
 
 
+@pytest.fixture(params=[("fa2", 188), ("fa3", 131)])
+def fa_graph_plan(request, monkeypatch):
+    from flashinfer.mla._batch_mla._backends import _fa_common
+
+    backend, sms = request.param
+    _patch_fake_fa_module(monkeypatch, _FakeBatchMLAModule())
+    monkeypatch.setattr(_fa_common, "get_device_sm_count", lambda device: sms)
+    empty = torch.empty
+
+    def cpu_empty(*args, **kwargs):
+        kwargs.pop("pin_memory", None)
+        return empty(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "empty", cpu_empty)
+    wrapper = _wrapper.BatchMLAPagedAttentionWrapper(
+        torch.empty(1024 * 1024, dtype=torch.uint8),
+        backend=backend,
+        use_cuda_graph=True,
+        qo_indptr=torch.empty(3, dtype=torch.int32),
+        kv_indptr=torch.empty(3, dtype=torch.int32),
+        kv_indices=torch.full((8192,), -1, dtype=torch.int32),
+        kv_len_arr=torch.empty(2, dtype=torch.int32),
+    )
+    wrapper.plan(metadata=_dense_metadata(), **_small_plan_kwargs())
+    return wrapper
+
+
+@pytest.mark.cpu_only
+def test_fa_graph_plan_storage_budget(fa_graph_plan):
+    # The integer schedule and host mirror persist for every captured shape.
+    for workspace in (
+        fa_graph_plan._int_workspace_buffer,
+        fa_graph_plan._pin_memory_int_workspace_buffer,
+    ):
+        assert workspace.untyped_storage().nbytes() <= 640 * 1024
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("reuse", [False, True])
+def test_fa_graph_plan_index_backup_budget(fa_graph_plan, monkeypatch, reuse):
+    wrapper = fa_graph_plan
+    indices = wrapper._kv_indices_buf
+    source = indices[:2] if reuse else torch.tensor([4, 3], dtype=torch.int32)
+    metadata = flashinfer.mla.MLAPlanMetadata.csr(
+        wrapper._qo_indptr_buf, wrapper._kv_indptr_buf, source, wrapper._kv_len_arr_buf
+    )
+    clone = torch.Tensor.clone
+    copied = []
+
+    def count_clone(tensor, *args, **kwargs):
+        if tensor.untyped_storage().data_ptr() == indices.data_ptr():
+            copied.append(tensor.numel())
+        return clone(tensor, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "clone", count_clone)
+    wrapper.plan(metadata=metadata, **_small_plan_kwargs())
+    assert indices[:2].tolist() == ([7, 8] if reuse else [4, 3])
+    assert torch.all(indices[2:] == -1)
+    assert sum(copied) <= (0 if reuse else source.numel())
+
+
+@pytest.mark.cpu_only
+def test_fa_graph_plan_late_copy_failure(fa_graph_plan, monkeypatch):
+    wrapper = fa_graph_plan
+    previous = wrapper._planned_backend
+    targets = (
+        wrapper._qo_indptr_buf,
+        wrapper._kv_indptr_buf,
+        wrapper._kv_indices_buf,
+        wrapper._kv_len_arr_buf,
+    )
+    before = [target.clone() for target in targets]
+    copy = torch.Tensor.copy_
+
+    def fail_last(tensor, source, *args, **kwargs):
+        result = copy(tensor, source, *args, **kwargs)
+        if tensor is targets[-1] and kwargs.get("non_blocking"):
+            raise RuntimeError("last metadata copy failed")
+        return result
+
+    monkeypatch.setattr(torch.Tensor, "copy_", fail_last)
+    metadata = flashinfer.mla.MLAPlanMetadata.csr(
+        torch.tensor([0, 2, 2], dtype=torch.int32),
+        torch.tensor([0, 2, 3], dtype=torch.int32),
+        torch.tensor([2, 0, 4], dtype=torch.int32),
+        torch.tensor([2, 1], dtype=torch.int32),
+    )
+    with pytest.raises(RuntimeError, match="last metadata copy failed"):
+        wrapper.plan(metadata=metadata, **_small_plan_kwargs())
+    assert wrapper._planned_backend is previous
+    for target, original in zip(targets, before, strict=True):
+        assert torch.equal(target, original)
+
+
 def test_cuda_graph_replan_failure_rolls_back_reserved_metadata(monkeypatch):
     import flashinfer.mla as mla
     import flashinfer.mla._batch_mla._backends.fa2_backend as fa2_backend
