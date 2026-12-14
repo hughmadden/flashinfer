@@ -507,6 +507,202 @@ __device__ __forceinline__ void fc2(const half* intermediate, const U* code, con
         }
     }
 }
+
+template<int Bits, int Rows>
+struct TileLegacy {
+    static constexpr int words = 64 * 4 * Bits;
+    union {
+        struct {
+            U code[2][words];
+            half in[2][Rows][kOutStride];
+        } step;
+        float out[2][Rows][kOutStride];
+    };
+    int slots[Rows];
+
+    __device__ __forceinline__ void load(int i, const U* src) {
+        #pragma unroll
+        for (int j = threadIdx.x * 4; j < words; j += kThreads * 4)
+            async16(&step.code[i][j], src + j);
+    }
+
+    __device__ __forceinline__ void multiply(int i, Ring<Bits> ring, float (&acc)[Rows / 8][4]) const {
+        const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            U a[4];
+            ring.unpack(step.code[i] + (8 * k + warp) * 4 * Bits, a);
+            #pragma unroll
+            for (int r = 0; r < Rows / 8; ++r) {
+                const U* p = reinterpret_cast<const U*>(&step.in[i][8 * r + lane / 4][16 * k]);
+                mma(a, p[lane % 4], p[4 + lane % 4], acc[r]);
+            }
+        }
+    }
+
+    __device__ __forceinline__ void scatter(int i, const float (&acc)[Rows / 8][4], float scale = kScale) {
+        const int lane = threadIdx.x % 32, col = 16 * (threadIdx.x / 32) + lane / 4;
+        #pragma unroll
+        for (int r = 0; r < Rows / 8; ++r) {
+            int row = 8 * r + 2 * (lane % 4);
+            out[i][row][col] = acc[r][0] * scale;
+            out[i][row + 1][col] = acc[r][1] * scale;
+            out[i][row][col + 8] = acc[r][2] * scale;
+            out[i][row + 1][col + 8] = acc[r][3] * scale;
+        }
+    }
+
+    __device__ __forceinline__ void inverse(int i, int row, float (&x)[4]) const {
+        const int col = (threadIdx.x % 32) * 4;
+        float4 v = *reinterpret_cast<const float4*>(&out[i][row][col]);
+        x[0] = v.x; x[1] = v.y; x[2] = v.z; x[3] = v.w;
+        transform(x);
+    }
+};
+
+template<int Rows, bool Shared>
+__device__ __forceinline__ Group assignment_legacy(const int* groups, const int* slots, int tokens,
+                                                   int (&ids)[Rows]) {
+    int i = blockIdx.y;
+    Group g;
+    if constexpr (Shared) {
+        g = {0, Rows * i, min(Rows, tokens - Rows * i)};
+    } else {
+        if (i >= groups[0]) return {0, 0, 0};
+        g = reinterpret_cast<const Group*>(groups + 1)[i];
+    }
+    if (threadIdx.x < g.size) {
+        int p = g.start + threadIdx.x;
+        ids[threadIdx.x] = Shared ? p : slots[p];
+    }
+    __syncthreads();
+    return g;
+}
+
+__device__ __forceinline__ void wait_tile_legacy() {
+    cp_commit();
+    cp_wait_zero();
+    __syncthreads();
+}
+
+template<int Bits, int Rows, bool Split>
+__device__ __forceinline__ void fc1_legacy(const float* prepared, const U* code, const half* outer,
+                                           const half* inner, const int* groups, const int* slots,
+                                           half* intermediate, int tokens, int experts, int blocks, int units,
+                                           float* sums, int slices) {
+    constexpr bool shared = Bits == 4;
+    __shared__ TileLegacy<Bits, Rows> s;
+    Group g = assignment_legacy<Rows, shared>(groups, slots, tokens, s.slots);
+    if (!g.size) return;
+    const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    const int unit = Split ? blockIdx.x / slices : blockIdx.x;
+    const int slice = Split ? blockIdx.x % slices : 0;
+    const int span = (blocks + slices - 1) / slices;
+    const int begin = Split ? min(blocks, slice * span) : 0;
+    const int end = Split ? min(blocks, begin + span) : blocks;
+    Ring<Bits> ring(lane);
+    float gate[Rows / 8][4] = {}, up[Rows / 8][4] = {};
+    const size_t proj = size_t(experts) * units * blocks * s.words;
+    const U* first = code + (size_t(g.expert) * units + unit) * blocks * s.words;
+    for (int k = begin; k < end; ++k) {
+        const U* tile = first + size_t(k) * s.words;
+        s.load(0, tile);
+        s.load(1, tile + proj);
+        #pragma unroll
+        for (int row = warp; row < Rows; row += 8) {
+            int src = row < g.size ? (s.slots[row] / (shared ? 1 : 16)) : 0;
+            float4 v = (row < g.size)
+                ? reinterpret_cast<const float4*>(prepared)[(size_t(src) * blocks + k) * 32 + lane]
+                : make_float4(0, 0, 0, 0);
+            #pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                float m = __half2float(outer[(i * experts + g.expert) * blocks + k]);
+                auto* p = reinterpret_cast<half2*>(&s.step.in[i][row][lane * 4]);
+                p[0] = __floats2half2_rn(v.x * m, v.y * m);
+                p[1] = __floats2half2_rn(v.z * m, v.w * m);
+            }
+        }
+        wait_tile_legacy();
+        s.multiply(0, ring, gate);
+        s.multiply(1, ring, up);
+        __syncthreads();
+    }
+    if constexpr (Split) {
+        s.scatter(0, gate, 1.f);
+        s.scatter(1, up, 1.f);
+        __syncthreads();
+        for (int row = warp; row < g.size; row += 8) {
+            const size_t index = (size_t(s.slots[row]) * units + unit) * slices + slice;
+            #pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                reinterpret_cast<float4*>(sums)[(index * 2 + i) * 32 + lane] =
+                    reinterpret_cast<const float4*>(s.out[i][row])[lane];
+            }
+        }
+        return;
+    }
+    s.scatter(0, gate);
+    s.scatter(1, up);
+    __syncthreads();
+    for (int row = warp; row < g.size; row += 8) {
+        float a[4], b[4];
+        s.inverse(0, row, a);
+        s.inverse(1, row, b);
+        activate(a, b, inner, intermediate, lane, g.expert, s.slots[row], unit, experts, units);
+    }
+}
+
+template<int Bits, int Rows>
+__device__ __forceinline__ void fc2_legacy(const half* intermediate, const U* code, const half* outer,
+                                           const int8_t* signs, const int* groups, const int* slots,
+                                           float* partial, BF* output, int tokens, int experts,
+                                           int blocks, int units, int first, int width) {
+    constexpr bool shared = Bits == 4;
+    __shared__ TileLegacy<Bits, Rows> s;
+    Group g = assignment_legacy<Rows, shared>(groups, slots, tokens, s.slots);
+    if (!g.size) return;
+    const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    const int ob_local = blockIdx.x;
+    const int ob = first + ob_local;
+    Ring<Bits> ring(lane);
+    float acc[Rows / 8][4] = {};
+    const U* down = code + (size_t(2 * experts + g.expert) * blocks + ob) * units * s.words;
+    for (int k = 0; k < units; ++k) {
+        s.load(0, down + size_t(k) * s.words);
+        #pragma unroll
+        for (int row = warp; row < Rows; row += 8) {
+            uint2 v = row < g.size
+                ? reinterpret_cast<const uint2*>(intermediate)[(size_t(s.slots[row]) * units + k) * 32 + lane]
+                : make_uint2(0, 0);
+            *reinterpret_cast<uint2*>(&s.step.in[0][row][lane * 4]) = v;
+        }
+        wait_tile_legacy();
+        s.multiply(0, ring, acc);
+        __syncthreads();
+    }
+    s.scatter(0, acc);
+    __syncthreads();
+    const float mag = __half2float(outer[(2 * experts + g.expert) * blocks + ob]);
+    for (int row = warp; row < g.size; row += 8) {
+        const int col = ob * 128 + lane * 4;
+        if constexpr (shared) {
+            float v[4];
+            s.inverse(0, row, v);
+            const size_t p = size_t(s.slots[row]) * blocks * 128 + col;
+            const int sign_off = blocks * 128 + col;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                output[p + i] = __float2bfloat16(v[i] * mag * float(signs[sign_off + i]));
+            }
+        } else {
+            // All routes use the same sign vector. Apply the inverse WHT once after summation.
+            float4 x = *reinterpret_cast<const float4*>(&s.out[0][row][lane * 4]);
+            const size_t dst = (size_t(s.slots[row]) * width + ob_local) * 128 + lane * 4;
+            *reinterpret_cast<float4*>(partial + dst) =
+                make_float4(x.x * mag, x.y * mag, x.z * mag, x.w * mag);
+        }
+    }
+}
 }  // namespace
 
 // Run only for small launches. Masked slots have no producer and must
@@ -659,14 +855,27 @@ void pmul_down2_##B##_##R(const half* x, const U* c, const half* o, const int8_t
     fc2<B, R, 2>(x, c, o, s, groups, slots, p, y, t, e, b, u, first, width); \
 }
 
-INSTANTIATE_GATE(3, 8, 3)
+extern "C" __global__ __launch_bounds__(256, 3)
+void pmul_gate_3_8(const float* x, const U* c, const half* o, const half* in,
+    const int* groups, const int* slots, half* y, int t, int e, int b, int u) {
+    fc1_legacy<3, 8, false>(x, c, o, in, groups, slots, y, t, e, b, u, nullptr, 1);
+}
+extern "C" __global__ __launch_bounds__(256, 3)
+void pmul_split_3_8(const float* x, const U* c, const half* o, const half* in,
+    const int* groups, const int* slots, half* y, int t, int e, int b, int u, float* p, int slices) {
+    fc1_legacy<3, 8, true>(x, c, o, in, groups, slots, y, t, e, b, u, p, slices);
+}
 INSTANTIATE_GATE(3, 16, 3)
 INSTANTIATE_GATE(3, 32, 2)
 INSTANTIATE_GATE(4, 8, 3)
 INSTANTIATE_GATE(4, 16, 3)
 INSTANTIATE_GATE(4, 32, 2)
 
-INSTANTIATE_DOWN(3, 8, 3)
+extern "C" __global__ __launch_bounds__(256, 3)
+void pmul_down_3_8(const half* x, const U* c, const half* o, const int8_t* s,
+    const int* groups, const int* slots, float* p, BF* y, int t, int e, int b, int u, int first, int width) {
+    fc2_legacy<3, 8>(x, c, o, s, groups, slots, p, y, t, e, b, u, first, width);
+}
 INSTANTIATE_DOWN(3, 16, 3)
 INSTANTIATE_DOWN(3, 32, 3)
 INSTANTIATE_DOWN(4, 8, 3)
