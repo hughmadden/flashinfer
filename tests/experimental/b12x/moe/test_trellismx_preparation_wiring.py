@@ -254,6 +254,7 @@ def _spy_with_full_signature(monkeypatch, record):
         planned_num_tokens=None,
         use_pdl=False,
         skip_zero_scatter=False,
+        device=None,
     ):
         record.append(
             dict(

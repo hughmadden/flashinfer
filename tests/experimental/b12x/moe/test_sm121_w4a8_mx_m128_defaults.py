@@ -230,6 +230,8 @@ def test_sm121_dsv4_tp2_noncsf_promotes_m128_and_csf_preserves_m32(
     cfg = TUNING.default_config(query, _SM121)
     assert cfg.backend == "dynamic"
     assert cfg.dynamic_tile_m == expected_noncsf_tile_m
+    assert cfg.packed_m32 is False
+    assert cfg.split_phase_pdl is False
     validate_moe_decode_config(query, cfg, _SM121)
 
     q_csf = replace(query, csf_inline_scales=True)

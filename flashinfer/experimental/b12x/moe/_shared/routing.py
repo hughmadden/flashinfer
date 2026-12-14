@@ -23,6 +23,7 @@ from b12x._lib.intrinsics.memory import (
     ld_global_u32,
     ld_global_v2_u32,
     ld_global_v4_u32,
+    shared_ptr_to_u32,
     u32_as_f32,
 )
 from b12x._lib.intrinsics.reduction import warp_reduce
@@ -36,9 +37,46 @@ _CUTE_ROUTE_TOP_K = 6
 _CUTE_ROUTE_MIN_TOKENS = (
     256  # M<256 stays on Triton+PDL; M>=256 gets 1.82-1.91x CuTeDSL win
 )
+_CUTE_ROUTE_HIST_MAX_TOKENS = (
+    1024  # Gate fused hist off for M>=1024 (128-CTA cap + serial SMEM atomics regress)
+)
 _CUTE_ROUTE_WARPS_PER_CTA = 4
+_CUTE_ROUTE_HIST_WARPS_PER_CTA = 8
+_CUTE_ROUTE_HIST_MAX_GRID = 128
 _CUTE_ROUTE_TOPK_CACHE: dict[tuple, object] = {}
 register_program_cache(_CUTE_ROUTE_TOPK_CACHE)
+_CUTE_ROUTE_TOPK_HIST_CACHE: dict[tuple, object] = {}
+register_program_cache(_CUTE_ROUTE_TOPK_HIST_CACHE)
+
+
+def fused_router_hist_grid_x(num_tokens: int) -> int:
+    """Return the token-chunked CTA grid size for the fused router+histogram kernel."""
+    return max(
+        1,
+        min(
+            _CUTE_ROUTE_HIST_MAX_GRID,
+            (int(num_tokens) + _CUTE_ROUTE_HIST_WARPS_PER_CTA - 1)
+            // _CUTE_ROUTE_HIST_WARPS_PER_CTA,
+        ),
+    )
+
+
+@dsl_user_op
+def _red_shared_add_u32(smem_addr: Uint32, val: Int32, *, loc=None, ip=None) -> None:
+    llvm.inline_asm(
+        None,
+        [
+            Uint32(smem_addr).ir_value(loc=loc, ip=ip),
+            Int32(val).ir_value(loc=loc, ip=ip),
+        ],
+        "red.shared.add.u32 [$0], $1;",
+        "r,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
 
 
 @dsl_user_op
@@ -767,6 +805,7 @@ class _WarpRouteTopK384K6Kernel:
                 topk_weights_base + (tok * weights_row_stride + Int64(lane)) * Int64(4),
                 chosen_weight,
             )
+        return chosen_id
 
     @cute.kernel
     def kernel(
@@ -855,6 +894,228 @@ class _WarpRouteTopK384K6Kernel:
                 )
 
 
+class _WarpRouteTopK384K6HistKernel(_WarpRouteTopK384K6Kernel):
+    """Fused warp-per-token top-6 router + per-CTA SMEM expert histogram.
+
+    Partitions tokens into ``hist_grid_x`` contiguous token-aligned chunks so
+    CTA ``cta`` owns tokens ``[cta * tok_chunk, min((cta + 1) * tok_chunk, M))``.
+    Each warp loops over its strided tokens inside the CTA's chunk, computes
+    bit-exact top-6 routing identical to ``_WarpRouteTopK384K6Kernel``, and
+    tallies valid selected expert IDs into a 1,536 B SMEM histogram via
+    ``red.shared.add.u32``, writing ``cta_counts[cta, 0..383]`` at exit.
+    Eliminates the separate histogram kernel launch with zero extra VRAM when
+    ``cta_counts`` aliases ``materialized_intermediate``.
+    """
+
+    def __init__(
+        self,
+        *,
+        is_bf16: bool,
+        score_func: str,
+        renormalize: bool,
+        has_correction_bias: bool,
+        has_image_bias: bool,
+        has_valid_tokens: bool,
+        warps_per_cta: int = _CUTE_ROUTE_HIST_WARPS_PER_CTA,
+    ):
+        super().__init__(
+            is_bf16=is_bf16,
+            score_func=score_func,
+            renormalize=renormalize,
+            has_correction_bias=has_correction_bias,
+            has_image_bias=has_image_bias,
+            has_valid_tokens=has_valid_tokens,
+            warps_per_cta=warps_per_cta,
+        )
+        self.block_threads = self.warps_per_cta * 32
+        self.e_iters = (
+            _CUTE_ROUTE_EXPERTS + self.block_threads - 1
+        ) // self.block_threads
+
+    @cute.jit
+    def __call__(
+        self,
+        logits: cute.Pointer,
+        topk_logits: cute.Pointer,
+        topk_ids: cute.Pointer,
+        topk_weights: cute.Pointer,
+        correction_bias: cute.Pointer,
+        image_correction_bias: cute.Pointer,
+        image_mask: cute.Pointer,
+        num_valid_tokens: cute.Pointer,
+        cta_counts: cute.Pointer,
+        logits_row_stride: Int64,
+        topk_row_stride: Int64,
+        ids_row_stride: Int64,
+        weights_row_stride: Int64,
+        image_mask_stride: Int64,
+        routed_scaling_factor: Float32,
+        num_tokens: Int32,
+        hist_grid_x: Int32,
+        stream: cuda.CUstream,
+    ):
+        self.kernel(
+            logits,
+            topk_logits,
+            topk_ids,
+            topk_weights,
+            correction_bias,
+            image_correction_bias,
+            image_mask,
+            num_valid_tokens,
+            cta_counts,
+            logits_row_stride,
+            topk_row_stride,
+            ids_row_stride,
+            weights_row_stride,
+            image_mask_stride,
+            routed_scaling_factor,
+            num_tokens,
+            hist_grid_x,
+        ).launch(
+            grid=(hist_grid_x, 1, 1),
+            block=(self.block_threads, 1, 1),
+            stream=stream,
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        logits: cute.Pointer,
+        topk_logits: cute.Pointer,
+        topk_ids: cute.Pointer,
+        topk_weights: cute.Pointer,
+        correction_bias: cute.Pointer,
+        image_correction_bias: cute.Pointer,
+        image_mask: cute.Pointer,
+        num_valid_tokens: cute.Pointer,
+        cta_counts: cute.Pointer,
+        logits_row_stride: Int64,
+        topk_row_stride: Int64,
+        ids_row_stride: Int64,
+        weights_row_stride: Int64,
+        image_mask_stride: Int64,
+        routed_scaling_factor: Float32,
+        num_tokens: Int32,
+        hist_grid_x: Int32,
+    ):
+        tidx, _, _ = cute.arch.thread_idx()
+        bidx, _, _ = cute.arch.block_idx()
+        tid = Int32(tidx)
+        cta = Int32(bidx)
+        warp = tid >> Int32(5)
+        lane = tid & Int32(31)
+
+        smem = cutlass.utils.SmemAllocator()
+        smem_hist = smem.allocate_tensor(
+            Int32, cute.make_layout((_CUTE_ROUTE_EXPERTS,), stride=(1,)), 16
+        )
+        smem_hist_base = shared_ptr_to_u32(smem_hist.iterator)
+
+        for it in cutlass.range_constexpr(self.e_iters):
+            e = Int32(it * self.block_threads) + tid
+            if e < Int32(_CUTE_ROUTE_EXPERTS):
+                smem_hist[e] = Int32(0)
+        cute.arch.sync_threads()
+
+        tok_chunk = (num_tokens + hist_grid_x - Int32(1)) // hist_grid_x
+        tok_start = cta * tok_chunk
+        tok_end = tok_start + tok_chunk
+        if tok_end > num_tokens:
+            tok_end = num_tokens
+
+        topk_logits_base = Int64(topk_logits.toint())
+        topk_ids_base = Int64(topk_ids.toint())
+        topk_weights_base = Int64(topk_weights.toint())
+        valid_count = num_tokens
+        if cutlass.const_expr(self.has_valid_tokens):
+            valid_count = Int32(ld_global_u32(Int64(num_valid_tokens.toint())))
+
+        tok = tok_start + warp
+        while tok < tok_end:
+            tok64 = Int64(tok)
+            if cutlass.const_expr(self.has_valid_tokens):
+                if tok >= valid_count:
+                    if lane < Int32(_CUTE_ROUTE_TOP_K):
+                        _st_global_f32(
+                            topk_logits_base
+                            + (tok64 * topk_row_stride + Int64(lane)) * Int64(4),
+                            Float32(0.0),
+                        )
+                        _st_global_i32(
+                            topk_ids_base
+                            + (tok64 * ids_row_stride + Int64(lane)) * Int64(4),
+                            Int32(-1),
+                        )
+                        _st_global_f32(
+                            topk_weights_base
+                            + (tok64 * weights_row_stride + Int64(lane)) * Int64(4),
+                            Float32(0.0),
+                        )
+                else:
+                    chosen_id = self._route_valid_token(
+                        logits,
+                        topk_logits_base,
+                        topk_ids_base,
+                        topk_weights_base,
+                        correction_bias,
+                        image_correction_bias,
+                        image_mask,
+                        logits_row_stride,
+                        topk_row_stride,
+                        ids_row_stride,
+                        weights_row_stride,
+                        image_mask_stride,
+                        routed_scaling_factor,
+                        tok64,
+                        lane,
+                    )
+                    if (
+                        lane < Int32(_CUTE_ROUTE_TOP_K)
+                        and chosen_id >= Int32(0)
+                        and chosen_id < Int32(_CUTE_ROUTE_EXPERTS)
+                    ):
+                        _red_shared_add_u32(
+                            smem_hist_base + Uint32(chosen_id << Int32(2)),
+                            Int32(1),
+                        )
+            else:
+                chosen_id = self._route_valid_token(
+                    logits,
+                    topk_logits_base,
+                    topk_ids_base,
+                    topk_weights_base,
+                    correction_bias,
+                    image_correction_bias,
+                    image_mask,
+                    logits_row_stride,
+                    topk_row_stride,
+                    ids_row_stride,
+                    weights_row_stride,
+                    image_mask_stride,
+                    routed_scaling_factor,
+                    tok64,
+                    lane,
+                )
+                if (
+                    lane < Int32(_CUTE_ROUTE_TOP_K)
+                    and chosen_id >= Int32(0)
+                    and chosen_id < Int32(_CUTE_ROUTE_EXPERTS)
+                ):
+                    _red_shared_add_u32(
+                        smem_hist_base + Uint32(chosen_id << Int32(2)),
+                        Int32(1),
+                    )
+            tok = tok + Int32(self.warps_per_cta)
+        cute.arch.sync_threads()
+
+        out_row = cta * Int32(_CUTE_ROUTE_EXPERTS)
+        for it in cutlass.range_constexpr(self.e_iters):
+            e = Int32(it * self.block_threads) + tid
+            if e < Int32(_CUTE_ROUTE_EXPERTS):
+                cta_counts[out_row + e] = smem_hist[e]
+
+
 def _cute_route_compile_key(
     *,
     is_bf16: bool,
@@ -875,6 +1136,93 @@ def _cute_route_compile_key(
         bool(has_image_bias),
         bool(has_valid_tokens),
     )
+
+
+def _cute_route_hist_compile_key(
+    *,
+    is_bf16: bool,
+    score_func: str,
+    renormalize: bool,
+    has_correction_bias: bool,
+    has_image_bias: bool,
+    has_valid_tokens: bool,
+) -> tuple:
+    return (
+        "hist",
+        _CUTE_ROUTE_EXPERTS,
+        _CUTE_ROUTE_TOP_K,
+        _CUTE_ROUTE_HIST_WARPS_PER_CTA,
+        bool(is_bf16),
+        str(score_func),
+        bool(renormalize),
+        bool(has_correction_bias),
+        bool(has_image_bias),
+        bool(has_valid_tokens),
+    )
+
+
+def _compile_cute_route_topk_hist(
+    ordinal: int,
+    *,
+    is_bf16: bool,
+    score_func: str,
+    renormalize: bool,
+    has_correction_bias: bool,
+    has_image_bias: bool,
+    has_valid_tokens: bool,
+):
+    key = _cute_route_hist_compile_key(
+        is_bf16=is_bf16,
+        score_func=score_func,
+        renormalize=renormalize,
+        has_correction_bias=has_correction_bias,
+        has_image_bias=has_image_bias,
+        has_valid_tokens=has_valid_tokens,
+    )
+    cache_key = (int(ordinal), key)
+    cached = _CUTE_ROUTE_TOPK_HIST_CACHE.get(cache_key)
+    if cached is not None and not planning():
+        return cached
+    kernel = _WarpRouteTopK384K6HistKernel(
+        is_bf16=is_bf16,
+        score_func=score_func,
+        renormalize=renormalize,
+        has_correction_bias=has_correction_bias,
+        has_image_bias=has_image_bias,
+        has_valid_tokens=has_valid_tokens,
+    )
+    logits_type = BFloat16 if is_bf16 else Float32
+    logits_align = 8 if is_bf16 else 16
+
+    def _dummy_ptr(dtype, align):
+        return make_ptr(dtype, 16, cute.AddressSpace.gmem, assumed_align=align)
+
+    with torch.cuda.device(ordinal):
+        compiled = b12x_compile(
+            kernel,
+            _dummy_ptr(logits_type, logits_align),
+            _dummy_ptr(Float32, 4),
+            _dummy_ptr(Int32, 4),
+            _dummy_ptr(Float32, 4),
+            _dummy_ptr(Float32, 16),
+            _dummy_ptr(Float32, 16),
+            _dummy_ptr(Uint8, 1),
+            _dummy_ptr(Int32, 4),
+            _dummy_ptr(Int32, 16),
+            Int64(384),
+            Int64(6),
+            Int64(6),
+            Int64(6),
+            Int64(1),
+            Float32(1.0),
+            Int32(_CUTE_ROUTE_MIN_TOKENS),
+            Int32(1),
+            current_cuda_stream(),
+            compile_spec=KernelCompileSpec.from_key("moe.cute_route_topk_hist", 1, key),
+        )
+    if not planning():
+        _CUTE_ROUTE_TOPK_HIST_CACHE[cache_key] = compiled
+    return compiled
 
 
 def _compile_cute_route_topk(
@@ -980,6 +1328,51 @@ def _cute_route_runtime_args(
     )
 
 
+def _cute_route_hist_runtime_args(
+    router_logits: torch.Tensor,
+    topk_logits: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    cta_counts: torch.Tensor,
+    hist_grid_x: int,
+    *,
+    correction_bias: torch.Tensor | None,
+    image_correction_bias: torch.Tensor | None,
+    image_mask: torch.Tensor | None,
+    num_valid_tokens: torch.Tensor | None,
+    routed_scaling_factor: float,
+) -> tuple:
+    is_bf16 = router_logits.dtype == torch.bfloat16
+    logits_type = BFloat16 if is_bf16 else Float32
+    logits_align = 8 if is_bf16 else 16
+
+    def _ptr(tensor: torch.Tensor | None, dtype, align: int):
+        addr = tensor.data_ptr() if tensor is not None else 16
+        return make_ptr(dtype, addr, cute.AddressSpace.gmem, assumed_align=align)
+
+    has_image = image_correction_bias is not None and image_mask is not None
+    return (
+        _ptr(router_logits, logits_type, logits_align),
+        _ptr(topk_logits, Float32, 4),
+        _ptr(topk_ids, Int32, 4),
+        _ptr(topk_weights, Float32, 4),
+        _ptr(correction_bias, Float32, 16),
+        _ptr(image_correction_bias if has_image else None, Float32, 16),
+        _ptr(image_mask if has_image else None, Uint8, 1),
+        _ptr(num_valid_tokens, Int32, 4),
+        _ptr(cta_counts, Int32, 16),
+        Int64(router_logits.stride(0)),
+        Int64(topk_logits.stride(0)),
+        Int64(topk_ids.stride(0)),
+        Int64(topk_weights.stride(0)),
+        Int64(image_mask.stride(0)) if has_image else Int64(0),
+        Float32(routed_scaling_factor),
+        Int32(router_logits.shape[0]),
+        Int32(int(hist_grid_x)),
+        current_cuda_stream(),
+    )
+
+
 def _can_use_cute_route_topk(
     router_logits: torch.Tensor,
     *,
@@ -1025,9 +1418,10 @@ def _can_use_cute_route_topk(
 class _CuteRouteTopKLauncher:
     """Prepared launcher wrapper for the prefill CuTeDSL warp-per-token router."""
 
-    def __init__(self, compiled, *, is_bf16: bool):
+    def __init__(self, compiled, *, is_bf16: bool, compiled_hist=None):
         self.compiled = compiled
         self.is_bf16 = bool(is_bf16)
+        self.compiled_hist = compiled_hist
 
 
 class _RouteTopKKernelDispatch:
@@ -1068,8 +1462,19 @@ class _RouteTopKKernelDispatch:
                 has_image_bias=bool(kwargs["HAS_IMAGE_BIAS"]),
                 has_valid_tokens=bool(kwargs["HAS_VALID_TOKENS"]),
             )
-            launcher = _CuteRouteTopKLauncher(compiled, is_bf16=is_bf16)
-            return attach_programs(launcher, compiled)
+            compiled_hist = _compile_cute_route_topk_hist(
+                ordinal,
+                is_bf16=is_bf16,
+                score_func=str(kwargs["SCORE_FUNC"]),
+                renormalize=bool(kwargs["RENORMALIZE"]),
+                has_correction_bias=bool(kwargs["HAS_CORRECTION_BIAS"]),
+                has_image_bias=bool(kwargs["HAS_IMAGE_BIAS"]),
+                has_valid_tokens=bool(kwargs["HAS_VALID_TOKENS"]),
+            )
+            launcher = _CuteRouteTopKLauncher(
+                compiled, is_bf16=is_bf16, compiled_hist=compiled_hist
+            )
+            return attach_programs(launcher, compiled, compiled_hist)
         return self._triton_kernel.warmup(*args, **kwargs)
 
 
@@ -1297,6 +1702,7 @@ def route_topk(
     image_mask: torch.Tensor | None = None,
     num_valid_tokens: torch.Tensor | None = None,
     routed_scaling_factor: float = 1.0,
+    out_cta_counts: torch.Tensor | None = None,
     _launcher=None,
 ) -> None:
     """Select experts into caller-owned buffers, breaking ties by larger expert ID.
@@ -1391,6 +1797,73 @@ def route_topk(
         num_valid_tokens,
     )
     use_pdl = get_sm_version(router_logits.device) >= 120
+    if out_cta_counts is not None:
+        if (
+            out_cta_counts.ndim != 2
+            or out_cta_counts.dtype != torch.int32
+            or not out_cta_counts.is_contiguous()
+            or out_cta_counts.shape[1] != num_experts
+            or out_cta_counts.shape[0] <= 0
+            or out_cta_counts.device != router_logits.device
+            or int(out_cta_counts.data_ptr()) % 16 != 0
+        ):
+            raise ValueError(
+                "out_cta_counts must be 16B-aligned contiguous int32 "
+                "[hist_grid_x, num_experts] on the logits device"
+            )
+        if not _can_use_cute_route_topk(
+            router_logits,
+            num_tokens=num_tokens,
+            num_experts=num_experts,
+            top_k=top_k,
+            correction_bias=correction_bias,
+            image_correction_bias=image_correction_bias,
+            image_mask=image_mask,
+            check_min_tokens=False,
+        ):
+            raise ValueError(
+                "out_cta_counts requires CuTeDSL warp-per-token route_topk eligibility "
+                "(E=384, top_k=6, aligned bf16/fp32 logits)"
+            )
+        ordinal = router_logits.device.index
+        if ordinal is None:
+            ordinal = torch.cuda.current_device()
+        compiled_hist = (
+            _launcher.compiled_hist
+            if isinstance(_launcher, _CuteRouteTopKLauncher)
+            and (router_logits.dtype == torch.bfloat16) == _launcher.is_bf16
+            else None
+        )
+        if compiled_hist is None:
+            is_bf16 = router_logits.dtype == torch.bfloat16
+            has_corr = correction_bias is not None
+            has_img = image_correction_bias is not None and image_mask is not None
+            has_valid = num_valid_tokens is not None
+            compiled_hist = _compile_cute_route_topk_hist(
+                ordinal,
+                is_bf16=is_bf16,
+                score_func=score_func,
+                renormalize=bool(renormalize),
+                has_correction_bias=has_corr,
+                has_image_bias=has_img,
+                has_valid_tokens=has_valid,
+            )
+        runtime_args = _cute_route_hist_runtime_args(
+            router_logits,
+            topk_logits,
+            topk_ids,
+            topk_weights,
+            out_cta_counts,
+            int(out_cta_counts.shape[0]),
+            correction_bias=correction_bias,
+            image_correction_bias=image_correction_bias,
+            image_mask=image_mask,
+            num_valid_tokens=num_valid_tokens,
+            routed_scaling_factor=float(routed_scaling_factor),
+        )
+        with torch.cuda.device(ordinal):
+            run_compiled(compiled_hist, runtime_args)
+        return
     if isinstance(_launcher, _CuteRouteTopKLauncher):
         if (
             router_logits.dtype == torch.bfloat16

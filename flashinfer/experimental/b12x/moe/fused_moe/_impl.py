@@ -1128,6 +1128,7 @@ class TPMoEScratchPlan:
         skip_zero_scatter: bool | None = None,
         pre_phase2_event: torch.cuda.Event | None = None,
         pre_phase2_stream: int = 0,
+        precomputed_cta_counts: bool = False,
         _w4a16_launches: object | None = None,
     ) -> "TPMoEFP4Binding":
         """Bind live tensors to this scratch plan.
@@ -1410,6 +1411,7 @@ class TPMoEScratchPlan:
             topk_sum_launch=topk_sum_launch,
             route_pack_launches=route_pack_launches,
             a4_prefill_launches=a4_prefill_launches,
+            precomputed_cta_counts=bool(precomputed_cta_counts),
         )
         # The binding carries the caps' declaration either way: a raw scratch
         # plan declares ``smallm_tokens=0`` by default (the grouped arm serves
@@ -1578,6 +1580,7 @@ class TPMoEFP4Binding:
     skip_zero_scatter: bool = False
     pre_phase2_event: torch.cuda.Event | None = None
     pre_phase2_stream: int = 0
+    precomputed_cta_counts: bool = False
     router_logits: torch.Tensor | None = None
     selected_logits: torch.Tensor | None = None
     correction_bias: torch.Tensor | None = None
@@ -2758,7 +2761,7 @@ class _SmemPrequantRouteHistKernel:
 
 
 class _SmemPrequantRoutePrefixScatterKernel:
-    """Kernel 2 (W32.2-2C): Cross-CTA prefix sum + zero-global-atomic scatter."""
+    """Cross-CTA prefix sum and zero-global-atomic scatter."""
 
     def __init__(
         self,
@@ -2768,6 +2771,10 @@ class _SmemPrequantRoutePrefixScatterKernel:
         full_route_plan: bool,
         store_pair_idx: bool,
         ids_is_i32: bool,
+        reset_counters: bool = False,
+        reset_barrier: bool = False,
+        token_chunked: bool = False,
+        emit_pdl_launch_dependents: bool = False,
     ) -> None:
         self.num_experts = int(num_experts)
         self.num_topk = int(num_topk)
@@ -2775,6 +2782,10 @@ class _SmemPrequantRoutePrefixScatterKernel:
         self.full_route_plan = bool(full_route_plan)
         self.store_pair_idx = bool(store_pair_idx)
         self.ids_is_i32 = bool(ids_is_i32)
+        self.reset_counters = bool(reset_counters)
+        self.reset_barrier = bool(reset_barrier)
+        self.token_chunked = bool(token_chunked)
+        self.emit_pdl_launch_dependents = bool(emit_pdl_launch_dependents)
         self.e_iters = (
             self.num_experts + _SMEM_PREQUANT_THREADS - 1
         ) // _SMEM_PREQUANT_THREADS
@@ -2792,6 +2803,10 @@ class _SmemPrequantRoutePrefixScatterKernel:
         token_weights: cute.Pointer,
         task_expert: cute.Pointer,
         task_valid_rows: cute.Pointer,
+        barrier_count: cute.Pointer,
+        barrier_epoch: cute.Pointer,
+        task_head: cute.Pointer,
+        p2_task_head: cute.Pointer,
         live_routes: Int32,
         gate_tile_cnt: Int32,
         hist_grid_x: Int32,
@@ -2809,6 +2824,10 @@ class _SmemPrequantRoutePrefixScatterKernel:
             token_weights,
             task_expert,
             task_valid_rows,
+            barrier_count,
+            barrier_epoch,
+            task_head,
+            p2_task_head,
             live_routes,
             gate_tile_cnt,
             hist_grid_x,
@@ -2831,6 +2850,10 @@ class _SmemPrequantRoutePrefixScatterKernel:
         token_weights: cute.Pointer,
         task_expert: cute.Pointer,
         task_valid_rows: cute.Pointer,
+        barrier_count: cute.Pointer,
+        barrier_epoch: cute.Pointer,
+        task_head: cute.Pointer,
+        p2_task_head: cute.Pointer,
         live_routes: Int32,
         gate_tile_cnt: Int32,
         hist_grid_x: Int32,
@@ -2841,6 +2864,14 @@ class _SmemPrequantRoutePrefixScatterKernel:
         cta = Int32(bidx)
         warp = tid >> Int32(5)
         lane = tid & Int32(31)
+
+        if cutlass.const_expr(self.reset_counters):
+            if cta == Int32(0) and tid == Int32(0):
+                task_head[0] = Int32(0)
+                p2_task_head[0] = Int32(0)
+                if cutlass.const_expr(self.reset_barrier):
+                    barrier_count[0] = Int32(0)
+                    barrier_epoch[0] = Int32(0)
 
         smem = cutlass.utils.SmemAllocator()
         smem_row_counts = smem.allocate_tensor(
@@ -2922,9 +2953,18 @@ class _SmemPrequantRoutePrefixScatterKernel:
 
         # Phase 3: Zero-global-atomic scatter using per-CTA SMEM write cursors.
         if cutlass.const_expr(self.full_route_plan):
-            chunk = (live_routes + hist_grid_x - Int32(1)) // hist_grid_x
-            start = cta * chunk
-            end = start + chunk
+            if cutlass.const_expr(self.token_chunked):
+                num_tokens = live_routes // Int32(self.num_topk)
+                tok_chunk = (num_tokens + hist_grid_x - Int32(1)) // hist_grid_x
+                route_chunk = tok_chunk * Int32(self.num_topk)
+                start = cta * route_chunk
+                end = start + route_chunk
+                if cta == hist_grid_x - Int32(1):
+                    end = live_routes
+            else:
+                chunk = (live_routes + hist_grid_x - Int32(1)) // hist_grid_x
+                start = cta * chunk
+                end = start + chunk
             if end > live_routes:
                 end = live_routes
 
@@ -2971,6 +3011,34 @@ class _SmemPrequantRoutePrefixScatterKernel:
                         task_valid_rows[meta_idx] = valid_rows
                 i = i + Int32(_SMEM_PREQUANT_THREADS)
 
+        if cutlass.const_expr(self.emit_pdl_launch_dependents):
+            cute.arch.sync_threads()
+            if tid == Int32(0):
+                cute.arch.griddepcontrol_launch_dependents()
+
+
+def _fused_router_cta_counts_view(
+    buf: torch.Tensor | None,
+    *,
+    num_tokens: int,
+    num_experts: int,
+) -> torch.Tensor | None:
+    """Return a 16B-aligned int32 ``[hist_grid_x, num_experts]`` view of ``buf``."""
+    if buf is None or int(num_tokens) <= 0:
+        return None
+    from b12x.moe._shared.routing import fused_router_hist_grid_x
+
+    hist_grid_x = fused_router_hist_grid_x(int(num_tokens))
+    need_bytes = hist_grid_x * int(num_experts) * 4
+    if buf.numel() * buf.element_size() >= need_bytes and int(buf.data_ptr()) % 16 == 0:
+        return (
+            buf.view(torch.uint8)
+            .reshape(-1)[:need_bytes]
+            .view(torch.int32)
+            .view(hist_grid_x, int(num_experts))
+        )
+    return None
+
 
 def _launch_smem_prequant_route(
     *,
@@ -2995,24 +3063,62 @@ def _launch_smem_prequant_route(
     full_route_plan: bool,
     store_pair_idx: bool,
     ids_is_i32: bool,
+    cta_counts_buffer: torch.Tensor | None = None,
+    precomputed_cta_counts: bool = False,
+    emit_pdl_launch_dependents: bool = False,
 ) -> None:
-    """Launch 2-kernel SMEM-privatized CuTeDSL _prequant_route (W32.2-2C)."""
+    """Launch SMEM-privatized CuTeDSL prequant route histogram and scatter."""
     from b12x._lib.compiler import run_compiled
 
     device = flat_ids.device
-    hist_grid_x = max(
-        1,
-        min(
-            _SMEM_PREQUANT_MAX_GRID,
-            (int(live_routes) + _SMEM_PREQUANT_ROUTES_PER_CTA - 1)
-            // _SMEM_PREQUANT_ROUTES_PER_CTA,
-        ),
-    )
-    cta_counts = torch.empty(
-        (hist_grid_x, int(num_experts)),
-        dtype=torch.int32,
-        device=device,
-    )
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    use_precomputed = bool(precomputed_cta_counts)
+    if use_precomputed:
+        if int(live_routes) % int(num_topk) != 0:
+            raise ValueError(
+                f"precomputed_cta_counts requires live_routes ({live_routes}) "
+                f"divisible by num_topk ({num_topk})"
+            )
+        num_tokens = int(live_routes) // int(num_topk)
+        cta_counts = _fused_router_cta_counts_view(
+            cta_counts_buffer,
+            num_tokens=num_tokens,
+            num_experts=int(num_experts),
+        )
+        if cta_counts is None:
+            raise ValueError(
+                "precomputed_cta_counts requires a 16B-aligned cta_counts_buffer "
+                f"with sufficient capacity for {num_tokens} tokens and {num_experts} experts"
+            )
+        hist_grid_x = int(cta_counts.shape[0])
+    else:
+        hist_grid_x = max(
+            1,
+            min(
+                _SMEM_PREQUANT_MAX_GRID,
+                (int(live_routes) + _SMEM_PREQUANT_ROUTES_PER_CTA - 1)
+                // _SMEM_PREQUANT_ROUTES_PER_CTA,
+            ),
+        )
+        need_bytes = hist_grid_x * int(num_experts) * 4
+        if (
+            cta_counts_buffer is not None
+            and cta_counts_buffer.numel() * cta_counts_buffer.element_size()
+            >= need_bytes
+            and int(cta_counts_buffer.data_ptr()) % 16 == 0
+        ):
+            cta_counts = (
+                cta_counts_buffer.view(torch.uint8)
+                .reshape(-1)[:need_bytes]
+                .view(torch.int32)
+                .view(hist_grid_x, int(num_experts))
+            )
+        else:
+            cta_counts = torch.empty(
+                (hist_grid_x, int(num_experts)),
+                dtype=torch.int32,
+                device=device,
+            )
     launch_grid_x = hist_grid_x if full_route_plan else 1
     ids_dtype = cutlass.Int32 if ids_is_i32 else cutlass.Int64
     ids_align = 4 if ids_is_i32 else 8
@@ -3021,123 +3127,16 @@ def _launch_smem_prequant_route(
         return make_ptr(dt, t.data_ptr(), cute.AddressSpace.gmem, assumed_align=align)
 
     stream = current_cuda_stream()
-    hist_args = (
-        _p(ids_dtype, flat_ids, ids_align),
-        _p(cutlass.Int32, cta_counts, 16),
-        _p(cutlass.Int32, barrier_count, 4),
-        _p(cutlass.Int32, barrier_epoch, 4),
-        _p(cutlass.Int32, task_head, 4),
-        _p(cutlass.Int32, p2_task_head, 4),
-        Int32(int(live_routes)),
-        Int32(int(hist_grid_x)),
-        stream,
-    )
-    hist_key = ("hist", int(num_experts), not bool(full_route_plan), bool(ids_is_i32))
-    compiled_hist = None if planning() else _SMEM_PREQUANT_CACHE.get(hist_key)
-    if compiled_hist is None:
-        hist_kernel = _SmemPrequantRouteHistKernel(
-            num_experts=num_experts,
-            reset_barrier=not bool(full_route_plan),
-            ids_is_i32=bool(ids_is_i32),
-        )
-        raise_if_kernel_resolution_frozen(
-            "cute.compile", target=hist_kernel, cache_key=hist_key
-        )
-        spec = KernelCompileSpec.from_key("moe.smem_prequant_route_hist", 1, hist_key)
-        compiled_hist = b12x_compile(
-            hist_kernel,
-            *hist_args,
-            compile_spec=spec,
-        )
-        if not planning():
-            _SMEM_PREQUANT_CACHE[hist_key] = compiled_hist
-    run_compiled(compiled_hist, hist_args)
-
-    ps_args = (
-        _p(ids_dtype, flat_ids, ids_align),
-        _p(cutlass.Float32, flat_weights, 4),
-        _p(cutlass.Int32, cta_counts, 16),
-        _p(cutlass.Int32, row_counts, 4),
-        _p(cutlass.Int32, expert_write_rows, 4),
-        _p(cutlass.Int32, expert_tile_base, 4),
-        _p(cutlass.Int32, token_map, 4),
-        _p(cutlass.Float32, token_weights, 4),
-        _p(cutlass.Int32, task_expert, 4),
-        _p(cutlass.Int32, task_valid_rows, 4),
-        Int32(int(live_routes)),
-        Int32(int(gate_tile_cnt)),
-        Int32(int(hist_grid_x)),
-        Int32(int(launch_grid_x)),
-        stream,
-    )
-    ps_key = (
-        "prefix_scatter",
-        int(num_experts),
-        int(num_topk),
-        int(tile_m),
-        bool(full_route_plan),
-        bool(store_pair_idx),
-        bool(ids_is_i32),
-    )
-    compiled_ps = None if planning() else _SMEM_PREQUANT_CACHE.get(ps_key)
-    if compiled_ps is None:
-        ps_kernel = _SmemPrequantRoutePrefixScatterKernel(
-            num_experts=num_experts,
-            num_topk=num_topk,
-            tile_m=tile_m,
-            full_route_plan=bool(full_route_plan),
-            store_pair_idx=bool(store_pair_idx),
-            ids_is_i32=bool(ids_is_i32),
-        )
-        raise_if_kernel_resolution_frozen(
-            "cute.compile", target=ps_kernel, cache_key=ps_key
-        )
-        spec = KernelCompileSpec.from_key(
-            "moe.smem_prequant_route_prefix_scatter", 1, ps_key
-        )
-        compiled_ps = b12x_compile(
-            ps_kernel,
-            *ps_args,
-            compile_spec=spec,
-        )
-        if not planning():
-            _SMEM_PREQUANT_CACHE[ps_key] = compiled_ps
-    run_compiled(compiled_ps, ps_args)
-
-
-def _compile_smem_prequant_route_programs(
-    *,
-    dev_idx: int | None,
-    num_experts: int,
-    num_topk: int,
-    tile_m: int,
-    full_route_plan: bool,
-    store_pair_idx: bool,
-    ids_is_i32: bool,
-) -> tuple:
-    """Pre-compile the 2 SMEM-privatized _prequant_route CuTe programs for PreparationSession."""
-    ids_dtype = cutlass.Int32 if ids_is_i32 else cutlass.Int64
-    ids_align = 4 if ids_is_i32 else 8
-
-    def _fake_ptr(dt, align=4):
-        return make_ptr(dt, 16, cute.AddressSpace.gmem, assumed_align=align)
-
-    dev_ctx = (
-        torch.cuda.device(dev_idx)
-        if dev_idx is not None
-        else torch.cuda.device(torch.cuda.current_device())
-    )
-    with dev_ctx:
-        stream = current_cuda_stream()
+    if not use_precomputed:
         hist_args = (
-            _fake_ptr(ids_dtype, ids_align),
-            _fake_ptr(cutlass.Int32, 16),
-            _fake_ptr(cutlass.Int32, 4),
-            _fake_ptr(cutlass.Int32, 4),
-            _fake_ptr(cutlass.Int32, 4),
-            _fake_ptr(cutlass.Int32, 4),
-            Int32(0),
-            Int32(1),
+            _p(ids_dtype, flat_ids, ids_align),
+            _p(cutlass.Int32, cta_counts, 16),
+            _p(cutlass.Int32, barrier_count, 4),
+            _p(cutlass.Int32, barrier_epoch, 4),
+            _p(cutlass.Int32, task_head, 4),
+            _p(cutlass.Int32, p2_task_head, 4),
+            Int32(int(live_routes)),
+            Int32(int(hist_grid_x)),
             stream,
         )
         hist_key = (
@@ -3146,7 +3145,8 @@ def _compile_smem_prequant_route_programs(
             not bool(full_route_plan),
             bool(ids_is_i32),
         )
-        compiled_hist = None if planning() else _SMEM_PREQUANT_CACHE.get(hist_key)
+        cache_hist_key = (int(dev_idx), *hist_key)
+        compiled_hist = None if planning() else _SMEM_PREQUANT_CACHE.get(cache_hist_key)
         if compiled_hist is None:
             hist_kernel = _SmemPrequantRouteHistKernel(
                 num_experts=num_experts,
@@ -3165,8 +3165,152 @@ def _compile_smem_prequant_route_programs(
                 compile_spec=spec,
             )
             if not planning():
-                _SMEM_PREQUANT_CACHE[hist_key] = compiled_hist
+                _SMEM_PREQUANT_CACHE[cache_hist_key] = compiled_hist
+        run_compiled(compiled_hist, hist_args)
 
+    reset_counters = bool(use_precomputed)
+    reset_barrier = bool(use_precomputed and not full_route_plan)
+    token_chunked = bool(use_precomputed)
+    pdl_ld = bool(emit_pdl_launch_dependents)
+    ps_args = (
+        _p(ids_dtype, flat_ids, ids_align),
+        _p(cutlass.Float32, flat_weights, 4),
+        _p(cutlass.Int32, cta_counts, 16),
+        _p(cutlass.Int32, row_counts, 4),
+        _p(cutlass.Int32, expert_write_rows, 4),
+        _p(cutlass.Int32, expert_tile_base, 4),
+        _p(cutlass.Int32, token_map, 4),
+        _p(cutlass.Float32, token_weights, 4),
+        _p(cutlass.Int32, task_expert, 4),
+        _p(cutlass.Int32, task_valid_rows, 4),
+        _p(cutlass.Int32, barrier_count, 4),
+        _p(cutlass.Int32, barrier_epoch, 4),
+        _p(cutlass.Int32, task_head, 4),
+        _p(cutlass.Int32, p2_task_head, 4),
+        Int32(int(live_routes)),
+        Int32(int(gate_tile_cnt)),
+        Int32(int(hist_grid_x)),
+        Int32(int(launch_grid_x)),
+        stream,
+    )
+    ps_key = (
+        "prefix_scatter",
+        int(num_experts),
+        int(num_topk),
+        int(tile_m),
+        bool(full_route_plan),
+        bool(store_pair_idx),
+        bool(ids_is_i32),
+        *(
+            (
+                "reset_counters",
+                bool(reset_counters),
+                "reset_barrier",
+                bool(reset_barrier),
+            )
+            if (reset_counters or reset_barrier)
+            else ()
+        ),
+        *(("token_chunked",) if token_chunked else ()),
+        *(("pdl_ld",) if pdl_ld else ()),
+    )
+    cache_ps_key = (int(dev_idx), *ps_key)
+    compiled_ps = None if planning() else _SMEM_PREQUANT_CACHE.get(cache_ps_key)
+    if compiled_ps is None:
+        ps_kernel = _SmemPrequantRoutePrefixScatterKernel(
+            num_experts=num_experts,
+            num_topk=num_topk,
+            tile_m=tile_m,
+            full_route_plan=bool(full_route_plan),
+            store_pair_idx=bool(store_pair_idx),
+            ids_is_i32=bool(ids_is_i32),
+            reset_counters=reset_counters,
+            reset_barrier=reset_barrier,
+            token_chunked=token_chunked,
+            emit_pdl_launch_dependents=pdl_ld,
+        )
+        raise_if_kernel_resolution_frozen(
+            "cute.compile", target=ps_kernel, cache_key=ps_key
+        )
+        spec = KernelCompileSpec.from_key(
+            "moe.smem_prequant_route_prefix_scatter", 3, ps_key
+        )
+        compiled_ps = b12x_compile(
+            ps_kernel,
+            *ps_args,
+            compile_spec=spec,
+        )
+        if not planning():
+            _SMEM_PREQUANT_CACHE[cache_ps_key] = compiled_ps
+    run_compiled(compiled_ps, ps_args)
+
+
+def _compile_smem_prequant_route_programs(
+    *,
+    dev_idx: int | None,
+    num_experts: int,
+    num_topk: int,
+    tile_m: int,
+    full_route_plan: bool,
+    store_pair_idx: bool,
+    ids_is_i32: bool,
+    reset_counters: bool = False,
+    token_chunked: bool = False,
+    emit_pdl_launch_dependents: bool = False,
+) -> tuple:
+    """Pre-compile SMEM-privatized _prequant_route CuTe programs for PreparationSession."""
+    ids_dtype = cutlass.Int32 if ids_is_i32 else cutlass.Int64
+    ids_align = 4 if ids_is_i32 else 8
+
+    def _fake_ptr(dt, align=4):
+        return make_ptr(dt, 16, cute.AddressSpace.gmem, assumed_align=align)
+
+    resolved_dev_idx = (
+        int(dev_idx) if dev_idx is not None else int(torch.cuda.current_device())
+    )
+    with torch.cuda.device(resolved_dev_idx):
+        stream = current_cuda_stream()
+        hist_args = (
+            _fake_ptr(ids_dtype, ids_align),
+            _fake_ptr(cutlass.Int32, 16),
+            _fake_ptr(cutlass.Int32, 4),
+            _fake_ptr(cutlass.Int32, 4),
+            _fake_ptr(cutlass.Int32, 4),
+            _fake_ptr(cutlass.Int32, 4),
+            Int32(0),
+            Int32(1),
+            stream,
+        )
+        hist_key = (
+            "hist",
+            int(num_experts),
+            not bool(full_route_plan),
+            bool(ids_is_i32),
+        )
+        cache_hist_key = (resolved_dev_idx, *hist_key)
+        compiled_hist = None if planning() else _SMEM_PREQUANT_CACHE.get(cache_hist_key)
+        if compiled_hist is None:
+            hist_kernel = _SmemPrequantRouteHistKernel(
+                num_experts=num_experts,
+                reset_barrier=not bool(full_route_plan),
+                ids_is_i32=bool(ids_is_i32),
+            )
+            raise_if_kernel_resolution_frozen(
+                "cute.compile", target=hist_kernel, cache_key=hist_key
+            )
+            spec = KernelCompileSpec.from_key(
+                "moe.smem_prequant_route_hist", 1, hist_key
+            )
+            compiled_hist = b12x_compile(
+                hist_kernel,
+                *hist_args,
+                compile_spec=spec,
+            )
+            if not planning():
+                _SMEM_PREQUANT_CACHE[cache_hist_key] = compiled_hist
+
+        reset_barrier = bool(reset_counters and not full_route_plan)
+        pdl_ld = bool(emit_pdl_launch_dependents)
         ps_args = (
             _fake_ptr(ids_dtype, ids_align),
             _fake_ptr(cutlass.Float32, 4),
@@ -3176,6 +3320,10 @@ def _compile_smem_prequant_route_programs(
             _fake_ptr(cutlass.Int32, 4),
             _fake_ptr(cutlass.Int32, 4),
             _fake_ptr(cutlass.Float32, 4),
+            _fake_ptr(cutlass.Int32, 4),
+            _fake_ptr(cutlass.Int32, 4),
+            _fake_ptr(cutlass.Int32, 4),
+            _fake_ptr(cutlass.Int32, 4),
             _fake_ptr(cutlass.Int32, 4),
             _fake_ptr(cutlass.Int32, 4),
             Int32(0),
@@ -3192,8 +3340,21 @@ def _compile_smem_prequant_route_programs(
             bool(full_route_plan),
             bool(store_pair_idx),
             bool(ids_is_i32),
+            *(
+                (
+                    "reset_counters",
+                    bool(reset_counters),
+                    "reset_barrier",
+                    bool(reset_barrier),
+                )
+                if (reset_counters or reset_barrier)
+                else ()
+            ),
+            *(("token_chunked",) if token_chunked else ()),
+            *(("pdl_ld",) if pdl_ld else ()),
         )
-        compiled_ps = None if planning() else _SMEM_PREQUANT_CACHE.get(ps_key)
+        cache_ps_key = (resolved_dev_idx, *ps_key)
+        compiled_ps = None if planning() else _SMEM_PREQUANT_CACHE.get(cache_ps_key)
         if compiled_ps is None:
             ps_kernel = _SmemPrequantRoutePrefixScatterKernel(
                 num_experts=num_experts,
@@ -3202,12 +3363,16 @@ def _compile_smem_prequant_route_programs(
                 full_route_plan=bool(full_route_plan),
                 store_pair_idx=bool(store_pair_idx),
                 ids_is_i32=bool(ids_is_i32),
+                reset_counters=bool(reset_counters),
+                reset_barrier=reset_barrier,
+                token_chunked=bool(token_chunked),
+                emit_pdl_launch_dependents=pdl_ld,
             )
             raise_if_kernel_resolution_frozen(
                 "cute.compile", target=ps_kernel, cache_key=ps_key
             )
             spec = KernelCompileSpec.from_key(
-                "moe.smem_prequant_route_prefix_scatter", 1, ps_key
+                "moe.smem_prequant_route_prefix_scatter", 3, ps_key
             )
             compiled_ps = b12x_compile(
                 ps_kernel,
@@ -3215,7 +3380,7 @@ def _compile_smem_prequant_route_programs(
                 compile_spec=spec,
             )
             if not planning():
-                _SMEM_PREQUANT_CACHE[ps_key] = compiled_ps
+                _SMEM_PREQUANT_CACHE[cache_ps_key] = compiled_ps
     return (compiled_hist, compiled_ps)
 
 
@@ -3408,6 +3573,8 @@ def _w4a8_dynamic_materialized_enabled(
 
 
 _MOE_W4A8_PREFILL_CSF_INLINE_MIN_TOKENS = 3072
+_W4A8_PACKED_M32_MIN_TOKENS = 256
+_W4A8_PACKED_M32_MAX_TOKENS = 2048
 
 
 def moe_share_csf_sfb_enabled() -> bool:
@@ -3482,7 +3649,10 @@ def _binding_uses_asym_csf_phase2(binding) -> bool:
     if getattr(prepared_payload, "weight_layout", None) == "trellis_t256":
         return False
     w4a8_n64_repacked = bool(getattr(prepared_payload, "n64_repack", False))
-    if int(planned_tile_m) in {64, 128} and not w4a8_n64_repacked:
+    packed_m32 = bool(getattr(plan.decode_config, "packed_m32", False))
+    if (
+        int(planned_tile_m) in {64, 128} or (int(planned_tile_m) == 32 and packed_m32)
+    ) and not w4a8_n64_repacked:
         logical_n = int(binding.n)
         dense_cand = _w4a8_dynamic_dense_candidate(
             quant_mode=quant_mode,
@@ -3538,11 +3708,16 @@ def _dynamic_uses_split_materialized(
     w4a8_n64_repacked: bool,
     materialize_intermediate: bool,
     tile_m: int,
+    w4a8_packed_m32: bool = False,
 ) -> bool:
     if not materialize_intermediate:
         return False
     if w4a8_repacked:
-        return (w4a8_n64_repacked and int(tile_m) == 16) or int(tile_m) in (64, 128)
+        return (
+            (w4a8_n64_repacked and int(tile_m) == 16)
+            or int(tile_m) in (64, 128)
+            or (not w4a8_n64_repacked and int(tile_m) == 32 and bool(w4a8_packed_m32))
+        )
     return _normalize_quant_mode(quant_mode) == "nvfp4" and int(tile_m) == 128
 
 
@@ -3660,6 +3835,7 @@ def _binding_supports_split_csf_sfb(
         w4a8_n64_repacked=w4a8_n64_repacked,
         materialize_intermediate=materialize,
         tile_m=selected_tile_m,
+        w4a8_packed_m32=bool(getattr(decode_config, "packed_m32", False)),
     )
 
 
@@ -4744,6 +4920,7 @@ def _build_tp_moe_fp4_binding_from_views(
     topk_sum_launch: object | None = None,
     route_pack_launches: object | None = None,
     a4_prefill_launches: object | None = None,
+    precomputed_cta_counts: bool = False,
 ) -> TPMoEFP4Binding:
     if not isinstance(experts, B12XFP4ExpertWeights):
         raise TypeError("experts must come from prepare_b12x_fp4_moe_weights")
@@ -4921,6 +5098,7 @@ def _build_tp_moe_fp4_binding_from_views(
         swiglu_beta=swiglu_beta,
         activation_amax=activation_amax,
         layer_idx=layer_idx,
+        precomputed_cta_counts=bool(precomputed_cta_counts),
     )
     if plan.implementation == "w4a16":
         return TPMoEFP4Binding(
@@ -4950,6 +5128,7 @@ def _build_tp_moe_fp4_binding_from_views(
             topk_sum_launch=topk_sum_launch,
             route_pack_launches=route_pack_launches,
             a4_prefill_launches=a4_prefill_launches,
+            precomputed_cta_counts=bool(precomputed_cta_counts),
         )
 
     if plan.implementation == "micro":
@@ -13104,6 +13283,7 @@ def build_tp_moe_fp4_binding(
     layer_idx: int | None = None,
     route_expert_map: torch.Tensor | None = None,
     output_expert_map: torch.Tensor | None = None,
+    precomputed_cta_counts: bool = False,
 ) -> TPMoEFP4Binding:
     workspace = scratch
     if not isinstance(experts, B12XFP4ExpertWeights):
@@ -13242,6 +13422,7 @@ def build_tp_moe_fp4_binding(
         layer_idx=layer_idx,
         route_expert_map=route_expert_map,
         output_expert_map=output_expert_map,
+        precomputed_cta_counts=bool(precomputed_cta_counts),
     )
     if isinstance(workspace, TPW4A16Workspace):
         if quant_mode != "w4a16":
@@ -13627,6 +13808,120 @@ def _apply_dynamic_reserve_sms(
         return int(effective_mac)
     available_ctas = eff_sms * blocks_per_sm
     return max(1, min(int(effective_mac), available_ctas))
+
+
+def _resolve_dynamic_launch_cluster_args(
+    unreserved_mac: int,
+    effective_mac: int,
+    *,
+    w4a8_repacked: bool,
+    w4a8_n64_repacked: bool,
+    tile_m: int,
+    trellis_codebook: str = LUT_E4M3,
+    w4a8_packed_m32: bool = False,
+    reserve_sms: int = 0,
+) -> tuple[int, int]:
+    """Resolve ``(launch_mac, launch_reserve_sms)`` passed to ``compiled(...)``.
+
+    Passing the un-reserved cluster budget alongside the applied SM reserve
+    lets ``MoEDynamicKernelBackend.__call__`` honor ``reserve_sms`` once on
+    cooperative-frontend, Phase-1, and Phase-2 launches without
+    double-subtracting the cooperative ``-8`` fallback. Post-join solo Phase-2
+    launches pass ``reserve_sms=0`` explicitly so they run at full
+    ``unreserved_mac`` width while sequential ``split_dynamic_csf`` splits
+    preserve the caller's ``reserve_sms``.
+
+    When ``reserve_sms > 0`` was explicitly requested (or host reservation was
+    already applied) and ``unreserved_mac`` was clamped or ``cluster_delta`` is
+    not an exact multiple of ``ctas_per_sm``, returns ``(effective_mac, -1)`` so
+    the kernel uses ``effective_mac`` directly without falling into the
+    cooperative ``-8`` double-subtraction branch.
+    """
+    from b12x.moe._shared.kernels.dynamic.kernel import _dynamic_reserve_ctas_per_sm
+
+    ctas_per_sm = _dynamic_reserve_ctas_per_sm(
+        w4a8_repacked=w4a8_repacked,
+        w4a8_n64_repacked=w4a8_n64_repacked,
+        tile_m=tile_m,
+        trellis_codebook=trellis_codebook,
+        w4a8_packed_m32=w4a8_packed_m32,
+    )
+    cluster_delta = int(unreserved_mac) - int(effective_mac)
+    if cluster_delta > 0 and cluster_delta % ctas_per_sm == 0:
+        return int(unreserved_mac), cluster_delta // ctas_per_sm
+    if int(reserve_sms) > 0 or cluster_delta > 0:
+        return int(effective_mac), -1
+    return int(effective_mac), 0
+
+
+def _w4a8_packed_m32_enabled(
+    *,
+    quant_mode: str,
+    w4a8_repacked: bool,
+    w4a8_n64_repacked: bool,
+    trellis_bits: int,
+    materialize_intermediate: bool,
+    tile_m: int,
+    tile_n: int = 128,
+    activation: str,
+    packed_m32: bool,
+) -> bool:
+    """Return True when the compact packed-M32 split-materialized W4A8 path is active."""
+    return bool(
+        _is_w4a8_quant_mode(quant_mode)
+        and w4a8_repacked
+        and not w4a8_n64_repacked
+        and int(trellis_bits) == 0
+        and materialize_intermediate
+        and int(tile_m) == 32
+        and int(tile_n) == 128
+        and normalize_moe_activation(activation) in ("silu", SITU)
+        and packed_m32
+    )
+
+
+def _smem_prequant_route_pdl_ld_enabled(
+    *,
+    quant_mode: str,
+    w4a8_repacked: bool,
+    w4a8_n64_repacked: bool,
+    trellis_bits: int,
+    materialize_intermediate: bool,
+    tile_m: int,
+    tile_n: int = 128,
+    activation: str,
+    packed_m32: bool,
+    split_phase_pdl: bool,
+    device: torch.device | int | None,
+) -> bool:
+    """Return True when SMEM prequant scatter should emit PDL ``launch_dependents``.
+
+    Shared by preparation precompilation and runtime dispatch so frozen kernel
+    resolution always agrees on the ``emit_pdl_launch_dependents`` compile key.
+    """
+    from b12x.moe._shared.kernels.w4a8_phase1 import w4a8_pdl_enabled
+
+    w4a8_packed_m32 = _w4a8_packed_m32_enabled(
+        quant_mode=quant_mode,
+        w4a8_repacked=w4a8_repacked,
+        w4a8_n64_repacked=w4a8_n64_repacked,
+        trellis_bits=trellis_bits,
+        materialize_intermediate=materialize_intermediate,
+        tile_m=tile_m,
+        tile_n=tile_n,
+        activation=activation,
+        packed_m32=packed_m32,
+    )
+    return bool(
+        _is_w4a8_quant_mode(quant_mode)
+        and w4a8_repacked
+        and int(trellis_bits) == 0
+        and materialize_intermediate
+        and (int(tile_m) == 128 or w4a8_packed_m32)
+        and normalize_moe_activation(activation) in ("silu", SITU)
+        and split_phase_pdl
+        and w4a8_pdl_enabled(device)
+    )
 
 
 def _get_impl_mac(
@@ -14637,6 +14932,9 @@ def _get_dynamic_kernel(
     use_pdl: bool = False,
     split_phase_launch: int = 0,
     skip_zero_scatter: bool = False,
+    split_phase_pdl: bool = False,
+    packed_m32: bool = False,
+    device: int | torch.device | str | None = None,
 ):
     """Resolve, compile, and cache the dynamic MoE kernel specialization for this
     launch geometry.
@@ -14753,26 +15051,50 @@ def _get_dynamic_kernel(
     from b12x.moe._shared.kernels.w4a8_phase1 import w4a8_pdl_enabled
 
     w4a8_n64_tail = bool(w4a8_n64_repacked and int(n) % 128)
+    w4a8_packed_m32 = _w4a8_packed_m32_enabled(
+        quant_mode=quant_mode,
+        w4a8_repacked=w4a8_repacked,
+        w4a8_n64_repacked=w4a8_n64_repacked,
+        trellis_bits=trellis_bits,
+        materialize_intermediate=materialize_intermediate,
+        tile_m=int(mma_tiler_mn[0]),
+        tile_n=int(mma_tiler_mn[1]),
+        activation=activation_spec.activation,
+        packed_m32=packed_m32,
+    )
     w4a8_m128_fast = bool(
         is_w4a8
         and w4a8_repacked
         and int(trellis_bits) == 0
         and materialize_intermediate
-        and int(mma_tiler_mn[0]) == 128
+        and (int(mma_tiler_mn[0]) == 128 or w4a8_packed_m32)
         and activation_spec.activation in ("silu", SITU)
     )
     w4a8_n256_tma = bool(w4a8_m128_fast and not w4a8_n64_repacked)
     w4a8_l2_multitile = bool(w4a8_m128_fast and (w4a8_n64_repacked or w4a8_n256_tma))
     w4a8_p1_group_n_val = 12 if w4a8_m128_fast else 4
     w4a8_p2_group_n_val = 8
+    w4a8_pdl_split = bool(
+        w4a8_m128_fast
+        and external_route_plan
+        and prequantized_input
+        and not direct_routing
+        and split_phase_pdl
+        and w4a8_pdl_enabled(device)
+    )
     w4a8_pdl = bool(
         w4a8_m128_fast
         and external_route_plan
         and prequantized_input
         and not direct_routing
-        and split_phase_launch == 0
-        and not skip_zero_scatter
-        and w4a8_pdl_enabled()
+        and (
+            w4a8_pdl_split
+            or (
+                split_phase_launch == 0
+                and not skip_zero_scatter
+                and w4a8_pdl_enabled(device)
+            )
+        )
     )
 
     # The key is also the program's compile spec, so every element is spelled
@@ -14825,7 +15147,9 @@ def _get_dynamic_kernel(
             if w4a8_p1_group_n_val != 4
             else ()
         ),
+        *(("w4a8_packed_m32",) if w4a8_packed_m32 else ()),
         *(("w4a8_pdl",) if w4a8_pdl else ()),
+        *(("w4a8_pdl_split",) if w4a8_pdl_split else ()),
         *(("split_phase", int(split_phase_launch)) if split_phase_launch else ()),
         *(("skip_zero_scatter",) if skip_zero_scatter else ()),
     )
@@ -14914,6 +15238,9 @@ def _get_dynamic_kernel(
             kernel_kwargs["w4a8_p1_group_n"] = w4a8_p1_group_n_val
             kernel_kwargs["w4a8_p2_group_n"] = w4a8_p2_group_n_val
             kernel_kwargs["w4a8_pdl"] = w4a8_pdl
+            kernel_kwargs["w4a8_pdl_split"] = w4a8_pdl_split
+            if w4a8_packed_m32:
+                kernel_kwargs["w4a8_packed_m32"] = True
     elif is_w6a8 or is_w8a8:
         # w6a8_mx keeps the ctor defaults ("e4m3" MXFP8 activations against
         # "e2m3" FP6 weights); w8a8_mx keeps mxfp6_fmt_a/b unset so the kernel
@@ -15203,7 +15530,7 @@ def _get_dynamic_kernel(
         ),
         compile_spec=KernelCompileSpec.from_key(
             "integration.tp_moe.dynamic",
-            39,
+            42,
             cache_key,
         ),
         dsl_compile_options=dsl_compile_options,
@@ -15330,6 +15657,9 @@ def _launch_dynamic_flat(
     reserve_sms: int = 0,
     split_phase_launch: int = 0,
     skip_zero_scatter: bool = False,
+    precomputed_cta_counts: bool = False,
+    split_phase_pdl: bool = False,
+    packed_m32: bool = False,
     trellis_codebook: str = LUT_E4M3,
     trellis_exact_hadamard: bool = False,
     trellis_fp32_boundary: bool = False,
@@ -15421,7 +15751,7 @@ def _launch_dynamic_flat(
     separate_w13_halves = (
         sfb_w13_mx.dtype == torch.float8_e4m3fn if quant_mode == "nvfp4" else None
     )
-    selected_tile_m = _select_dynamic_tile_mn(
+    selected_tile_m, selected_tile_n = _select_dynamic_tile_mn(
         m * num_topk,
         n,
         quant_mode,
@@ -15429,7 +15759,7 @@ def _launch_dynamic_flat(
         activation=activation,
         planned_tile_m=planned_tile_m,
         separate_w13_halves=separate_w13_halves,
-    )[0]
+    )
     materialize_intermediate = not raw_routes and (
         _w4a8_dynamic_materialized_enabled(
             quant_mode=quant_mode,
@@ -15483,6 +15813,17 @@ def _launch_dynamic_flat(
                 f"n={n}, routed_rows={routed_rows}, m={m}, num_topk={num_topk}"
             )
     num_sm = get_active_sm_count(a.device)
+    w4a8_packed_m32 = _w4a8_packed_m32_enabled(
+        quant_mode=quant_mode,
+        w4a8_repacked=w4a8_repacked,
+        w4a8_n64_repacked=w4a8_n64_repacked,
+        trellis_bits=trellis_bits,
+        materialize_intermediate=materialize_intermediate,
+        tile_m=selected_tile_m,
+        tile_n=selected_tile_n,
+        activation=activation,
+        packed_m32=packed_m32,
+    )
     blocks_per_sm = 1
     if not multicta_enabled:
         effective_mac = 1
@@ -15500,6 +15841,11 @@ def _launch_dynamic_flat(
         # register budget than the QMMA repack (it decodes in registers and
         # carries no value table), so the two-wave allowance below does not
         # hold: keep the conservative one-CTA/SM resident cap.
+        effective_mac = min(effective_mac, num_sm)
+    elif w4a8_packed_m32:
+        # Compact packed-M32 materialized phase kernels scale grid_z by
+        # launch_cta_budget=4; keep blocks_per_sm=1 so max_active_clusters
+        # remains in SM units instead of oversubscribing 8 CTAs/SM.
         effective_mac = min(effective_mac, num_sm)
     elif w4a8_repacked and selected_tile_m <= 32:
         # The compact repacked-W4A8 storage specialization is deliberately
@@ -15553,6 +15899,7 @@ def _launch_dynamic_flat(
             effective_mac,
             policy_max_active_clusters,
         )
+    unreserved_mac = effective_mac
     if reserve_sms > 0:
         effective_mac = _apply_dynamic_reserve_sms(
             effective_mac,
@@ -15560,6 +15907,16 @@ def _launch_dynamic_flat(
             blocks_per_sm=blocks_per_sm,
             reserve_sms=reserve_sms,
         )
+    launch_mac, launch_reserve_sms = _resolve_dynamic_launch_cluster_args(
+        unreserved_mac,
+        effective_mac,
+        w4a8_repacked=w4a8_repacked,
+        w4a8_n64_repacked=w4a8_n64_repacked,
+        tile_m=selected_tile_m,
+        trellis_codebook=trellis_codebook,
+        w4a8_packed_m32=w4a8_packed_m32,
+        reserve_sms=reserve_sms,
+    )
     use_pdl = _dynamic_pdl_enabled(
         a.device,
         external_route_plan=external_route_plan,
@@ -15578,7 +15935,7 @@ def _launch_dynamic_flat(
         max_rows,
         topk_ids_dtype=torch.int32 if topk_ids_are_i32 else torch.int64,
         fast_math=fast_math,
-        mac_override=effective_mac,
+        mac_override=launch_mac,
         activation=activation,
         quant_mode=quant_mode,
         w4a8_repacked=w4a8_repacked,
@@ -15611,6 +15968,9 @@ def _launch_dynamic_flat(
         use_pdl=use_pdl,
         split_phase_launch=split_phase_launch,
         skip_zero_scatter=bool(skip_zero_scatter),
+        split_phase_pdl=bool(split_phase_pdl),
+        packed_m32=bool(packed_m32),
+        device=a.device,
     )
     if volatile_launch_state and not external_route_plan and split_phase_launch != 2:
         _zero_launch_control(
@@ -15625,7 +15985,10 @@ def _launch_dynamic_flat(
         if prequantized_input:
             full_route_plan = bool(
                 materialize_intermediate
-                and selected_tile_m in {16, 64, 128}
+                and (
+                    selected_tile_m in {16, 64, 128}
+                    or (selected_tile_m == 32 and not w4a8_n64_repacked and packed_m32)
+                )
                 and not direct_routing
                 and not w4a8_trellis
             )
@@ -15637,11 +16000,30 @@ def _launch_dynamic_flat(
             )
             if zero_output:
                 scatter_output[:scatter_rows].zero_()
-            if _smem_prequant_route_supported(E):
+            use_precomputed_cta_counts = bool(
+                precomputed_cta_counts
+                and int(E) == 384
+                and int(num_topk) == 6
+                and topk_ids_are_i32
+            )
+            if _smem_prequant_route_supported(E) or use_precomputed_cta_counts:
                 gate_tile_cnt = (
                     (int(n) + _LEVEL_TILE_N - 1) // _LEVEL_TILE_N
                     if full_route_plan
                     else 1
+                )
+                emit_pdl_ld = _smem_prequant_route_pdl_ld_enabled(
+                    quant_mode=quant_mode,
+                    w4a8_repacked=w4a8_repacked,
+                    w4a8_n64_repacked=w4a8_n64_repacked,
+                    trellis_bits=trellis_bits,
+                    materialize_intermediate=materialize_intermediate,
+                    tile_m=selected_tile_m,
+                    tile_n=selected_tile_n,
+                    activation=activation,
+                    packed_m32=packed_m32,
+                    split_phase_pdl=split_phase_pdl,
+                    device=a.device,
                 )
                 _launch_smem_prequant_route(
                     flat_ids=flat_ids,
@@ -15665,6 +16047,13 @@ def _launch_dynamic_flat(
                     full_route_plan=full_route_plan,
                     store_pair_idx=bool(deterministic_output or raw_routes),
                     ids_is_i32=bool(topk_ids_are_i32),
+                    cta_counts_buffer=(
+                        materialized_intermediate
+                        if (materialize_intermediate or use_precomputed_cta_counts)
+                        else None
+                    ),
+                    precomputed_cta_counts=use_precomputed_cta_counts,
+                    emit_pdl_launch_dependents=emit_pdl_ld,
                 )
             else:
                 launch_triton(
@@ -15844,7 +16233,7 @@ def _launch_dynamic_flat(
         task_capacity,
         physical_tiles_capacity,
         mac,
-        0,
+        launch_reserve_sms,
         int(bool(skip_zero_scatter)),
         a_row_stride_bytes,
         sfa_row_stride_bytes,
@@ -15866,13 +16255,19 @@ _DYNAMIC_POLICY_TILE_MS = tuple(_DYNAMIC_TILE_M_POLICY_CODES)
 # fp32_boundary, procedural_npk, pre_quantized_a); bits 14..40 encode
 # policy_max_active_clusters (+1); bit 41 selects asymmetric Phase-2 inline CSF;
 # bit 42 selects skip_zero_scatter; bits 43..44 encode split_phase_launch
-# (0 = fused, 1 = frontend+FC1, 2 = FC2); bits 53..60 encode reserve_sms (0..255);
-# bit 61 selects prequantized input; bit 62 selects FC1 budget three.
-# The signed high bit selects unweighted route output storage.
+# (0 = fused, 1 = frontend+FC1, 2 = FC2); bit 45 signals precomputed per-CTA
+# router histograms in materialized_intermediate; bit 46 selects split-phase
+# consumer/producer PDL; bit 47 selects compact packed-M32 W4A8; bits 53..60
+# encode reserve_sms (0..255); bit 61 selects prequantized input; bit 62
+# selects FC1 budget three. The signed high bit selects unweighted route output
+# storage.
 _DYNAMIC_CSF_INLINE_PHASE2_BIT = 1 << 41
 _DYNAMIC_SKIP_ZERO_SCATTER_BIT = 1 << 42
 _DYNAMIC_SPLIT_PHASE_SHIFT = 43
 _DYNAMIC_SPLIT_PHASE_MASK = 0x3
+_DYNAMIC_PRECOMPUTED_CTA_COUNTS_BIT = 1 << 45
+_DYNAMIC_SPLIT_PHASE_PDL_BIT = 1 << 46
+_DYNAMIC_PACKED_M32_BIT = 1 << 47
 _DYNAMIC_CLUSTER_FIELD_LIMIT = _DYNAMIC_CSF_INLINE_PHASE2_BIT
 _DYNAMIC_RESERVE_SMS_SHIFT = 53
 _DYNAMIC_RESERVE_SMS_MASK = 0xFF << _DYNAMIC_RESERVE_SMS_SHIFT
@@ -15899,6 +16294,9 @@ def _encode_dynamic_launch_policy(
     reserve_sms: int = 0,
     split_phase_launch: int = 0,
     skip_zero_scatter: bool = False,
+    precomputed_cta_counts: bool = False,
+    split_phase_pdl: bool = False,
+    packed_m32: bool = False,
     trellis_exact_hadamard: bool = False,
     trellis_fp32_boundary: bool = False,
     trellis_procedural_npk: bool = False,
@@ -15945,6 +16343,9 @@ def _encode_dynamic_launch_policy(
         | (_DYNAMIC_CSF_INLINE_PHASE2_BIT if csf_inline_phase2 else 0)
         | (_DYNAMIC_SKIP_ZERO_SCATTER_BIT if skip_zero_scatter else 0)
         | (int(split_phase_launch) << _DYNAMIC_SPLIT_PHASE_SHIFT)
+        | (_DYNAMIC_PRECOMPUTED_CTA_COUNTS_BIT if precomputed_cta_counts else 0)
+        | (_DYNAMIC_SPLIT_PHASE_PDL_BIT if split_phase_pdl else 0)
+        | (_DYNAMIC_PACKED_M32_BIT if packed_m32 else 0)
         | (int(reserve_sms) << _DYNAMIC_RESERVE_SMS_SHIFT)
         | (_DYNAMIC_PREQUANTIZED_INPUT_BIT if prequantized_input else 0)
         | (_DYNAMIC_FC1_BUDGET3_BIT if materialized_fc1_cta_budget == 3 else 0)
@@ -15989,6 +16390,18 @@ def _decode_dynamic_skip_zero_scatter(value: int) -> bool:
 
 def _decode_dynamic_split_phase_launch(value: int) -> int:
     return (int(value) >> _DYNAMIC_SPLIT_PHASE_SHIFT) & _DYNAMIC_SPLIT_PHASE_MASK
+
+
+def _decode_dynamic_precomputed_cta_counts(value: int) -> bool:
+    return bool(int(value) & _DYNAMIC_PRECOMPUTED_CTA_COUNTS_BIT)
+
+
+def _decode_dynamic_split_phase_pdl(value: int) -> bool:
+    return bool(int(value) & _DYNAMIC_SPLIT_PHASE_PDL_BIT)
+
+
+def _decode_dynamic_packed_m32(value: int) -> bool:
+    return bool(int(value) & _DYNAMIC_PACKED_M32_BIT)
 
 
 @torch.library.custom_op(
@@ -16193,6 +16606,9 @@ def _tp_moe_dynamic_launch_op(
         reserve_sms=reserve_sms,
         split_phase_launch=_decode_dynamic_split_phase_launch(launch_policy),
         skip_zero_scatter=_decode_dynamic_skip_zero_scatter(launch_policy),
+        precomputed_cta_counts=_decode_dynamic_precomputed_cta_counts(launch_policy),
+        split_phase_pdl=_decode_dynamic_split_phase_pdl(launch_policy),
+        packed_m32=_decode_dynamic_packed_m32(launch_policy),
         trellis_codebook=(PROCEDURAL_NPK if trellis_procedural_npk else LUT_E4M3),
         trellis_exact_hadamard=bool(trellis_exact_hadamard),
         trellis_fp32_boundary=bool(trellis_fp32_boundary),
@@ -16315,6 +16731,9 @@ def _launch_dynamic(
     reserve_sms: int = 0,
     split_phase_launch: int = 0,
     skip_zero_scatter: bool = False,
+    precomputed_cta_counts: bool = False,
+    split_phase_pdl: bool = False,
+    packed_m32: bool = False,
     trellis_codebook: str = LUT_E4M3,
     trellis_exact_hadamard: bool = False,
     trellis_fp32_boundary: bool = False,
@@ -16342,6 +16761,9 @@ def _launch_dynamic(
         reserve_sms=reserve_sms,
         split_phase_launch=split_phase_launch,
         skip_zero_scatter=skip_zero_scatter,
+        precomputed_cta_counts=precomputed_cta_counts,
+        split_phase_pdl=split_phase_pdl,
+        packed_m32=packed_m32,
         trellis_exact_hadamard=trellis_exact_hadamard,
         trellis_fp32_boundary=trellis_fp32_boundary,
         trellis_procedural_npk=(str(trellis_codebook).lower() == PROCEDURAL_NPK),
@@ -18669,6 +19091,9 @@ def b12x_moe_fp4(
             prequantized_scales=binding.a_scales,
             reserve_sms=plan.reserve_sms,
             skip_zero_scatter=bool(binding.skip_zero_scatter),
+            precomputed_cta_counts=bool(binding.precomputed_cta_counts),
+            split_phase_pdl=bool(getattr(decode_config, "split_phase_pdl", False)),
+            packed_m32=bool(getattr(decode_config, "packed_m32", False)),
             share_input_across_experts=(
                 (quant_mode == "nvfp4" and decode_config.nvfp4_share_input)
                 or (
@@ -18714,7 +19139,12 @@ def b12x_moe_fp4(
                     resolved_pre_phase2_stream, device=a.device
                 )
                 torch.cuda.current_stream(a.device).wait_stream(aux_stream)
-            _launch_dynamic(**dynamic_launch_kwargs, split_phase_launch=2)
+            phase2_kwargs = (
+                {**dynamic_launch_kwargs, "reserve_sms": 0}
+                if split_for_pre_phase2
+                else dynamic_launch_kwargs
+            )
+            _launch_dynamic(**phase2_kwargs, split_phase_launch=2)
         else:
             _launch_dynamic(**dynamic_launch_kwargs)
         if raw_routes:
@@ -19211,7 +19641,10 @@ def _select_experts_reference(
 
 
 def b12x_route_experts_fast(
-    *, binding: TPMoERouteBinding, route_topk_launcher=None
+    *,
+    binding: TPMoERouteBinding,
+    route_topk_launcher=None,
+    out_cta_counts: torch.Tensor | None = None,
 ) -> B12XTopKRouting:
     """Run top-k routing over the binding's caller-owned route buffers."""
     if not isinstance(binding, TPMoERouteBinding):
@@ -19327,6 +19760,7 @@ def b12x_route_experts_fast(
         image_mask=image_mask,
         num_valid_tokens=num_valid_tokens,
         routed_scaling_factor=routed_scaling_factor,
+        out_cta_counts=out_cta_counts,
         _launcher=route_topk_launcher,
     )
     topk_ids = route_workspace.topk_ids
@@ -19341,8 +19775,83 @@ def b12x_route_experts_fast(
     )
 
 
+def _resolve_fused_router_cta_counts(
+    *,
+    hidden_states: torch.Tensor,
+    router_logits: torch.Tensor | None,
+    gate_weight: torch.Tensor | None,
+    correction_bias: torch.Tensor | None,
+    image_correction_bias: torch.Tensor | None,
+    image_mask: torch.Tensor | None,
+    quant_mode: str,
+    num_experts: int,
+    top_k: int,
+    materialized_intermediate: torch.Tensor | None,
+) -> torch.Tensor | None:
+    """Return a workspace-aliased per-CTA histogram view when fused router tail applies."""
+    if (
+        quant_mode != "w4a8_mx"
+        or int(top_k) != 6
+        or int(num_experts) != 384
+        or materialized_intermediate is None
+    ):
+        return None
+    from b12x.moe._shared.routing import (
+        _CUTE_ROUTE_HIST_MAX_TOKENS,
+        _CUTE_ROUTE_MIN_TOKENS,
+        _can_use_cute_route_topk,
+    )
+
+    num_toks = int(hidden_states.shape[0])
+    if num_toks < _CUTE_ROUTE_MIN_TOKENS or num_toks >= _CUTE_ROUTE_HIST_MAX_TOKENS:
+        return None
+    logits_ok = (
+        _can_use_cute_route_topk(
+            router_logits,
+            num_tokens=num_toks,
+            num_experts=384,
+            top_k=6,
+            correction_bias=correction_bias,
+            image_correction_bias=image_correction_bias,
+            image_mask=image_mask,
+        )
+        if router_logits is not None
+        else (
+            hidden_states.is_cuda
+            and gate_weight is not None
+            and torch.result_type(hidden_states, gate_weight)
+            in (torch.bfloat16, torch.float32)
+            and (
+                correction_bias is None
+                or (
+                    correction_bias.stride(0) == 1
+                    and correction_bias.data_ptr() % 16 == 0
+                )
+            )
+            and (
+                image_correction_bias is None
+                or image_mask is None
+                or (
+                    image_correction_bias.stride(0) == 1
+                    and image_correction_bias.data_ptr() % 16 == 0
+                )
+            )
+        )
+    )
+    if logits_ok and materialized_intermediate.is_cuda:
+        return _fused_router_cta_counts_view(
+            materialized_intermediate,
+            num_tokens=num_toks,
+            num_experts=384,
+        )
+    return None
+
+
 def _select_sparse_routing(
-    binding: TPMoESparseFP4Binding, route_topk_launcher=None
+    binding: TPMoESparseFP4Binding,
+    route_topk_launcher=None,
+    *,
+    out_cta_counts: torch.Tensor | None = None,
 ) -> B12XTopKRouting:
     """Validate the sparse routing arguments and select the top-k routing."""
     hidden_states = binding.hidden_states
@@ -19397,6 +19906,7 @@ def _select_sparse_routing(
         selected = b12x_route_experts_fast(
             binding=route_binding,
             route_topk_launcher=route_topk_launcher,
+            out_cta_counts=out_cta_counts,
         )
 
     _validate_sparse_routing(hidden_states, selected)
@@ -19446,7 +19956,31 @@ def b12x_sparse_moe_fp4(
         quant_mode,
     )
 
-    selected = _select_sparse_routing(binding, route_topk_launcher)
+    route_cta_counts = (
+        _resolve_fused_router_cta_counts(
+            hidden_states=hidden_states,
+            router_logits=binding.router_logits,
+            gate_weight=binding.gate_weight,
+            correction_bias=binding.correction_bias,
+            image_correction_bias=binding.image_correction_bias,
+            image_mask=binding.image_mask,
+            quant_mode=quant_mode_normalized,
+            num_experts=experts.num_experts,
+            top_k=int(binding.top_k) if binding.top_k is not None else 0,
+            materialized_intermediate=(
+                workspace.materialized_intermediate
+                if isinstance(workspace, TPDynamicWorkspace)
+                else None
+            ),
+        )
+        if routing is None
+        else None
+    )
+    selected = _select_sparse_routing(
+        binding,
+        route_topk_launcher,
+        out_cta_counts=route_cta_counts,
+    )
 
     moe_binding = build_tp_moe_fp4_binding(
         scratch=workspace,
@@ -19465,6 +19999,7 @@ def b12x_sparse_moe_fp4(
         activation_amax=activation_amax,
         layer_idx=layer_idx,
         decode_config=config,
+        precomputed_cta_counts=(routing is None and route_cta_counts is not None),
     )
     routed_output = b12x_moe_fp4(binding=moe_binding)
     if routing is not None and routed_scaling_factor != 1.0:

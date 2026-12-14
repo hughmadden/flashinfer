@@ -160,11 +160,15 @@ def _dynamic_reserve_ctas_per_sm(
     w4a8_repacked: bool,
     w4a8_n64_repacked: bool,
     tile_m: int,
+    trellis_codebook: str = LUT_E4M3,
+    w4a8_packed_m32: bool = False,
 ) -> int:
     """Return resident CTAs/SM for dynamic reserve_sms scaling."""
     if (
         w4a8_repacked
         and not (w4a8_n64_repacked and int(tile_m) == 16)
+        and not (w4a8_packed_m32 and int(tile_m) == 32)
+        and str(trellis_codebook).lower() != PROCEDURAL_NPK
         and int(tile_m) <= 32
     ):
         return 2
@@ -189,7 +193,11 @@ def _compute_dynamic_frontend_clusters(
     scaled_reserve = (0 if reserve_sms is None else int(reserve_sms)) * ctas_per_sm
     if scaled_reserve > 0:
         return max(1, int(max_active_clusters) - scaled_reserve)
-    if external_materialized_fc1 and int(max_active_clusters) > 8:
+    if (
+        scaled_reserve == 0
+        and external_materialized_fc1
+        and int(max_active_clusters) > 8
+    ):
         return int(max_active_clusters) - 8
     return int(max_active_clusters)
 
@@ -225,6 +233,8 @@ class MoEDynamicKernelBackend:
         w4a8_p1_group_n: int = 12,
         w4a8_p2_group_n: int = 8,
         w4a8_pdl: bool = False,
+        w4a8_pdl_split: bool = False,
+        w4a8_packed_m32: bool = False,
         skip_zero_scatter: bool = False,
         materialized_fc1_cta_budget: int = 2,
         split_phase_launch: int = 0,
@@ -674,6 +684,14 @@ class MoEDynamicKernelBackend:
             and self.materialize_intermediate
             and mma_tiler_mn == (16, 128)
         )
+        self.w4a8_m32_materialized = bool(
+            w4a8_packed_m32
+            and self.w4a8_repacked
+            and not self.w4a8_n64_repacked
+            and not self.w4a8_trellis
+            and self.materialize_intermediate
+            and mma_tiler_mn == (32, 128)
+        )
         self.w4a8_m128_materialized = bool(
             self.w4a8_repacked
             and self.materialize_intermediate
@@ -686,6 +704,7 @@ class MoEDynamicKernelBackend:
         )
         self.w4a8_split_materialized = bool(
             self.w4a8_m16_materialized
+            or self.w4a8_m32_materialized
             or self.w4a8_m64_materialized
             or self.w4a8_m128_materialized
             or self.p8_grouped_m32
@@ -813,16 +832,19 @@ class MoEDynamicKernelBackend:
             raise ValueError(f"num_topk must be positive, got {num_topk}")
         self.num_topk = int(num_topk)
         self.skip_zero_scatter = bool(skip_zero_scatter)
+        self.w4a8_pdl_split = bool(w4a8_pdl_split)
         self.w4a8_pdl = bool(
             w4a8_pdl
             and self.w4a8_split_materialized
-            and mma_tiler_mn[0] == 128
+            and (mma_tiler_mn[0] == 128 or self.w4a8_m32_materialized)
             and not self.w4a8_trellis
             and external_route_plan
             and prequantized_input
             and not direct_routing
-            and self.split_phase_launch == 0
-            and not self.skip_zero_scatter
+            and (
+                (self.split_phase_launch == 0 and not self.skip_zero_scatter)
+                or self.w4a8_pdl_split
+            )
         )
         materialized_source_tile_m = (
             mma_tiler_mn[0]
@@ -884,7 +906,9 @@ class MoEDynamicKernelBackend:
         else:
             self.materialized_phase1_kernel = W4A8MaterializedPhase1Kernel(
                 fast_math=self.fast_math,
-                cta_budget=materialized_fc1_cta_budget,
+                cta_budget=(
+                    4 if self.w4a8_m32_materialized else materialized_fc1_cta_budget
+                ),
                 swiglu_limit=swiglu_limit,
                 source_tile_m=materialized_source_tile_m,
                 deterministic_output=bool(deterministic_output),
@@ -895,6 +919,7 @@ class MoEDynamicKernelBackend:
                 l2_multitile=self.w4a8_l2_multitile,
                 p1_group_n=self.w4a8_p1_group_n,
                 use_pdl=self.w4a8_pdl,
+                pdl_consumer_only=bool(self.w4a8_pdl and self.split_phase_launch != 0),
                 trellis_bits=(
                     trellis_bits if self.w4a8_trellis and _p1_shared else None
                 ),
@@ -2831,11 +2856,12 @@ class MoEDynamicKernelBackend:
                 and down_rp is not None
                 and down_sfb_rp is not None
             ), "repacked w4a8_mx requires all four prepared weight tensors"
-        frontend_clusters = max_active_clusters
         reserve_ctas_per_sm = _dynamic_reserve_ctas_per_sm(
             w4a8_repacked=self.w4a8_repacked,
             w4a8_n64_repacked=self.w4a8_n64_repacked,
             tile_m=self.tile_shape_mnk[0],
+            trellis_codebook=self.trellis_codebook,
+            w4a8_packed_m32=self.w4a8_m32_materialized,
         )
         scaled_reserve = Int32(0)
         if cutlass.const_expr(reserve_sms is not None):
@@ -2844,18 +2870,26 @@ class MoEDynamicKernelBackend:
                 if cutlass.const_expr(reserve_ctas_per_sm > 1)
                 else reserve_sms
             )
+        phase1_clusters = max_active_clusters
         if scaled_reserve > Int32(0):
             if max_active_clusters > scaled_reserve:
-                frontend_clusters = max_active_clusters - scaled_reserve
+                phase1_clusters = max_active_clusters - scaled_reserve
             else:
-                frontend_clusters = Int32(1)
-        else:
-            if cutlass.const_expr(self.external_materialized_fc1):
+                phase1_clusters = Int32(1)
+        frontend_clusters = phase1_clusters
+        if scaled_reserve == Int32(0):
+            if cutlass.const_expr(
+                self.external_materialized_fc1 and not self.external_full_route_plan
+            ):
                 # Reserve 8 SMs for concurrent streams (e.g., high-priority shared-expert
                 # GEMM or prefill DMA wait_flag) so a full-device cooperative resident-grid
                 # frontend cannot deadlock them when no explicit reserve_sms was supplied.
+                # Non-cooperative materialized Phase1/Phase2 kernels never use this fallback.
+                # Negative reserve_sms indicates an explicit host-side reservation was already
+                # applied to max_active_clusters and must not trigger the -8 fallback.
                 if max_active_clusters > Int32(8):
                     frontend_clusters = max_active_clusters - Int32(8)
+        phase2_clusters = phase1_clusters
         if cutlass.const_expr(
             not self.external_full_route_plan and self.split_phase_launch != 2
         ):
@@ -2999,7 +3033,7 @@ class MoEDynamicKernelBackend:
                     Int32(a_input.shape[1]) // Int32(128),
                     gate_tile_cnt,
                     Int32(b_w13.shape[0]) // Int32(128),
-                    frontend_clusters,
+                    phase1_clusters,
                     stream,
                 )
             else:
@@ -3035,7 +3069,7 @@ class MoEDynamicKernelBackend:
                         Int32(a_input.shape[1]) // Int32(128),
                         gate_tile_cnt,
                         Int32(b_w13.shape[0]) // Int32(256),
-                        frontend_clusters,
+                        phase1_clusters,
                         stream,
                     )
                 elif cutlass.const_expr(self.p8_small_m or self.p8_full_coupled):
@@ -3057,7 +3091,7 @@ class MoEDynamicKernelBackend:
                         Int32(a_input.shape[1]) // Int32(128),
                         gate_tile_cnt,
                         Int32(b_w13.shape[0]) // Int32(256),
-                        frontend_clusters,
+                        phase1_clusters,
                         stream,
                     )
                 else:
@@ -3079,7 +3113,7 @@ class MoEDynamicKernelBackend:
                         Int32(a_input.shape[1]) // Int32(128),
                         gate_tile_cnt,
                         Int32(b_w13.shape[0]) // Int32(256),
-                        frontend_clusters,
+                        phase1_clusters,
                         stream,
                         task_head=task_head,
                         p2_task_head=producers_done_count,
@@ -3103,7 +3137,7 @@ class MoEDynamicKernelBackend:
                     down_alpha,
                     gate_tile_cnt,
                     Int32(b_down.shape[0]) // Int32(128),
-                    frontend_clusters,
+                    phase2_clusters,
                     stream,
                 )
             else:
@@ -3137,7 +3171,7 @@ class MoEDynamicKernelBackend:
                             trellis_rotations,
                             gate_tile_cnt,
                             Int32(b_down.shape[0]) // Int32(256),
-                            frontend_clusters,
+                            phase2_clusters,
                             stream,
                         )
                     else:
@@ -3157,7 +3191,7 @@ class MoEDynamicKernelBackend:
                             trellis_rotations,
                             gate_tile_cnt,
                             Int32(b_down.shape[0]) // Int32(256),
-                            frontend_clusters,
+                            phase2_clusters,
                             stream,
                         )
                 else:
@@ -3176,7 +3210,7 @@ class MoEDynamicKernelBackend:
                         trellis_lut,
                         gate_tile_cnt,
                         Int32(b_down.shape[0]) // Int32(256),
-                        frontend_clusters,
+                        phase2_clusters,
                         # The shared phase-2 launch takes the fused-route pair
                         # count; this arm publishes grouped task metadata
                         # instead.

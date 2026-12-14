@@ -167,6 +167,8 @@ class MoeDecodeConfig:
     w4a16_packed_schedule: str = "fused"
     w4a16_small_m_occupancy: int = 1
     nvfp4_decode_tc: bool = False
+    split_phase_pdl: bool = False
+    packed_m32: bool = False
 
     @classmethod
     def from_config(cls, payload: FrozenMapping) -> "MoeDecodeConfig":
@@ -199,6 +201,8 @@ class MoeDecodeConfig:
                 "w4a16_small_m_occupancy",
                 "nvfp4_decode_tc",
                 "csf_inline_phase2",
+                "split_phase_pdl",
+                "packed_m32",
             }
             != expected
         ):
@@ -281,6 +285,12 @@ class MoeDecodeConfig:
         nvfp4_decode_tc = payload.get("nvfp4_decode_tc", False)
         if type(nvfp4_decode_tc) is not bool:
             raise TypeError("nvfp4_decode_tc must be a boolean")
+        split_phase_pdl = payload.get("split_phase_pdl", False)
+        if type(split_phase_pdl) is not bool:
+            raise TypeError("split_phase_pdl must be a boolean")
+        packed_m32 = payload.get("packed_m32", False)
+        if type(packed_m32) is not bool:
+            raise TypeError("packed_m32 must be a boolean")
         return cls(
             backend=backend,
             route_planner=route_planner,
@@ -306,6 +316,8 @@ class MoeDecodeConfig:
             w4a16_packed_schedule=payload.get("w4a16_packed_schedule", "fused"),
             w4a16_small_m_occupancy=w4a16_small_m_occupancy,
             nvfp4_decode_tc=nvfp4_decode_tc,
+            split_phase_pdl=split_phase_pdl,
+            packed_m32=packed_m32,
         )
 
     def to_dict(self) -> dict[str, object]:
@@ -334,6 +346,8 @@ class MoeDecodeConfig:
             "w4a16_packed_schedule": self.w4a16_packed_schedule,
             "w4a16_small_m_occupancy": self.w4a16_small_m_occupancy,
             "nvfp4_decode_tc": self.nvfp4_decode_tc,
+            "split_phase_pdl": self.split_phase_pdl,
+            "packed_m32": self.packed_m32,
         }
 
 
@@ -719,6 +733,10 @@ def _w4a8_repacked_and_materialized(query: MoeDecodeQuery) -> tuple[bool, bool]:
     )
     if not repacked:
         return False, False
+    if query.output_layout == "routes" or query.split_fc1_scales:
+        # Route outputs and split FC1 gains require the monolithic dynamic
+        # backend (runtime forces materialize_intermediate=False).
+        return True, False
     n64_repacked = _compact_n64_w4a8_query(query)
     share_input = _w4a8_control_enabled(
         query,
@@ -763,7 +781,10 @@ def _csf_inline_eligible(query, config):
     ):
         activation_ok = query.activation == "silu" or (
             config.backend == "dynamic"
-            and config.dynamic_tile_m in {64, 128}
+            and (
+                config.dynamic_tile_m in {64, 128}
+                or (config.dynamic_tile_m == 32 and config.packed_m32)
+            )
             and query.activation == "situ"
         )
         return (
@@ -856,11 +877,65 @@ def _csf_inline_phase2_eligible(query, config):
     repacked, materialized = _w4a8_repacked_and_materialized(query)
     if not repacked:
         return False
-    if config.dynamic_tile_m in {64, 128}:
+    if config.dynamic_tile_m in {64, 128} or (
+        config.dynamic_tile_m == 32 and config.packed_m32
+    ):
         return bool(
             materialized and query.controls.get("dynamic_work_source") != "ready_queue"
         )
     return True
+
+
+def _packed_m32_eligible(query, config) -> bool:
+    """Compact M32 split-materialized W4A8 Phase 1/2 fast path."""
+    if (
+        query.quant_mode != "w4a8_mx"
+        or query.source_format != "fp4_e8m0_k32"
+        or query.output_layout == "routes"
+        or query.split_fc1_scales
+        or config.backend != "dynamic"
+        or config.dynamic_tile_m != 32
+        or config.dynamic_route_mode != "grouped"
+        or _compact_n64_w4a8_query(query)
+        or query.activation not in {"silu", "situ"}
+        or query.hidden_size % 256 != 0
+        or query.intermediate_size % 128 != 0
+        or query.controls.get("dynamic_work_source") == "ready_queue"
+    ):
+        return False
+    tile = query.controls.get("dynamic_tile_mn")
+    if tile is not None and tuple(tile)[1] != 128:
+        return False
+    repacked, materialized = _w4a8_repacked_and_materialized(query)
+    return bool(repacked and materialized)
+
+
+def _split_phase_pdl_eligible(query, config, device=None) -> bool:
+    """Consumer-only SM120+ PDL on split-materialized W4A8 Phase 1 and Phase 2."""
+    if device is not None and device.compute_capability[0] < 12:
+        return False
+    if (
+        query.quant_mode != "w4a8_mx"
+        or query.source_format != "fp4_e8m0_k32"
+        or query.output_layout == "routes"
+        or query.split_fc1_scales
+        or config.backend != "dynamic"
+        or config.route_planner != "triton"
+        or config.dynamic_route_mode != "grouped"
+        or not query.prequantized_input
+        or query.activation not in {"silu", "situ"}
+        or query.hidden_size % 256 != 0
+        or query.intermediate_size % 64 != 0
+        or query.controls.get("dynamic_work_source") == "ready_queue"
+    ):
+        return False
+    tile_ok = config.dynamic_tile_m == 128 or (
+        config.dynamic_tile_m == 32 and config.packed_m32
+    )
+    if not tile_ok:
+        return False
+    repacked, materialized = _w4a8_repacked_and_materialized(query)
+    return bool(repacked and materialized)
 
 
 def _compact_n64_w4a8_query(query):
@@ -992,7 +1067,10 @@ def validate_moe_decode_config(
 ) -> None:
     """Reject a decode config the query's recipe cannot execute."""
     if (query.output_layout == "routes" or query.split_fc1_scales) and (
-        config.backend != "dynamic" or config.nvfp4_materialize_intermediate
+        config.backend != "dynamic"
+        or config.nvfp4_materialize_intermediate
+        or config.packed_m32
+        or config.split_phase_pdl
     ):
         raise ValueError(
             "route outputs and split FC1 gains require the monolithic dynamic backend"
@@ -1113,9 +1191,20 @@ def validate_moe_decode_config(
             config.csf_inline_scales,
             config.csf_inline_phase2,
             config.compact_fuse_input_quantization,
+            config.split_phase_pdl,
+            config.packed_m32,
         )
     ):
         raise TypeError("Scale and NVFP4 lowering controls must be boolean")
+    if config.packed_m32 and not _packed_m32_eligible(query, config):
+        raise ValueError(
+            "packed_m32 requires repacked non-N64 W4A8 MX grouped dynamic tile_m=32"
+        )
+    if config.split_phase_pdl and not _split_phase_pdl_eligible(query, config, _device):
+        raise ValueError(
+            "split_phase_pdl requires SM120+ prequantized triton-planned W4A8 MX "
+            "split-materialized M128 or packed M32 execution"
+        )
     if (
         config.compact_fuse_input_quantization
         and not _compact_input_quantization_eligible(query, config)
@@ -1721,6 +1810,7 @@ def _sm121_w4a8_mx_default_config(
     if is_compact_n64:
         promote = bool(
             config.backend == "dynamic"
+            and not _compact_n64_external_route_plan_requires_m16(query)
             and config.dynamic_tile_m in {16, 64}
             and query.num_tokens > 128
             and query.routed_rows >= 8 * query.num_experts
@@ -1766,7 +1856,11 @@ def _sm121_w4a8_mx_default_config(
 def _default_config(
     query: MoeDecodeQuery, device: DeviceIdentity | None
 ) -> MoeDecodeConfig:
-    from ._impl import _heuristic_moe_decode_config
+    from ._impl import (
+        _W4A8_PACKED_M32_MAX_TOKENS,
+        _W4A8_PACKED_M32_MIN_TOKENS,
+        _heuristic_moe_decode_config,
+    )
 
     if query.quant_mode == "multi":
         non_a16 = tuple(mode for mode in query.quant_modes if mode != "w4a16")
@@ -1814,7 +1908,40 @@ def _default_config(
     if sm121_tile_m is not None:
         config = replace(config, dynamic_tile_m=sm121_tile_m)
     config = _sm121_w4a8_mx_default_config(query, config, device)
+    # Restrict packed_m32 and split_phase_pdl defaults to SM120 (12, 0) so
+    # SM121 (GB10) preserves its measured monolithic M32 and CSF inline defaults.
+    sm120_device = device is not None and device.compute_capability == (12, 0)
+    # Pre-check packed_m32 before _csf_default_config (so _csf_inline_eligible
+    # sees the situ arm) and re-check after (for M16 -> M32 promotion).
+    if (
+        sm120_device
+        and _W4A8_PACKED_M32_MIN_TOKENS
+        <= query.num_tokens
+        <= _W4A8_PACKED_M32_MAX_TOKENS
+        and _packed_m32_eligible(query, replace(config, packed_m32=True))
+    ):
+        config = replace(config, packed_m32=True)
     config = _csf_default_config(query, config, device)
+    if (
+        sm120_device
+        and _W4A8_PACKED_M32_MIN_TOKENS
+        <= query.num_tokens
+        <= _W4A8_PACKED_M32_MAX_TOKENS
+        and _packed_m32_eligible(query, replace(config, packed_m32=True))
+    ):
+        config = replace(config, packed_m32=True)
+    # Enable split_phase_pdl by default only for packed_m32 on SM120.
+    # M128 split-materialized prefill keeps split_phase_pdl=False by default
+    # because Phase-1/Phase-2 PDL overlap regresses M128 prefill (~1.5% at M=3072
+    # on SM120), while explicit overrides and audit autotuning remain eligible.
+    if (
+        sm120_device
+        and config.packed_m32
+        and _split_phase_pdl_eligible(
+            query, replace(config, split_phase_pdl=True), device
+        )
+    ):
+        config = replace(config, split_phase_pdl=True)
     # On SM121 (GB10, 273 GB/s LPDDR5X), split-intermediate materialization adds
     # a full FP4 DRAM round-trip that regresses NVFP4 M128 by 2.0x-2.7x; default
     # to monolithic execution unless explicitly forced via controls while keeping
@@ -2174,6 +2301,133 @@ def _tuning_parameters(query, device):
         extra_values["csf_inline_phase2"] = (False,)
     if _compact_n64_external_route_plan_requires_m16(launch_query):
         extra_values["dynamic_tile_m"] = (16,)
+
+    probe_m32_any = MoeDecodeConfig(
+        backend="dynamic",
+        route_planner="internal",
+        max_active_clusters=None,
+        dynamic_tile_m=32,
+        dynamic_route_mode="grouped",
+        packed_m32=True,
+    )
+    packed_m32_query_ok = _packed_m32_eligible(launch_query, probe_m32_any)
+    if not packed_m32_query_ok:
+        extra_values["packed_m32"] = (False,)
+    probe_pdl_any = MoeDecodeConfig(
+        backend="dynamic",
+        route_planner="triton",
+        max_active_clusters=None,
+        dynamic_tile_m=128,
+        dynamic_route_mode="grouped",
+        split_phase_pdl=True,
+    )
+    if not (
+        _split_phase_pdl_eligible(launch_query, probe_pdl_any, device)
+        or (
+            packed_m32_query_ok
+            and _split_phase_pdl_eligible(
+                launch_query,
+                replace(probe_pdl_any, dynamic_tile_m=32, packed_m32=True),
+                device,
+            )
+        )
+    ):
+        extra_values["split_phase_pdl"] = (False,)
+
+    from ._impl import _W4A8_PACKED_M32_MAX_TOKENS, _W4A8_PACKED_M32_MIN_TOKENS
+
+    default_cfg_for_w4a8 = (
+        _default_config(query, device) if launch_query.quant_mode == "w4a8_mx" else None
+    )
+    pinned_tile = query.controls.get("dynamic_tile_mn")
+    pinned_tile_m = None if pinned_tile is None else int(tuple(pinned_tile)[0])
+    is_sm120 = device is not None and device.compute_capability == (12, 0)
+    is_sm121 = device is not None and device.compute_capability == (12, 1)
+    compact_w4a8 = bool(
+        launch_query.quant_mode == "w4a8_mx"
+        and not compact_micro
+        and not _compact_n64_w4a8_query(launch_query)
+        and default_cfg_for_w4a8 is not None
+    )
+    prequant_triton_lock = bool(
+        compact_w4a8
+        and query.prequantized_input
+        and not query.deterministic_output
+        and query.activation in {"silu", "situ"}
+        and 0 < query.routed_rows <= 131072
+        and query.controls.get("dynamic_work_source", "materialized_queue")
+        in {"materialized_queue", "persistent_grid"}
+        and default_cfg_for_w4a8.backend == "dynamic"
+        and default_cfg_for_w4a8.route_planner == "triton"
+    )
+    packed_m32_band = bool(
+        is_sm120
+        and _W4A8_PACKED_M32_MIN_TOKENS
+        <= query.num_tokens
+        <= _W4A8_PACKED_M32_MAX_TOKENS
+    )
+
+    def compact_w4a8_search(p):
+        if launch_query.quant_mode != "w4a8_mx" or p["backend"] != "dynamic":
+            return True
+        if compact_w4a8:
+            if prequant_triton_lock and p["route_planner"] != "triton":
+                return False
+            if not is_sm121 and query.num_tokens >= 128 and pinned_tile_m is None:
+                tm = p["dynamic_tile_m"]
+                if (
+                    tm in {16, 64}
+                    and tm != default_cfg_for_w4a8.dynamic_tile_m
+                    and (
+                        query.prequantized_input
+                        or not p["csf_inline_scales"]
+                        or query.num_tokens >= 512
+                    )
+                ):
+                    return False
+                if (
+                    query.num_tokens > _W4A8_PACKED_M32_MAX_TOKENS
+                    and tm == 32
+                    and default_cfg_for_w4a8.dynamic_tile_m != 32
+                ):
+                    return False
+            if (
+                is_sm120
+                and p["dynamic_tile_m"] == 32
+                and p["dynamic_route_mode"] == "grouped"
+            ):
+                probe_m32 = MoeDecodeConfig(
+                    backend="dynamic",
+                    route_planner=p["route_planner"],
+                    max_active_clusters=p["max_active_clusters"],
+                    dynamic_tile_m=32,
+                    dynamic_route_mode="grouped",
+                    packed_m32=True,
+                )
+                if _packed_m32_eligible(launch_query, probe_m32):
+                    if p["packed_m32"] != packed_m32_band:
+                        return False
+        if (
+            is_sm120
+            and p["route_planner"] == "triton"
+            and p["dynamic_route_mode"] == "grouped"
+        ):
+            probe_pdl = MoeDecodeConfig(
+                backend="dynamic",
+                route_planner="triton",
+                max_active_clusters=p["max_active_clusters"],
+                dynamic_tile_m=p["dynamic_tile_m"],
+                dynamic_route_mode="grouped",
+                packed_m32=bool(p["packed_m32"]),
+                split_phase_pdl=True,
+            )
+            if _split_phase_pdl_eligible(launch_query, probe_pdl, device):
+                # Default effort locks split_phase_pdl to packed_m32 (True for
+                # packed_m32, False for M128); AUDIT effort explores both.
+                if p["split_phase_pdl"] != bool(p["packed_m32"]):
+                    return False
+        return True
+
     return ParameterSpace.create(
         space.knobs,
         values=extra_values,
@@ -2194,6 +2448,7 @@ def _tuning_parameters(query, device):
         ),
         efficiency_predicates=(
             compact_packed_search,
+            compact_w4a8_search,
             # Caps below a quarter of the ladder's top rung never win a race.
             lambda p: (
                 p["max_active_clusters"] is None
@@ -2438,7 +2693,7 @@ ROUTE_TUNING = make_fixed_contract(
     component_id="moe.route_topk", query_type=MoeRouteQuery, backend="triton"
 )
 ROUTE_TUNING = replace(
-    ROUTE_TUNING, query_schema_version=23, validate_query=_validate_route_query
+    ROUTE_TUNING, query_schema_version=24, validate_query=_validate_route_query
 )
 
 FC2_TUNING = make_fixed_contract(
@@ -2471,7 +2726,7 @@ NVFP4_PREFILL_DIRECT_POOL_TUNING = replace(
 TUNING = TuningContract(
     component_id="moe.decode",
     query_schema_version=34,
-    config_schema_version=37,
+    config_schema_version=38,
     query_fields=frozenset(MoeDecodeQuery.__dataclass_fields__),
     config_fields=frozenset(MoeDecodeConfig.__dataclass_fields__),
     encode_query=MoeDecodeQuery.to_dict,
@@ -2480,7 +2735,7 @@ TUNING = TuningContract(
     validate_query=_validate_query,
     validate_config=validate_moe_decode_config,
     default_config=_default_config,
-    candidate_contract_version=88,
+    candidate_contract_version=89,
     knobs=(
         Knob(
             name="backend",
@@ -2543,6 +2798,26 @@ TUNING = TuningContract(
             values=("direct", "grouped"),
             binding=ParameterBinding.COMPILE,
             when=FrozenMapping({"backend": "dynamic"}),
+        ),
+        Knob(
+            name="packed_m32",
+            values=(False, True),
+            binding=ParameterBinding.COMPILE,
+            when=FrozenMapping({"backend": "dynamic", "dynamic_tile_m": 32}),
+            otherwise=False,
+        ),
+        Knob(
+            name="split_phase_pdl",
+            values=(False, True),
+            binding=ParameterBinding.COMPILE,
+            when=FrozenMapping(
+                {
+                    "backend": "dynamic",
+                    "route_planner": "triton",
+                    "dynamic_route_mode": "grouped",
+                }
+            ),
+            otherwise=False,
         ),
         Knob(
             name="nvfp4_share_input",

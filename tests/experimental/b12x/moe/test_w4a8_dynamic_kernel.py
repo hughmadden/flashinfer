@@ -374,6 +374,10 @@ def _run_w4a8_dynamic(
         1,
         1,
         1,
+        0,
+        0,
+        K,
+        K // 32,
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_fields(
             "tests.w4a8_dynamic.direct",
@@ -441,6 +445,10 @@ def _run_w4a8_dynamic(
         max_tasks,
         phys_tiles,
         mac,
+        0,
+        0,
+        K,
+        K // 32,
         current_cuda_stream(),
     )
     torch.cuda.synchronize()
@@ -773,6 +781,10 @@ def _run_w4a8_dynamic(
                 max_tasks,
                 phys_tiles,
                 mac,
+                0,
+                0,
+                K,
+                K // 32,
                 current_cuda_stream(),
             )
 
@@ -1204,6 +1216,10 @@ def test_w4a8_dynamic_graph_replay_tracks_routing_updates() -> None:
         1,
         1,
         1,
+        0,
+        0,
+        K,
+        K // 32,
         current_cuda_stream(),
         dsl_compile_options=_OPT_LEVEL_2,
     )
@@ -1261,6 +1277,10 @@ def test_w4a8_dynamic_graph_replay_tracks_routing_updates() -> None:
             max_tasks,
             phys_tiles,
             4,
+            0,
+            0,
+            K,
+            K // 32,
             current_cuda_stream(),
         )
 

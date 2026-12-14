@@ -1130,6 +1130,8 @@ def _dynamic_program_arguments(plan, caps) -> dict[str, object]:
             _impl._DYNAMIC_W4A8_SHARE_INPUT_ENV,
             default=dense or decode,
         )
+    packed_m32 = bool(getattr(plan.decode_config, "packed_m32", False))
+    split_phase_pdl = bool(getattr(plan.decode_config, "split_phase_pdl", False))
     csf_inline_scales = bool(
         caps.weight_plan.csf_inline_scales and plan.decode_config.csf_inline_scales
     )
@@ -1147,7 +1149,9 @@ def _dynamic_program_arguments(plan, caps) -> dict[str, object]:
             tile_m=tile_m,
         )
     ):
-        if int(tile_m) in {64, 128} and not n64_repacked:
+        if (
+            int(tile_m) in {64, 128} or (int(tile_m) == 32 and packed_m32)
+        ) and not n64_repacked:
             exact_m = plan.routed_rows // plan.num_topk
             csf_inline_phase2 = bool(
                 _impl._w4a8_dynamic_materialized_enabled(
@@ -1180,18 +1184,22 @@ def _dynamic_program_arguments(plan, caps) -> dict[str, object]:
         "materialized_fc1_cta_budget": plan.decode_config.materialized_fc1_cta_budget,
         "csf_inline_scales": csf_inline_scales,
         "csf_inline_phase2": csf_inline_phase2,
+        "split_phase_pdl": split_phase_pdl,
+        "packed_m32": packed_m32,
     }
 
 
-def _plan_uses_split_materialized_dynamic(plan, caps) -> bool:
-    """Return True when a prepared dynamic MoE plan uses split-materialized phases."""
+def _dynamic_plan_materializes_intermediate(plan, caps, dynamic) -> bool:
+    """Return True when a prepared dynamic MoE plan materializes intermediates.
+
+    Mirrors ``_impl._get_dynamic_kernel`` and ``_impl._launch_dynamic_flat`` so
+    preparation and runtime always agree (in particular, ``raw_routes`` forces
+    non-N64 plans onto the monolithic path).
+    """
     from . import _impl
 
-    if plan.implementation != "dynamic":
-        return False
-    dynamic = _dynamic_program_arguments(plan, caps)
     exact_m = plan.routed_rows // plan.num_topk
-    materialize = (
+    materialize = not dynamic["raw_routes"] and (
         _impl._w4a8_dynamic_materialized_enabled(
             quant_mode=plan.quant_mode,
             activation=plan.activation,
@@ -1209,8 +1217,18 @@ def _plan_uses_split_materialized_dynamic(plan, caps) -> bool:
             plan.quant_mode == "nvfp4"
             and plan.decode_config.nvfp4_materialize_intermediate
         )
-        or dynamic["w4a8_n64_repacked"]
     )
+    return bool(materialize or dynamic["w4a8_n64_repacked"])
+
+
+def _plan_uses_split_materialized_dynamic(plan, caps) -> bool:
+    """Return True when a prepared dynamic MoE plan uses split-materialized phases."""
+    from . import _impl
+
+    if plan.implementation != "dynamic":
+        return False
+    dynamic = _dynamic_program_arguments(plan, caps)
+    materialize = _dynamic_plan_materializes_intermediate(plan, caps, dynamic)
     selected_tile_m = _impl._select_dynamic_tile_mn(
         plan.routed_rows,
         dynamic["n"],
@@ -1225,6 +1243,7 @@ def _plan_uses_split_materialized_dynamic(plan, caps) -> bool:
         w4a8_n64_repacked=dynamic["w4a8_n64_repacked"],
         materialize_intermediate=materialize,
         tile_m=selected_tile_m,
+        w4a8_packed_m32=bool(dynamic.get("packed_m32", False)),
     )
 
 
@@ -1537,6 +1556,11 @@ def _program_carriers(
             # The A operands come from the fused boundary, not from the
             # kernel its run launches.
             trellis_options["trellis_pre_quantized_a"] = True
+        w4a8_dynamic_options = {}
+        if dynamic.get("split_phase_pdl", False):
+            w4a8_dynamic_options["split_phase_pdl"] = True
+        if dynamic.get("packed_m32", False):
+            w4a8_dynamic_options["packed_m32"] = True
         for dtype in (torch.int32, torch.int64):
             launch, _ = _impl._get_dynamic_kernel(
                 plan.weight_E,
@@ -1587,6 +1611,8 @@ def _program_carriers(
                     activation=plan.activation,
                 ),
                 skip_zero_scatter=getattr(caps, "skip_zero_scatter", False),
+                device=plan.device,
+                **w4a8_dynamic_options,
                 **trellis_options,
             )
             launches.append(launch)
@@ -1597,6 +1623,26 @@ def _program_carriers(
         ):
             smem_tile_m = int(dynamic["planned_tile_m"] or plan.execution.tile_m)
             smem_store_pair = bool(plan.deterministic_output or dynamic["raw_routes"])
+            smem_materialize = _dynamic_plan_materializes_intermediate(
+                plan, caps, dynamic
+            )
+            smem_pdl_ld = _impl._smem_prequant_route_pdl_ld_enabled(
+                quant_mode=plan.quant_mode,
+                w4a8_repacked=dynamic["w4a8_repacked"],
+                w4a8_n64_repacked=dynamic["w4a8_n64_repacked"],
+                trellis_bits=caps.weight_plan.trellis_bits or 0,
+                materialize_intermediate=smem_materialize,
+                tile_m=smem_tile_m,
+                activation=plan.activation,
+                packed_m32=bool(dynamic.get("packed_m32", False)),
+                split_phase_pdl=bool(dynamic.get("split_phase_pdl", False)),
+                device=plan.device,
+            )
+            smem_fused_tail = bool(
+                plan.quant_mode == "w4a8_mx"
+                and plan.weight_E == 384
+                and plan.num_topk == 6
+            )
             for ids_i32 in (True, False):
                 for frp in (True, False):
                     launches.extend(
@@ -1608,8 +1654,24 @@ def _program_carriers(
                             full_route_plan=frp,
                             store_pair_idx=smem_store_pair,
                             ids_is_i32=ids_i32,
+                            emit_pdl_launch_dependents=smem_pdl_ld,
                         )
                     )
+                    if smem_fused_tail and ids_i32:
+                        launches.extend(
+                            _impl._compile_smem_prequant_route_programs(
+                                dev_idx=plan.device.index,
+                                num_experts=plan.weight_E,
+                                num_topk=plan.num_topk,
+                                tile_m=smem_tile_m,
+                                full_route_plan=frp,
+                                store_pair_idx=smem_store_pair,
+                                ids_is_i32=True,
+                                reset_counters=True,
+                                token_chunked=True,
+                                emit_pdl_launch_dependents=smem_pdl_ld,
+                            )
+                        )
         if caps.output_layout == "routes":
             from b12x.moe._shared.kernels.raw_route_sum import compile_raw_route_sum
 
@@ -1789,56 +1851,70 @@ def compile_fused_moe_split_phases(
         trellis_options["trellis_fp32_boundary"] = True
     if trellis_codebook == PROCEDURAL_NPK and _impl._TRELLISMX_PRE_QUANTIZED_A:
         trellis_options["trellis_pre_quantized_a"] = True
+    w4a8_dynamic_options = {}
+    if dynamic.get("split_phase_pdl", False):
+        w4a8_dynamic_options["split_phase_pdl"] = True
+    if dynamic.get("packed_m32", False):
+        w4a8_dynamic_options["packed_m32"] = True
     launches = []
-    for split_phase in (1, 2):
-        for dtype in (torch.int32, torch.int64):
-            launch, _ = _impl._get_dynamic_kernel(
-                plan.weight_E,
-                exact_m,
-                plan.k,
-                dynamic["n"],
-                plan.num_topk,
-                plan.max_rows,
-                topk_ids_dtype=dtype,
-                fast_math=caps.w4a16_fast_math,
-                activation=plan.activation,
-                quant_mode=plan.quant_mode,
-                w4a8_repacked=dynamic["w4a8_repacked"],
-                w4a8_n64_repacked=dynamic["w4a8_n64_repacked"],
-                nvfp4_materialize_intermediate=plan.decode_config.nvfp4_materialize_intermediate,
-                csf_inline_scales=dynamic["csf_inline_scales"],
-                csf_inline_phase2=dynamic.get("csf_inline_phase2", False),
-                separate_w13_halves=(
-                    _impl._nvfp4_uses_separate_w13_halves(
-                        plan.quant_mode,
-                        plan.activation,
-                        dynamic["n"],
-                        csf_inline_scales=caps.weight_plan.csf_inline_scales,
-                    )
-                    if plan.quant_mode == "nvfp4"
-                    else None
-                ),
-                direct_routing=dynamic["direct_routing"],
-                external_route_plan=dynamic["external_route_plan"],
-                share_input_across_experts=dynamic["share_input_across_experts"],
-                prequantized_input=dynamic["prequantized_input"],
-                deterministic_output=plan.deterministic_output,
-                raw_routes=dynamic["raw_routes"],
-                split_fc1_scales=caps.split_fc1_scales,
-                swiglu_limit=plan.swiglu_limit,
-                swiglu_clamp_after_silu=plan.swiglu_clamp_after_silu,
-                swiglu_alpha=plan.swiglu_alpha,
-                swiglu_beta=plan.swiglu_beta,
-                trellis_bits=caps.weight_plan.trellis_bits or 0,
-                trellis_intermediate_hadamard=caps.weight_plan.intermediate_hadamard,
-                planned_tile_m=dynamic["planned_tile_m"],
-                mma_warps=dynamic["mma_warps"],
-                materialized_fc1_cta_budget=dynamic["materialized_fc1_cta_budget"],
-                split_phase_launch=split_phase,
-                skip_zero_scatter=getattr(caps, "skip_zero_scatter", False),
-                **trellis_options,
-            )
-            launches.append(launch)
+    with torch.cuda.device(ordinal):
+        for split_phase in (1, 2):
+            for dtype in (torch.int32, torch.int64):
+                launch, _ = _impl._get_dynamic_kernel(
+                    plan.weight_E,
+                    exact_m,
+                    plan.k,
+                    dynamic["n"],
+                    plan.num_topk,
+                    plan.max_rows,
+                    topk_ids_dtype=dtype,
+                    fast_math=caps.w4a16_fast_math,
+                    activation=plan.activation,
+                    quant_mode=plan.quant_mode,
+                    w4a8_repacked=dynamic["w4a8_repacked"],
+                    w4a8_n64_repacked=dynamic["w4a8_n64_repacked"],
+                    nvfp4_materialize_intermediate=plan.decode_config.nvfp4_materialize_intermediate,
+                    csf_inline_scales=dynamic["csf_inline_scales"],
+                    csf_inline_phase2=dynamic.get("csf_inline_phase2", False),
+                    separate_w13_halves=(
+                        _impl._nvfp4_uses_separate_w13_halves(
+                            plan.quant_mode,
+                            plan.activation,
+                            dynamic["n"],
+                            csf_inline_scales=caps.weight_plan.csf_inline_scales,
+                        )
+                        if plan.quant_mode == "nvfp4"
+                        else None
+                    ),
+                    direct_routing=dynamic["direct_routing"],
+                    external_route_plan=dynamic["external_route_plan"],
+                    share_input_across_experts=dynamic["share_input_across_experts"],
+                    prequantized_input=dynamic["prequantized_input"],
+                    deterministic_output=plan.deterministic_output,
+                    raw_routes=dynamic["raw_routes"],
+                    split_fc1_scales=caps.split_fc1_scales,
+                    swiglu_limit=plan.swiglu_limit,
+                    swiglu_clamp_after_silu=plan.swiglu_clamp_after_silu,
+                    swiglu_alpha=plan.swiglu_alpha,
+                    swiglu_beta=plan.swiglu_beta,
+                    trellis_bits=caps.weight_plan.trellis_bits or 0,
+                    trellis_intermediate_hadamard=caps.weight_plan.intermediate_hadamard,
+                    planned_tile_m=dynamic["planned_tile_m"],
+                    mma_warps=dynamic["mma_warps"],
+                    materialized_fc1_cta_budget=dynamic["materialized_fc1_cta_budget"],
+                    use_pdl=_impl._dynamic_pdl_enabled(
+                        plan.device,
+                        external_route_plan=dynamic["external_route_plan"],
+                        quant_mode=plan.quant_mode,
+                        activation=plan.activation,
+                    ),
+                    split_phase_launch=split_phase,
+                    skip_zero_scatter=getattr(caps, "skip_zero_scatter", False),
+                    device=ordinal,
+                    **w4a8_dynamic_options,
+                    **trellis_options,
+                )
+                launches.append(launch)
     return tuple(launches)
 
 
@@ -1959,29 +2035,31 @@ def compile_fused_moe(
         torch, str(weight_args["params_dtype"]).removeprefix("torch.")
     )
     weight_plan = plan_b12x_fp4_moe_weights(**weight_args)
-    caps = _lower_caps(query, config, weight_plan, torch.device("cuda", ordinal))
-    trellismx = (
-        _precompile_trellismx_programs(query, weight_plan, ordinal)
-        if query.source_format == "trellismx"
-        else ()
-    )
-    scratch = plan_tp_moe_scratch(caps, prewarm_launches=True)
-    w4a16 = (
-        _w4a16_primary_launches(scratch, caps)
-        if scratch.launch_plan.implementation == "w4a16" and not scratch.full_rotation
-        else None
-    )
-    compact = _compact_launches(scratch.launch_plan, caps)
-    nvfp4_tc = _nvfp4_decode_tc_launches(scratch.launch_plan, caps)
-    launchers = _program_carriers(
-        scratch,
-        caps,
-        w4a16,
-        compact_launches=compact,
-        nvfp4_decode_tc_launches=nvfp4_tc,
-        input_scale_count=int(scale_counts[0]),
-        intermediate_scale_count=int(scale_counts[1]),
-    )
+    with torch.cuda.device(ordinal):
+        caps = _lower_caps(query, config, weight_plan, torch.device("cuda", ordinal))
+        trellismx = (
+            _precompile_trellismx_programs(query, weight_plan, ordinal)
+            if query.source_format == "trellismx"
+            else ()
+        )
+        scratch = plan_tp_moe_scratch(caps, prewarm_launches=True)
+        w4a16 = (
+            _w4a16_primary_launches(scratch, caps)
+            if scratch.launch_plan.implementation == "w4a16"
+            and not scratch.full_rotation
+            else None
+        )
+        compact = _compact_launches(scratch.launch_plan, caps)
+        nvfp4_tc = _nvfp4_decode_tc_launches(scratch.launch_plan, caps)
+        launchers = _program_carriers(
+            scratch,
+            caps,
+            w4a16,
+            compact_launches=compact,
+            nvfp4_decode_tc_launches=nvfp4_tc,
+            input_scale_count=int(scale_counts[0]),
+            intermediate_scale_count=int(scale_counts[1]),
+        )
     return attach_programs(
         _FusedMoePrograms(
             scratch._prewarmed_fused_launches,
@@ -2509,8 +2587,10 @@ class _FusedMoeState:
 
         from ._impl import (
             TPMoEWorkspacePool,
+            _map_core_workspace_views,
             _normalize_quant_mode_requested,
             _normalize_swiglu_params,
+            _resolve_fused_router_cta_counts,
             _select_sparse_routing,
         )
 
@@ -2613,7 +2693,53 @@ class _FusedMoeState:
                 for spec in specs
             )
             pool.workspaces[key] = buffers
-        selected = _select_sparse_routing(binding, self.route_launcher)
+        route_cta_counts = None
+        launcher_compiled_hist = getattr(self.route_launcher, "compiled_hist", None)
+        launcher_is_bf16 = getattr(self.route_launcher, "is_bf16", None)
+        logits_dtype = (
+            binding.router_logits.dtype
+            if binding.router_logits is not None
+            else (
+                torch.result_type(binding.hidden_states, binding.gate_weight)
+                if binding.gate_weight is not None
+                else None
+            )
+        )
+        launcher_hist_ready = (
+            launcher_compiled_hist is not None
+            and logits_dtype is not None
+            and (logits_dtype == torch.bfloat16) == launcher_is_bf16
+        )
+        if (
+            binding.routing is None
+            and self.scratch.launch_plan.implementation == "dynamic"
+            and caps.quant_mode == "w4a8_mx"
+            and launcher_hist_ready
+        ):
+            core_views = _map_core_workspace_views(
+                self.scratch._core_workspace_plan,
+                buffers[0],
+                offset_bytes=self.scratch.layout.route_workspace_nbytes,
+                capacity_nbytes=self.scratch.layout.core_workspace_nbytes,
+                do_init=False,
+            )
+            route_cta_counts = _resolve_fused_router_cta_counts(
+                hidden_states=binding.hidden_states,
+                router_logits=binding.router_logits,
+                gate_weight=binding.gate_weight,
+                correction_bias=binding.correction_bias,
+                image_correction_bias=binding.image_correction_bias,
+                image_mask=binding.image_mask,
+                quant_mode=caps.quant_mode,
+                num_experts=caps.weight_plan.num_experts,
+                top_k=int(caps.num_topk),
+                materialized_intermediate=core_views.get("materialized_intermediate"),
+            )
+        selected = _select_sparse_routing(
+            binding,
+            self.route_launcher,
+            out_cta_counts=route_cta_counts,
+        )
         # A missing output is allocated by the expert launch, which knows the
         # output layout and rejects allocation during graph capture.
         dense = self.bind(
@@ -2626,6 +2752,9 @@ class _FusedMoeState:
             fast_math=fast_math,
             activation_amax=binding.activation_amax,
             layer_idx=binding.layer_idx,
+            precomputed_cta_counts=(
+                binding.routing is None and route_cta_counts is not None
+            ),
         )
         result = self.run(dense)
         if binding.routing is not None and binding.routed_scaling_factor != 1.0:
@@ -3379,7 +3508,14 @@ def _dynamic_route_plan_payloads(plan, caps):
             ) or w4a8_n64_repacked
             full_route_plan = bool(
                 materialize_intermediate
-                and tile in {16, 64, 128}
+                and (
+                    tile in {16, 64, 128}
+                    or (
+                        tile == 32
+                        and not w4a8_n64_repacked
+                        and dynamic.get("packed_m32", False)
+                    )
+                )
                 and not dynamic["direct_routing"]
                 and not w4a8_trellis
             )
