@@ -10,6 +10,7 @@ def test_ragged_prefill_launch_budget(monkeypatch):
     """Observe the actual launch during offline lowering, not a second grid model."""
     import cutlass
     import cutlass.cute as cute
+    from cutlass.base_dsl.compiler import CompilerDiagnosticError
     from cutlass.cutlass_dsl.cutlass import KernelLauncher
 
     from b12x.attention.relative_prefill import _preparation as prep
@@ -45,14 +46,25 @@ def test_ragged_prefill_launch_budget(monkeypatch):
         operands.append(
             cute.runtime.make_fake_tensor(dtype, shape, strides, assumed_align=align)
         )
-    cute.compile(
-        prep._forward_kernel(query, cfg),
-        *operands,
-        cutlass.Float32(1.0),
-        cute.runtime.make_fake_stream(),
-        options="--gpu-arch=sm_120a",
-        no_jit_engine=True,
-    )
+    try:
+        cute.compile(
+            prep._forward_kernel(query, cfg),
+            *operands,
+            cutlass.Float32(1.0),
+            cute.runtime.make_fake_stream(),
+            options="--gpu-arch=sm_120a",
+            no_jit_engine=True,
+        )
+    except CompilerDiagnosticError as exc:
+        # CPU-only CI bundles cu12 ptxas, which rejects CUDA 13 SM120 FP8 cvt
+        # instructions after tracing has already emitted the lowered grid.
+        if (
+            torch.cuda.is_available()
+            or exc.backend != "ptxas"
+            or "Unexpected instruction types specified for 'cvt'" not in exc.ptxas_error
+            or not grids
+        ):
+            raise
     slots = batch + (capacity - 1) // cfg.q_tile_tokens
     (grid,) = grids
     assert math.prod(grid) <= slots * heads * cfg.max_splits
