@@ -31,7 +31,7 @@ import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 from cutlass import Float32, Int32, Uint32, const_expr
-from cutlass.cutlass_dsl import Int64
+from cutlass.cutlass_dsl import BaseDSL, Int64
 from cutlass.cute.nvgpu import cpasync
 
 from b12x._lib.intrinsics.memory import (
@@ -639,6 +639,26 @@ def _tail_scale_bias_mask_softmax(
         m_frag[row_slot] = Float32(m_new)
 
 
+def _use_ragged_grid() -> bool:
+    arch = BaseDSL._get_dsl().get_arch_enum()
+    return (arch.major, arch.minor) == (12, 0)
+
+
+@cute.jit
+def _request_for_row(cu: cute.Tensor, count: Int32, row: Int32) -> Int32:
+    # Upper bound on request starts skips empty requests. A cut in graph
+    # padding maps to the last request and fails its local length check.
+    lo = Int32(0)
+    hi = Int32(count)
+    while hi - lo > Int32(1):
+        mid = lo + (hi - lo) // Int32(2)
+        if cu[mid] <= row:
+            lo = mid
+        else:
+            hi = mid
+    return lo
+
+
 class RelativePrefillKernel:
     """Warp-specialized SM120 4D-TMA paged full-attention prefill kernel with relative bias and fused gate-sink."""
 
@@ -757,9 +777,6 @@ class RelativePrefillKernel:
         tma_atom_V, tma_tensor_V = cpasync.make_tiled_tma_atom(
             tma_op, mVCacheT, plane_layout, (self.stage_rows, 128), 1
         )
-        num_q_tiles = (mQ.shape[0] + Int32(self.q_tile_tokens - 1)) // Int32(
-            self.q_tile_tokens
-        )
         head_grid = (
             Int32(self.num_kv_heads)
             if const_expr(self.grouped)
@@ -767,6 +784,18 @@ class RelativePrefillKernel:
         )
         num_splits = mLsePart.shape[2] if const_expr(self.split_kv) else Int32(1)
         num_reqs = mLengths.shape[0]
+        if const_expr(_use_ragged_grid()):
+            # One first tile per request plus one slot per interior tile cut
+            # in the packed capacity. No length readback or tile map to refresh.
+            num_q_tiles = (mQ.shape[0] - Int32(1)) // Int32(
+                self.q_tile_tokens
+            ) + num_reqs
+            grid_z = num_splits
+        else:
+            num_q_tiles = (mQ.shape[0] + Int32(self.q_tile_tokens - 1)) // Int32(
+                self.q_tile_tokens
+            )
+            grid_z = num_reqs * num_splits
         min_blocks = (
             2 if (self.num_warps <= 4 and self.shared_storage_bytes <= 49152) else 1
         )
@@ -789,7 +818,7 @@ class RelativePrefillKernel:
             num_q_tiles,
             num_splits,
         ).launch(
-            grid=(num_q_tiles, head_grid, num_reqs * num_splits),
+            grid=(num_q_tiles, head_grid, grid_z),
             block=[32, self.num_warps, 1],
             min_blocks_per_mp=min_blocks,
             stream=stream,
@@ -825,17 +854,12 @@ class RelativePrefillKernel:
         bx, by, bz = cute.arch.block_idx()
         tidx = lane + warp * Int32(32)
 
-        request_idx = bz // num_splits
-        split_idx = bz - request_idx * num_splits
-        q_tile_idx = (
-            (num_q_tiles - Int32(1) - bx) if const_expr(self.reverse_q_tiles) else bx
-        )
+        num_reqs = mLengths.shape[0]
         kv_head_idx = by if const_expr(self.grouped) else (by // Int32(self.group_size))
 
-        # Zero padded output rows once when split_kv=False.
+        # Zero padding before the owning block can exit on an unused cut.
         if const_expr(not self.split_kv):
-            if bx == Int32(0) and request_idx == Int32(0) and split_idx == Int32(0):
-                num_reqs = mLengths.shape[0]
+            if bx == Int32(0) and bz == Int32(0):
                 total_live = mCuSeqlensQ[num_reqs]
                 total_cap = mGated.shape[0]
                 if total_live < total_cap:
@@ -871,6 +895,32 @@ class RelativePrefillKernel:
                                 Uint32(0),
                             )
                         rp += Int32(self.num_warps)
+
+        slot = (num_q_tiles - Int32(1) - bx) if const_expr(self.reverse_q_tiles) else bx
+        if const_expr(_use_ragged_grid()):
+            split_idx = bz
+            request_idx = Int32(0)
+            q_tile_idx = slot
+            if num_reqs > Int32(1):
+                request_idx = slot
+                q_tile_idx = Int32(0)
+                if slot >= num_reqs:
+                    # Local tile i > 0 at start + i*M owns the global cut
+                    # (floor(start/M) + i)*M. It lies strictly inside this
+                    # request. Never shift the actual Q tile to the cut.
+                    cut = slot - num_reqs + Int32(1)
+                    request_idx = _request_for_row(
+                        mCuSeqlensQ, num_reqs, cut * Int32(self.q_tile_tokens)
+                    )
+                    q_tile_idx = cut - mCuSeqlensQ[request_idx] // Int32(
+                        self.q_tile_tokens
+                    )
+                    if q_tile_idx <= Int32(0):
+                        _exit_thread()  # Aligned start already has a first tile.
+        else:
+            request_idx = bz // num_splits
+            split_idx = bz - request_idx * num_splits
+            q_tile_idx = slot
 
         q_start = mCuSeqlensQ[request_idx]
         qo_len = mCuSeqlensQ[request_idx + 1] - q_start
@@ -1576,6 +1626,25 @@ class RelativePrefillKernel:
                         )
 
 
+@cute.jit
+def _add_partial(
+    partials: cute.Tensor,
+    row_base: Int64,
+    split_stride: Int64,
+    w_lane: Float32,
+    sp: Int32,
+    acc0: Float32,
+    acc1: Float32,
+    acc2: Float32,
+    acc3: Float32,
+):
+    w = cute.arch.shuffle_sync(w_lane, sp)
+    o0, o1, o2, o3 = ld_global_v4_f32(
+        get_ptr_as_int64(partials, row_base + Int64(sp) * split_stride)
+    )
+    return acc0 + w * o0, acc1 + w * o1, acc2 + w * o2, acc3 + w * o3
+
+
 class RelativePrefillMergeKernel:
     """Register-only warp-per-(token, head) split-KV merge with fused per-token gate-sink."""
 
@@ -1652,14 +1721,16 @@ class RelativePrefillMergeKernel:
             st_global_v2_u32(gated_ptr, Uint32(0), Uint32(0))
             _exit_thread()
 
-        # Locate request owning q_row (single iteration for prefill B=1).
-        req = Int32(0)
-        if num_reqs > Int32(1):
-            r = Int32(0)
-            while r < num_reqs:
-                if q_row >= mCuSeqlensQ[r] and q_row < mCuSeqlensQ[r + 1]:
-                    req = r
-                r += Int32(1)
+        if const_expr(_use_ragged_grid()):
+            req = _request_for_row(mCuSeqlensQ, num_reqs, q_row)
+        else:
+            req = Int32(0)
+            if num_reqs > Int32(1):
+                r = Int32(0)
+                while r < num_reqs:
+                    if q_row >= mCuSeqlensQ[r] and q_row < mCuSeqlensQ[r + 1]:
+                        req = r
+                    r += Int32(1)
         q_start = mCuSeqlensQ[req]
         qo_len = mCuSeqlensQ[req + 1] - q_start
         length = mLengths[req]
@@ -1709,19 +1780,36 @@ class RelativePrefillMergeKernel:
         acc2 = Float32(0.0)
         acc3 = Float32(0.0)
         if m_row != -Float32.inf:
-            sp = Int32(0)
-            while sp < active:
-                w = cute.arch.shuffle_sync(w_lane, sp)
-                o0, o1, o2, o3 = ld_global_v4_f32(
-                    get_ptr_as_int64(
-                        mOPartBytes, row_base + Int64(sp) * split_stride_bytes
+            if const_expr(_use_ragged_grid()):
+                # Keep two loads in flight without the register cost of the
+                # compiler's four-way unroll. Preserve the serial FP32 sum.
+                for sp in cutlass.range(active, unroll=2):
+                    acc0, acc1, acc2, acc3 = _add_partial(
+                        mOPartBytes,
+                        row_base,
+                        split_stride_bytes,
+                        w_lane,
+                        sp,
+                        acc0,
+                        acc1,
+                        acc2,
+                        acc3,
                     )
-                )
-                acc0 += w * o0
-                acc1 += w * o1
-                acc2 += w * o2
-                acc3 += w * o3
-                sp += Int32(1)
+            else:
+                sp = Int32(0)
+                while sp < active:
+                    acc0, acc1, acc2, acc3 = _add_partial(
+                        mOPartBytes,
+                        row_base,
+                        split_stride_bytes,
+                        w_lane,
+                        sp,
+                        acc0,
+                        acc1,
+                        acc2,
+                        acc3,
+                    )
+                    sp += Int32(1)
 
         inv_s = Float32(0.0)
         sink_sig = Float32(0.0)
