@@ -457,12 +457,12 @@ def trtllm_create_ipc_workspace_for_all_reduce_fusion(
     Note:
     We would init 3 IPC buffers for trtllm_custom_all_reduce_fusion.
     They are sized as follows:
-    [buffer_size, flag_size, lamport_buffer_size * 3]
+    [buffer_size, flag_size, lamport_buffer_size]
     where:
-    - buffer_size: tp_size * max_token_num * hidden_dim * sizeof(elem)
-    - flag_size: tp_size * BarrierFlagCount * sizeof(int)
-    - lamport_buffer_size: tp_size * max_token_num * tp_size * hidden_dim * sizeof(half)
+    - buffer_size: max_token_num * hidden_dim * sizeof(elem)
       where sizeof(elem) = 2 (fp16/bf16) or 4 (fp32 when use_fp32_lamport=True)
+    - flag_size: tp_size * BarrierFlagCount * sizeof(int)
+    - lamport_buffer_size: 3 * min(tp_size * buffer_size, MAX_COMM_SIZE)
     The workspace is passed as workspace field in AllReduceFusionParams.
 
     We use tp_size and world_size here interchangeably (allReduceFusion).
@@ -477,17 +477,11 @@ def trtllm_create_ipc_workspace_for_all_reduce_fusion(
     if use_symm_dev_mem and not create_metadata:
         raise ValueError("use_symm_dev_mem is only supported when create_metadata=True")
 
-    # The two-shot kernel writes 2 * token_num * hidden_dim elements of the input
-    # dtype into each rank's buffer, so size it by the element size (fp32 is 4 bytes).
-    buffer_size = tp_size * max_token_num * hidden_dim * (4 if use_fp32_lamport else 2)
+    # Two-shot owners replace the staged inputs with the reduced shards in place.
+    # One-shot still receives a complete payload from every rank in each rotation.
+    buffer_size = max_token_num * hidden_dim * (4 if use_fp32_lamport else 2)
     flag_size = tp_size * BarrierFlagCount * 4
-    # lamport_comm_size = tp_size * max(max_token_num, OneShotMaxToken) * hidden_dim * 2
-    # enable larger workspace for cases > OneShotMaxToken
-    lamport_comm_size = (
-        tp_size * max_token_num * hidden_dim * 2
-        if not use_fp32_lamport
-        else tp_size * max_token_num * hidden_dim * 4
-    )
+    lamport_comm_size = tp_size * buffer_size
     if lamport_comm_size > MAX_COMM_SIZE:
         logging.warning(
             f"warning: lamport_comm_size {lamport_comm_size} is greater than MAX_COMM_SIZE {MAX_COMM_SIZE}, set to MAX_COMM_SIZE"
