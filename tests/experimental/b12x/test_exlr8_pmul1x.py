@@ -204,7 +204,7 @@ def test_ffn_replay(tokens, e, b, u, shared):
         (1024, 8),
         (1025, 7),
         (2048, 4),
-        (4096, 2),
+        (4096, 1),
         (8192, 1),
         (16384, 1),
     ],
@@ -238,6 +238,13 @@ def test_workspace_row_tiles_and_vram_budget():
     total_bytes = sum(math.prod(shape) * dtype.itemsize for shape, dtype in specs)
     # 28 MiB prepared + 24 MiB intermediate + 64 MiB partial + 0.15 MiB groups/slots <= 128 MiB.
     assert total_bytes <= 128 << 20
+    assert total_bytes <= 144 << 20
+
+    # Routed T=4096 keeps the sum of all five scratch buffers within 144 MiB.
+    rows_4k, _, specs_4k = pmul1x_workspace(4096, 896, 28, 3, shared=False)
+    assert rows_4k == 32
+    total_4k = sum(math.prod(shape) * dtype.itemsize for shape, dtype in specs_4k)
+    assert total_4k <= 144 << 20
 
     # Shared K2 T=2048 switches to larger row tile while keeping slices=1.
     s_rows, s_ng, _ = pmul1x_workspace(2048, 1, 56, 6, shared=True)
@@ -316,6 +323,15 @@ def test_launch_plan_geometry_and_b_out_selection():
         assert len(pt.down_passes) == 1
         assert pt.down_passes[0].kernel == "pmul_down_3_8"
         assert pt.down_passes[0].grid_x == 28
+
+    # Small batches (T <= 16) with small expert counts keep rows <= 16 and BOut=1.
+    for t, experts in ((8, 16), (16, 16), (16, 1)):
+        ps = plan_pmul1x_launches(t, experts, 28, 3, shared=False)
+        assert ps.rows <= 16
+        assert ps.down_rows <= 16
+        assert len(ps.down_passes) == 1
+        assert ps.down_passes[0].kernel == f"pmul_down_3_{ps.down_rows}"
+        assert ps.down_passes[0].grid_x == 28
 
     # Routed T=512 uses Rows=16 and fused down2.
     p512 = plan_pmul1x_launches(512, 896, 28, 3, shared=False)

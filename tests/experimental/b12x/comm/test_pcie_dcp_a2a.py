@@ -256,7 +256,7 @@ def test_a2a_epoch_change_bumps_both_compile_specs() -> None:
         (
             kernels._get_compiled_lse_reduce_scatter,
             "comm.pcie.dcp_a2a.lse_reduce_scatter",
-            45,
+            46,
         ),
         (
             kernels._get_compiled_all_gather_heads,

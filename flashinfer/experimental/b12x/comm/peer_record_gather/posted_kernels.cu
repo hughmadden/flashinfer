@@ -23,8 +23,12 @@ __device__ __forceinline__ uint32_t ld_acquire_sys_u32(const uint32_t* ptr) {
     return out;
 }
 
+__device__ __forceinline__ bool seq_reached(uint32_t cur, uint32_t target) {
+    return static_cast<int32_t>(cur - target) >= 0;
+}
+
 __device__ __forceinline__ void wait_seq_ge(const uint32_t* seq_ptr, uint32_t target) {
-    while (ld_acquire_sys_u32(seq_ptr) < target) {
+    while (!seq_reached(ld_acquire_sys_u32(seq_ptr), target)) {
 #if __CUDA_ARCH__ >= 700
         __nanosleep(64);
 #endif
@@ -39,19 +43,10 @@ __device__ __forceinline__ void wait_local_u32_ge(const volatile uint32_t* ptr, 
     }
 }
 
-// IEEE float32 -> strictly order-preserving uint32 key:
-// - All NaNs (positive and negative) -> 0xFFFFFFFF (rank highest, matching torch.topk)
-// - +0.0 and -0.0                     -> 0x80000000 (tie identically)
-// - Positive finite & +inf           -> bits | 0x80000000
-// - Negative finite & -inf           -> ~bits
+// IEEE float32 -> order-preserving uint32 key matching hyperflare_recipes.ordered_row_topk._ordered_key:
+// - Positive values (including +0.0 -> 0x80000000, +inf -> 0xFF800000, +NaN) -> bits | 0x80000000
+// - Negative values (including -0.0 -> 0x7FFFFFFF, -inf -> 0x007FFFFF, -NaN) -> ~bits
 __device__ __forceinline__ uint32_t ordered_float_key(uint32_t bits) {
-    uint32_t abs_bits = bits & 0x7FFFFFFFu;
-    if (abs_bits > 0x7F800000u) {
-        return 0xFFFFFFFFu;
-    }
-    if (abs_bits == 0u) {
-        return 0x80000000u;
-    }
     return (bits & 0x80000000u) ? ~bits : (bits | 0x80000000u);
 }
 
@@ -139,6 +134,25 @@ __device__ __forceinline__ void copy_576b_warp(
     }
 }
 
+__device__ __forceinline__ void zero_576b_warp(
+    char* __restrict__ dst,
+    uint32_t lane
+) {
+    if ((reinterpret_cast<uintptr_t>(dst) & 15u) == 0u) {
+        uint4* d4 = reinterpret_cast<uint4*>(dst);
+        uint4 z = make_uint4(0u, 0u, 0u, 0u);
+        d4[lane] = z;
+        if (lane < 4u) {
+            d4[32u + lane] = z;
+        }
+    } else {
+        uint32_t* d4 = reinterpret_cast<uint32_t*>(dst);
+        for (uint32_t i = lane; i < 144u; i += 32u) {
+            d4[i] = 0u;
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Kernel K1: Owner-side posted push for Phase 1 candidate exchange
 // Grid: (world, ctas_per_peer), Block: 256 threads
@@ -148,6 +162,7 @@ posted_push_candidates(
     const uint64_t* __restrict__ packed,      // [rows, K]
     const uint8_t* __restrict__ active,       // [rows]
     const int64_t* __restrict__ peer_bases,   // [world]
+    const int64_t* __restrict__ rank_ptr,     // optional [1] rank tensor
     uint32_t rank,
     uint32_t world,
     uint32_t rows,
@@ -160,6 +175,9 @@ posted_push_candidates(
     uint64_t step_off,
     uint64_t arr_p1_off
 ) {
+    if (rank_ptr != nullptr) {
+        rank = static_cast<uint32_t>(*rank_ptr);
+    }
     uint32_t w = blockIdx.x;
     uint32_t cta_k = blockIdx.y;
     uint32_t ctas_per_peer = gridDim.y;
@@ -311,8 +329,10 @@ posted_push_candidates(
     __syncthreads();
     if (tid == 0u) {
         uint32_t* local_arr = reinterpret_cast<uint32_t*>(const_cast<char*>(self_base) + arr_p1_off);
-        uint32_t prev = atomicAdd(&local_arr[w], 1u);
-        if ((prev % ctas_per_peer) == (ctas_per_peer - 1u)) {
+        uint32_t* slot_arr = &local_arr[bank * 16u + w];
+        uint32_t prev = atomicAdd(slot_arr, 1u);
+        if ((prev + 1u) == ctas_per_peer) {
+            atomicExch(slot_arr, 0u);
             uint32_t* dst_seq = reinterpret_cast<uint32_t*>(dst_base + p1_seq_off);
             st_release_sys_u32(&dst_seq[rank], epoch);
         }
@@ -353,6 +373,7 @@ __device__ __forceinline__ uint32_t block512_prefix_sum(uint32_t val, uint32_t t
 __global__ void __launch_bounds__(512, 1)
 fused_owner_topk_push_selected(
     const int64_t* __restrict__ peer_bases,
+    const int64_t* __restrict__ rank_ptr,
     uint32_t rank,
     uint32_t world,
     uint32_t rows,
@@ -370,6 +391,9 @@ fused_owner_topk_push_selected(
     uint64_t step_off,
     uint64_t arr_p2_off
 ) {
+    if (rank_ptr != nullptr) {
+        rank = static_cast<uint32_t>(*rank_ptr);
+    }
     uint32_t lr = blockIdx.x;
     uint32_t owner_rows = (rows + world - 1u) / world;
     uint32_t tid = threadIdx.x;
@@ -488,7 +512,7 @@ fused_owner_topk_push_selected(
             }
             if (tid == 0u && virtual_pad_cnt > 0u) {
                 if ((kNegInfKey & prefix_mask) == prefix_val) {
-                    s_hist[(kNegInfKey >> shift) & 0xFFu] += virtual_pad_cnt;
+                    atomicAdd(&s_hist[(kNegInfKey >> shift) & 0xFFu], virtual_pad_cnt);
                 }
             }
             __syncthreads();
@@ -521,7 +545,7 @@ fused_owner_topk_push_selected(
         uint32_t out_cursor = 0u;
 
         // Emit winners in exact left-to-right input order (per peer 0..world-1, per column 0..K-1)
-        if (!use_exc || cutoff_key != kNegInfKey) {
+        if (!use_exc || cutoff_key > kNegInfKey) {
             for (uint32_t base = 0u; base < tot_np && out_cursor < K; base += 512u) {
                 uint32_t lin = base + tid;
                 int32_t my_id = -1;
@@ -532,8 +556,9 @@ fused_owner_topk_push_selected(
                     while (p + 1u < world && lin >= s_peer_off[p + 1u]) ++p;
                     uint32_t col = lin - s_peer_off[p];
                     uint64_t val = p1_buf[static_cast<uint64_t>(p * owner_rows + lr) * K + col];
-                    my_id = static_cast<int32_t>(val >> 32);
-                    if (use_exc || my_id >= 0) {
+                    int32_t raw_id = static_cast<int32_t>(val >> 32);
+                    my_id = (raw_id >= 0) ? raw_id : -1;
+                    if (use_exc || raw_id >= 0) {
                         uint32_t key = ordered_float_key(static_cast<uint32_t>(val & 0xFFFFFFFFu));
                         is_gt = (key > cutoff_key) ? 1u : 0u;
                         is_tie = (key == cutoff_key) ? 1u : 0u;
@@ -551,7 +576,7 @@ fused_owner_topk_push_selected(
                 __syncthreads();
             }
         } else {
-            // Corner case: use_exc && cutoff_key == -inf -> must walk per peer [0..K-1] including virtual (-inf, -1) tails
+            // Corner case: use_exc && cutoff_key <= kNegInfKey -> must walk per peer [0..K-1] including virtual (-inf, -1) tails
             uint32_t total_all = world * K;
             for (uint32_t base = 0u; base < total_all && out_cursor < K; base += 512u) {
                 uint32_t lin = base + tid;
@@ -563,12 +588,14 @@ fused_owner_topk_push_selected(
                     uint32_t col = lin - p * K;
                     if (col < s_nonpad[p]) {
                         uint64_t val = p1_buf[static_cast<uint64_t>(p * owner_rows + lr) * K + col];
-                        my_id = static_cast<int32_t>(val >> 32);
+                        int32_t raw_id = static_cast<int32_t>(val >> 32);
+                        my_id = (raw_id >= 0) ? raw_id : -1;
                         uint32_t key = ordered_float_key(static_cast<uint32_t>(val & 0xFFFFFFFFu));
                         is_gt = (key > cutoff_key) ? 1u : 0u;
                         is_tie = (key == cutoff_key) ? 1u : 0u;
                     } else {
-                        is_tie = 1u;  // key == kNegInfKey == cutoff_key
+                        is_gt = (kNegInfKey > cutoff_key) ? 1u : 0u;
+                        is_tie = (kNegInfKey == cutoff_key) ? 1u : 0u;
                     }
                 }
                 uint32_t tie_pos = block512_prefix_sum(is_tie, tid, s_warp, &s_tmp_tot);
@@ -636,8 +663,10 @@ fused_owner_topk_push_selected(
 
     if (tid < world) {
         uint32_t* local_arr = reinterpret_cast<uint32_t*>(self_base + arr_p2_off);
-        uint32_t prev = atomicAdd(&local_arr[tid], 1u);
-        if ((prev % owner_rows) == (owner_rows - 1u)) {
+        uint32_t* slot_arr = &local_arr[bank * 16u + tid];
+        uint32_t prev = atomicAdd(slot_arr, 1u);
+        if ((prev + 1u) == owner_rows) {
+            atomicExch(slot_arr, 0u);
             char* p_base = reinterpret_cast<char*>(peer_bases[tid]);
             uint32_t* dst_seq = reinterpret_cast<uint32_t*>(p_base + p2_seq_off);
             st_release_sys_u32(&dst_seq[rank], epoch);
@@ -646,13 +675,14 @@ fused_owner_topk_push_selected(
 }
 
 // ---------------------------------------------------------------------------
-// Kernel K3: Wait for Phase 2 arrival, unpack/pad into output, advance storage.step
+// Kernel K3: Wait for Phase 2 arrival, unpack/pad into output (step_ptr stays immutable)
 // Grid: (rows, 1), Block: 256 threads
 // ---------------------------------------------------------------------------
 __global__ void __launch_bounds__(256)
 wait_and_unpack_selected(
     const int64_t* __restrict__ peer_bases,
     int32_t* __restrict__ output,   // [rows, K]
+    const int64_t* __restrict__ rank_ptr,
     uint32_t rank,
     uint32_t world,
     uint32_t rows,
@@ -664,11 +694,14 @@ wait_and_unpack_selected(
     uint64_t p2_seq_off,
     uint64_t step_off
 ) {
+    if (rank_ptr != nullptr) {
+        rank = static_cast<uint32_t>(*rank_ptr);
+    }
     uint32_t r = blockIdx.x;
     uint32_t tid = threadIdx.x;
 
-    char* self_base = reinterpret_cast<char*>(peer_bases[rank]);
-    uint32_t* step_ptr = reinterpret_cast<uint32_t*>(self_base + step_off);
+    const char* self_base = reinterpret_cast<const char*>(peer_bases[rank]);
+    const uint32_t* step_ptr = reinterpret_cast<const uint32_t*>(self_base + step_off);
     uint32_t epoch = (*step_ptr) + 1u;
     uint32_t bank = epoch & 1u;
 
@@ -723,11 +756,25 @@ wait_and_unpack_selected(
             dst[c] = -1;
         }
     }
+}
 
-    __syncthreads();
-    if (r == 0u && tid == 0u) {
-        *step_ptr = epoch;
+// ---------------------------------------------------------------------------
+// Kernel K4_step: Stream-ordered 1-thread advance of storage.step after unpack
+// Grid: (1, 1), Block: 1 thread
+// ---------------------------------------------------------------------------
+__global__ void __launch_bounds__(1)
+advance_candidate_step(
+    const int64_t* __restrict__ peer_bases,
+    const int64_t* __restrict__ rank_ptr,
+    uint32_t rank,
+    uint64_t step_off
+) {
+    if (rank_ptr != nullptr) {
+        rank = static_cast<uint32_t>(*rank_ptr);
     }
+    char* self_base = reinterpret_cast<char*>(peer_bases[rank]);
+    uint32_t* step_ptr = reinterpret_cast<uint32_t*>(self_base + step_off);
+    *step_ptr = (*step_ptr) + 1u;
 }
 
 // ---------------------------------------------------------------------------
@@ -746,6 +793,7 @@ wait_and_unpack_selected(
 //     28..31: new_count (uint32)
 //     32..35: needs_reset (uint32)
 //     36..39: num_blocks (uint32)
+//     40..43: overflow (uint32)
 //     64..127:  owner_counts[16] (uint32)
 //     128..195: owner_offsets[17] (uint32)
 
@@ -758,7 +806,8 @@ struct DedupCtrl {
     uint32_t new_count;
     uint32_t needs_reset;
     uint32_t num_blocks;
-    uint32_t _pad[6];
+    uint32_t overflow;
+    uint32_t _pad[5];
     uint32_t owner_counts[16];
     uint32_t owner_offsets[17];
 };
@@ -777,17 +826,18 @@ dedup_begin(
         uint64_t end = (*end_ptr > 0) ? static_cast<uint64_t>(*end_ptr) : 0ULL;
         ctrl->num_blocks = num_blocks;
         ctrl->needs_reset = 0u;
+        ctrl->overflow = 0u;
         ctrl->new_count = 0u;
         ctrl->new_base = 0u;
+        if (first) {
+            ctrl->epoch += 1ULL;
+            ctrl->cursor = 0u;
+        }
         if (end <= static_cast<uint64_t>(capacity)) {
             ctrl->mode = first ? 1u : 0u;
         } else {
             ctrl->mode = 2u;
             ctrl->slice_step += 1ULL;
-            if (first) {
-                ctrl->epoch += 1ULL;
-                ctrl->cursor = 0u;
-            }
         }
     }
     if (tid < world + 1u) {
@@ -820,13 +870,18 @@ dedup_claim_and_prefix_pages(
     int32_t cnt = counts[r];
     int32_t tok = tokens[pos];
 
+    uint64_t end = (*end_ptr > 0) ? static_cast<uint64_t>(*end_ptr) : 0ULL;
     uint32_t mode = ctrl->mode;
     if (mode != 2u) {
-        out_pages[pos] = (static_cast<int32_t>(c) < cnt && tok >= 0) ? tok : 0;
+        bool valid = (static_cast<int32_t>(c) < cnt && tok >= 0);
+        if (valid) {
+            uint64_t utok = static_cast<uint64_t>(tok);
+            valid = (utok < end && utok < max_tokens);
+        }
+        out_pages[pos] = valid ? tok : 0;
         return;
     }
 
-    uint64_t end = (*end_ptr > 0) ? static_cast<uint64_t>(*end_ptr) : 0ULL;
     if (static_cast<int32_t>(c) < cnt && tok >= 0) {
         uint64_t utok = static_cast<uint64_t>(tok);
         if (utok < end && utok < max_tokens) {
@@ -907,11 +962,16 @@ dedup_scan_and_check_overflow(
     for (uint32_t i = 0u; i < nb; ++i) {
         tot += block_counts[i];
     }
-    if (!reset_gate && (ctrl->cursor + tot > capacity)) {
+    uint64_t needed = static_cast<uint64_t>(ctrl->cursor) + static_cast<uint64_t>(tot);
+    if (!reset_gate && (needed > static_cast<uint64_t>(capacity))) {
         ctrl->needs_reset = 1u;
         ctrl->epoch += 1ULL;
         ctrl->slice_step += 1ULL;
         ctrl->cursor = 0u;
+    } else if (needed > static_cast<uint64_t>(capacity)) {
+        ctrl->overflow = 1u;
+        ctrl->new_base = 0u;
+        ctrl->new_count = 0u;
     } else {
         ctrl->new_base = ctrl->cursor;
         ctrl->cursor += tot;
@@ -967,7 +1027,7 @@ dedup_bucket_count_owners(
     uint32_t world,
     uint64_t max_tokens
 ) {
-    if (ctrl->mode != 2u || ctrl->new_count == 0u) return;
+    if (ctrl->mode != 2u || ctrl->overflow != 0u || ctrl->new_count == 0u) return;
 
     uint32_t tid = threadIdx.x;
     uint32_t pos = blockIdx.x * 512u + tid;
@@ -1006,7 +1066,7 @@ dedup_scan_owner_offsets(
     uint32_t world
 ) {
     uint32_t tid = threadIdx.x;
-    if (ctrl->mode != 2u || ctrl->new_count == 0u) return;
+    if (ctrl->mode != 2u || ctrl->overflow != 0u || ctrl->new_count == 0u) return;
 
     if (tid < world) {
         uint32_t nb = ctrl->num_blocks;
@@ -1045,7 +1105,7 @@ dedup_commit_bucketed_tokens(
     uint32_t world,
     uint64_t max_tokens
 ) {
-    if (ctrl->mode != 2u || ctrl->new_count == 0u) return;
+    if (ctrl->mode != 2u || ctrl->overflow != 0u || ctrl->new_count == 0u) return;
 
     uint32_t tid = threadIdx.x;
     uint32_t pos = blockIdx.x * 512u + tid;
@@ -1103,6 +1163,10 @@ dedup_remap_pages(
     if (ctrl->mode != 2u) return;
     uint32_t pos = blockIdx.x * 512u + threadIdx.x;
     if (pos >= rows * topk) return;
+    if (ctrl->overflow != 0u) {
+        out_pages[pos] = 0;
+        return;
+    }
     uint32_t r = pos / topk;
     uint32_t c = pos - r * topk;
     int32_t cnt = counts[r];
@@ -1130,12 +1194,23 @@ __device__ __forceinline__ const char* lookup_local_kv_record(
     uint32_t world,
     uint32_t global_tok,
     uint64_t page_stride_bytes,
-    uint64_t record_bytes
+    uint64_t record_bytes,
+    uint32_t table_width,
+    uint32_t num_physical_pages
 ) {
+    if (page_size == 0u) {
+        return nullptr;
+    }
     uint32_t local_idx = global_tok / world;
     uint32_t page_idx = local_idx / page_size;
+    if (page_idx >= table_width) {
+        return nullptr;
+    }
     uint32_t row_in_page = local_idx - page_idx * page_size;
     int32_t phys_page = table[page_idx];
+    if (phys_page < 0 || static_cast<uint32_t>(phys_page) >= num_physical_pages) {
+        return nullptr;
+    }
     uint64_t rec_off = static_cast<uint64_t>(phys_page) * page_stride_bytes
                      + static_cast<uint64_t>(row_in_page) * record_bytes;
     return local_cache + rec_off;
@@ -1155,6 +1230,8 @@ __device__ __forceinline__ void push_local_records_to_dst(
     uint32_t owner_off,
     uint64_t page_stride_bytes,
     uint64_t record_bytes,
+    uint32_t table_width,
+    uint32_t num_physical_pages,
     bool strided_prefix_dst,
     uint32_t tid
 ) {
@@ -1162,19 +1239,32 @@ __device__ __forceinline__ void push_local_records_to_dst(
     uint32_t wid = tid >> 5;
     uint32_t lane = tid & 31u;
     for (uint32_t k = wid; k < cnt; k += 8u) {
-        uint32_t gtok;
+        bool valid = true;
+        uint32_t gtok = 0u;
         if (is_prefix) {
             gtok = (chunk_start + k) * world + peer_owner;
         } else {
-            gtok = static_cast<uint32_t>(new_tokens[owner_off + chunk_start + k]);
+            int32_t raw_tok = new_tokens[owner_off + chunk_start + k];
+            if (raw_tok < 0) {
+                valid = false;
+            } else {
+                gtok = static_cast<uint32_t>(raw_tok);
+            }
         }
-        const char* src = lookup_local_kv_record(
-            local_cache, table, page_size, world, gtok, page_stride_bytes, record_bytes);
         uint64_t dst_slot = strided_prefix_dst
             ? static_cast<uint64_t>(gtok)
             : static_cast<uint64_t>(k);
         char* dst = dst_buf + dst_slot * record_bytes;
-        copy_576b_warp(dst, src, lane);
+        const char* src = valid
+            ? lookup_local_kv_record(
+                local_cache, table, page_size, world, gtok, page_stride_bytes, record_bytes,
+                table_width, num_physical_pages)
+            : nullptr;
+        if (src != nullptr) {
+            copy_576b_warp(dst, src, lane);
+        } else {
+            zero_576b_warp(dst, lane);
+        }
     }
 }
 
@@ -1215,9 +1305,12 @@ posted_stage_records(
     char* __restrict__ record_slab,
     const int64_t* __restrict__ peer_bases,
     const int64_t* __restrict__ end_ptr,
+    const int64_t* __restrict__ rank_ptr,
     uint32_t rank,
     uint32_t world,
     uint32_t page_size,
+    uint32_t table_width,
+    uint32_t num_physical_pages,
     uint64_t page_stride_bytes,
     uint32_t record_bytes,
     uint32_t chunk_cap,
@@ -1228,11 +1321,14 @@ posted_stage_records(
     uint64_t stage_step_off,
     uint64_t stage_arr_off
 ) {
+    if (rank_ptr != nullptr) {
+        rank = static_cast<uint32_t>(*rank_ptr);
+    }
     uint32_t cta = blockIdx.x;
     uint32_t tid = threadIdx.x;
 
     uint32_t mode = ctrl->mode;
-    if (mode == 0u) return;
+    if (mode == 0u || ctrl->overflow != 0u || record_bytes != 576u) return;
 
     bool is_prefix = (mode == 1u);
     uint64_t end = (*end_ptr > 0) ? static_cast<uint64_t>(*end_ptr) : 0ULL;
@@ -1294,19 +1390,17 @@ posted_stage_records(
             bool cta_is_twin = (cta == twin);
 
             // Step 1: Wait until target peer finished reading this bank in epoch - 2 before writing
-            if (epoch >= 3u) {
-                if (cta_same_sock && !cta_is_self) {
-                    if (tid == 0u) wait_seq_ge(&local_can_send[cta], epoch - 2u);
-                    __syncthreads();
-                } else if (cta_is_twin) {
-                    if (tid == 0u) wait_seq_ge(&local_can_send[twin], epoch - 2u);
-                    __syncthreads();
-                } else if (!cta_same_sock) {
-                    // This CTA forwards twin's shard to intra peer target = sm89_twin(cta)
-                    uint32_t fwd_dst = sm89_twin(cta);
-                    if (tid == 0u) wait_seq_ge(&local_can_send[fwd_dst], epoch - 2u);
-                    __syncthreads();
-                }
+            if (cta_same_sock && !cta_is_self) {
+                if (tid == 0u) wait_seq_ge(&local_can_send[cta], epoch - 2u);
+                __syncthreads();
+            } else if (cta_is_twin) {
+                if (tid == 0u) wait_seq_ge(&local_can_send[twin], epoch - 2u);
+                __syncthreads();
+            } else if (!cta_same_sock) {
+                // This CTA forwards twin's shard to intra peer target = sm89_twin(cta)
+                uint32_t fwd_dst = sm89_twin(cta);
+                if (tid == 0u) wait_seq_ge(&local_can_send[fwd_dst], epoch - 2u);
+                __syncthreads();
             }
 
             // Step 2: Phase A (self + 3 intra peers + twin) OR Phase B forwarder (3 remote-slot CTAs)
@@ -1318,7 +1412,7 @@ posted_stage_records(
                     push_local_records_to_dst(
                         dst_self, local_cache, table, new_tokens, is_prefix,
                         rank, world, page_size, cstart, my_cnt, s_off[rank], page_stride_bytes,
-                        record_bytes, is_prefix, tid);
+                        record_bytes, table_width, num_physical_pages, is_prefix, tid);
                 }
             } else if (cta_same_sock || cta_is_twin) {
                 char* dst_base = reinterpret_cast<char*>(peer_bases[cta]);
@@ -1328,7 +1422,7 @@ posted_stage_records(
                     push_local_records_to_dst(
                         dst_slot, local_cache, table, new_tokens, is_prefix,
                         rank, world, page_size, cstart, my_cnt, s_off[rank], page_stride_bytes,
-                        record_bytes, false, tid);
+                        record_bytes, table_width, num_physical_pages, false, tid);
                 }
                 __threadfence_system();
                 __syncthreads();
@@ -1384,13 +1478,11 @@ posted_stage_records(
                     push_local_records_to_dst(
                         dst_self, local_cache, table, new_tokens, is_prefix,
                         rank, world, page_size, cstart, my_cnt, s_off[rank], page_stride_bytes,
-                        record_bytes, is_prefix, tid);
+                        record_bytes, table_width, num_physical_pages, is_prefix, tid);
                 }
             } else {
-                if (epoch >= 3u) {
-                    if (tid == 0u) wait_seq_ge(&local_can_send[cta], epoch - 2u);
-                    __syncthreads();
-                }
+                if (tid == 0u) wait_seq_ge(&local_can_send[cta], epoch - 2u);
+                __syncthreads();
                 char* dst_base = reinterpret_cast<char*>(peer_bases[cta]);
                 if (my_cnt > 0u) {
                     char* dst_slot = dst_base + stage_off + static_cast<uint64_t>(bank) * bank_stride
@@ -1398,7 +1490,7 @@ posted_stage_records(
                     push_local_records_to_dst(
                         dst_slot, local_cache, table, new_tokens, is_prefix,
                         rank, world, page_size, cstart, my_cnt, s_off[rank], page_stride_bytes,
-                        record_bytes, false, tid);
+                        record_bytes, table_width, num_physical_pages, false, tid);
                 }
                 __threadfence_system();
                 __syncthreads();
@@ -1419,14 +1511,20 @@ posted_stage_records(
         // Step 4: Ensure all local CTAs finished reading self_bank[bank] before releasing it to peers
         __syncthreads();
         if (tid == 0u) {
-            uint32_t barrier_target = (base_epoch + ch + 1u) * world;
-            atomicAdd(const_cast<uint32_t*>(local_arr), 1u);
-            wait_local_u32_ge(local_arr, barrier_target);
+            uint32_t arr_slot = epoch & 3u;
+            atomicAdd(const_cast<uint32_t*>(&local_arr[arr_slot]), 1u);
+            wait_local_u32_ge(&local_arr[arr_slot], world);
             if (cta != rank) {
                 char* dst_base = reinterpret_cast<char*>(peer_bases[cta]);
                 uint32_t* dst_can = reinterpret_cast<uint32_t*>(dst_base + can_send_off);
                 st_release_sys_u32(&dst_can[rank], epoch);
             }
+        }
+        __syncthreads();
+        if (cta == rank && tid == 0u) {
+            uint32_t arr_prev_slot = (epoch - 2u) & 3u;
+            atomicExch(const_cast<uint32_t*>(&local_arr[arr_prev_slot]), 0u);
+            __threadfence();
         }
         __syncthreads();
     }

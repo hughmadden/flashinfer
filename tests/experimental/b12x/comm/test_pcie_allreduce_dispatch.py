@@ -626,6 +626,7 @@ def test_socket_pairs_override_routes_aligned_bf16_and_falls_back_for_small_sign
         rank_data = torch.empty(4096, dtype=torch.uint8)
         plain_remote_push_region_packs = 0
         plain_payload_ready_region_packs = 0
+        socket_pairs_region_packs = (4 << 20) // 16
         transport_policy = (False, False, False, False, False)
 
         @staticmethod
@@ -684,3 +685,204 @@ def test_socket_pairs_override_routes_aligned_bf16_and_falls_back_for_small_sign
     assert not (
         hasattr(plan_signal.query, "call") and plan_signal.query.call.get("socket_pairs")
     )
+
+
+def test_socket_pairs_and_oneshot_pull_use_disjoint_signals_payloads_and_alternate(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from pathlib import Path
+    import re
+    from b12x.comm.pcie import _oneshot_cute as cute_oneshot
+    from b12x.comm.pcie import _oneshot_preparation as prep_mod
+    from b12x.comm.pcie import _socket_pairs as sp
+
+    # 1) Disjoint signal bank bounds between CuTe oneshot [0, 150_528) and socket_pairs [150_528, 159_744).
+    assert cute_oneshot._RMS_PARTIAL_OFFSET < sp.SIGNAL_OFFSET_BYTES
+    assert oneshot._ONESHOT_SIGNAL_BYTES == sp.SIGNAL_OFFSET_BYTES == 150_528
+    assert oneshot._SOCKET_PAIRS_SIGNAL_OFFSET == sp.SIGNAL_OFFSET_BYTES
+    assert oneshot._CuTeOneshotBackend.meta_size() == oneshot._SIGNAL_BYTES == sp.SIGNAL_BYTES == 159_744
+    cu_src = Path(sp.__file__).with_suffix(".cu").read_text()
+    word_off_match = re.search(r"kSignalWordOffset\s*=\s*(\d+)\s*/\s*sizeof\(Word\)", cu_src)
+    assert word_off_match is not None and int(word_off_match.group(1)) == sp.SIGNAL_OFFSET_BYTES
+    assert "flag_bank(flags," in cu_src
+
+    # 2) PCIeAllReduce buffer sizing & _owned_resident_layout reserve +1 disjoint TP8 shard.
+    class _StubGroup:
+        pass
+
+    captured_pool_kwargs: list[dict] = []
+    monkeypatch.setattr(dispatch.dist, "get_world_size", lambda group=None: 8)
+    monkeypatch.setattr(dispatch.torch.cuda, "get_device_capability", lambda _d=None: (8, 9))
+    fake_runtime = SimpleNamespace(
+        rank=0,
+        world_size=8,
+        device=torch.device("cpu"),
+        close=lambda: None,
+    )
+    monkeypatch.setattr(
+        dispatch.PCIeOneshotAllReducePool,
+        "from_exchange_group",
+        classmethod(
+            lambda cls, **kwargs: (captured_pool_kwargs.append(kwargs) or fake_runtime)
+        ),
+    )
+    monkeypatch.setattr(
+        dispatch.PCIeAllReduce,
+        "_maybe_island_rs",
+        classmethod(lambda cls, **_kw: None),
+    )
+    monkeypatch.setattr(dispatch, "_bf16_twoshot_supported", lambda **_kw: False)
+    dispatch.PCIeAllReduce.from_exchange_group(
+        exchange_group=_StubGroup(),
+        device="cpu",
+        eager_buffer_bytes=4 << 20,
+        max_size=4 << 20,
+        single_channel=True,
+        algorithm_override="socket_pairs",
+    )
+    assert captured_pool_kwargs and captured_pool_kwargs[0]["socket_pairs_shard"] is True
+
+    policy = (False, False, True, True, True)
+    base_shards_with_sp = oneshot._eager_storage_shards(
+        8, policy, sentinel=True, socket_pairs=True
+    )
+    assert base_shards_with_sp == oneshot._eager_storage_shards(8, policy, sentinel=True) + 1
+    capacity = 4 << 20
+    eager0_base = 0x1000000
+    eager1_base = 0x9000000
+    slab_bytes = base_shards_with_sp * capacity
+    owned = (
+        SimpleNamespace(local_ptr=eager0_base, nbytes=slab_bytes),
+        SimpleNamespace(local_ptr=eager1_base, nbytes=slab_bytes),
+    )
+    rank_data = torch.empty(4096, dtype=torch.uint8)
+    ext = oneshot._CuTeOneshotBackend()
+    state_holder: dict[str, object] = {}
+
+    class _CpuExt(oneshot._CuTeOneshotBackend):
+        def init_custom_ar(self, signal_ptrs, rdata, rank):
+            st = oneshot._CuTeOneshotState(
+                rank=0,
+                world_size=8,
+                signal_ptrs=tuple(signal_ptrs),
+                rank_data=rdata,
+                signal_table_address=0x2000,
+                next_table_offset=128,
+                registered_tables={},
+            )
+            state_holder["state"] = st
+            self._states[1] = st
+            return 1
+
+        def register_pcie_buffers(self, handle, ptrs0, ptrs1, eager_bytes=None, pol=None):
+            st = state_holder["state"]
+            st.eager_tables = (0x3000, 0x3080)
+            st.eager_ptrs = (tuple(ptrs0), tuple(ptrs1))
+            st.eager_buffer_bytes = eager_bytes
+            st.transport_policy = pol
+            st.sharded_eager_storage = True
+            return None
+
+    cpu_ext = _CpuExt()
+    runtime = object.__new__(oneshot.PCIeOneshotAllReduce)
+    runtime._initialize_prepared_state(
+        rank=0,
+        world_size=8,
+        device=torch.device("cpu"),
+        signal_ptrs=[0x50000 + i * sp.SIGNAL_BYTES for i in range(8)],
+        eager_buffer_ptrs0=[eager0_base + i * 0x100 for i in range(8)],
+        eager_buffer_ptrs1=[eager1_base + i * 0x100 for i in range(8)],
+        eager_buffer_bytes=capacity,
+        transport_policy=policy,
+        exchange_group=None,
+        ipc=None,
+        owned_buffers=owned,
+        max_size=capacity,
+        rank_data_bytes=4096,
+        ext_module=cpu_ext,
+        stream_affine=False,
+        sentinel_supported=True,
+        socket_pairs_shard=True,
+    )
+    runtime._closed = True
+    runtime.rank_data = rank_data
+    runtime._ptr = cpu_ext.init_custom_ar(runtime._signal_ptrs, rank_data, 0)
+    runtime._ext.register_pcie_buffers(
+        runtime._ptr,
+        list(runtime._pending_eager_ptrs[0]),
+        list(runtime._pending_eager_ptrs[1]),
+        capacity,
+        policy,
+    )
+    # Exercise _initialize_native_runtime's shard sizing verification directly.
+    runtime._owned_buffers = owned
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            oneshot.torch,
+            "empty",
+            lambda n, dtype=torch.uint8, device=None: rank_data,
+        )
+        assert runtime._initialize_native_runtime() is None
+    st = cpu_ext._state(runtime._ptr)
+    expected_sp_shard = oneshot._eager_storage_shards(8, policy, sentinel=True)
+    assert st.socket_pairs_region_packs == expected_sp_shard * (capacity // 16)
+    assert st.socket_pairs_shard_reserved is True
+    _rdata_sz, slab_sz, n_owned = prep_mod._owned_resident_layout(runtime, st)
+    assert n_owned == 2
+    assert slab_sz >= sp.SIGNAL_BYTES + 2 * base_shards_with_sp * capacity
+
+    # 3) Plan & run alternating 4-pack (socket_pairs) and 1-pack (pull) reductions on same TP8 channel.
+    runtime.single_channel = True
+    runtime._prepared_channel_for_stream = lambda _s, _cid=None: runtime
+    runtime._owner_stream_key = None
+    runtime.should_allreduce = lambda _inp: True
+    manager = dispatch.PCIeAllReduce(runtime, "oneshot", algorithm_override="socket_pairs")
+
+    def _aligned_bf16(*shape):
+        n = 1
+        for d in shape:
+            n *= d
+        buf = torch.empty(n + 8, dtype=torch.bfloat16)
+        off = (-buf.data_ptr() % 16) // 2
+        return buf[off : off + n].view(*shape)
+
+    t4 = _aligned_bf16(256, 64)
+    o4 = _aligned_bf16(256, 64)
+    t1 = _aligned_bf16(1, 8)
+    o1 = _aligned_bf16(1, 8)
+    monkeypatch.setattr(
+        oneshot._CuTeOneshotBackend, "_device_index", staticmethod(lambda _d: 0)
+    )
+    p4 = manager.plan(t4, out=o4)
+    p1 = manager.plan(t1, out=o1)
+    assert p4.query.call.get("socket_pairs") is True
+    assert "socket_pairs" not in p1.query.alternatives
+    assert "pull" in p1.query.alternatives
+    p1_pull_entry = p1.query.alternatives["pull"]
+    assert p1_pull_entry["call"]["transport"] == "pull"
+    p1_pull_query = SimpleNamespace(call=p1_pull_entry["call"], setup=p1_pull_entry["setup"])
+
+    from contextlib import nullcontext
+
+    launch_trace: list[tuple[str, int, int, int]] = []
+    monkeypatch.setattr(oneshot, "_enable_device_slot_selection", lambda _st, capturing=False: None)
+    monkeypatch.setattr(oneshot.torch.cuda, "device", lambda _d: nullcontext())
+    st.plain_graph_plans[cpu_ext._plain_graph_plan_key(t4, has_live_rows=False)] = cpu_ext._plain_graph_plan(st, t4)
+    st.plain_graph_plans[cpu_ext._plain_graph_plan_key(t1, has_live_rows=False)] = cpu_ext._plain_graph_plan(st, t1)
+
+    sp_launchers = {(False, 0): lambda table, sig, src, add, out, sz, cap, poff: launch_trace.append(("socket_pairs", table, sig, poff))}
+    pull_launchers = {(False, 0): lambda table, sig, src, out, sz, reg, cap, *rest: launch_trace.append(("pull", table, sig, reg))}
+    for _round in range(2):
+        runtime._run_prepared_plain(t4, o4, p4.query, sp_launchers)
+        runtime._run_prepared_plain(t1, o1, p1_pull_query, pull_launchers)
+
+    assert len(launch_trace) == 4
+    assert launch_trace[0][0] == "socket_pairs" and launch_trace[0][3] == st.socket_pairs_region_packs > 0
+    assert launch_trace[1][0] == "pull" and launch_trace[1][1] == st.eager_tables[0]
+    assert launch_trace[2][0] == "socket_pairs" and launch_trace[2][3] == st.socket_pairs_region_packs
+    assert launch_trace[3][0] == "pull" and launch_trace[3][1] == st.eager_tables[1]
+
+    # 4) Without a disjoint shard (socket_pairs_region_packs == 0), dispatcher avoids aliasing shard 0.
+    st.socket_pairs_region_packs = 0
+    p4_no_shard = manager.plan(t4, out=o4)
+    assert not (hasattr(p4_no_shard.query, "call") and p4_no_shard.query.call.get("socket_pairs"))

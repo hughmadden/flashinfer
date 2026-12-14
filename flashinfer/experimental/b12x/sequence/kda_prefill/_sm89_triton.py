@@ -267,15 +267,15 @@ def _warmup_kda_kernel(
         p_i32,  # num_tokens
         p_bf16_16,  # output
         p_scalars,  # scalars_ptr
-        query.heads * KDA_HEAD_DIM,  # q_stride_t
-        query.heads * KDA_HEAD_DIM,  # k_stride_t
-        query.heads * KDA_HEAD_DIM,  # v_stride_t
-        query.heads * KDA_HEAD_DIM,  # g_stride_t
-        query.heads,  # beta_stride_t
-        1,  # beta_stride_h
-        query.heads * KDA_HEAD_DIM,  # o_stride_t
-        query.heads * KDA_HEAD_DIM * KDA_HEAD_DIM,  # state_stride_slot
-        1,  # final_idx_stride
+        1 << 32,  # q_stride_t
+        1 << 32,  # k_stride_t
+        1 << 32,  # v_stride_t
+        1 << 32,  # g_stride_t
+        1 << 32,  # beta_stride_t
+        1 << 32,  # beta_stride_h
+        1 << 32,  # o_stride_t
+        1 << 32,  # state_stride_slot
+        1 << 32,  # final_idx_stride
         -5.0,  # lower_bound
         KDA_HEAD_DIM**-0.5,  # scale
         1e-6,  # eps
@@ -384,10 +384,11 @@ class _Sm89PrefillState:
     programs: tuple
     parameter_dtypes: tuple
     chunked_schedule: _sm89_chunked.Sm89ChunkedSchedule | None = None
+    serial_programs: tuple = ()
 
     @property
     def __b12x_dependencies__(self):
-        return (self.programs,)
+        return (self.programs, self.serial_programs)
 
     def _check(self, binding: _impl.Binding) -> None:
         if binding._state is not self.layout:
@@ -429,20 +430,31 @@ class _Sm89PrefillState:
             else min(binding.seq_capacity, int(max_live_seqs))
         )
         if self.chunked_schedule is not None:
-            _sm89_chunked.launch_sm89_chunked(
-                self.programs,
-                self.chunked_schedule,
-                binding,
-                lower_bound=lower_bound_v,
-                scale=scale_v,
-                eps=eps_v,
-                qk_l2norm=bool(self.layout.caps.qk_l2norm),
-                checkpoint_export=bool(self.layout.caps.checkpoint_export),
-                grid_seqs=grid_seqs,
+            bound_tokens = (
+                binding.token_capacity
+                if max_live_tokens is None
+                else min(binding.token_capacity, int(max_live_tokens))
             )
-            return binding.output
+            if bound_tokens > _sm89_chunked.SERIAL_MAX_TOKENS:
+                _sm89_chunked.launch_sm89_chunked(
+                    self.programs,
+                    self.chunked_schedule,
+                    binding,
+                    lower_bound=lower_bound_v,
+                    scale=scale_v,
+                    eps=eps_v,
+                    qk_l2norm=bool(self.layout.caps.qk_l2norm),
+                    checkpoint_export=bool(self.layout.caps.checkpoint_export),
+                    grid_seqs=grid_seqs,
+                )
+                return binding.output
+        serial_prog = (
+            self.serial_programs[0]
+            if self.chunked_schedule is not None
+            else self.programs[0]
+        )
         _launch_kda_kernel(
-            self.programs[0],
+            serial_prog,
             binding,
             q_tensor=binding.q,
             k_tensor=binding.k,
@@ -470,17 +482,21 @@ def make_sm89_plan(
         raise ValueError("unknown delta-prefill invocation metadata")
     query = _impl._query(caps, inv)
     use_chunked = int(caps.max_tokens) > _sm89_chunked.SERIAL_MAX_TOKENS
-    compile_target = (
-        "b12x.sequence.kda_prefill._sm89_chunked:compile_sm89_chunked"
-        if use_chunked
-        else "b12x.sequence.kda_prefill._sm89_triton:compile_sm89_prefill"
-    )
 
     def compile_jobs(config, device):
         del device
+        serial_job = CompileJob.create(
+            "b12x.sequence.kda_prefill._sm89_triton:compile_sm89_prefill",
+            replace(query, autotune_effort="default").to_dict(),
+            _tuning.TUNING.encode_config(config),
+            CompileJob.DEVICE_ORDINAL,
+        )
+        if not use_chunked:
+            return (serial_job,)
         return (
+            serial_job,
             CompileJob.create(
-                compile_target,
+                "b12x.sequence.kda_prefill._sm89_chunked:compile_sm89_chunked",
                 replace(query, autotune_effort="default").to_dict(),
                 _tuning.TUNING.encode_config(config),
                 CompileJob.DEVICE_ORDINAL,
@@ -502,7 +518,19 @@ def make_sm89_plan(
         native_layout = _impl._materialize_layout(caps, selection.config)
         compile_query = replace(query, autotune_effort="default").to_dict()
         compile_cfg = _tuning.TUNING.encode_config(selection.config)
-        chunked_schedule = None
+        param_dtypes = tuple(
+            getattr(torch, value)
+            for value in (
+                query.a_log_dtype,
+                query.dt_bias_dtype,
+                query.state_indices_dtype,
+            )
+        )
+        serial_programs = compile_sm89_prefill(
+            compile_query,
+            compile_cfg,
+            device.ordinal,
+        )
         if use_chunked:
             native_layout, chunked_schedule = _sm89_chunked.ensure_chunked_layout(
                 caps, native_layout
@@ -512,26 +540,23 @@ def make_sm89_plan(
                 compile_cfg,
                 device.ordinal,
             )
-        else:
-            programs = compile_sm89_prefill(
-                compile_query,
-                compile_cfg,
-                device.ordinal,
+            load_programs((programs, serial_programs))
+            return _Sm89PrefillState(
+                query=query,
+                layout=native_layout,
+                programs=programs,
+                parameter_dtypes=param_dtypes,
+                chunked_schedule=chunked_schedule,
+                serial_programs=serial_programs,
             )
-        load_programs(programs)
+        load_programs(serial_programs)
         return _Sm89PrefillState(
             query=query,
             layout=native_layout,
-            programs=programs,
-            parameter_dtypes=tuple(
-                getattr(torch, value)
-                for value in (
-                    query.a_log_dtype,
-                    query.dt_bias_dtype,
-                    query.state_indices_dtype,
-                )
-            ),
-            chunked_schedule=chunked_schedule,
+            programs=serial_programs,
+            parameter_dtypes=param_dtypes,
+            chunked_schedule=None,
+            serial_programs=(),
         )
 
     return Plan(

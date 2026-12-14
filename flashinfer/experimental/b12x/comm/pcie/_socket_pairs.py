@@ -15,6 +15,12 @@ import torch
 # Measured crossover for staged traffic at 128 rows of 3584 BF16 values.
 FLAT_MIN_PACKS = 57344
 FLAT_MAX_PACKS = 524288
+# Protocol-disjoint signal bank immediately past CuTe oneshot signals [0, 150_528).
+SIGNAL_OFFSET_BYTES = 150_528
+SIGNAL_WORD_OFFSET = SIGNAL_OFFSET_BYTES // 4
+SIGNAL_BLOCK_STRIDE_WORDS = 64
+SIGNAL_MAX_BLOCKS = 36
+SIGNAL_BYTES = SIGNAL_OFFSET_BYTES + SIGNAL_MAX_BLOCKS * SIGNAL_BLOCK_STRIDE_WORDS * 4
 
 
 def uses_flat(packs: int) -> bool:
@@ -143,13 +149,16 @@ class SocketPairs:
         self.device, self.rank = device, rank
         self.blocks, self.threads = shape
 
-    def __call__(self, table, signals, source, addend, output, size, capacity):
+    def __call__(
+        self, table, signals, source, addend, output, size, capacity, payload_offset=0
+    ):
         import cuda.bindings.driver as cu
 
         args = [
             ctypes.c_void_p(ptr) for ptr in (table, signals, source, addend, output)
         ]
         args.extend(ctypes.c_int(i) for i in (self.rank, size, capacity))
+        args.append(ctypes.c_longlong(int(payload_offset)))
         addresses = (ctypes.c_void_p * len(args))(*(ctypes.addressof(x) for x in args))
         stream = cu.CUstream(torch.cuda.current_stream(self.device).cuda_stream)
         _checked(

@@ -211,7 +211,7 @@ def _row_tile(tokens: int, experts: int, *, shared: bool) -> int:
             return 32
         return 16 if tokens >= 16 else 8
     pairs = tokens * 16
-    if pairs >= 16 * experts:
+    if tokens > 16 and pairs >= 16 * experts:
         return 32
     return 16 if pairs >= 8 * experts else 8
 
@@ -235,19 +235,33 @@ def _gate_slices(groups, units, blocks):
     return min(blocks, (384 + tiles - 1) // tiles)
 
 
-def _output_window(pairs, blocks):
-    # Keep routed FP32 partials bounded for Ada L2 locality while reducing
-    # serialized fc2/pmul_sum passes. Below 512 tokens, 32 MiB stays comfortably
-    # L2-resident; above 512 tokens, 64 MiB cuts T=2048 passes from 14 to 7
-    # (window=4, 116.15 MiB total scratch <= 128 MiB budget).
-    budget = (32 if pairs <= 512 * 16 else 64) << 20
+_ROUTED_TOTAL_SCRATCH_BUDGET = 144 << 20
+
+
+def _output_window(
+    tokens: int,
+    pairs: int,
+    ng: int,
+    blocks: int,
+    units: int,
+) -> int:
+    # Keep routed FP32 partials bounded for Ada L2 locality while capping the
+    # sum of all routed scratch buffers at 144 MiB (e.g. T=4096 falls back from
+    # window=2/168.28 MiB to window=1/136.28 MiB, while T=2048 keeps window=4/
+    # 116.15 MiB <= 128 MiB).
+    non_partial = (1 + 3 * ng + pairs + tokens * blocks * 128) * 4 + pairs * units * 128 * 2
+    remaining = max(0, _ROUTED_TOTAL_SCRATCH_BUDGET - non_partial)
+    budget = min((32 if pairs <= 512 * 16 else 64) << 20, remaining)
     return min(blocks, max(1, budget // (pairs * 128 * 4)))
 
 
-def _down_kernel_spec(bits: int, rows: int, ng: int, width: int) -> tuple[str, int]:
+def _down_kernel_spec(
+    bits: int, rows: int, ng: int, width: int, *, tokens: int
+) -> tuple[str, int]:
     # Fuse two consecutive 128-channel output blocks per CTA when SM parallelism
     # stays high (>= 256 CTAs) to halve intermediate reloads and launch overhead.
-    if rows >= 16 and width >= 2 and ng * (width // 2) >= 256:
+    # Keep small batches (T <= 16) on the BOut=1 down kernel regardless of experts.
+    if tokens > 16 and rows >= 16 and width >= 2 and ng * (width // 2) >= 256:
         return f"pmul_down2_{bits}_{rows}", (width + 1) // 2
     return f"pmul_down_{bits}_{rows}", width
 
@@ -281,11 +295,11 @@ def plan_pmul1x_launches(
 
     down_rows = _down_row_tile(tokens, rows, shared=shared)
     down_ng = (tokens + down_rows - 1) // down_rows if shared else ng
-    window = blocks if shared else _output_window(pairs, blocks)
+    window = blocks if shared else _output_window(tokens, pairs, ng, blocks, units)
     down_passes = []
     for first in range(0, blocks, window):
         width = min(window, blocks - first)
-        kernel, grid_x = _down_kernel_spec(bits, down_rows, down_ng, width)
+        kernel, grid_x = _down_kernel_spec(bits, down_rows, down_ng, width, tokens=tokens)
         down_passes.append(DownPass(first=first, width=width, kernel=kernel, grid_x=grid_x))
     return Pmul1xLaunchPlan(
         bits=bits,
@@ -308,7 +322,9 @@ def pmul1x_workspace(tokens, experts, blocks, units, *, shared=False):
     # The split reduction finishes before the down projection. Both can
     # occupy the same region, including in captured graphs.
     gate_partial = pairs * units * 2 * slices if slices > 1 else 0
-    down_partial = 1 if shared else pairs * _output_window(pairs, blocks)
+    down_partial = (
+        1 if shared else pairs * _output_window(tokens, pairs, groups, blocks, units)
+    )
     return (
         rows,
         groups,

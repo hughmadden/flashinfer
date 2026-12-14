@@ -123,11 +123,12 @@ def ensure_chunked_layout(caps: _impl.Caps, native_layout: _impl._Layout) -> tup
     ws_offset = int(native_layout.offsets["ws"])
     ws_avail = spec.nbytes - ws_offset
     sched = select_chunked_schedule(caps, ws_avail_bytes=ws_avail)
-    needed_total = ws_offset + sched.ws_required_bytes
-    if needed_total <= spec.nbytes:
-        return native_layout, sched
-    enlarged = replace(spec, shape=(needed_total,))
-    return replace(native_layout, _scratch_specs=(enlarged,)), sched
+    ws_bytes = max(ws_avail, sched.ws_required_bytes)
+    needed_total = ws_offset + ws_bytes
+    enlarged = (
+        spec if needed_total <= spec.nbytes else replace(spec, shape=(needed_total,))
+    )
+    return replace(native_layout, _scratch_specs=(enlarged,), ws_bytes=ws_bytes), sched
 
 
 @dataclass(frozen=True)
@@ -639,7 +640,7 @@ def _k1_wy_kernel(
         is_row = (off64 % 16) == row
         r_l = tl.sum(tl.where(is_row[:, None], L_diag, 0.0), axis=0)
         upd = -tl.sum(r_l[:, None] * B, axis=0)
-        cmask = is_row[:, None] & ((off64 % 16) < row)[None, :]
+        cmask = is_row[:, None] & ((off64 % 16) < row)[None, :] & same16
         B = tl.where(cmask, upd[None, :], B)
 
     pair_merge = ((off64[:, None] // 16) == (off64[None, :] // 16) + 1) & (
@@ -724,6 +725,7 @@ def _k2_state_carry_kernel(
     K: tl.constexpr,
     BV: tl.constexpr,
     MAX_SEQS_ONE: tl.constexpr,
+    HAS_NULL_SLOT: tl.constexpr,
 ):
     hv = tl.program_id(0)
     seq_id = tl.program_id(1)
@@ -746,8 +748,13 @@ def _k2_state_carry_kernel(
     head_offset = h_global.to(tl.int64) * state_stride_h.to(tl.int64)
     tile_offset = off_v[:, None] * K + off_k[None, :]
 
-    if init_slot == null_i64:
-        S = tl.zeros([BV, K], dtype=tl.float32)
+    if HAS_NULL_SLOT:
+        if init_slot == null_i64:
+            S = tl.zeros([BV, K], dtype=tl.float32)
+        else:
+            S = tl.load(
+                state_ptr + init_slot * slot_stride_i64 + head_offset + tile_offset
+            ).to(tl.float32)
     else:
         S = tl.load(
             state_ptr + init_slot * slot_stride_i64 + head_offset + tile_offset
@@ -782,7 +789,10 @@ def _k2_state_carry_kernel(
         kd = tl.load(kd_base + c_tk).to(tl.bfloat16)
         S = S * lam_c[None, :] + tl.dot(tl.trans(v_new.to(tl.bfloat16)), kd)
 
-    if final_slot != null_i64:
+    if HAS_NULL_SLOT:
+        if final_slot != null_i64:
+            tl.store(state_ptr + final_slot * slot_stride_i64 + head_offset + tile_offset, S)
+    else:
         tl.store(state_ptr + final_slot * slot_stride_i64 + head_offset + tile_offset, S)
 
 
@@ -855,6 +865,7 @@ def _k2_ckpt_kernel(
     BV: tl.constexpr,
     QK_L2NORM: tl.constexpr,
     MAX_SEQS_ONE: tl.constexpr,
+    HAS_NULL_SLOT: tl.constexpr,
 ):
     hv = tl.program_id(0)
     seq_id = tl.program_id(1)
@@ -868,8 +879,11 @@ def _k2_ckpt_kernel(
 
     ckpt_off = tl.load(ckpt_off_ptr + seq_id.to(tl.int64) * ckpt_off_stride).to(tl.int32)
     ckpt_slot = tl.load(ckpt_idx_ptr + seq_id.to(tl.int64) * ckpt_idx_stride).to(tl.int64)
-    if (ckpt_off <= 0) | (ckpt_slot == null_state_idx.to(tl.int64)):
+    if ckpt_off <= 0:
         return
+    if HAS_NULL_SLOT:
+        if ckpt_slot == null_state_idx.to(tl.int64):
+            return
 
     live_toks = tl.maximum(tl.load(num_tokens_ptr).to(tl.int32), 0)
     s0 = tl.minimum(tl.load(cu_seqlens_ptr + seq_id.to(tl.int64) * cu_seqlens_stride).to(tl.int32), live_toks)
@@ -1043,6 +1057,7 @@ def _kernel_signatures(
     a_log_dtype: str = "float32",
     dt_bias_dtype: str = "float32",
     idx_dtype: str = "int32",
+    has_null_slot: bool = True,
 ):
     a_sig = "*bf16" if a_log_dtype == "bfloat16" else "*fp32"
     dt_sig = "*bf16" if dt_bias_dtype == "bfloat16" else "*fp32"
@@ -1055,7 +1070,7 @@ def _kernel_signatures(
                 "_build_chunk_map_kernel",
                 _build_chunk_map_kernel,
                 {
-                    "cu_seqlens_ptr": idx_sig,
+                    "cu_seqlens_ptr": "*i32",
                     "num_seqs_ptr": "*i32",
                     "num_tokens_ptr": "*i32",
                     "seq_chunk_off_ptr": "*i32",
@@ -1082,7 +1097,7 @@ def _kernel_signatures(
                 "dt_bias_ptr": dt_sig,
                 "gc_ptr": "*fp32",
                 "lamc_ptr": "*fp32",
-                "cu_seqlens_ptr": idx_sig,
+                "cu_seqlens_ptr": "*i32",
                 "num_tokens_ptr": "*i32",
                 "chunk_start_ptr": "*i32",
                 "chunk_end_ptr": "*i32",
@@ -1120,7 +1135,7 @@ def _kernel_signatures(
                 "ktb_ptr": "*bf16",
                 "aqk_ptr": "*bf16",
                 "l_ptr": "*fp32",
-                "cu_seqlens_ptr": idx_sig,
+                "cu_seqlens_ptr": "*i32",
                 "num_tokens_ptr": "*i32",
                 "chunk_start_ptr": "*i32",
                 "chunk_end_ptr": "*i32",
@@ -1163,7 +1178,7 @@ def _kernel_signatures(
                 "l_ptr": "*fp32",
                 "ktb_ptr": "*bf16",
                 "wu_ptr": "*bf16",
-                "cu_seqlens_ptr": idx_sig,
+                "cu_seqlens_ptr": "*i32",
                 "num_tokens_ptr": "*i32",
                 "chunk_start_ptr": "*i32",
                 "chunk_end_ptr": "*i32",
@@ -1196,7 +1211,7 @@ def _kernel_signatures(
                 "lamc_ptr": "*fp32",
                 "sch_ptr": "*bf16",
                 "state_ptr": "*fp32",
-                "cu_seqlens_ptr": idx_sig,
+                "cu_seqlens_ptr": "*i32",
                 "init_idx_ptr": idx_sig,
                 "final_idx_ptr": idx_sig,
                 "num_seqs_ptr": "*i32",
@@ -1216,12 +1231,14 @@ def _kernel_signatures(
                 "K": "constexpr",
                 "BV": "constexpr",
                 "MAX_SEQS_ONE": "constexpr",
+                "HAS_NULL_SLOT": "constexpr",
             },
             {
                 "BT": CHUNK_TOKENS,
                 "K": KDA_HEAD_DIM,
                 "BV": _K2_BV,
                 "MAX_SEQS_ONE": max_seqs_one,
+                "HAS_NULL_SLOT": has_null_slot,
             },
             4,
             2,
@@ -1240,7 +1257,7 @@ def _kernel_signatures(
                     "g_ptr": "*bf16",
                     "a_log_ptr": a_sig,
                     "dt_bias_ptr": dt_sig,
-                    "cu_seqlens_ptr": idx_sig,
+                    "cu_seqlens_ptr": "*i32",
                     "num_seqs_ptr": "*i32",
                     "num_tokens_ptr": "*i32",
                     "seq_chunk_off_ptr": "*i32",
@@ -1270,6 +1287,7 @@ def _kernel_signatures(
                     "BV": "constexpr",
                     "QK_L2NORM": "constexpr",
                     "MAX_SEQS_ONE": "constexpr",
+                    "HAS_NULL_SLOT": "constexpr",
                 },
                 {
                     "BT": CHUNK_TOKENS,
@@ -1277,6 +1295,7 @@ def _kernel_signatures(
                     "BV": _K2_CKPT_BV,
                     "QK_L2NORM": qk_l2norm,
                     "MAX_SEQS_ONE": max_seqs_one,
+                    "HAS_NULL_SLOT": has_null_slot,
                 },
                 8,
                 1,
@@ -1292,7 +1311,7 @@ def _kernel_signatures(
                 "wu_ptr": "*bf16",
                 "sch_ptr": "*bf16",
                 "o_ptr": "*bf16",
-                "cu_seqlens_ptr": idx_sig,
+                "cu_seqlens_ptr": "*i32",
                 "num_tokens_ptr": "*i32",
                 "chunk_start_ptr": "*i32",
                 "chunk_end_ptr": "*i32",
@@ -1327,12 +1346,20 @@ def build_offline_compile_specs(
     qk_l2norm: bool = True,
     max_seqs_one: bool = False,
     checkpoint_export: bool = False,
+    a_log_dtype: str = "float32",
+    dt_bias_dtype: str = "float32",
+    idx_dtype: str = "int32",
+    has_null_slot: bool = True,
 ):
     """Return ``(name, fn, signature, constexprs, num_warps, num_stages)`` specs for offline checks."""
     return _kernel_signatures(
         qk_l2norm=qk_l2norm,
         max_seqs_one=max_seqs_one,
         checkpoint_export=checkpoint_export,
+        a_log_dtype=a_log_dtype,
+        dt_bias_dtype=dt_bias_dtype,
+        idx_dtype=idx_dtype,
+        has_null_slot=has_null_slot,
     )
 
 
@@ -1345,9 +1372,12 @@ def _warmup_arg(sig_type: str):
             "*i64": torch.int64,
         }
         return MockTensor(dtype_map[sig_type], (1,))
-    if sig_type in ("i32", "i64"):
+    if sig_type == "i32":
         # Sentinel not equal to 1 and not divisible by 16 matches do_not_specialize safely.
         return 3
+    if sig_type == "i64":
+        # Force 64-bit scalar IR specialization for do_not_specialize stride parameters.
+        return 1 << 32
     if sig_type == "fp32":
         return 1.0
     raise ValueError(f"unsupported warmup signature type {sig_type!r}")
@@ -1380,6 +1410,7 @@ def compile_sm89_chunked(
         a_log_dtype=str(query.a_log_dtype),
         dt_bias_dtype=str(query.dt_bias_dtype),
         idx_dtype=str(query.state_indices_dtype),
+        has_null_slot=query.null_state_index is not None,
     )
     with torch.cuda.device(ordinal):
         programs = tuple(_warmup_spec(spec) for spec in specs)
@@ -1403,10 +1434,11 @@ def launch_sm89_chunked(
     if binding.token_capacity <= 0 or grid_seqs <= 0 or sched.max_chunks <= 0:
         return
 
+    caps = binding._state.caps
     ws = _bind_ws_views(binding.ws, sched)
     max_seqs_one = sched.max_seqs == 1
     heads = int(binding.q.shape[1])
-    null_state_idx = 0 if binding.plan.caps.null_state_index is None else int(binding.plan.caps.null_state_index)
+    null_state_idx = -1 if caps.null_state_index is None else int(caps.null_state_index)
 
     # Programs tuple order matches _kernel_signatures(...)
     idx = 0
@@ -1447,20 +1479,6 @@ def launch_sm89_chunked(
     chunk_end = dummy_i32 if ws.chunk_end is None else ws.chunk_end
     total_chunks = dummy_i32 if ws.total_chunks is None else ws.total_chunks
 
-    if not max_seqs_one:
-        k_map[(1, 1, 1)](
-            binding.cu_seqlens,
-            binding.num_seqs,
-            binding.num_tokens,
-            seq_chunk_off,
-            chunk_seq,
-            chunk_start,
-            chunk_end,
-            total_chunks,
-            int(grid_seqs),
-            cu_seqlens_stride,
-        )
-
     h_win = sched.head_window
     max_chunks = sched.max_chunks
     num_k_tiles = KDA_HEAD_DIM // _K1_GATE_BK
@@ -1468,152 +1486,167 @@ def launch_sm89_chunked(
     k2_ckpt_v_tiles = KDA_HEAD_DIM // _K2_CKPT_BV
     k3_v_tiles = KDA_HEAD_DIM // _K3_BV
 
-    for h0 in range(0, heads, h_win):
-        k1_gate[(max_chunks * h_win * num_k_tiles, 1, 1)](
-            binding.raw_g,
-            binding.A_log,
-            binding.dt_bias,
-            ws.gc_buf,
-            ws.lamc_buf,
-            binding.cu_seqlens,
-            binding.num_tokens,
-            chunk_start,
-            chunk_end,
-            total_chunks,
-            stride_gt,
-            stride_gh,
-            a_log_stride,
-            dt_bias_stride,
-            cu_seqlens_stride,
-            int(h0),
-            int(heads),
-            int(h_win),
-            int(max_chunks),
-            float(lower_bound),
-        )
-        k1_gram[(max_chunks * h_win, 1, 1)](
-            binding.q,
-            binding.k,
-            binding.raw_beta,
-            ws.gc_buf,
-            ws.qkd_buf,
-            ws.ktb_buf,
-            ws.aqk_buf,
-            ws.l_buf,
-            binding.cu_seqlens,
-            binding.num_tokens,
-            chunk_start,
-            chunk_end,
-            total_chunks,
-            stride_qt,
-            stride_qh,
-            stride_kt,
-            stride_kh,
-            stride_bt,
-            stride_bh,
-            cu_seqlens_stride,
-            int(h0),
-            int(heads),
-            int(h_win),
-            int(max_chunks),
-            float(scale),
-            float(eps),
-        )
-        k1_wy[(max_chunks * h_win, 1, 1)](
-            binding.v,
-            binding.raw_beta,
-            ws.l_buf,
-            ws.ktb_buf,
-            ws.wu_buf,
-            binding.cu_seqlens,
-            binding.num_tokens,
-            chunk_start,
-            chunk_end,
-            total_chunks,
-            stride_vt,
-            stride_vh,
-            stride_bt,
-            stride_bh,
-            cu_seqlens_stride,
-            int(h0),
-            int(heads),
-            int(h_win),
-            int(max_chunks),
-        )
-        k2_state[(h_win * k2_v_tiles, int(grid_seqs), 1)](
-            ws.wu_buf,
-            ws.qkd_buf,
-            ws.lamc_buf,
-            ws.s_buf,
-            binding.recurrent_state,
-            binding.cu_seqlens,
-            binding.initial_state_indices,
-            binding.final_state_indices,
-            binding.num_seqs,
-            binding.num_tokens,
-            seq_chunk_off,
-            state_stride_slot,
-            state_stride_h,
-            init_idx_stride,
-            final_idx_stride,
-            cu_seqlens_stride,
-            int(null_state_idx),
-            int(h0),
-            int(heads),
-            int(h_win),
-            int(max_chunks),
-        )
-        if checkpoint_export:
-            k2_ckpt[(h_win * k2_ckpt_v_tiles, int(grid_seqs), 1)](
-                ws.wu_buf,
-                ws.s_buf,
-                binding.recurrent_state,
-                binding.k,
-                binding.raw_g,
-                binding.A_log,
-                binding.dt_bias,
+    with torch.cuda.device(caps.device):
+        if not max_seqs_one:
+            k_map[(1, 1, 1)](
                 binding.cu_seqlens,
                 binding.num_seqs,
                 binding.num_tokens,
                 seq_chunk_off,
+                chunk_seq,
                 chunk_start,
-                binding.checkpoint_offsets,
-                binding.checkpoint_state_indices,
-                stride_kt,
-                stride_kh,
+                chunk_end,
+                total_chunks,
+                int(grid_seqs),
+                cu_seqlens_stride,
+            )
+
+        for h0 in range(0, heads, h_win):
+            k1_gate[(max_chunks * h_win * num_k_tiles, 1, 1)](
+                binding.raw_g,
+                binding.A_log,
+                binding.dt_bias,
+                ws.gc_buf,
+                ws.lamc_buf,
+                binding.cu_seqlens,
+                binding.num_tokens,
+                chunk_start,
+                chunk_end,
+                total_chunks,
                 stride_gt,
                 stride_gh,
                 a_log_stride,
                 dt_bias_stride,
-                state_stride_slot,
-                state_stride_h,
                 cu_seqlens_stride,
-                ckpt_off_stride,
-                ckpt_idx_stride,
-                int(null_state_idx),
                 int(h0),
                 int(heads),
                 int(h_win),
                 int(max_chunks),
                 float(lower_bound),
+            )
+            k1_gram[(max_chunks * h_win, 1, 1)](
+                binding.q,
+                binding.k,
+                binding.raw_beta,
+                ws.gc_buf,
+                ws.qkd_buf,
+                ws.ktb_buf,
+                ws.aqk_buf,
+                ws.l_buf,
+                binding.cu_seqlens,
+                binding.num_tokens,
+                chunk_start,
+                chunk_end,
+                total_chunks,
+                stride_qt,
+                stride_qh,
+                stride_kt,
+                stride_kh,
+                stride_bt,
+                stride_bh,
+                cu_seqlens_stride,
+                int(h0),
+                int(heads),
+                int(h_win),
+                int(max_chunks),
+                float(scale),
                 float(eps),
             )
-        k3_out[(max_chunks * h_win * k3_v_tiles, 1, 1)](
-            ws.qkd_buf,
-            ws.aqk_buf,
-            ws.wu_buf,
-            ws.s_buf,
-            binding.output,
-            binding.cu_seqlens,
-            binding.num_tokens,
-            chunk_start,
-            chunk_end,
-            total_chunks,
-            stride_ot,
-            stride_oh,
-            cu_seqlens_stride,
-            int(h0),
-            int(heads),
-            int(h_win),
-            int(max_chunks),
-        )
+            k1_wy[(max_chunks * h_win, 1, 1)](
+                binding.v,
+                binding.raw_beta,
+                ws.l_buf,
+                ws.ktb_buf,
+                ws.wu_buf,
+                binding.cu_seqlens,
+                binding.num_tokens,
+                chunk_start,
+                chunk_end,
+                total_chunks,
+                stride_vt,
+                stride_vh,
+                stride_bt,
+                stride_bh,
+                cu_seqlens_stride,
+                int(h0),
+                int(heads),
+                int(h_win),
+                int(max_chunks),
+            )
+            k2_state[(h_win * k2_v_tiles, int(grid_seqs), 1)](
+                ws.wu_buf,
+                ws.qkd_buf,
+                ws.lamc_buf,
+                ws.s_buf,
+                binding.recurrent_state,
+                binding.cu_seqlens,
+                binding.initial_state_indices,
+                binding.final_state_indices,
+                binding.num_seqs,
+                binding.num_tokens,
+                seq_chunk_off,
+                state_stride_slot,
+                state_stride_h,
+                init_idx_stride,
+                final_idx_stride,
+                cu_seqlens_stride,
+                int(null_state_idx),
+                int(h0),
+                int(heads),
+                int(h_win),
+                int(max_chunks),
+            )
+            if checkpoint_export:
+                k2_ckpt[(h_win * k2_ckpt_v_tiles, int(grid_seqs), 1)](
+                    ws.wu_buf,
+                    ws.s_buf,
+                    binding.recurrent_state,
+                    binding.k,
+                    binding.raw_g,
+                    binding.A_log,
+                    binding.dt_bias,
+                    binding.cu_seqlens,
+                    binding.num_seqs,
+                    binding.num_tokens,
+                    seq_chunk_off,
+                    chunk_start,
+                    binding.checkpoint_offsets,
+                    binding.checkpoint_state_indices,
+                    stride_kt,
+                    stride_kh,
+                    stride_gt,
+                    stride_gh,
+                    a_log_stride,
+                    dt_bias_stride,
+                    state_stride_slot,
+                    state_stride_h,
+                    cu_seqlens_stride,
+                    ckpt_off_stride,
+                    ckpt_idx_stride,
+                    int(null_state_idx),
+                    int(h0),
+                    int(heads),
+                    int(h_win),
+                    int(max_chunks),
+                    float(lower_bound),
+                    float(eps),
+                )
+            k3_out[(max_chunks * h_win * k3_v_tiles, 1, 1)](
+                ws.qkd_buf,
+                ws.aqk_buf,
+                ws.wu_buf,
+                ws.s_buf,
+                binding.output,
+                binding.cu_seqlens,
+                binding.num_tokens,
+                chunk_start,
+                chunk_end,
+                total_chunks,
+                stride_ot,
+                stride_oh,
+                cu_seqlens_stride,
+                int(h0),
+                int(heads),
+                int(h_win),
+                int(max_chunks),
+            )

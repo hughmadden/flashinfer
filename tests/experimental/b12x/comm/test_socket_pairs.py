@@ -128,6 +128,11 @@ def test_socket_pairs_uses_fast_cross_socket_bijection_and_bounds_flat():
     max_match = re.search(r"kFlatMaxPacks\s*=\s*(\d+)", cu_src)
     assert min_match is not None and int(min_match.group(1)) == sp.FLAT_MIN_PACKS
     assert max_match is not None and int(max_match.group(1)) == sp.FLAT_MAX_PACKS
+    assert sp.SIGNAL_OFFSET_BYTES == 150_528
+    assert sp.SIGNAL_WORD_OFFSET == 150_528 // 4
+    sig_match = re.search(r"kSignalWordOffset\s*=\s*(\d+)\s*/\s*sizeof\(Word\)", cu_src)
+    assert sig_match is not None and int(sig_match.group(1)) == sp.SIGNAL_OFFSET_BYTES
+    assert "long long payload_offset" in cu_src
     assert "0x02315647u" in cu_src and "twin_of" in cu_src
     assert "(rank ^ 4)" not in cu_src
 

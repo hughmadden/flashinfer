@@ -15,6 +15,13 @@ using Word = unsigned;
 constexpr int kPointerStride = 16;
 constexpr int kFlatMinPacks = 57344;
 constexpr int kFlatMaxPacks = 524288;
+// Reserve [150_528, 159_744) bytes in each rank's signal slab exclusively for
+// socket_pairs so CuTe oneshot barriers and counters in [0, 150_528) cannot collide.
+constexpr int kSignalWordOffset = 150528 / sizeof(Word);
+
+__device__ __forceinline__ Word* flag_bank(Word* const* flags, int rank) {
+    return flags[rank] + kSignalWordOffset;
+}
 
 __device__ __forceinline__ int twin_of(int rank) {
     // Packed 4-bit LUT {7, 4, 6, 5, 1, 3, 2, 0} avoids slow 1->0 links on gpu19 & gpu20.
@@ -69,8 +76,8 @@ __device__ __forceinline__ void exchange(Word* const* flags, int rank, Word epoc
     if (n < End) {
         int other = (End <= 4 && n == 3) ? twin_of(rank) : (rank ^ (n + 1));
         int offset = 64 * int(blockIdx.x) + 8 * (Phase + 1);
-        Word* remote = flags[other] + offset + rank;
-        Word* local = flags[rank] + offset + other;
+        Word* remote = flag_bank(flags, other) + offset + rank;
+        Word* local = flag_bank(flags, rank) + offset + other;
         asm volatile("st.release.sys.global.u32 [%0], %1;" ::
                      "l"(remote), "r"(epoch) : "memory");
         Word seen;
@@ -83,12 +90,13 @@ __device__ __forceinline__ void exchange(Word* const* flags, int rank, Word epoc
 }
 
 __device__ __forceinline__ Pack* result(Pack* const* table, int rank,
-                                        int channel, int capacity) {
+                                        int channel, int capacity,
+                                        long long payload_offset) {
     // For each stripe, three quarters of slab 0 hold partner inputs.
     // Two quarters of slab 1 hold the twin's FP32 partial. The other
     // three quarters hold the final all-gather from local partners.
-    return channel == 0 ? table[rank] + 3 * capacity
-                        : table[kPointerStride + rank] + (channel + 1) * capacity;
+    return channel == 0 ? table[rank] + payload_offset + 3 * capacity
+                        : table[kPointerStride + rank] + payload_offset + (channel + 1) * capacity;
 }
 
 __device__ __forceinline__ Word reduce_eight(
@@ -112,17 +120,18 @@ __device__ __forceinline__ Pack add_eight(const Pack (&x)[8]) {
 }
 
 __device__ __forceinline__ Pack* flat_input(Pack* const* table, int rank,
-                                            int partner, int n) {
+                                            int partner, int n,
+                                            long long payload_offset) {
     // Store partner 7 in slab 1 [0, n) so slab 0 writes stay in [0, 6*n) <=
     // 3/4 of capacity and stay disjoint from trailing paired-path reads of
     // slab 0 [3/4 * capacity, capacity) and slab 1 [1/2 * capacity, capacity).
-    return partner == 7 ? table[kPointerStride + rank]
-                        : table[rank] + (partner - 1) * n;
+    return partner == 7 ? table[kPointerStride + rank] + payload_offset
+                        : table[rank] + payload_offset + (partner - 1) * n;
 }
 
 __device__ __forceinline__ void flat_eighth(
         Pack* const* table, Word* const* flags, const Pack* src, const Pack* extra,
-        Pack* out, int rank, int size, Word epoch) {
+        Pack* out, int rank, int size, Word epoch, long long payload_offset) {
     const int first = blockIdx.x * blockDim.x + threadIdx.x;
     const int stride = gridDim.x * blockDim.x;
     const int n = size / 8;
@@ -131,7 +140,8 @@ __device__ __forceinline__ void flat_eighth(
         #pragma unroll
         for (int p = 1; p < 8; ++p) {
             int other = rank ^ p;
-            flat_input(table, other, p, n)[i] = input(src, extra, other * n + i);
+            flat_input(table, other, p, n, payload_offset)[i] =
+                input(src, extra, other * n + i);
         }
     }
     // An earlier paired launch acknowledged all local ranks and the twin.
@@ -144,20 +154,21 @@ __device__ __forceinline__ void flat_eighth(
         terms[0] = input(src, extra, start + i);
         #pragma unroll
         for (int p = 1; p < 8; ++p) {
-            terms[p] = flat_input(table, rank, p, n)[i];
+            terms[p] = flat_input(table, rank, p, n, payload_offset)[i];
         }
         Pack value = add_eight(terms);
         out[start + i] = value;
         #pragma unroll
         for (int p = 1; p < 8; ++p) {
-            table[kPointerStride + (rank ^ p)][p * n + i] = value;
+            table[kPointerStride + (rank ^ p)][payload_offset + p * n + i] = value;
         }
     }
     exchange<5, 0, 7>(flags, rank, epoch);
     for (int i = first; i < n; i += stride) {
         #pragma unroll
         for (int p = 1; p < 8; ++p) {
-            out[(rank ^ p) * n + i] = table[kPointerStride + rank][p * n + i];
+            out[(rank ^ p) * n + i] =
+                table[kPointerStride + rank][payload_offset + p * n + i];
         }
     }
     exchange<6, 0, 7>(flags, rank, epoch);
@@ -167,17 +178,21 @@ __device__ __forceinline__ void flat_eighth(
 
 extern "C" __global__ void __launch_bounds__(1024) socket_pairs_bf16(
         Pack* const* table, Word* const* flags, const Pack* src, const Pack* extra,
-        Pack* out, int rank, int size, int capacity) {
+        Pack* out, int rank, int size, int capacity, long long payload_offset) {
     __shared__ Word sequence;
     if (size >= kFlatMinPacks && size < kFlatMaxPacks && (size & 7) == 0) {
         // Each rank owns one eighth and exchanges BF16 inputs and results with
         // all seven partners using its own per-block counter and phase flags.
-        if (threadIdx.x == 0) sequence = ++flags[rank][64 * blockIdx.x + 1];
+        if (threadIdx.x == 0) {
+            sequence = ++flag_bank(flags, rank)[64 * blockIdx.x + 1];
+        }
         __syncthreads();
-        flat_eighth(table, flags, src, extra, out, rank, size, sequence);
+        flat_eighth(table, flags, src, extra, out, rank, size, sequence, payload_offset);
         return;
     }
-    if (threadIdx.x == 0) sequence = ++flags[rank][64 * blockIdx.x];
+    if (threadIdx.x == 0) {
+        sequence = ++flag_bank(flags, rank)[64 * blockIdx.x];
+    }
     __syncthreads();
     const Word epoch = sequence;
     const int lane = owner_of(rank);
@@ -185,17 +200,18 @@ extern "C" __global__ void __launch_bounds__(1024) socket_pairs_bf16(
     const int stride = gridDim.x * blockDim.x;
     const int width = size / 4;
     const int quarter = capacity / 4;
-    Pack* const local = table[rank];
+    Pack* const local = table[rank] + payload_offset;
     for (int i = first; i < width; i += stride) {
         #pragma unroll
         for (int p = 0; p < 3; ++p) {
             int other = rank ^ (p + 1);
-            table[other][p * quarter + i] = input(src, extra, owner_of(other) * width + i);
+            Pack* peer = table[other] + payload_offset;
+            peer[p * quarter + i] = input(src, extra, owner_of(other) * width + i);
         }
     }
     exchange<0, 0, 3>(flags, rank, epoch);
 
-    Pack* twin = table[kPointerStride + twin_of(rank)];
+    Pack* twin = table[kPointerStride + twin_of(rank)] + payload_offset;
     for (int i = first; i < width; i += stride) {
         Pack a = input(src, extra, lane * width + i);
         Pack b = local[i], c = local[quarter + i], d = local[2 * quarter + i];
@@ -213,7 +229,7 @@ extern "C" __global__ void __launch_bounds__(1024) socket_pairs_bf16(
     }
     exchange<1, 3, 4>(flags, rank, epoch);
 
-    const Pack* received = table[kPointerStride + rank];
+    const Pack* received = table[kPointerStride + rank] + payload_offset;
     for (int i = first; i < width; i += stride) {
         float4 a = bit_cast<float4>(local[i]), b = bit_cast<float4>(local[quarter + i]);
         float4 c = bit_cast<float4>(received[i]), d = bit_cast<float4>(received[quarter + i]);
@@ -222,14 +238,15 @@ extern "C" __global__ void __launch_bounds__(1024) socket_pairs_bf16(
         out[lane * width + i] = value;
         #pragma unroll
         for (int p = 0; p < 3; ++p) {
-            result(table, rank ^ (p + 1), p, quarter)[i] = value;
+            result(table, rank ^ (p + 1), p, quarter, payload_offset)[i] = value;
         }
     }
     exchange<2, 0, 3>(flags, rank, epoch);
     for (int i = first; i < width; i += stride) {
         #pragma unroll
         for (int p = 0; p < 3; ++p) {
-            out[owner_of(rank ^ (p + 1)) * width + i] = result(table, rank, p, quarter)[i];
+            out[owner_of(rank ^ (p + 1)) * width + i] =
+                result(table, rank, p, quarter, payload_offset)[i];
         }
     }
     exchange<3, 0, 4>(flags, rank, epoch);

@@ -71,6 +71,7 @@ class Layout:
     _scratch_specs: tuple[ScratchBufferSpec, ...]
     workspace_windows: int = 2
     max_sequence_tiles: int = 0
+    ws_bytes: int | None = None
 
     def scratch_specs(self) -> tuple[ScratchBufferSpec, ...]:
         return self._scratch_specs
@@ -373,7 +374,13 @@ def bind_tensors(
             storage, plan, "ready_flags", (ring, heads), torch.int32
         ),
         "ws": _record_view(
-            storage, plan, "ws", (ring, heads, WorkspaceRecord.BYTES), torch.uint8
+            storage,
+            plan,
+            "ws",
+            (int(plan.ws_bytes),)
+            if plan.ws_bytes is not None
+            else (ring, heads, WorkspaceRecord.BYTES),
+            torch.uint8,
         ),
     }
     mutable = {"scratch": storage, "recurrent_state": recurrent_state, "output": output}

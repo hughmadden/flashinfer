@@ -242,6 +242,7 @@ class PCIeAllReduce:
                     ipc=ipc,
                     single_channel=single_channel,
                     max_concurrent_channels=max_concurrent_channels,
+                    socket_pairs_shard=(algorithm_override == "socket_pairs"),
                 )
             except DirectMappingUnavailable:
                 if not qualify_direct:
@@ -668,7 +669,13 @@ class PCIeAllReduce:
                 if operation != "all_reduce" or override is not None:
                     raise ValueError("socket pairs expose a fixed plain all-reduce")
                 eager_bytes = target.eager_buffer_bytes
-                if is_eligible(query.call, self.world_size, eager_bytes):
+                native_state = (
+                    target._ext._state(target._ptr)
+                    if hasattr(target, "_ext") and getattr(target, "_ptr", 0)
+                    else None
+                )
+                sp_region_packs = int(getattr(native_state, "socket_pairs_region_packs", 0))
+                if sp_region_packs > 0 and is_eligible(query.call, self.world_size, eager_bytes):
                     check_call(query.call, self.world_size, eager_bytes)
                     paired = replace(
                         query, call=FrozenMapping(dict(query.call, socket_pairs=True))
@@ -682,7 +689,8 @@ class PCIeAllReduce:
                     and eager_bytes % 64 == 0
                     and 0 < query.call["size_packs"] * 16 <= eager_bytes
                     and (
-                        query.call["size_packs"] % 4 != 0
+                        sp_region_packs <= 0
+                        or query.call["size_packs"] % 4 != 0
                         or query.call["dtype"] != "bfloat16"
                     )
                 )

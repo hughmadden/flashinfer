@@ -247,6 +247,7 @@ def _owned_resident_layout(runtime, native) -> tuple[int, int, int]:
         int(runtime.world_size),
         tuple(bool(value) for value in native.transport_policy),
         sentinel=runtime._sentinel_supported,
+        socket_pairs=bool(getattr(native, "socket_pairs_shard_reserved", False)),
     )
     signal_nbytes = _align_up(int(runtime._ext.meta_size()), IPC_SLAB_ALIGNMENT)
     eager_nbytes = _align_up(int(eager_bytes) * shards, IPC_SLAB_ALIGNMENT)

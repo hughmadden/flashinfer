@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 import ctypes
 from dataclasses import dataclass
 from functools import cache
@@ -19,6 +20,7 @@ import torch
 RECORD_BYTES = 576
 _MAX_EXCHANGE_WORLD = 16
 _MAX_EXCHANGE_TOPK = 2048
+_MAX_DEDUP_SLOTS = 1 << 20
 
 # Measured SM89 dual-socket P2P asymmetry:
 # 0..3 -> 4..7 and 4..7 <-> socket peers are 21.9-26.4 GB/s except the pairs below (~10 GB/s).
@@ -95,11 +97,19 @@ def build_published_layout(
     """Compute non-overlapping 256B-aligned offsets for candidates and record staging."""
     if max_rows <= 0 or topk <= 0 or world <= 0:
         raise ValueError("max_rows, topk, and world must be positive")
+    if world > _MAX_EXCHANGE_WORLD:
+        raise ValueError(f"world={world} exceeds max {_MAX_EXCHANGE_WORLD}")
+    if topk > _MAX_EXCHANGE_TOPK:
+        raise ValueError(f"topk={topk} exceeds max {_MAX_EXCHANGE_TOPK}")
+    if record_bytes != RECORD_BYTES:
+        raise ValueError(f"record_bytes must be {RECORD_BYTES}, got {record_bytes}")
     if stage_chunk_records is None:
         if max_rows >= 128 and topk == 2048:
             stage_chunk_records = 2048 if world <= 8 else 1024
         else:
             stage_chunk_records = 256
+    elif stage_chunk_records <= 0:
+        raise ValueError("stage_chunk_records must be positive")
 
     cursor = 0
     padded_slots = max_rows if (max_rows % world == 0) else ((max_rows + world - 1) // world) * world
@@ -211,11 +221,6 @@ def sm89_slow_links_avoided(twin: tuple[int, ...] | list[int]) -> bool:
 
 
 def _ordered_key_uint32(bits: int) -> int:
-    abs_bits = bits & 0x7FFFFFFF
-    if abs_bits > 0x7F800000:
-        return 0xFFFFFFFF
-    if abs_bits == 0:
-        return 0x80000000
     return (~bits) & 0xFFFFFFFF if (bits & 0x80000000) else (bits | 0x80000000)
 
 
@@ -265,14 +270,14 @@ def ordered_topk_reference(
 
         if len(candidates) <= topk:
             for j, (_, _, iid) in enumerate(candidates):
-                out[r, j] = iid
+                out[r, j] = max(iid, -1)
             continue
 
         # Sort by key descending, keeping stable input order among equal keys, then take topk in input order.
         by_key = sorted(candidates, key=lambda item: (-item[1], item[0]))
         chosen = sorted(by_key[:topk], key=lambda item: item[0])
         for j, (_, _, iid) in enumerate(chosen):
-            out[r, j] = iid
+            out[r, j] = max(iid, -1)
     return out
 
 
@@ -319,6 +324,10 @@ def deduplicate_slice_tokens_reference(
     col_idx = torch.arange(topk, dtype=torch.int32)[None, :]
     valid_mask = (col_idx < counts_cpu[:, None]) & (tokens_cpu >= 0) & (tokens_cpu < end) & (tokens_cpu < state.max_tokens)
 
+    if first:
+        state.epoch += 1
+        state.cursor = 0
+
     if end <= state.capacity:
         remapped = torch.where(valid_mask, tokens_cpu.clamp_min(0), torch.zeros_like(tokens_cpu))
         return DedupSliceResult(
@@ -330,10 +339,6 @@ def deduplicate_slice_tokens_reference(
             owner_offsets=torch.zeros(world + 1, dtype=torch.int32),
             remapped_pages=remapped,
         )
-
-    if first:
-        state.epoch += 1
-        state.cursor = 0
 
     valid_np = tokens_cpu[valid_mask].numpy().astype(np.int64, copy=False)
     if valid_np.size > 0:
@@ -424,7 +429,7 @@ def _compile_cubin(major: int, minor: int) -> bytes:
         tmp_path = Path(tmp.name)
     try:
         subprocess.run(
-            ["nvcc", "-O3", f"-arch={arch}", "--cubin", str(src), "-o", str(tmp_path)],
+            ["nvcc", "-O3", "-std=c++17", f"-arch={arch}", "--cubin", str(src), "-o", str(tmp_path)],
             check=True,
             capture_output=True,
             text=True,
@@ -441,6 +446,7 @@ _KERNEL_NAMES = (
     "posted_push_candidates",
     "fused_owner_topk_push_selected",
     "wait_and_unpack_selected",
+    "advance_candidate_step",
     "dedup_begin",
     "dedup_claim_and_prefix_pages",
     "dedup_count_blocks",
@@ -522,12 +528,50 @@ def _ptr(t: torch.Tensor) -> ctypes.c_uint64:
     return ctypes.c_uint64(int(t.data_ptr()))
 
 
-@torch.library.custom_op("b12x::posted_candidate_exchange", mutates_args=("output",))
+def _validate_tensor(
+    t: torch.Tensor,
+    name: str,
+    *,
+    ndim: int | tuple[int, ...] | None = None,
+    dtypes: tuple[torch.dtype, ...] | None = None,
+    device: torch.device | None = None,
+    contiguous: bool = True,
+) -> None:
+    if not isinstance(t, torch.Tensor):
+        raise TypeError(f"{name} must be a torch.Tensor")
+    if ndim is not None:
+        allowed = (ndim,) if isinstance(ndim, int) else ndim
+        if t.ndim not in allowed:
+            raise ValueError(f"{name} must have ndim in {allowed}, got {t.ndim}")
+    if dtypes is not None and t.dtype not in dtypes:
+        raise TypeError(f"{name} must have dtype in {dtypes}, got {t.dtype}")
+    if device is not None and t.device != device:
+        raise ValueError(f"{name} device {t.device} does not match expected {device}")
+    if contiguous and not t.is_contiguous():
+        raise ValueError(f"{name} must be contiguous")
+
+
+def _resolve_rank(rank: int | torch.Tensor, world: int, device: torch.device) -> tuple[torch.Tensor | None, int]:
+    if isinstance(rank, torch.Tensor):
+        _validate_tensor(rank, "rank", ndim=(0, 1), dtypes=(torch.int64,), device=device)
+        if rank.numel() != 1:
+            raise ValueError(f"rank tensor must have 1 element, got shape {tuple(rank.shape)}")
+        return rank, 0
+    rank_val = int(rank)
+    if rank_val < 0 or rank_val >= world:
+        raise ValueError(f"rank={rank_val} must be in [0, {world})")
+    return None, rank_val
+
+
+@torch.library.custom_op("b12x::posted_candidate_exchange", mutates_args=("output", "stage"))
 def _posted_candidate_exchange_op(
     packed: torch.Tensor,
     active: torch.Tensor,
     peer_bases: torch.Tensor,
     output: torch.Tensor,
+    stage: torch.Tensor,
+    dependencies: list[torch.Tensor],
+    rank_tensor: torch.Tensor | None,
     rank: int,
     world: int,
     p1_off0: int,
@@ -549,6 +593,7 @@ def _posted_candidate_exchange_op(
     funcs = prepare_posted_kernels(packed.device)
     stream = int(torch.cuda.current_stream(packed.device).cuda_stream)
     ctas_per_peer = min(4, max(1, owner_rows))
+    rank_ptr = _ptr(rank_tensor) if rank_tensor is not None else _u64(0)
 
     _launch(
         funcs["posted_push_candidates"],
@@ -557,7 +602,7 @@ def _posted_candidate_exchange_op(
         stream,
         [
             _ptr(packed), _ptr(active), _ptr(peer_bases),
-            _u32(rank), _u32(world), _u32(rows), _u32(topk),
+            rank_ptr, _u32(rank), _u32(world), _u32(rows), _u32(topk),
             _u64(p1_off0), _u64(p1_off1),
             _u64(meta_off0), _u64(meta_off1),
             _u64(p1_seq_off), _u64(step_off), _u64(arr_p1_off),
@@ -570,7 +615,7 @@ def _posted_candidate_exchange_op(
         stream,
         [
             _ptr(peer_bases),
-            _u32(rank), _u32(world), _u32(rows), _u32(topk),
+            rank_ptr, _u32(rank), _u32(world), _u32(rows), _u32(topk),
             _u64(p1_off0), _u64(p1_off1),
             _u64(p2_off0), _u64(p2_off1),
             _u64(meta_off0), _u64(meta_off1),
@@ -585,10 +630,19 @@ def _posted_candidate_exchange_op(
         stream,
         [
             _ptr(peer_bases), _ptr(output),
-            _u32(rank), _u32(world), _u32(rows), _u32(topk),
+            rank_ptr, _u32(rank), _u32(world), _u32(rows), _u32(topk),
             _u64(p2_off0), _u64(p2_off1),
             _u64(p2_len_off0), _u64(p2_len_off1),
             _u64(p2_seq_off), _u64(step_off),
+        ],
+    )
+    _launch(
+        funcs["advance_candidate_step"],
+        (1, 1, 1),
+        (1, 1, 1),
+        stream,
+        [
+            _ptr(peer_bases), rank_ptr, _u32(rank), _u64(step_off),
         ],
     )
 
@@ -599,6 +653,9 @@ def _posted_candidate_exchange_fake(
     active: torch.Tensor,
     peer_bases: torch.Tensor,
     output: torch.Tensor,
+    stage: torch.Tensor,
+    dependencies: list[torch.Tensor],
+    rank_tensor: torch.Tensor | None,
     *args: int,
 ) -> None:
     return
@@ -610,18 +667,58 @@ def published_candidate_exchange(
     peer_bases: torch.Tensor,
     output: torch.Tensor,
     *,
-    rank: int,
+    rank: int | torch.Tensor,
     layout: PublishedBufferLayout,
+    stage: torch.Tensor | None = None,
+    dependencies: Sequence[torch.Tensor] = (),
 ) -> None:
     """Execute posted-write TP candidate gather, exact ordered top-K, and replication."""
+    _validate_tensor(packed, "packed", ndim=3, dtypes=(torch.float32,))
+    if not packed.is_cuda:
+        raise ValueError("packed must be on a CUDA device")
+    device = packed.device
     rows, topk, two = packed.shape
-    if two != 2 or topk > _MAX_EXCHANGE_TOPK or layout.world > _MAX_EXCHANGE_WORLD:
-        raise ValueError(f"Unsupported exchange shape ({rows}, {topk}, {two}) for world={layout.world}")
+    if two != 2 or topk <= 0 or topk > layout.topk or topk > _MAX_EXCHANGE_TOPK:
+        raise ValueError(
+            f"Unsupported exchange shape ({rows}, {topk}, {two}) for layout.topk={layout.topk}"
+        )
+    if layout.world <= 0 or layout.world > _MAX_EXCHANGE_WORLD:
+        raise ValueError(f"Unsupported world={layout.world}")
     if rows <= 0 or rows > layout.max_rows:
         raise ValueError(f"rows={rows} must be positive and <= max_rows={layout.max_rows}")
+
+    owner_rows = (rows + layout.world - 1) // layout.world
+    if layout.world * owner_rows * topk * 8 > layout.p1_bank_bytes:
+        raise ValueError("packed extent exceeds layout p1_bank_bytes")
+    if rows * topk * 4 > layout.p2_bank_bytes:
+        raise ValueError("output extent exceeds layout p2_bank_bytes")
+    if layout.world * owner_rows * 8 > layout.meta_bank_bytes:
+        raise ValueError("metadata extent exceeds layout meta_bank_bytes")
+    if rows * 4 > layout.p2_len_bank_bytes:
+        raise ValueError("row length extent exceeds layout p2_len_bank_bytes")
+
+    _validate_tensor(active, "active", ndim=1, dtypes=(torch.bool,), device=device)
+    if active.shape[0] < rows:
+        raise ValueError(f"active must have at least {rows} entries, got {active.shape[0]}")
+    _validate_tensor(peer_bases, "peer_bases", ndim=1, dtypes=(torch.int64, torch.uint64), device=device)
+    if peer_bases.shape[0] < layout.world:
+        raise ValueError(f"peer_bases must have at least {layout.world} entries, got {peer_bases.shape[0]}")
+    _validate_tensor(output, "output", ndim=2, dtypes=(torch.int32,), device=device)
+    if tuple(output.shape) != (rows, topk):
+        raise ValueError(f"output must have shape {(rows, topk)}, got {tuple(output.shape)}")
+
+    if stage is not None:
+        _validate_tensor(stage, "stage", ndim=1, dtypes=(torch.uint8,), device=device)
+        if stage.numel() < layout.total_bytes:
+            raise ValueError(f"stage must have at least {layout.total_bytes} bytes, got {stage.numel()}")
+        stage_arg = stage
+    else:
+        stage_arg = packed.new_empty(0, dtype=torch.uint8)
+
+    rank_tensor, rank_val = _resolve_rank(rank, layout.world, device)
     _posted_candidate_exchange_op(
-        packed, active, peer_bases, output,
-        rank, layout.world,
+        packed, active, peer_bases, output, stage_arg, list(dependencies),
+        rank_tensor, rank_val, layout.world,
         layout.p1_off0, layout.p1_off1,
         layout.p2_off0, layout.p2_off1,
         layout.meta_off0, layout.meta_off1,
@@ -642,6 +739,7 @@ def published_candidate_exchange(
         "block_counts",
         "block_owner_counts",
         "new_tokens",
+        "stage",
     ),
 )
 def _posted_dedup_stage_op(
@@ -659,6 +757,9 @@ def _posted_dedup_stage_op(
     block_counts: torch.Tensor,
     block_owner_counts: torch.Tensor,
     new_tokens: torch.Tensor,
+    stage: torch.Tensor,
+    dependencies: list[torch.Tensor],
+    rank_tensor: torch.Tensor | None,
     rank: int,
     world: int,
     page_size: int,
@@ -679,6 +780,9 @@ def _posted_dedup_stage_op(
     num_blocks = (total + 511) // 512
     max_tokens = int(cache_map.numel())
     table_row = table[0] if table.ndim == 2 else table
+    table_width = int(table_row.numel())
+    num_physical_pages = int(local_cache.shape[0])
+    rank_ptr = _ptr(rank_tensor) if rank_tensor is not None else _u64(0)
     funcs = prepare_posted_kernels(tokens.device)
     stream = int(torch.cuda.current_stream(tokens.device).cuda_stream)
 
@@ -793,7 +897,9 @@ def _posted_dedup_stage_op(
         [
             _ptr(dedup_ctrl), _ptr(local_cache), _ptr(table_row), _ptr(new_tokens),
             _ptr(record_slab), _ptr(peer_bases), _ptr(end_tensor),
-            _u32(rank), _u32(world), _u32(page_size), _u64(page_stride_bytes), _u32(record_bytes), _u32(chunk_cap),
+            rank_ptr, _u32(rank), _u32(world), _u32(page_size),
+            _u32(table_width), _u32(num_physical_pages),
+            _u64(page_stride_bytes), _u32(record_bytes), _u32(chunk_cap),
             _u64(stage_off), _u64(seq_a_off), _u64(seq_b_off),
             _u64(can_send_off), _u64(stage_step_off), _u64(stage_arr_off),
         ],
@@ -821,25 +927,115 @@ def posted_dedup_stage_records(
     block_counts: torch.Tensor,
     block_owner_counts: torch.Tensor,
     new_tokens: torch.Tensor,
-    rank: int,
+    rank: int | torch.Tensor,
     layout: PublishedBufferLayout,
     page_size: int,
     capacity: int,
     first: bool,
     record_bytes: int = RECORD_BYTES,
+    stage: torch.Tensor | None = None,
+    dependencies: Sequence[torch.Tensor] = (),
 ) -> None:
     """Execute dynamic GPU prefix (<=capacity) or deduplicated (>capacity) posted P2P staging."""
+    if record_bytes != RECORD_BYTES:
+        raise ValueError(f"record_bytes must be {RECORD_BYTES}, got {record_bytes}")
+    if page_size <= 0:
+        raise ValueError(f"page_size must be positive, got {page_size}")
+    if capacity <= 0 or capacity > _MAX_DEDUP_SLOTS:
+        raise ValueError(f"capacity={capacity} must be in [1, {_MAX_DEDUP_SLOTS}]")
+    if layout.world <= 0 or layout.world > _MAX_EXCHANGE_WORLD:
+        raise ValueError(f"world={layout.world} must be in [1, {_MAX_EXCHANGE_WORLD}]")
+    if layout.record_stage_chunk_records <= 0:
+        raise ValueError("layout.record_stage_chunk_records must be positive")
+
+    _validate_tensor(tokens, "tokens", ndim=2, dtypes=(torch.int32,))
+    if not tokens.is_cuda:
+        raise ValueError("tokens must be on a CUDA device")
+    device = tokens.device
+    rows, topk = tokens.shape
+    if rows <= 0 or topk <= 0:
+        raise ValueError(f"tokens shape {(rows, topk)} must be positive")
+    total = rows * topk
+    if total > _MAX_DEDUP_SLOTS:
+        raise ValueError(f"rows*topk ({total}) exceeds 20-bit slot bound {_MAX_DEDUP_SLOTS}")
+    if total > capacity:
+        raise ValueError(f"rows*topk ({total}) exceeds slab capacity ({capacity})")
+
+    _validate_tensor(local_cache, "local_cache", ndim=3, device=device, contiguous=False)
     elem_bytes = local_cache.element_size()
-    if local_cache.ndim != 3 or local_cache.stride(-1) != 1 or local_cache.stride(1) * elem_bytes != record_bytes:
-        raise ValueError(f"local_cache must have shape [pages, page_size, {record_bytes}] with contiguous record rows")
-    if not record_slab.is_contiguous():
-        raise ValueError("record_slab must be contiguous")
+    if (
+        local_cache.shape[1] != page_size
+        or local_cache.shape[2] * elem_bytes != record_bytes
+        or local_cache.stride(-1) != 1
+        or local_cache.stride(1) * elem_bytes != record_bytes
+        or local_cache.stride(0) * elem_bytes < page_size * record_bytes
+    ):
+        raise ValueError(
+            f"local_cache must have shape [pages, {page_size}, {record_bytes // elem_bytes}] with contiguous {record_bytes}B record rows"
+        )
+
+    _validate_tensor(table, "table", ndim=(1, 2), dtypes=(torch.int32,), device=device, contiguous=False)
+    if table.ndim == 2 and table.shape[0] < 1:
+        raise ValueError("2D table must have at least 1 row")
+    table_row = table[0] if table.ndim == 2 else table
+    if not table_row.is_contiguous() or table_row.numel() <= 0:
+        raise ValueError("table row must be non-empty and contiguous")
+
+    _validate_tensor(counts, "counts", ndim=1, dtypes=(torch.int32,), device=device)
+    if counts.shape[0] != rows:
+        raise ValueError(f"counts must have length {rows}, got {counts.shape[0]}")
+    _validate_tensor(end_tensor, "end_tensor", ndim=(0, 1), dtypes=(torch.int64,), device=device)
+    if end_tensor.numel() != 1:
+        raise ValueError("end_tensor must contain exactly 1 element")
+
+    _validate_tensor(record_slab, "record_slab", ndim=2, device=device)
+    if record_slab.shape[0] < capacity or record_slab.shape[1] * record_slab.element_size() != record_bytes:
+        raise ValueError(
+            f"record_slab must hold at least {capacity} records of {record_bytes} bytes, got shape {tuple(record_slab.shape)}"
+        )
+    _validate_tensor(out_pages, "out_pages", ndim=2, dtypes=(torch.int32,), device=device)
+    if tuple(out_pages.shape) != (rows, topk):
+        raise ValueError(f"out_pages must have shape {(rows, topk)}, got {tuple(out_pages.shape)}")
+    _validate_tensor(peer_bases, "peer_bases", ndim=1, dtypes=(torch.int64, torch.uint64), device=device)
+    if peer_bases.shape[0] < layout.world:
+        raise ValueError(f"peer_bases must have at least {layout.world} entries")
+
+    _validate_tensor(dedup_ctrl, "dedup_ctrl", ndim=1, dtypes=(torch.int32,), device=device)
+    if dedup_ctrl.numel() < 64:
+        raise ValueError("dedup_ctrl must have at least 64 int32 entries")
+    _validate_tensor(cache_map, "cache_map", ndim=1, dtypes=(torch.int64,), device=device)
+    _validate_tensor(winner_pos, "winner_pos", ndim=1, dtypes=(torch.int64,), device=device)
+    if cache_map.numel() <= 0 or cache_map.shape != winner_pos.shape:
+        raise ValueError("cache_map and winner_pos must be non-empty with identical shapes")
+
+    num_blocks = (total + 511) // 512
+    _validate_tensor(block_counts, "block_counts", ndim=1, dtypes=(torch.int32,), device=device)
+    if block_counts.numel() < num_blocks:
+        raise ValueError(f"block_counts must have at least {num_blocks} entries")
+    _validate_tensor(block_owner_counts, "block_owner_counts", ndim=1, dtypes=(torch.int32,), device=device)
+    if block_owner_counts.numel() < num_blocks * layout.world:
+        raise ValueError(f"block_owner_counts must have at least {num_blocks * layout.world} entries")
+    _validate_tensor(new_tokens, "new_tokens", ndim=1, dtypes=(torch.int32,), device=device)
+    if new_tokens.numel() < total:
+        raise ValueError(f"new_tokens must have at least {total} entries")
+
+    if stage is not None:
+        _validate_tensor(stage, "stage", ndim=1, dtypes=(torch.uint8,), device=device)
+        if stage.numel() < layout.total_bytes:
+            raise ValueError(f"stage must have at least {layout.total_bytes} bytes")
+        stage_arg = stage
+    else:
+        stage_arg = tokens.new_empty(0, dtype=torch.uint8)
+
+    rank_tensor, rank_val = _resolve_rank(rank, layout.world, device)
     page_stride_bytes = local_cache.stride(0) * elem_bytes
     _posted_dedup_stage_op(
         local_cache, table, tokens, counts, end_tensor,
         record_slab, out_pages, peer_bases,
         dedup_ctrl, cache_map, winner_pos, block_counts, block_owner_counts, new_tokens,
-        rank, layout.world, page_size, page_stride_bytes, capacity, record_bytes, layout.record_stage_chunk_records,
+        stage_arg, list(dependencies),
+        rank_tensor, rank_val, layout.world, page_size, page_stride_bytes, capacity,
+        record_bytes, layout.record_stage_chunk_records,
         layout.record_stage_offset, layout.stage_seq_a_off, layout.stage_seq_b_off,
         layout.stage_can_send_off, layout.stage_step_off, layout.stage_arr_done_off,
         first,

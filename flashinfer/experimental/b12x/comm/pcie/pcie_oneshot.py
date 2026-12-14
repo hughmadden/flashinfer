@@ -224,13 +224,15 @@ def _eager_storage_shards(
     transport_policy: Optional[tuple[bool, bool, bool, bool, bool]] = None,
     *,
     sentinel: bool = False,
+    socket_pairs: bool = False,
 ) -> int:
     """Return fixed-size shards required by each eager staging slot.
 
     Topology transports reserve one source shard per rank. Tagged plain
     peer-push reserves two capacity shards per remote source. Payload-ready
-    push reserves one incoming shard per source. Their readiness markers cannot alias payloads
-    retained by fused or pull collectives.
+    push reserves one incoming shard per source. Socket-pairs reserves one
+    additional dedicated shard on TP8 so its staged payloads never alias
+    trailing pull readers.
     """
 
     policy = (
@@ -243,7 +245,8 @@ def _eager_storage_shards(
     # Eager channels use only the first incoming shard.
     tagged_incoming = 2 * (world_size - 1) if policy[2] else 0
     plain_payload_incoming = world_size if policy[3] and sentinel else 0
-    return base_shards + tagged_incoming + plain_payload_incoming
+    socket_pairs_shards = 1 if (socket_pairs and world_size == 8) else 0
+    return base_shards + tagged_incoming + plain_payload_incoming + socket_pairs_shards
 
 
 def _payload_ready_capability(
@@ -1500,10 +1503,13 @@ def _load_extension():
     return _CuTeOneshotBackend()
 
 
-_SIGNAL_BYTES = 150_528
-_POINTER_TABLE_BYTES = 16 * 8
+_ONESHOT_SIGNAL_BYTES = 150_528
 _MAX_BLOCKS = 36
 _MAX_RANKS = 16
+_SOCKET_PAIRS_SIGNAL_OFFSET = _ONESHOT_SIGNAL_BYTES
+_SOCKET_PAIRS_SIGNAL_BYTES = _MAX_BLOCKS * 64 * 4
+_SIGNAL_BYTES = _SOCKET_PAIRS_SIGNAL_OFFSET + _SOCKET_PAIRS_SIGNAL_BYTES
+_POINTER_TABLE_BYTES = 16 * 8
 _REG_PACKS = 3
 
 
@@ -1546,6 +1552,8 @@ class _CuTeOneshotState:
     sharded_eager_storage: bool = False
     plain_remote_push_region_packs: int = 0
     plain_payload_ready_region_packs: int = 0
+    socket_pairs_region_packs: int = 0
+    socket_pairs_shard_reserved: bool = False
     eager_slot: int = 0
     device_slot_selection: bool = False
     slot_bias: int = 0
@@ -2366,6 +2374,7 @@ class PCIeOneshotAllReduce:
         rank_data_bytes: int = DEFAULT_RANK_DATA_BYTES,
         ext_module=None,
         stream_affine: bool = True,
+        socket_pairs_shard: bool = False,
     ):
         resolved_group = _resolve_exchange_group(exchange_group, process_group)
 
@@ -2499,6 +2508,7 @@ class PCIeOneshotAllReduce:
             rank_data_bytes=normalized_rank_data_bytes,
             ext_module=ext_module,
             stream_affine=stream_affine,
+            socket_pairs_shard=socket_pairs_shard,
         )
 
         if self.device.type == "cuda":
@@ -2587,9 +2597,11 @@ class PCIeOneshotAllReduce:
         stream_affine: bool,
         sentinel_supported: bool = False,
         payload_ready_max_blocks: int = ONESHOT_REQUIRED_SMS,
+        socket_pairs_shard: bool = False,
     ) -> None:
         self._sentinel_supported = bool(sentinel_supported)
         self._payload_ready_max_blocks = int(payload_ready_max_blocks)
+        self._socket_pairs_shard = bool(socket_pairs_shard) and int(world_size) == 8
         self.rank = int(rank)
         self.world_size = int(world_size)
         self.device = device
@@ -2680,6 +2692,54 @@ class PCIeOneshotAllReduce:
                             native.plain_payload_ready_region_packs = (
                                 payload_offset * capacity // 16
                             )
+                    if self.world_size == 8:
+                        capacity = int(self.eager_buffer_bytes or 0)
+                        base_shards = (
+                            self.world_size
+                            if _uses_sharded_eager_storage(
+                                self.world_size, self._transport_policy
+                            )
+                            else 1
+                        )
+                        tagged_shards = (
+                            2 * (self.world_size - 1)
+                            if self._transport_policy[2]
+                            else 0
+                        )
+                        payload_shards = (
+                            self.world_size
+                            if (self._sentinel_supported and self._transport_policy[3])
+                            else 0
+                        )
+                        dedicated_shard = base_shards + tagged_shards + payload_shards
+                        if capacity > 0:
+                            def _fits(end_shard: int) -> bool:
+                                req = end_shard * capacity
+                                return all(
+                                    any(
+                                        buffer.local_ptr <= pointers[self.rank]
+                                        and pointers[self.rank] + req
+                                        <= buffer.local_ptr + buffer.nbytes
+                                        for buffer in self._owned_buffers
+                                    )
+                                    for pointers in self._eager_ptrs
+                                )
+
+                            native = self._ext._state(self._ptr)
+                            if _fits(dedicated_shard + 1):
+                                native.socket_pairs_region_packs = (
+                                    dedicated_shard * capacity // 16
+                                )
+                                native.socket_pairs_shard_reserved = bool(
+                                    self._socket_pairs_shard
+                                )
+                            elif tagged_shards >= 1 and _fits(base_shards + 1):
+                                # On TP8, tagged TP2 peer-push shards are unused and disjoint
+                                # from both pull (shard 0) and fused TP8 shards (0..7).
+                                native.socket_pairs_region_packs = (
+                                    base_shards * capacity // 16
+                                )
+                                native.socket_pairs_shard_reserved = False
                 else:
                     self._ext.register_pcie_buffers(
                         self._ptr,
@@ -3442,6 +3502,7 @@ class PCIeOneshotAllReduce:
                     out.data_ptr(),
                     call["size_packs"],
                     state.eager_buffer_bytes // 16,
+                    int(state.socket_pairs_region_packs),
                 )
             return
         table_address, _ = self._ext._select_table(state, inp.data_ptr())
@@ -3933,6 +3994,7 @@ class PCIeOneshotAllReducePool:
         channel_factory: Optional[
             Callable[[Optional[int]], PCIeOneshotAllReduce]
         ] = None,
+        socket_pairs_shard: bool = False,
     ):
         resolved_group = _resolve_exchange_group(exchange_group, process_group)
 
@@ -4018,9 +4080,11 @@ class PCIeOneshotAllReducePool:
             self.world_size,
             self._transport_policy,
         )
+        self._socket_pairs_shard = bool(socket_pairs_shard) and self.world_size == 8
         self._eager_storage_shards = _eager_storage_shards(
             self.world_size,
             self._transport_policy,
+            socket_pairs=self._socket_pairs_shard,
         )
         self.exchange_group = resolved_group
         self.process_group = self.exchange_group
@@ -4057,6 +4121,7 @@ class PCIeOneshotAllReducePool:
                 self.world_size,
                 self._transport_policy,
                 sentinel=self._sentinel_supported,
+                socket_pairs=self._socket_pairs_shard,
             )
 
             def prepare() -> tuple[CudaRTLibrary, object, int]:
@@ -4080,6 +4145,7 @@ class PCIeOneshotAllReducePool:
                 owner="PCIe oneshot pool channel layout",
                 exchange_group=self.exchange_group,
                 contract=(
+                    self._socket_pairs_shard,
                     self._signal_bytes,
                     self.eager_buffer_bytes,
                     self.max_size,
@@ -4108,6 +4174,7 @@ class PCIeOneshotAllReducePool:
         ipc=None,
         single_channel: bool = False,
         max_concurrent_channels: int = 1,
+        socket_pairs_shard: bool = False,
     ) -> "PCIeOneshotAllReducePool":
         return cls(
             rank=dist.get_rank(group=exchange_group),
@@ -4121,6 +4188,7 @@ class PCIeOneshotAllReducePool:
             ipc=ipc,
             single_channel=single_channel,
             max_concurrent_channels=max_concurrent_channels,
+            socket_pairs_shard=socket_pairs_shard,
         )
 
     @classmethod
@@ -4136,6 +4204,7 @@ class PCIeOneshotAllReducePool:
         ext_module=None,
         single_channel: bool = False,
         max_concurrent_channels: int = 1,
+        socket_pairs_shard: bool = False,
     ) -> "PCIeOneshotAllReducePool":
         return cls.from_exchange_group(
             exchange_group=process_group,
@@ -4148,6 +4217,7 @@ class PCIeOneshotAllReducePool:
             ext_module=ext_module,
             single_channel=single_channel,
             max_concurrent_channels=max_concurrent_channels,
+            socket_pairs_shard=socket_pairs_shard,
         )
 
     def _new_channel(self, stream_key: Optional[int]) -> PCIeOneshotAllReduce:
@@ -4190,6 +4260,7 @@ class PCIeOneshotAllReducePool:
             payload_ready_max_blocks=getattr(
                 self, "_payload_ready_max_blocks", ONESHOT_REQUIRED_SMS
             ),
+            socket_pairs_shard=self._socket_pairs_shard,
         )
 
         def abort_native_runtime() -> None:
