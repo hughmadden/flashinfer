@@ -781,6 +781,8 @@ def test_socket_pairs_and_oneshot_pull_use_disjoint_signals_payloads_and_alterna
             st.eager_buffer_bytes = eager_bytes
             st.transport_policy = pol
             st.sharded_eager_storage = True
+            if pol and pol[2] and eager_bytes:
+                st.plain_remote_push_region_packs = 8 * eager_bytes // 16
             return None
 
     cpu_ext = _CpuExt()
@@ -886,3 +888,126 @@ def test_socket_pairs_and_oneshot_pull_use_disjoint_signals_payloads_and_alterna
     st.socket_pairs_region_packs = 0
     p4_no_shard = manager.plan(t4, out=o4)
     assert not (hasattr(p4_no_shard.query, "call") and p4_no_shard.query.call.get("socket_pairs"))
+
+
+def test_unreserved_tp8_pool_with_tagged_shards_leaves_socket_pairs_disabled(monkeypatch):
+    """R01: an unreserved TP8 pool with tagged_shards>=1 (remote_push_ll enabled) must leave
+    socket_pairs_region_packs == 0 rather than aliasing tagged storage, falling back to pull."""
+    from types import SimpleNamespace
+    import b12x.comm.pcie._socket_pairs as sp
+    import b12x.comm.pcie.pcie_oneshot as oneshot
+
+    policy = (False, False, True, True, True)
+    unreserved_shards = oneshot._eager_storage_shards(
+        8, policy, sentinel=True, socket_pairs=False
+    )
+    tagged_shards = 2 * (8 - 1)
+    assert tagged_shards >= 1
+    capacity = 4 << 20
+    eager0_base = 0x2000000
+    eager1_base = 0xB000000
+    slab_bytes = unreserved_shards * capacity
+    owned = (
+        SimpleNamespace(local_ptr=eager0_base, nbytes=slab_bytes),
+        SimpleNamespace(local_ptr=eager1_base, nbytes=slab_bytes),
+    )
+    rank_data = torch.empty(4096, dtype=torch.uint8)
+    state_holder: dict[str, object] = {}
+
+    class _CpuExt(oneshot._CuTeOneshotBackend):
+        def init_custom_ar(self, signal_ptrs, rdata, rank):
+            st = oneshot._CuTeOneshotState(
+                rank=0,
+                world_size=8,
+                signal_ptrs=tuple(signal_ptrs),
+                rank_data=rdata,
+                signal_table_address=0x2000,
+                next_table_offset=128,
+                registered_tables={},
+            )
+            state_holder["state"] = st
+            self._states[1] = st
+            return 1
+
+        def register_pcie_buffers(self, handle, ptrs0, ptrs1, eager_bytes=None, pol=None):
+            st = state_holder["state"]
+            st.eager_tables = (0x3000, 0x3080)
+            st.eager_ptrs = (tuple(ptrs0), tuple(ptrs1))
+            st.eager_buffer_bytes = eager_bytes
+            st.transport_policy = pol
+            st.sharded_eager_storage = True
+            if pol and pol[2] and eager_bytes:
+                st.plain_remote_push_region_packs = 8 * eager_bytes // 16
+            return None
+
+    cpu_ext = _CpuExt()
+    pool = oneshot.PCIeOneshotAllReducePool(
+        rank=0,
+        world_size=8,
+        device="cpu",
+        eager_buffer_bytes=capacity,
+        max_size=capacity,
+        rank_data_bytes=4096,
+        ext_module=cpu_ext,
+        single_channel=True,
+        channel_factory=lambda _cid=None: runtime,
+        socket_pairs_shard=False,
+    )
+    assert pool._socket_pairs_shard is False
+    assert pool._eager_storage_shards == oneshot._eager_storage_shards(
+        8, pool._transport_policy, sentinel=pool._sentinel_supported, socket_pairs=False
+    )
+
+    runtime = object.__new__(oneshot.PCIeOneshotAllReduce)
+    runtime._initialize_prepared_state(
+        rank=0,
+        world_size=8,
+        device=torch.device("cpu"),
+        signal_ptrs=[0x50000 + i * sp.SIGNAL_BYTES for i in range(8)],
+        eager_buffer_ptrs0=[eager0_base + i * 0x100 for i in range(8)],
+        eager_buffer_ptrs1=[eager1_base + i * 0x100 for i in range(8)],
+        eager_buffer_bytes=capacity,
+        transport_policy=policy,
+        exchange_group=None,
+        ipc=None,
+        owned_buffers=owned,
+        max_size=capacity,
+        rank_data_bytes=4096,
+        ext_module=cpu_ext,
+        stream_affine=False,
+        sentinel_supported=True,
+        socket_pairs_shard=False,
+    )
+    runtime._closed = True
+    runtime.rank_data = rank_data
+    runtime._owned_buffers = owned
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            oneshot.torch,
+            "empty",
+            lambda n, dtype=torch.uint8, device=None: rank_data,
+        )
+        assert runtime._initialize_native_runtime() is None
+
+    st = cpu_ext._state(runtime._ptr)
+    assert st.socket_pairs_region_packs == 0
+    assert st.socket_pairs_shard_reserved is False
+
+    runtime.single_channel = True
+    runtime._prepared_channel_for_stream = lambda _s, _cid=None: runtime
+    runtime._owner_stream_key = None
+    runtime.should_allreduce = lambda _inp: True
+    monkeypatch.setattr(
+        oneshot._CuTeOneshotBackend, "_device_index", staticmethod(lambda _d: 0)
+    )
+    manager = dispatch.PCIeAllReduce(runtime, "oneshot", algorithm_override="socket_pairs")
+    buf = torch.empty(256 * 64 + 8, dtype=torch.bfloat16)
+    off = (-buf.data_ptr() % 16) // 2
+    t4 = buf[off : off + 256 * 64].view(256, 64)
+    o4 = torch.empty_like(t4)
+    plan = manager.plan(t4, out=o4)
+    assert not (hasattr(plan.query, "call") and plan.query.call.get("socket_pairs"))
+    assert "socket_pairs" not in plan.query.alternatives
+    assert "pull" in plan.query.alternatives
+    assert "remote_push_ll" in plan.query.alternatives
+    assert plan.query.alternatives["pull"]["call"]["transport"] == "pull"

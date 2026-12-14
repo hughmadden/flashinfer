@@ -142,14 +142,31 @@ def _chunked_sm89_cpu_mirror(
             for si in range(4):
                 i0, i1 = si * 16, (si + 1) * 16
                 gi = g_cum[:, i0:i1, :]
-                gm = g_cum[:, i0 + 7 : i0 + 8, :]
-                ki_inv = _bf16_round(kc[:, i0:i1, :] * torch.exp2(gm - gi))
-                lower_mat[:, i0:i1, i0:i1] = (
-                    _bf16_round(kc[:, i0:i1, :] * torch.exp2(gi - gm)) @ ki_inv.transpose(-1, -2)
-                ) * bc[:, i0:i1, None]
-                aqk[:, i0:i1, i0:i1] = _bf16_round(
-                    _bf16_round(qc[:, i0:i1, :] * scale_v * torch.exp2(gi - gm)) @ ki_inv.transpose(-1, -2)
-                )
+                qi_blk = qc[:, i0:i1, :]
+                ki_blk = kc[:, i0:i1, :]
+                bi_blk = bc[:, i0:i1]
+                row_idx = torch.arange(16)
+                akk_ii = torch.zeros((heads, 16, 16), dtype=torch.float32)
+                aqk_ii = torch.zeros((heads, 16, 16), dtype=torch.float32)
+                for jj in range(16):
+                    caus_eq = row_idx >= jj
+                    caus_gt = row_idx > jj
+                    kj_row = ki_blk[:, jj : jj + 1, :]
+                    gj_row = gi[:, jj : jj + 1, :]
+                    decay = torch.where(
+                        caus_eq[None, :, None],
+                        torch.exp2((gi - gj_row).clamp_max(0.0)),
+                        0.0,
+                    )
+                    kd_j = kj_row * decay
+                    akk_ii[:, :, jj] = torch.where(
+                        caus_gt[None, :], (ki_blk * kd_j).sum(dim=-1), 0.0
+                    )
+                    aqk_ii[:, :, jj] = torch.where(
+                        caus_eq[None, :], (qi_blk * kd_j).sum(dim=-1), 0.0
+                    )
+                lower_mat[:, i0:i1, i0:i1] = akk_ii * bi_blk[:, :, None]
+                aqk[:, i0:i1, i0:i1] = _bf16_round(aqk_ii * scale_v)
                 if si > 0:
                     gsub = g_cum[:, i0 - 1 : i0, :]
                     kr = _bf16_round(kc[:, i0:i1, :] * torch.exp2(gi - gsub))
@@ -222,13 +239,20 @@ def _make_problem(
 
     if noncontiguous:
         qkv = (torch.randn(rows, 3 * heads, KDA_HEAD_DIM, generator=gen) * base_scale).to(torch.bfloat16)
+        qkv[:, 2 * heads :] = 3.25
         q = qkv[:, :heads]
         k = qkv[:, heads : 2 * heads]
         v = (torch.randn(rows, heads, KDA_HEAD_DIM, generator=gen) * 0.5).to(torch.bfloat16)
         raw_g_buf = torch.randn(rows, 2 * heads, KDA_HEAD_DIM, generator=gen).to(torch.bfloat16)
+        raw_g_buf[:, heads:] = -7.5
         raw_g = raw_g_buf[:, :heads]
-        raw_beta = torch.randn(rows, 2 * heads, generator=gen).to(torch.bfloat16)[:, ::2]
+        raw_beta_buf = torch.randn(rows, 2 * heads, generator=gen).to(torch.bfloat16)
+        raw_beta_buf[:, 1::2] = 9.5
+        raw_beta = raw_beta_buf[:, ::2]
     else:
+        qkv = None
+        raw_g_buf = None
+        raw_beta_buf = None
         q = (torch.randn(rows, heads, KDA_HEAD_DIM, generator=gen) * base_scale).to(torch.bfloat16)
         k = (torch.randn(rows, heads, KDA_HEAD_DIM, generator=gen) * base_scale).to(torch.bfloat16)
         v = (torch.randn(rows, heads, KDA_HEAD_DIM, generator=gen) * 0.5).to(torch.bfloat16)
@@ -260,6 +284,53 @@ def _make_problem(
         "dt_bias": dt_bias,
         "cu_seqlens": torch.tensor(cu, dtype=torch.int32),
         "live_tokens": live_tokens,
+        "noncontiguous": noncontiguous,
+        "qkv_backing": qkv,
+        "raw_g_backing": raw_g_buf,
+        "raw_beta_backing": raw_beta_buf,
+    }
+
+
+def _move_problem_to_device(data: dict[str, object], device: torch.device) -> dict[str, object]:
+    """Transfer backing storage before slicing so noncontiguous strides survive device moves."""
+    if not data.get("noncontiguous"):
+        return {
+            "q": data["q"].to(device),
+            "k": data["k"].to(device),
+            "v": data["v"].to(device),
+            "raw_g": data["raw_g"].to(device),
+            "raw_beta": data["raw_beta"].to(device),
+            "A_log": data["A_log"].to(device),
+            "dt_bias": data["dt_bias"].to(device),
+            "cu_seqlens": data["cu_seqlens"].to(device),
+            "qkv_backing": None,
+            "raw_g_backing": None,
+            "raw_beta_backing": None,
+        }
+    heads = int(data["q"].shape[1])
+    qkv_gpu = data["qkv_backing"].to(device)
+    g_buf_gpu = data["raw_g_backing"].to(device)
+    beta_buf_gpu = data["raw_beta_backing"].to(device)
+    q_gpu = qkv_gpu[:, :heads]
+    k_gpu = qkv_gpu[:, heads : 2 * heads]
+    g_gpu = g_buf_gpu[:, :heads]
+    beta_gpu = beta_buf_gpu[:, ::2]
+    assert not q_gpu.is_contiguous() and q_gpu.stride() == (3 * heads * KDA_HEAD_DIM, KDA_HEAD_DIM, 1)
+    assert not k_gpu.is_contiguous() and k_gpu.stride() == (3 * heads * KDA_HEAD_DIM, KDA_HEAD_DIM, 1)
+    assert not g_gpu.is_contiguous() and g_gpu.stride() == (2 * heads * KDA_HEAD_DIM, KDA_HEAD_DIM, 1)
+    assert not beta_gpu.is_contiguous() and beta_gpu.stride() == (2 * heads, 2)
+    return {
+        "q": q_gpu,
+        "k": k_gpu,
+        "v": data["v"].to(device),
+        "raw_g": g_gpu,
+        "raw_beta": beta_gpu,
+        "A_log": data["A_log"].to(device),
+        "dt_bias": data["dt_bias"].to(device),
+        "cu_seqlens": data["cu_seqlens"].to(device),
+        "qkv_backing": qkv_gpu,
+        "raw_g_backing": g_buf_gpu,
+        "raw_beta_backing": beta_buf_gpu,
     }
 
 
@@ -1290,37 +1361,136 @@ assert float(sch_sc[0, 0].float().mean().item()) == 0.75
 assert float(state_sc[0, 0].mean().item()) > 0.75
 assert float(state_sc[1, 0].mean().item()) > 0.0
 
-# Verify strict sub-chunk causality in _k1_gram_kernel (perturbing row 7 with -500.0 leaves rows 0..6 unchanged & finite).
+# Verify strict causal FP32 diagonal math in _k1_gram_kernel against independent reference
+# across monotone cumulative decay, perturbed future rows (-500.0), saturated decay, and partial tiles.
 assert "off16[:, None] == 7" not in inspect.getsource(mod._k1_gram_kernel.fn)
+def _indep_causal_diag_ref(q_in, k_in, beta_in, gc_in, valid_len, scale=0.08838835, eps=1e-6):
+    l_ref = torch.zeros((16, 16), dtype=torch.float32)
+    aqk_ref = torch.zeros((16, 16), dtype=torch.float32)
+    qi = q_in[:16, 0].float()
+    ki = k_in[:16, 0].float()
+    qi = qi * torch.rsqrt((qi * qi).sum(dim=-1, keepdim=True) + eps)
+    ki = ki * torch.rsqrt((ki * ki).sum(dim=-1, keepdim=True) + eps)
+    bi = torch.sigmoid(beta_in[:16, 0].float())
+    gi = gc_in[0, 0, :16]
+    for i in range(valid_len):
+        for j in range(i + 1):
+            decay = torch.exp2(torch.minimum(gi[i] - gi[j], torch.tensor(0.0)))
+            if i > j:
+                l_ref[i, j] = (ki[i] * ki[j] * decay).sum() * bi[i]
+            aqk_ref[i, j] = (qi[i] * ki[j] * decay).sum() * scale
+    return l_ref, aqk_ref.to(torch.bfloat16)
+
 q_g = torch.randn((BT, 1, K), dtype=torch.bfloat16)
 k_g = torch.randn((BT, 1, K), dtype=torch.bfloat16)
+beta_g = torch.randn((BT, 1), dtype=torch.bfloat16)
 gc0 = -0.1 * torch.arange(BT, dtype=torch.float32)[None, None, :, None].expand(1, 1, BT, K).contiguous()
-gc1 = gc0.clone()
-gc1[0, 0, 7, :] = -500.0
-qkd0 = torch.zeros((2, 1, BT, K), dtype=torch.bfloat16)
-qkd1 = torch.zeros_like(qkd0)
-ktb0 = torch.zeros((1, 1, BT, K), dtype=torch.bfloat16)
-ktb1 = torch.zeros_like(ktb0)
-aqk0 = torch.zeros((1, 1, BT, BT), dtype=torch.bfloat16)
-aqk1 = torch.zeros_like(aqk0)
-l0 = torch.zeros((1, 1, BT, BT), dtype=torch.float32)
-l1 = torch.zeros_like(l0)
-beta_g = torch.ones((BT, 1), dtype=torch.bfloat16)
-cu_g = torch.tensor([0, 16], dtype=torch.int32)
-nt_g = torch.tensor([16], dtype=torch.int32)
-for gc_t, qkd_t, ktb_t, aqk_t, l_t in ((gc0, qkd0, ktb0, aqk0, l0), (gc1, qkd1, ktb1, aqk1, l1)):
+gc_mono = gc0.clone()
+gc_mono[0, 0, 7:, :] -= 500.0  # monotone cumulative drop at token 7 preserved for all future tokens
+gc_nonmono = gc0.clone()
+gc_nonmono[0, 0, 7, :] = -500.0  # point drop that clamps gi - gj_row at 0 on later rows
+
+def _run_gram(gc_t, valid_len):
+    qkd_t = torch.zeros((2, 1, BT, K), dtype=torch.bfloat16)
+    ktb_t = torch.zeros((1, 1, BT, K), dtype=torch.bfloat16)
+    aqk_t = torch.zeros((1, 1, BT, BT), dtype=torch.bfloat16)
+    l_t = torch.zeros((1, 1, BT, BT), dtype=torch.float32)
+    cu_g = torch.tensor([0, valid_len], dtype=torch.int32)
+    nt_g = torch.tensor([valid_len], dtype=torch.int32)
     mod._k1_gram_kernel[(1, 1, 1)](
         q_g, k_g, beta_g, gc_t, qkd_t, ktb_t, aqk_t, l_t, cu_g, nt_g, dummy, dummy, dummy,
         q_g.stride(0), q_g.stride(1), k_g.stride(0), k_g.stride(1), beta_g.stride(0), beta_g.stride(1), cu_g.stride(0),
         0, 1, 1, 1, 0.08838835, 1e-6, BT=BT, K=K, QK_L2NORM=True, MAX_SEQS_ONE=True,
     )
-assert torch.isfinite(l1[0, 0, :16, :16]).all() and torch.isfinite(aqk1[0, 0, :16, :16]).all()
-assert torch.equal(l0[0, 0, :7, :7], l1[0, 0, :7, :7]), "g[7] perturbed earlier rows 0..6 in l"
-assert torch.equal(aqk0[0, 0, :7, :7], aqk1[0, 0, :7, :7]), "g[7] perturbed earlier rows 0..6 in aqk"
+    return l_t[0, 0, :16, :16], aqk_t[0, 0, :16, :16]
+
+l0, aqk0 = _run_gram(gc0, 16)
+l_mono, aqk_mono = _run_gram(gc_mono, 16)
+l_nonmono, aqk_nonmono = _run_gram(gc_nonmono, 16)
+l_part, aqk_part = _run_gram(gc0, 11)
+
+for l_act, aqk_act, gc_case, vlen in (
+    (l0, aqk0, gc0, 16),
+    (l_mono, aqk_mono, gc_mono, 16),
+    (l_nonmono, aqk_nonmono, gc_nonmono, 16),
+    (l_part, aqk_part, gc0, 11),
+):
+    assert torch.isfinite(l_act).all() and torch.isfinite(aqk_act).all()
+    l_ref, aqk_ref = _indep_causal_diag_ref(q_g, k_g, beta_g, gc_case, vlen)
+    assert torch.allclose(l_act, l_ref, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(aqk_act.float(), aqk_ref.float(), atol=5e-3, rtol=1e-2)
+
+# Perturbing future rows 7.. must leave rows 0..6 bit-identical and zero saturated cross-block (7:, :7).
+assert torch.equal(l0[:7, :7], l_mono[:7, :7]) and torch.equal(aqk0[:7, :7], aqk_mono[:7, :7])
+assert torch.equal(l_mono[7:16, :7], torch.zeros((9, 7), dtype=torch.float32))
+assert torch.equal(aqk_mono[7:16, :7], torch.zeros((9, 7), dtype=torch.bfloat16))
+assert torch.equal(l0[:7, :7], l_nonmono[:7, :7]) and torch.equal(aqk0[:7, :7], aqk_nonmono[:7, :7])
+assert torch.equal(l_part[11:, :], torch.zeros((5, 16), dtype=torch.float32))
+assert torch.equal(aqk_part[11:, :], torch.zeros((5, 16), dtype=torch.bfloat16))
+
+# Full gate+gram pipeline on saturated positive raw_g (+500.0) with strong decay lower_bound (-120.0) & partial tile 11.
+raw_g_sat = torch.full((BT, 1, K), 500.0, dtype=torch.bfloat16)
+a_sat = torch.zeros((1,), dtype=torch.float32)
+dt_sat = torch.zeros((1, K), dtype=torch.float32)
+gc_sat = torch.zeros((1, 1, BT, K), dtype=torch.float32)
+lamc_sat = torch.zeros((1, 1, K), dtype=torch.float32)
+cu_p11 = torch.tensor([0, 11], dtype=torch.int32)
+nt_p11 = torch.tensor([11], dtype=torch.int32)
+mod._k1_gate_kernel[(1, 1, 1)](
+    raw_g_sat, a_sat, dt_sat, gc_sat, lamc_sat, cu_p11, nt_p11, dummy, dummy, dummy,
+    raw_g_sat.stride(0), raw_g_sat.stride(1), a_sat.stride(0), dt_sat.stride(0), cu_p11.stride(0),
+    0, 1, 1, 1, -120.0, BT=BT, K=K, BK=K, MAX_SEQS_ONE=True,
+)
+l_sat, aqk_sat = _run_gram(gc_sat, 11)
+l_sat_ref, aqk_sat_ref = _indep_causal_diag_ref(q_g, k_g, beta_g, gc_sat, 11)
+assert torch.allclose(l_sat, l_sat_ref, atol=1e-5, rtol=1e-5)
+assert torch.allclose(aqk_sat.float(), aqk_sat_ref.float(), atol=5e-3, rtol=1e-2)
 """
     env = dict(os.environ, TRITON_INTERPRET="1")
     proc = subprocess.run([sys.executable, "-c", script], env=env, check=True, capture_output=True, text=True)
     assert proc.returncode == 0
+
+
+def test_sm89_chunked_mirror_r11_and_noncontiguous_backing_r13():
+    """Offline R11 + R13 checks: mirror uses exact causal FP32 diagonal math and backing transfer keeps strides."""
+    # 1) R13: transferring backing buffers preserves non-dense strides and canary padding.
+    prob_nc = _make_problem(lengths=[11, 21], heads=4, seed=77, total_rows=40, noncontiguous=True)
+    moved = _move_problem_to_device(prob_nc, torch.device("cpu"))
+    assert moved["q"].stride() == (3 * 4 * KDA_HEAD_DIM, KDA_HEAD_DIM, 1)
+    assert moved["k"].stride() == (3 * 4 * KDA_HEAD_DIM, KDA_HEAD_DIM, 1)
+    assert moved["raw_g"].stride() == (2 * 4 * KDA_HEAD_DIM, KDA_HEAD_DIM, 1)
+    assert moved["raw_beta"].stride() == (2 * 4, 2)
+    assert torch.equal(moved["qkv_backing"][:, 8:], torch.full_like(moved["qkv_backing"][:, 8:], 3.25))
+    assert torch.equal(moved["raw_g_backing"][:, 4:], torch.full_like(moved["raw_g_backing"][:, 4:], -7.5))
+    assert torch.equal(moved["raw_beta_backing"][:, 1::2], torch.full_like(moved["raw_beta_backing"][:, 1::2], 9.5))
+
+    # 2) R11: saturated raw_g (+500.0 -> sigmoid=1.0, strong decay -5.0*LOG2E per step)
+    # and perturbed future rows leave [:7] bit-identical.
+    prob_sat = _make_problem(lengths=[64], heads=2, seed=88, total_rows=64)
+    prob_sat["raw_g"].fill_(500.0)
+    z = torch.zeros(1, dtype=torch.int32)
+    pool0 = torch.randn(2, 2, KDA_HEAD_DIM, KDA_HEAD_DIM) * 0.1
+    pool1 = pool0.clone()
+    out0 = _chunked_sm89_cpu_mirror(
+        prob_sat["q"], prob_sat["k"], prob_sat["v"], prob_sat["raw_g"], prob_sat["raw_beta"],
+        prob_sat["A_log"], prob_sat["dt_bias"], pool0, prob_sat["cu_seqlens"],
+        z, z, z, z, 1, 64, lower_bound=-5.0, null_state_index=-1,
+    )
+    g_pert = prob_sat["raw_g"].clone()
+    g_pert[7:] = -500.0
+    out1 = _chunked_sm89_cpu_mirror(
+        prob_sat["q"], prob_sat["k"], prob_sat["v"], g_pert, prob_sat["raw_beta"],
+        prob_sat["A_log"], prob_sat["dt_bias"], pool1, prob_sat["cu_seqlens"],
+        z, z, z, z, 1, 64, lower_bound=-5.0, null_state_index=-1,
+    )
+    assert torch.isfinite(out0).all() and torch.isfinite(out1).all()
+    assert torch.equal(out0[:7], out1[:7])
+    ref_sat = prefill_kda(
+        prob_sat["q"], prob_sat["k"], prob_sat["v"], prob_sat["raw_g"], prob_sat["raw_beta"],
+        prob_sat["A_log"], prob_sat["dt_bias"], pool0.clone(), prob_sat["cu_seqlens"],
+        z, z, z, z, 1, 64, lower_bound=-5.0, null_state_index=-1,
+    )
+    assert _rrmse(ref_sat, out0) < 1e-2
 
 
 # ---------------------------------------------------------------------------
@@ -1416,14 +1586,19 @@ def test_sm89_chunked_gpu_parity_and_safety(
         null_state_index=null_slot,
     )
     plan = kda_plan(caps)
-    q_gpu = data["q"].to(device)
-    k_gpu = data["k"].to(device)
-    v_gpu = data["v"].to(device)
-    g_gpu = data["raw_g"].to(device)
-    beta_gpu = data["raw_beta"].to(device)
-    a_log_gpu = data["A_log"].to(device)
-    dt_bias_gpu = data["dt_bias"].to(device)
-    cu_gpu = data["cu_seqlens"].to(device)
+    gpu_data = _move_problem_to_device(data, device)
+    q_gpu = gpu_data["q"]
+    k_gpu = gpu_data["k"]
+    v_gpu = gpu_data["v"]
+    g_gpu = gpu_data["raw_g"]
+    beta_gpu = gpu_data["raw_beta"]
+    a_log_gpu = gpu_data["A_log"]
+    dt_bias_gpu = gpu_data["dt_bias"]
+    cu_gpu = gpu_data["cu_seqlens"]
+    if noncontiguous:
+        qkv_pad_before = gpu_data["qkv_backing"][:, 2 * heads :].clone()
+        g_pad_before = gpu_data["raw_g_backing"][:, heads:].clone()
+        beta_pad_before = gpu_data["raw_beta_backing"][:, 1::2].clone()
     init_gpu = init_idx.to(device)
     final_gpu = final_idx.to(device)
     ckpt_gpu = dummy_ckpt.to(device)
@@ -1490,6 +1665,10 @@ def test_sm89_chunked_gpu_parity_and_safety(
     live = data["live_tokens"]
     assert torch.isfinite(out_gpu[:live]).all()
     assert torch.equal(out_gpu[live:], torch.full_like(out_gpu[live:], 7.0))
+    if noncontiguous:
+        assert torch.equal(gpu_data["qkv_backing"][:, 2 * heads :], qkv_pad_before)
+        assert torch.equal(gpu_data["raw_g_backing"][:, heads:], g_pad_before)
+        assert torch.equal(gpu_data["raw_beta_backing"][:, 1::2], beta_pad_before)
     if key_profile != "collinear":
         assert _rrmse(ref_out[:live], out_gpu[:live].cpu()) < 1e-2
         for seq_idx in range(num_seqs):
@@ -2114,7 +2293,8 @@ def test_sm89_chunked_gpu_causality_null_slot_zero_window1_and_short_on_large_pl
     assert _rrmse(s_ref_out[:16], short_out[:16].cpu()) < 1e-3
     assert _rrmse(s_ref_pool[0], short_pool[0].cpu()) < 1e-3
 
-    # Sub-16 causality + extreme decay stability: perturbing g[7] = -500.0 leaves out[0..6] unchanged & finite.
+    # Sub-16 causality + extreme saturated decay: +500.0 saturates sigmoid decay (unlike -500.0 which zeros it)
+    # under lower_bound=-5.0; perturbing rows 7.. leaves out[0..6] unchanged & matches reference.
     g_orig = g_gpu.clone()
     out_orig = torch.zeros_like(q_gpu)
     out_pert = torch.zeros_like(q_gpu)
@@ -2132,7 +2312,7 @@ def test_sm89_chunked_gpu_causality_null_slot_zero_window1_and_short_on_large_pl
         )
         kda_run(b_orig, lower_bound=-5.0)
         g_pert = g_orig.clone()
-        g_pert[7] = -500.0
+        g_pert[7:] = 500.0
         b_pert = kda_bind(
             pl, scratch=scr2, q=q_gpu, k=k_gpu, v=v_gpu, raw_g=g_pert, raw_beta=b_gpu,
             A_log=a_gpu, dt_bias=dt_gpu, recurrent_state=p_pert, cu_seqlens=cu_gpu,
@@ -2144,6 +2324,14 @@ def test_sm89_chunked_gpu_causality_null_slot_zero_window1_and_short_on_large_pl
         torch.cuda.synchronize()
     assert torch.isfinite(out_pert[:65]).all()
     assert torch.equal(out_orig[:7], out_pert[:7])
+    pert_ref = prefill_kda(
+        prob["q"][:65], prob["k"][:65], prob["v"][:65], g_pert[:65].cpu(), prob["raw_beta"][:65],
+        prob["A_log"], prob["dt_bias"], pool_init.cpu().clone(), prob["cu_seqlens"],
+        torch.tensor([0], dtype=torch.int32), torch.tensor([0], dtype=torch.int32),
+        torch.tensor([0], dtype=torch.int32), torch.tensor([0], dtype=torch.int32),
+        1, 65, lower_bound=-5.0, null_state_index=None,
+    )
+    assert _rrmse(pert_ref[:65], out_pert[:65].cpu()) < 1e-2
 
 
 @pytest.mark.skipif(

@@ -2733,13 +2733,6 @@ class PCIeOneshotAllReduce:
                                 native.socket_pairs_shard_reserved = bool(
                                     self._socket_pairs_shard
                                 )
-                            elif tagged_shards >= 1 and _fits(base_shards + 1):
-                                # On TP8, tagged TP2 peer-push shards are unused and disjoint
-                                # from both pull (shard 0) and fused TP8 shards (0..7).
-                                native.socket_pairs_region_packs = (
-                                    base_shards * capacity // 16
-                                )
-                                native.socket_pairs_shard_reserved = False
                 else:
                     self._ext.register_pcie_buffers(
                         self._ptr,

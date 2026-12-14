@@ -86,6 +86,7 @@ exclude = [
 "flashinfer.cute_dsl.attention.fmha.rubin_gqa" = ["LICENSE"]
 "flashinfer.experimental.hc_sum_sm100" = ["csrc/**", "README.md", "SOURCES.md"]
 "flashinfer.experimental.b12x.comm.roce" = ["*.c"]
+"flashinfer.experimental.b12x.comm.pcie" = ["_socket_pairs.cu"]
 "flashinfer.experimental.b12x.comm.peer_record_gather" = ["posted_kernels.cu"]
 "flashinfer.experimental.b12x.moe._shared.kernels" = ["exlr8_pmul1x.cu"]
 "flashinfer.experimental.b12x.attention.paged" = ["paged_decode_sm89.cu"]

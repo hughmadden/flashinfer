@@ -290,6 +290,8 @@ class DedupSliceState:
         self.max_tokens = int(max_tokens)
         self.epoch = 0
         self.cursor = 0
+        self.last_mode = 0
+        self.staged_prefix_end = 0
         self.cache_epoch = torch.zeros(max_tokens, dtype=torch.int64)
         self.cache_slot = torch.zeros(max_tokens, dtype=torch.int32)
 
@@ -303,6 +305,7 @@ class DedupSliceResult:
     owner_counts: torch.Tensor
     owner_offsets: torch.Tensor
     remapped_pages: torch.Tensor
+    restaged: bool = False
 
 
 def deduplicate_slice_tokens_reference(
@@ -329,6 +332,15 @@ def deduplicate_slice_tokens_reference(
         state.cursor = 0
 
     if end <= state.capacity:
+        restaged = bool(first or state.last_mode == 2 or end > state.staged_prefix_end)
+        if restaged:
+            if not first and state.last_mode == 2:
+                state.epoch += 1
+                state.cursor = 0
+            state.staged_prefix_end = int(end)
+            state.last_mode = 1
+        else:
+            state.last_mode = 0
         remapped = torch.where(valid_mask, tokens_cpu.clamp_min(0), torch.zeros_like(tokens_cpu))
         return DedupSliceResult(
             prefix_mode=True,
@@ -338,7 +350,11 @@ def deduplicate_slice_tokens_reference(
             owner_counts=torch.zeros(world, dtype=torch.int32),
             owner_offsets=torch.zeros(world + 1, dtype=torch.int32),
             remapped_pages=remapped,
+            restaged=restaged,
         )
+
+    state.last_mode = 2
+    state.staged_prefix_end = 0
 
     valid_np = tokens_cpu[valid_mask].numpy().astype(np.int64, copy=False)
     if valid_np.size > 0:
@@ -528,6 +544,67 @@ def _ptr(t: torch.Tensor) -> ctypes.c_uint64:
     return ctypes.c_uint64(int(t.data_ptr()))
 
 
+def _is_fake_or_meta(t: torch.Tensor) -> bool:
+    from torch._subclasses.fake_tensor import FakeTensor
+
+    return isinstance(t, FakeTensor) or bool(t.is_meta)
+
+
+def _require_aligned(t: torch.Tensor, name: str, align_bytes: int) -> None:
+    if _is_fake_or_meta(t):
+        return
+    ptr = int(t.data_ptr())
+    if ptr % align_bytes != 0:
+        raise ValueError(f"{name} data_ptr ({hex(ptr)}) must be {align_bytes}-byte aligned")
+
+
+def _tensor_byte_span(t: torch.Tensor) -> tuple[int, int] | None:
+    if _is_fake_or_meta(t) or t.numel() == 0:
+        return None
+    base = int(t.data_ptr())
+    elem = int(t.element_size())
+    min_off = 0
+    max_off = 0
+    for dim_size, dim_stride in zip(t.shape, t.stride(), strict=True):
+        if dim_size <= 1:
+            continue
+        delta = (int(dim_size) - 1) * int(dim_stride) * elem
+        if delta >= 0:
+            max_off += delta
+        else:
+            min_off += delta
+    return base + min_off, base + max_off + elem
+
+
+def _validate_non_overlapping_buffers(
+    *,
+    mutable: Sequence[tuple[str, torch.Tensor]],
+    read_only: Sequence[tuple[str, torch.Tensor]],
+) -> None:
+    mut_spans = [(name, _tensor_byte_span(t)) for name, t in mutable]
+    ro_spans = [(name, _tensor_byte_span(t)) for name, t in read_only]
+    for idx, (left_name, left_span) in enumerate(mut_spans):
+        if left_span is None:
+            continue
+        l_lo, l_hi = left_span
+        for right_name, right_span in mut_spans[idx + 1 :]:
+            if right_span is None:
+                continue
+            r_lo, r_hi = right_span
+            if l_lo < r_hi and r_lo < l_hi:
+                raise ValueError(
+                    f"mutable buffers {left_name} and {right_name} must not overlap"
+                )
+        for right_name, right_span in ro_spans:
+            if right_span is None:
+                continue
+            r_lo, r_hi = right_span
+            if l_lo < r_hi and r_lo < l_hi:
+                raise ValueError(
+                    f"mutable buffer {left_name} must not overlap read-only tensor {right_name}"
+                )
+
+
 def _validate_tensor(
     t: torch.Tensor,
     name: str,
@@ -551,15 +628,43 @@ def _validate_tensor(
         raise ValueError(f"{name} must be contiguous")
 
 
-def _resolve_rank(rank: int | torch.Tensor, world: int, device: torch.device) -> tuple[torch.Tensor | None, int]:
+def _resolve_rank(
+    rank: int | torch.Tensor,
+    world: int,
+    device: torch.device,
+    *,
+    expected_rank: int | None = None,
+) -> tuple[torch.Tensor | None, int]:
+    exp_val: int | None = None
+    if expected_rank is not None:
+        exp_val = int(expected_rank)
+        if exp_val < 0 or exp_val >= world:
+            raise ValueError(f"expected_rank={exp_val} must be in [0, {world})")
     if isinstance(rank, torch.Tensor):
         _validate_tensor(rank, "rank", ndim=(0, 1), dtypes=(torch.int64,), device=device)
         if rank.numel() != 1:
             raise ValueError(f"rank tensor must have 1 element, got shape {tuple(rank.shape)}")
+        if not _is_fake_or_meta(rank):
+            capturing = (
+                rank.device.type == "cuda"
+                and bool(torch.cuda.is_current_stream_capturing())
+            )
+            if not capturing:
+                rank_val = int(rank.detach().item())
+                if rank_val < 0 or rank_val >= world:
+                    raise ValueError(f"rank={rank_val} must be in [0, {world})")
+                if exp_val is not None and rank_val != exp_val:
+                    raise ValueError(
+                        f"rank={rank_val} does not match expected_rank={exp_val}"
+                    )
+            clean_rank = rank.detach() if type(rank) is not torch.Tensor else rank
+            return clean_rank, 0
         return rank, 0
     rank_val = int(rank)
     if rank_val < 0 or rank_val >= world:
         raise ValueError(f"rank={rank_val} must be in [0, {world})")
+    if exp_val is not None and rank_val != exp_val:
+        raise ValueError(f"rank={rank_val} does not match expected_rank={exp_val}")
     return None, rank_val
 
 
@@ -661,7 +766,7 @@ def _posted_candidate_exchange_fake(
     return
 
 
-def published_candidate_exchange(
+def _validate_candidate_exchange(
     packed: torch.Tensor,
     active: torch.Tensor,
     peer_bases: torch.Tensor,
@@ -670,11 +775,11 @@ def published_candidate_exchange(
     rank: int | torch.Tensor,
     layout: PublishedBufferLayout,
     stage: torch.Tensor | None = None,
-    dependencies: Sequence[torch.Tensor] = (),
-) -> None:
-    """Execute posted-write TP candidate gather, exact ordered top-K, and replication."""
+    expected_rank: int | None = None,
+    require_cuda: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor | None, int]:
     _validate_tensor(packed, "packed", ndim=3, dtypes=(torch.float32,))
-    if not packed.is_cuda:
+    if require_cuda and not packed.is_cuda:
         raise ValueError("packed must be on a CUDA device")
     device = packed.device
     rows, topk, two = packed.shape
@@ -715,7 +820,57 @@ def published_candidate_exchange(
     else:
         stage_arg = packed.new_empty(0, dtype=torch.uint8)
 
-    rank_tensor, rank_val = _resolve_rank(rank, layout.world, device)
+    rank_tensor, rank_val = _resolve_rank(
+        rank, layout.world, device, expected_rank=expected_rank
+    )
+
+    _require_aligned(packed, "packed", 8)
+    _require_aligned(peer_bases, "peer_bases", 8)
+    _require_aligned(output, "output", 4)
+    if stage is not None:
+        _require_aligned(stage, "stage", 16)
+    if rank_tensor is not None:
+        _require_aligned(rank_tensor, "rank", 8)
+
+    mutable_bufs: list[tuple[str, torch.Tensor]] = [("output", output)]
+    if stage is not None:
+        mutable_bufs.append(("stage", stage))
+    read_only_bufs: list[tuple[str, torch.Tensor]] = [
+        ("packed", packed),
+        ("active", active),
+        ("peer_bases", peer_bases),
+    ]
+    if rank_tensor is not None:
+        read_only_bufs.append(("rank", rank_tensor))
+    _validate_non_overlapping_buffers(mutable=mutable_bufs, read_only=read_only_bufs)
+
+    return stage_arg, rank_tensor, rank_val
+
+
+def published_candidate_exchange(
+    packed: torch.Tensor,
+    active: torch.Tensor,
+    peer_bases: torch.Tensor,
+    output: torch.Tensor,
+    *,
+    rank: int | torch.Tensor,
+    layout: PublishedBufferLayout,
+    stage: torch.Tensor | None = None,
+    dependencies: Sequence[torch.Tensor] = (),
+    expected_rank: int | None = None,
+) -> None:
+    """Execute posted-write TP candidate gather, exact ordered top-K, and replication."""
+    stage_arg, rank_tensor, rank_val = _validate_candidate_exchange(
+        packed,
+        active,
+        peer_bases,
+        output,
+        rank=rank,
+        layout=layout,
+        stage=stage,
+        expected_rank=expected_rank,
+        require_cuda=True,
+    )
     _posted_candidate_exchange_op(
         packed, active, peer_bases, output, stage_arg, list(dependencies),
         rank_tensor, rank_val, layout.world,
@@ -791,7 +946,7 @@ def _posted_dedup_stage_op(
         (1, 1, 1),
         (32, 1, 1),
         stream,
-        [_ptr(dedup_ctrl), _ptr(end_tensor), _u32(capacity), _u32(world), _u32(int(first)), _u32(num_blocks)],
+        [_ptr(dedup_ctrl), _ptr(end_tensor), rank_ptr, _u32(rank), _u32(capacity), _u32(world), _u32(int(first)), _u32(num_blocks)],
     )
     _launch(
         funcs["dedup_claim_and_prefix_pages"],
@@ -911,7 +1066,7 @@ def _posted_dedup_stage_fake(*args, **kwargs) -> None:
     return
 
 
-def posted_dedup_stage_records(
+def _validate_dedup_stage(
     local_cache: torch.Tensor,
     table: torch.Tensor,
     tokens: torch.Tensor,
@@ -931,12 +1086,11 @@ def posted_dedup_stage_records(
     layout: PublishedBufferLayout,
     page_size: int,
     capacity: int,
-    first: bool,
     record_bytes: int = RECORD_BYTES,
     stage: torch.Tensor | None = None,
-    dependencies: Sequence[torch.Tensor] = (),
-) -> None:
-    """Execute dynamic GPU prefix (<=capacity) or deduplicated (>capacity) posted P2P staging."""
+    expected_rank: int | None = None,
+    require_cuda: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor | None, int, int]:
     if record_bytes != RECORD_BYTES:
         raise ValueError(f"record_bytes must be {RECORD_BYTES}, got {record_bytes}")
     if page_size <= 0:
@@ -949,7 +1103,7 @@ def posted_dedup_stage_records(
         raise ValueError("layout.record_stage_chunk_records must be positive")
 
     _validate_tensor(tokens, "tokens", ndim=2, dtypes=(torch.int32,))
-    if not tokens.is_cuda:
+    if require_cuda and not tokens.is_cuda:
         raise ValueError("tokens must be on a CUDA device")
     device = tokens.device
     rows, topk = tokens.shape
@@ -973,6 +1127,9 @@ def posted_dedup_stage_records(
         raise ValueError(
             f"local_cache must have shape [pages, {page_size}, {record_bytes // elem_bytes}] with contiguous {record_bytes}B record rows"
         )
+    page_stride_bytes = local_cache.stride(0) * elem_bytes
+    if page_stride_bytes % 4 != 0:
+        raise ValueError(f"local_cache page_stride_bytes ({page_stride_bytes}) must be 4-byte aligned")
 
     _validate_tensor(table, "table", ndim=(1, 2), dtypes=(torch.int32,), device=device, contiguous=False)
     if table.ndim == 2 and table.shape[0] < 1:
@@ -1027,8 +1184,107 @@ def posted_dedup_stage_records(
     else:
         stage_arg = tokens.new_empty(0, dtype=torch.uint8)
 
-    rank_tensor, rank_val = _resolve_rank(rank, layout.world, device)
-    page_stride_bytes = local_cache.stride(0) * elem_bytes
+    rank_tensor, rank_val = _resolve_rank(
+        rank, layout.world, device, expected_rank=expected_rank
+    )
+
+    _require_aligned(dedup_ctrl, "dedup_ctrl", 8)
+    if stage is not None:
+        _require_aligned(stage, "stage", 16)
+    _require_aligned(peer_bases, "peer_bases", 8)
+    _require_aligned(cache_map, "cache_map", 8)
+    _require_aligned(winner_pos, "winner_pos", 8)
+    _require_aligned(end_tensor, "end_tensor", 8)
+    if rank_tensor is not None:
+        _require_aligned(rank_tensor, "rank", 8)
+    _require_aligned(table_row, "table", 4)
+    _require_aligned(counts, "counts", 4)
+    _require_aligned(tokens, "tokens", 4)
+    _require_aligned(out_pages, "out_pages", 4)
+    _require_aligned(new_tokens, "new_tokens", 4)
+    _require_aligned(block_counts, "block_counts", 4)
+    _require_aligned(block_owner_counts, "block_owner_counts", 4)
+    _require_aligned(local_cache, "local_cache", 4)
+    _require_aligned(record_slab, "record_slab", 4)
+
+    mutable_bufs: list[tuple[str, torch.Tensor]] = [
+        ("record_slab", record_slab),
+        ("out_pages", out_pages),
+        ("dedup_ctrl", dedup_ctrl),
+        ("cache_map", cache_map),
+        ("winner_pos", winner_pos),
+        ("block_counts", block_counts),
+        ("block_owner_counts", block_owner_counts),
+        ("new_tokens", new_tokens),
+    ]
+    if stage is not None:
+        mutable_bufs.append(("stage", stage))
+    read_only_bufs: list[tuple[str, torch.Tensor]] = [
+        ("local_cache", local_cache),
+        ("table", table_row),
+        ("tokens", tokens),
+        ("counts", counts),
+        ("end_tensor", end_tensor),
+        ("peer_bases", peer_bases),
+    ]
+    if rank_tensor is not None:
+        read_only_bufs.append(("rank", rank_tensor))
+    _validate_non_overlapping_buffers(mutable=mutable_bufs, read_only=read_only_bufs)
+
+    return stage_arg, rank_tensor, rank_val, page_stride_bytes
+
+
+def posted_dedup_stage_records(
+    local_cache: torch.Tensor,
+    table: torch.Tensor,
+    tokens: torch.Tensor,
+    counts: torch.Tensor,
+    end_tensor: torch.Tensor,
+    record_slab: torch.Tensor,
+    out_pages: torch.Tensor,
+    peer_bases: torch.Tensor,
+    *,
+    dedup_ctrl: torch.Tensor,
+    cache_map: torch.Tensor,
+    winner_pos: torch.Tensor,
+    block_counts: torch.Tensor,
+    block_owner_counts: torch.Tensor,
+    new_tokens: torch.Tensor,
+    rank: int | torch.Tensor,
+    layout: PublishedBufferLayout,
+    page_size: int,
+    capacity: int,
+    first: bool,
+    record_bytes: int = RECORD_BYTES,
+    stage: torch.Tensor | None = None,
+    dependencies: Sequence[torch.Tensor] = (),
+    expected_rank: int | None = None,
+) -> None:
+    """Execute dynamic GPU prefix (<=capacity) or deduplicated (>capacity) posted P2P staging."""
+    stage_arg, rank_tensor, rank_val, page_stride_bytes = _validate_dedup_stage(
+        local_cache,
+        table,
+        tokens,
+        counts,
+        end_tensor,
+        record_slab,
+        out_pages,
+        peer_bases,
+        dedup_ctrl=dedup_ctrl,
+        cache_map=cache_map,
+        winner_pos=winner_pos,
+        block_counts=block_counts,
+        block_owner_counts=block_owner_counts,
+        new_tokens=new_tokens,
+        rank=rank,
+        layout=layout,
+        page_size=page_size,
+        capacity=capacity,
+        record_bytes=record_bytes,
+        stage=stage,
+        expected_rank=expected_rank,
+        require_cuda=True,
+    )
     _posted_dedup_stage_op(
         local_cache, table, tokens, counts, end_tensor,
         record_slab, out_pages, peer_bases,

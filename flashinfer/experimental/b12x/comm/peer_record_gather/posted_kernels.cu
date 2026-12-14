@@ -5,6 +5,7 @@
 //   1. Published top-K candidate exchange (K1 push_candidates, K2 fused_owner_topk_push_selected, K3 wait_and_unpack)
 //   2. KV record deduplication across slices + twin-link 2-hop posted P2P staging (D0..D4d, K5)
 
+#include <stddef.h>
 #include <stdint.h>
 
 extern "C" {
@@ -72,6 +73,22 @@ __device__ __forceinline__ uint32_t sm89_twin(uint32_t rank) {
     return (0x02315647u >> ((rank & 7u) << 2)) & 7u;
 }
 
+__device__ __forceinline__ bool resolve_valid_rank(
+    const int64_t* rank_ptr,
+    uint32_t& rank,
+    uint32_t world
+) {
+    if (rank_ptr != nullptr) {
+        int64_t rv = *rank_ptr;
+        if (rv < 0 || rv >= static_cast<int64_t>(world)) {
+            return false;
+        }
+        rank = static_cast<uint32_t>(rv);
+        return true;
+    }
+    return rank < world;
+}
+
 __device__ __forceinline__ uint32_t warp_reduce_max_u32(uint32_t v) {
     for (int offset = 16; offset > 0; offset >>= 1) {
         uint32_t o = __shfl_xor_sync(0xFFFFFFFFu, v, offset);
@@ -129,7 +146,8 @@ __device__ __forceinline__ void copy_576b_warp(
     const char* __restrict__ src,
     uint32_t lane
 ) {
-    if (((reinterpret_cast<uintptr_t>(dst) | reinterpret_cast<uintptr_t>(src)) & 15u) == 0u) {
+    uintptr_t bits = reinterpret_cast<uintptr_t>(dst) | reinterpret_cast<uintptr_t>(src);
+    if ((bits & 15u) == 0u) {
         uint4* d4 = reinterpret_cast<uint4*>(dst);
         const uint4* s4 = reinterpret_cast<const uint4*>(src);
         uint4 v0 = s4[lane];
@@ -141,11 +159,17 @@ __device__ __forceinline__ void copy_576b_warp(
         if (lane < 4u) {
             d4[32u + lane] = v1;
         }
-    } else {
+    } else if ((bits & 3u) == 0u) {
         uint32_t* d4 = reinterpret_cast<uint32_t*>(dst);
         const uint32_t* s4 = reinterpret_cast<const uint32_t*>(src);
         for (uint32_t i = lane; i < 144u; i += 32u) {
             d4[i] = s4[i];
+        }
+    } else {
+        uint8_t* d1 = reinterpret_cast<uint8_t*>(dst);
+        const uint8_t* s1 = reinterpret_cast<const uint8_t*>(src);
+        for (uint32_t i = lane; i < 576u; i += 32u) {
+            d1[i] = s1[i];
         }
     }
 }
@@ -154,17 +178,23 @@ __device__ __forceinline__ void zero_576b_warp(
     char* __restrict__ dst,
     uint32_t lane
 ) {
-    if ((reinterpret_cast<uintptr_t>(dst) & 15u) == 0u) {
+    uintptr_t bits = reinterpret_cast<uintptr_t>(dst);
+    if ((bits & 15u) == 0u) {
         uint4* d4 = reinterpret_cast<uint4*>(dst);
         uint4 z = make_uint4(0u, 0u, 0u, 0u);
         d4[lane] = z;
         if (lane < 4u) {
             d4[32u + lane] = z;
         }
-    } else {
+    } else if ((bits & 3u) == 0u) {
         uint32_t* d4 = reinterpret_cast<uint32_t*>(dst);
         for (uint32_t i = lane; i < 144u; i += 32u) {
             d4[i] = 0u;
+        }
+    } else {
+        uint8_t* d1 = reinterpret_cast<uint8_t*>(dst);
+        for (uint32_t i = lane; i < 576u; i += 32u) {
+            d1[i] = 0u;
         }
     }
 }
@@ -191,10 +221,7 @@ posted_push_candidates(
     uint64_t step_off,
     uint64_t arr_p1_off
 ) {
-    if (rank_ptr != nullptr) {
-        rank = static_cast<uint32_t>(*rank_ptr);
-    }
-    if (rank >= world) return;
+    if (!resolve_valid_rank(rank_ptr, rank, world)) return;
     uint32_t w = blockIdx.x;
     uint32_t cta_k = blockIdx.y;
     uint32_t ctas_per_peer = gridDim.y;
@@ -273,11 +300,26 @@ posted_push_candidates(
                 if (exc0 || exc1) local_flags |= 1u;
                 if (nan0 || nan1) local_flags |= 2u;
             }
-        } else {
+        } else if ((reinterpret_cast<uintptr_t>(src_row) & 7u) == 0u) {
             for (uint32_t c = tid; c < K; c += 256u) {
                 uint64_t val = src_row[c];
                 uint32_t s = static_cast<uint32_t>(val & 0xFFFFFFFFu);
                 int32_t id = static_cast<int32_t>(val >> 32);
+                bool pad = (s == 0xFF800000u && id == -1);
+                if (!pad) local_max_nonpad = c + 1u;
+                bool live = (id >= 0);
+                if (live) local_live += 1u;
+                bool fin = ((s & 0x7F800000u) != 0x7F800000u);
+                bool exc = (id < -1) || (id == -1 && s != 0xFF800000u) || (live && !fin);
+                bool isn = ((s & 0x7FFFFFFFu) > 0x7F800000u);
+                if (exc) local_flags |= 1u;
+                if (isn) local_flags |= 2u;
+            }
+        } else {
+            const uint32_t* src_u32 = reinterpret_cast<const uint32_t*>(src_row);
+            for (uint32_t c = tid; c < K; c += 256u) {
+                uint32_t s = src_u32[2u * c];
+                int32_t id = static_cast<int32_t>(src_u32[2u * c + 1u]);
                 bool pad = (s == 0xFF800000u && id == -1);
                 if (!pad) local_max_nonpad = c + 1u;
                 bool live = (id >= 0);
@@ -328,9 +370,15 @@ posted_push_candidates(
                 if ((nonpad_len & 1u) && tid == 0u) {
                     dst_row_ptr[nonpad_len - 1u] = src_row[nonpad_len - 1u];
                 }
-            } else {
+            } else if (((reinterpret_cast<uintptr_t>(src_row) | reinterpret_cast<uintptr_t>(dst_row_ptr)) & 7u) == 0u) {
                 for (uint32_t c = tid; c < nonpad_len; c += 256u) {
                     dst_row_ptr[c] = src_row[c];
+                }
+            } else {
+                const uint32_t* src_u32 = reinterpret_cast<const uint32_t*>(src_row);
+                uint32_t* dst_u32 = reinterpret_cast<uint32_t*>(dst_row_ptr);
+                for (uint32_t c = tid; c < nonpad_len * 2u; c += 256u) {
+                    dst_u32[c] = src_u32[c];
                 }
             }
         }
@@ -409,10 +457,7 @@ fused_owner_topk_push_selected(
     uint64_t step_off,
     uint64_t arr_p2_off
 ) {
-    if (rank_ptr != nullptr) {
-        rank = static_cast<uint32_t>(*rank_ptr);
-    }
-    if (rank >= world) return;
+    if (!resolve_valid_rank(rank_ptr, rank, world)) return;
     uint32_t lr = blockIdx.x;
     uint32_t owner_rows = (rows + world - 1u) / world;
     uint32_t tid = threadIdx.x;
@@ -714,10 +759,7 @@ wait_and_unpack_selected(
     uint64_t p2_seq_off,
     uint64_t step_off
 ) {
-    if (rank_ptr != nullptr) {
-        rank = static_cast<uint32_t>(*rank_ptr);
-    }
-    if (rank >= world) return;
+    if (!resolve_valid_rank(rank_ptr, rank, world)) return;
     uint32_t r = blockIdx.x;
     uint32_t tid = threadIdx.x;
 
@@ -791,10 +833,7 @@ advance_candidate_step(
     uint32_t world,
     uint64_t step_off
 ) {
-    if (rank_ptr != nullptr) {
-        rank = static_cast<uint32_t>(*rank_ptr);
-    }
-    if (rank >= world) return;
+    if (!resolve_valid_rank(rank_ptr, rank, world)) return;
     char* self_base = reinterpret_cast<char*>(peer_bases[rank]);
     uint32_t* step_ptr = reinterpret_cast<uint32_t*>(self_base + step_off);
     *step_ptr = (*step_ptr) + 1u;
@@ -817,6 +856,9 @@ advance_candidate_step(
 //     32..35: needs_reset (uint32)
 //     36..39: num_blocks (uint32)
 //     40..43: overflow (uint32)
+//     44..47: last_mode (uint32)
+//     48..55: staged_prefix_end (uint64)
+//     56..63: _pad[2] (uint32)
 //     64..127:  owner_counts[16] (uint32)
 //     128..195: owner_offsets[17] (uint32)
 
@@ -830,21 +872,46 @@ struct DedupCtrl {
     uint32_t needs_reset;
     uint32_t num_blocks;
     uint32_t overflow;
-    uint32_t _pad[5];
+    uint32_t last_mode;
+    uint64_t staged_prefix_end;
+    uint32_t _pad[2];
     uint32_t owner_counts[16];
     uint32_t owner_offsets[17];
 };
+static_assert(
+    sizeof(DedupCtrl) <= 256 &&
+        offsetof(DedupCtrl, last_mode) == 44 &&
+        offsetof(DedupCtrl, staged_prefix_end) == 48 &&
+        offsetof(DedupCtrl, owner_counts) == 64,
+    "DedupCtrl layout"
+);
 
 __global__ void __launch_bounds__(32)
 dedup_begin(
     DedupCtrl* __restrict__ ctrl,
     const int64_t* __restrict__ end_ptr,
+    const int64_t* __restrict__ rank_ptr,
+    uint32_t rank,
     uint32_t capacity,
     uint32_t world,
     uint32_t first,
     uint32_t num_blocks
 ) {
     uint32_t tid = threadIdx.x;
+    if (!resolve_valid_rank(rank_ptr, rank, world)) {
+        if (tid == 0u) {
+            ctrl->mode = 0u;
+            ctrl->overflow = 1u;
+            ctrl->new_count = 0u;
+            ctrl->new_base = 0u;
+            ctrl->needs_reset = 0u;
+        }
+        if (tid < world + 1u) {
+            if (tid < world) ctrl->owner_counts[tid] = 0u;
+            ctrl->owner_offsets[tid] = 0u;
+        }
+        return;
+    }
     if (tid == 0u) {
         uint64_t end = (*end_ptr > 0) ? static_cast<uint64_t>(*end_ptr) : 0ULL;
         ctrl->num_blocks = num_blocks;
@@ -856,12 +923,25 @@ dedup_begin(
             ctrl->epoch += 1ULL;
             ctrl->cursor = 0u;
         }
+        uint32_t mode = 0u;
         if (end <= static_cast<uint64_t>(capacity)) {
-            ctrl->mode = first ? 1u : 0u;
+            if (first || ctrl->last_mode == 2u || end > ctrl->staged_prefix_end) {
+                if (!first && ctrl->last_mode == 2u) {
+                    ctrl->epoch += 1ULL;
+                    ctrl->cursor = 0u;
+                }
+                mode = 1u;
+                ctrl->staged_prefix_end = end;
+            } else {
+                mode = 0u;
+            }
         } else {
-            ctrl->mode = 2u;
+            mode = 2u;
             ctrl->slice_step += 1ULL;
+            ctrl->staged_prefix_end = 0ULL;
         }
+        ctrl->mode = mode;
+        ctrl->last_mode = mode;
     }
     if (tid < world + 1u) {
         if (tid < world) ctrl->owner_counts[tid] = 0u;
@@ -887,6 +967,10 @@ dedup_claim_and_prefix_pages(
     uint32_t pos = blockIdx.x * 512u + threadIdx.x;
     uint32_t total = rows * topk;
     if (pos >= total) return;
+    if (ctrl->overflow != 0u) {
+        out_pages[pos] = 0;
+        return;
+    }
 
     uint32_t r = pos / topk;
     uint32_t c = pos - r * topk;
@@ -1344,10 +1428,7 @@ posted_stage_records(
     uint64_t stage_step_off,
     uint64_t stage_arr_off
 ) {
-    if (rank_ptr != nullptr) {
-        rank = static_cast<uint32_t>(*rank_ptr);
-    }
-    if (rank >= world) return;
+    if (!resolve_valid_rank(rank_ptr, rank, world)) return;
     uint32_t cta = blockIdx.x;
     uint32_t tid = threadIdx.x;
 

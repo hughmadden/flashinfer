@@ -200,3 +200,20 @@ def test_paired_bijection_preserves_fp32_tree_and_avoids_slow_links():
 
     for r in range(8):
         assert torch.equal(outputs[r], ref_bf16)
+
+
+def test_pyproject_packages_both_runtime_cuda_sources():
+    import tomllib
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[4]
+    pyproject = tomllib.loads((root / "pyproject.toml").read_text())
+    pkg_data = pyproject["tool"]["setuptools"]["package-data"]
+    assert pkg_data.get("flashinfer.experimental.b12x.comm.pcie") == ["_socket_pairs.cu"]
+    assert pkg_data.get("flashinfer.experimental.b12x.comm.peer_record_gather") == [
+        "posted_kernels.cu"
+    ]
+    assert (root / "flashinfer/experimental/b12x/comm/pcie/_socket_pairs.cu").is_file()
+    assert (
+        root / "flashinfer/experimental/b12x/comm/peer_record_gather/posted_kernels.cu"
+    ).is_file()
