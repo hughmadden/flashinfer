@@ -402,8 +402,14 @@ class _BatchMLAGeneratedFaMechanics:
         self._float_workspace_buffer = float_workspace_buffer
         self.device = float_workspace_buffer.device
         if int_workspace_buffer is None:
+            # scheduler.cuh MLAPlan reserves eight int32 work arrays plus
+            # work_indptr at full capacity, and five 16-byte-aligned merge
+            # arrays indexed by SM. Keep offsets stable as split counts change.
+            merge_bytes = 16 * ((get_device_sm_count(self.device) + 3) // 4)
+            schedule_bytes = 9 * _FA_MAX_WORK_ITEMS * 4 + 5 * merge_bytes
+            # Allow one alignment unit for the allocator's initial padding.
             int_workspace_buffer = torch.empty(
-                (8 * 1024 * 1024,), dtype=torch.uint8, device=self.device
+                schedule_bytes + 16, dtype=torch.uint8, device=self.device
             )
         if pin_memory_int_workspace_buffer is None:
             pin_memory_int_workspace_buffer = torch.empty(
@@ -548,12 +554,21 @@ class _BatchMLAGeneratedFaMechanics:
                 (self._kv_indices_buf[: len(kv_indices)], kv_indices),
                 (self._kv_len_arr_buf, kv_len_arr),
             )
-            snapshots = tuple(target.clone() for target, _ in targets)
+            # Only this step writes reserved CSR buffers. Back up the actual
+            # destinations, never spare graph capacity or unchanged aliases.
+            snapshots = []
             try:
                 for target, source in targets:
+                    if (
+                        target.device == source.device
+                        and target.is_set_to(source)
+                        and target.is_neg() == source.is_neg()
+                    ):
+                        continue
+                    snapshots.append((target, target.clone()))
                     target.copy_(source, non_blocking=True)
-            except Exception:
-                for (target, _), snapshot in zip(targets, snapshots, strict=True):
+            except BaseException:
+                for target, snapshot in snapshots:
                     target.copy_(snapshot)
                 raise
         else:
@@ -932,41 +947,25 @@ class _BatchMLAPagedAttentionFaBackendBase(
     def plan_from_wrapper(
         cls: type[_FaBackendT], args: _MLAPlanArguments
     ) -> _FaBackendT:
-        snapshots: list[tuple[torch.Tensor, torch.Tensor]] = []
+        assert cls._plan_capabilities is not None
+        cls.preflight_plan_from_wrapper(args)
+        csr = args.csr()
+        workspace = args._graph_plan_int_workspace_buffer
+        backend = cls(
+            float_workspace_buffer=args._float_workspace_buffer,
+            use_cuda_graph=args._use_cuda_graph,
+            qo_indptr_buf=args._qo_indptr_buf,
+            kv_indptr_buf=args._kv_indptr_buf,
+            kv_indices_buf=args._kv_indices_buf,
+            kv_len_arr_buf=args._kv_len_arr_buf,
+            query_split_widths=(args.head_dim_ckv, args.head_dim_kpe),
+            kv_split_widths=(args.head_dim_ckv, args.head_dim_kpe),
+            int_workspace_buffer=workspace,
+        )
+        # Native planning can overwrite the previous graph's schedule before
+        # _stage_metadata starts its own transaction on the CSR destinations.
+        snapshot = workspace.clone() if workspace is not None else None
         try:
-            assert cls._plan_capabilities is not None
-            cls.preflight_plan_from_wrapper(args)
-            csr = args.csr()
-            backend = cls(
-                float_workspace_buffer=args._float_workspace_buffer,
-                use_cuda_graph=args._use_cuda_graph,
-                qo_indptr_buf=args._qo_indptr_buf,
-                kv_indptr_buf=args._kv_indptr_buf,
-                kv_indices_buf=args._kv_indices_buf,
-                kv_len_arr_buf=args._kv_len_arr_buf,
-                query_split_widths=(args.head_dim_ckv, args.head_dim_kpe),
-                kv_split_widths=(args.head_dim_ckv, args.head_dim_kpe),
-                int_workspace_buffer=args._graph_plan_int_workspace_buffer,
-            )
-            if args._use_cuda_graph:
-                backend._preflight_graph_metadata_buffers(
-                    qo_indptr=csr.qo_indptr,
-                    kv_indptr=csr.kv_indptr,
-                    kv_indices=csr.kv_indices,
-                    kv_len_arr=csr.kv_len_arr,
-                )
-            # Native FA planning writes shared integer storage and graph metadata.
-            # Float workspace and source metadata are read-only during planning.
-            if args._use_cuda_graph:
-                for buffer in (
-                    args._graph_plan_int_workspace_buffer,
-                    args._qo_indptr_buf,
-                    args._kv_indptr_buf,
-                    args._kv_indices_buf,
-                    args._kv_len_arr_buf,
-                ):
-                    if buffer is not None:
-                        snapshots.append((buffer, buffer.clone()))
             backend.plan(
                 qo_indptr=csr.qo_indptr,
                 kv_indptr=csr.kv_indptr,
@@ -986,8 +985,8 @@ class _BatchMLAPagedAttentionFaBackendBase(
             )
             return backend
         except BaseException:
-            for buffer, original in snapshots:
-                buffer.copy_(original)
+            if workspace is not None and snapshot is not None:
+                workspace.copy_(snapshot)
             raise
 
     def _check_planned_geometry(self, q_nope, ckv_cache):
