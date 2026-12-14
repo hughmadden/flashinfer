@@ -2295,16 +2295,20 @@ def test_sm89_chunked_gpu_causality_null_slot_zero_window1_and_short_on_large_pl
 
     # Sub-16 causality + extreme saturated decay: +500.0 saturates sigmoid decay (unlike -500.0 which zeros it)
     # under lower_bound=-5.0; perturbing rows 7.. leaves out[0..6] unchanged & matches reference.
-    g_orig = g_gpu.clone()
-    out_orig = torch.zeros_like(q_gpu)
-    out_pert = torch.zeros_like(q_gpu)
+    q_sub = prob["q"].to(device)
+    k_sub = prob["k"].to(device)
+    v_sub = prob["v"].to(device)
+    g_orig = prob["raw_g"].to(device)
+    b_sub = prob["raw_beta"].to(device)
+    out_orig = torch.zeros_like(q_sub)
+    out_pert = torch.zeros_like(q_sub)
     p_orig = pool_init.clone()
     p_pert = pool_init.clone()
     with PreparationSession(device=device, autotune=False, compile_workers=1) as session2:
         session2.prepare((pl.request(name="kda-sub16-causal", prepare_call=_prep_large),))
         scr2 = torch.empty(pl.memory_requirements().scratch[0].nbytes, dtype=torch.uint8, device=device)
         b_orig = kda_bind(
-            pl, scratch=scr2, q=q_gpu, k=k_gpu, v=v_gpu, raw_g=g_orig, raw_beta=b_gpu,
+            pl, scratch=scr2, q=q_sub, k=k_sub, v=v_sub, raw_g=g_orig, raw_beta=b_sub,
             A_log=a_gpu, dt_bias=dt_gpu, recurrent_state=p_orig, cu_seqlens=cu_gpu,
             initial_state_indices=zero_i, final_state_indices=zero_i,
             checkpoint_state_indices=zero_i, checkpoint_offsets=zero_i,
@@ -2314,7 +2318,7 @@ def test_sm89_chunked_gpu_causality_null_slot_zero_window1_and_short_on_large_pl
         g_pert = g_orig.clone()
         g_pert[7:] = 500.0
         b_pert = kda_bind(
-            pl, scratch=scr2, q=q_gpu, k=k_gpu, v=v_gpu, raw_g=g_pert, raw_beta=b_gpu,
+            pl, scratch=scr2, q=q_sub, k=k_sub, v=v_sub, raw_g=g_pert, raw_beta=b_sub,
             A_log=a_gpu, dt_bias=dt_gpu, recurrent_state=p_pert, cu_seqlens=cu_gpu,
             initial_state_indices=zero_i, final_state_indices=zero_i,
             checkpoint_state_indices=zero_i, checkpoint_offsets=zero_i,

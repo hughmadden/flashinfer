@@ -479,7 +479,7 @@ fused_owner_topk_push_selected(
     __shared__ uint32_t s_peer_off[17];
     __shared__ uint32_t s_hist[256];
     __shared__ uint32_t s_warp[16];
-    __shared__ int32_t  s_out[2048];
+    alignas(16) __shared__ int32_t  s_out[2048];
     __shared__ uint32_t s_tot_nonpad;
     __shared__ uint32_t s_tot_live;
     __shared__ uint32_t s_any_exc;
