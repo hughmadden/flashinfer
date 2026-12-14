@@ -75,6 +75,8 @@ PCIE_IPC_TUNE_VERSION = 3
 # 5: the pipelined ring joined the candidates, and its chunk geometry follows
 # the ring's slow hops, which the key now carries.
 _PCIE_IPC_MEMOP_TUNE_VERSION = 5
+# Only TP4 without a marked slow hop changes its depth-one route.
+_PCIE_IPC_FOLDED_TUNE_VERSION = 6
 
 # Not all powers of two: the extra entries are block counts the search selected
 # on real hardware, and it cannot converge on a configuration its own grid
@@ -117,16 +119,14 @@ INIT_MAX_VALUE = 16
 PREFILL_SCREEN_BYTES = 4 * 1024 * 1024
 PREFILL_MIN_THREADS = 256
 
-# Below this many bytes per rank's chunk the pipelined ring is not measured.
-# It pays a flag publication and a cross-stream edge per piece and per step,
+# Below this many bytes per rank's chunk, measure only the TP4 fold from
+# the pipelined family. The fold has no per-piece events. The ordinary ring
+# pays a flag publication and a cross-stream edge per piece and per step,
 # several microseconds each, that the single-piece ring does not. On the
 # 8-GPU two-socket fabric it was measured on, 1.5 and 3 MiB chunks ran it
 # anywhere from 1.7 % faster to 2.8 % slower than the single-piece ring from
 # one run to the next under cold-L2 graph replay, while 6 MiB chunks won every
 # run; tuning's warm-L2 timing picked it at 1.5 and 3 MiB all the same.
-# Unlike a block-count bound this cannot drop a winner the tuner used to have:
-# it only withholds the newer schedule, so a shape below it tunes exactly as
-# it did before that schedule existed.
 PIPED_MIN_CHUNK_BYTES = 4 * 1024 * 1024
 
 
@@ -139,6 +139,7 @@ def candidate_tactics(
     elem_size: int = 2,
     profile: Optional[str] = None,
     memop_supported: bool = False,
+    slow_hops: int = 0,
 ) -> Tuple[Tuple[int, int, int], ...]:
     """Every launch configuration worth profiling for this shape, as tactics.
 
@@ -159,12 +160,21 @@ def candidate_tactics(
         elem_size,
         profile,
         memop_supported,
+        slow_hops,
     )
 
 
 @lru_cache(maxsize=None)
 def _candidate_tactics_cached(
-    world_size, max_blocks, blocks, threads, numel, elem_size, profile, memop_supported
+    world_size,
+    max_blocks,
+    blocks,
+    threads,
+    numel,
+    elem_size,
+    profile,
+    memop_supported,
+    slow_hops,
 ):
     screen = numel is not None and numel * elem_size >= PREFILL_SCREEN_BYTES
     out = []
@@ -187,20 +197,15 @@ def _candidate_tactics_cached(
             and profile != PROFILE_ROOTCPLX
         ):
             continue
-        if (
-            variant == IpcVariant.COPY_ENGINE_RING_PIPED
-            and numel is not None
-            and numel * elem_size < PIPED_MIN_CHUNK_BYTES * world_size
-        ):
-            continue
-        # The pipelined ring's depth is its own small grid, not a block count:
-        # depth 3 wins shapes on the fabric it was measured on, and the block
-        # grid has no 3.
-        depths = (
-            tuple(range(1, CE_MAX_PIECES + 1))
-            if variant == IpcVariant.COPY_ENGINE_RING_PIPED
-            else blocks
-        )
+        depths = blocks
+        if variant == IpcVariant.COPY_ENGINE_RING_PIPED:
+            # Depth 3 is useful here but absent from the block-count grid.
+            if numel is None or numel * elem_size >= PIPED_MIN_CHUNK_BYTES * world_size:
+                depths = range(1, CE_MAX_PIECES + 1)
+            elif world_size == 4 and not slow_hops:
+                depths = (1,)
+            else:
+                continue
         for b in depths:
             if variant == IpcVariant.COPY_ENGINE_RING_MEMOP and b != 1:
                 continue
@@ -248,8 +253,11 @@ def _cache_key_head(
     memop_supported: bool,
     slow_hops: int = 0,
 ) -> Tuple:
+    version = _PCIE_IPC_MEMOP_TUNE_VERSION if memop_supported else PCIE_IPC_TUNE_VERSION
+    if memop_supported and world_size == 4 and not slow_hops:
+        version = _PCIE_IPC_FOLDED_TUNE_VERSION
     head = (
-        _PCIE_IPC_MEMOP_TUNE_VERSION if memop_supported else PCIE_IPC_TUNE_VERSION,
+        version,
         int(world_size),
         str(profile),
         int(max_blocks),
@@ -303,6 +311,7 @@ def resolve_tuned_config(
     tactic,
     world_size: int,
     max_blocks: int,
+    numel: Optional[int] = None,
 ) -> IpcLaunchConfig:
     """Turn a tactic into a configuration, falling back to the seed.
 
@@ -317,7 +326,8 @@ def resolve_tuned_config(
         config = tactic_to_config(tactic)
     except (TypeError, ValueError):
         return table_config
-    if not _is_launchable(world_size, config, max_blocks):
+    # A whole-shard measurement can also cover rows that don't split evenly.
+    if not _is_launchable(world_size, config, max_blocks, numel):
         return table_config
     return config
 
@@ -692,6 +702,7 @@ class PcieIpcAllReduceRunner(TunableRunner):
             elem_size=inp.element_size(),
             profile=ws.profile,
             memop_supported=ws.memop_supported,
+            slow_hops=ws.slow_hops,
         )
         configs = [table_config] + [tactic_to_config(t) for t in tactics]
 
@@ -798,7 +809,7 @@ class PcieIpcAllReduceRunner(TunableRunner):
                 "the tuner must not have been asked about it"
             )
         config = resolve_tuned_config(
-            table_config, tactic, self._ws.world_size, self._ws.max_blocks
+            table_config, tactic, self._ws.world_size, self._ws.max_blocks, inp.numel()
         )
         self._ws._launch(inp, out, config)
         return out

@@ -327,6 +327,9 @@ def _piped_geometry_worker(world_size, rank, port, dtype, slow_hops):
                 )
             call += len(depths)
 
+        if world_size == 4 and slow_hops == 0:
+            _check_folded_order(ws, dtype, rank, device)
+
         config = _ce_config(3, IpcVariant.COPY_ENGINE_RING_PIPED)
         inp = torch.empty(numels[1], dtype=dtype, device=device)
         out = torch.empty_like(inp)
@@ -354,6 +357,41 @@ def _piped_geometry_worker(world_size, rank, port, dtype, slow_hops):
             ws.destroy()
         if dist.is_initialized():
             dist.destroy_process_group()
+
+
+def _check_folded_order(ws, dtype, rank, device):
+    # For chunk c the ring starts at rank c. At the tie, adding the second
+    # pair first would produce zero instead of -1. Include a signed-zero lane
+    # and compare the raw words, including every intermediate graph output.
+    big = 256 if dtype == torch.bfloat16 else 2048
+    terms = (big, 1, -big, -1)
+    x = torch.empty((4, 1001 * 8), dtype=dtype, device=device)
+    for c in range(4):
+        x[c].fill_(terms[(rank - c) % 4])
+    x[:, ::8] = -0.0
+    original = x.clone()
+    ref = torch.empty_like(x)
+    ws.all_reduce(x, out=ref, config=_ce_config(1, IpcVariant.COPY_ENGINE_RING_MEMOP))
+    configs = [_ce_config(d, IpcVariant.COPY_ENGINE_RING_PIPED) for d in (1, 4, 1, 1)]
+    outputs = [torch.empty_like(x) for _ in configs]
+    torch.cuda.synchronize(device)
+    ws.rebind_stream()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        for out, config in zip(outputs, configs, strict=True):
+            ws.all_reduce(x, out=out, config=config)
+    for i in range(4):
+        if rank == i:
+            torch.cuda._sleep(2_000_000)
+        graph.replay()
+        torch.cuda.synchronize(device)
+        for out in outputs:
+            assert torch.equal(out.view(torch.int16), ref.view(torch.int16))
+        assert torch.equal(x.view(torch.int16), original.view(torch.int16))
+        x.neg_()
+        original.neg_()
+        ref.neg_()
+    ws.rebind_stream()
 
 
 # Probed, an even split, one slow hop (two enlarged chunks; at 8 ranks their

@@ -76,6 +76,8 @@ class IpcVariant(IntEnum):
     # above. `blocks` is the depth: how many pieces a chunk travels as. On a
     # ring whose hops cross the CPU interconnect, the chunks those hops skip
     # are enlarged and only they are split; see ce_piped_geometry.
+    # At TP4 with no marked slow hop, depth one folds the inner hops into
+    # opposite-rank exchanges. The add order is still the rank-order ring's.
     COPY_ENGINE_RING_PIPED = 7
 
 

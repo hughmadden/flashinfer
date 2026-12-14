@@ -385,6 +385,87 @@ inline bool ce_piped_geometry(int64_t packs, int world_size, uint32_t slow_hops,
   return true;
 }
 
+// Finish the last two hops without materializing a three-rank partial. The
+// nesting is significant: each packed add rounds in the payload dtype.
+template <typename T>
+__global__ void ce_fold_finish_kernel(uint4* out, const uint4* local, const uint4* third,
+                                      const uint4* pair, int64_t packs) {
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+  for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < packs;
+       i += stride) {
+    out[i] = packed_add_u4<T>(local[i], packed_add_u4<T>(third[i], pair[i]));
+  }
+}
+
+// Slots 3,4,5 hold consecutive chunks starting at rank+2, wrapping past 3.
+__global__ void ce_fold_gather_kernel(uint4* out, const uint4* first, int64_t slot_packs,
+                                      int64_t packs, int rank) {
+  const int chunk = (rank + 2 + blockIdx.y) & 3;
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+  for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < packs;
+       i += stride) {
+    out[chunk * packs + i] = first[blockIdx.y * slot_packs + i];
+  }
+}
+
+// At depth one there is no next piece to overlap. Send the third addend in
+// the first exchange alongside the first addend of the opposite chunk. The
+// two inner exchanges then go across the ring, not around it. Each outer
+// exchange publishes both copies with one fenced write on the caller stream.
+//
+// Reuse across depths: in either schedule, before publishing any gather
+// chunk all four ranks have entered this call. Here the opposite rank has
+// already received from our successor, and we have received from our
+// predecessor. Conversely, completion implies all four finished reduction:
+// the last incoming pair comes from our predecessor after it received from
+// our successor, and we received from the opposite rank. In the ordinary
+// ring these same implications follow by tracing the first and last piece
+// respectively over three hops. Thus slots 0..2 can be overwritten on entry,
+// slots 3..5 only on gather, even when the next call changes depth or size.
+template <typename T>
+cudaError_t ce_ring_fold_tp4(const T* input, T* output, int64_t packs, int rank,
+                              const CeResources& ce, int threads, cudaStream_t stream) {
+  const int next = (rank + 1) & 3;
+  const int opposite = (rank + 2) & 3;
+  const int prev = (rank + 3) & 3;
+  const auto* in = reinterpret_cast<const uint4*>(input);
+  auto* out = reinterpret_cast<uint4*>(output);
+  const size_t bytes = static_cast<size_t>(packs) * sizeof(uint4);
+  const int64_t slot_packs = ce.piped_slot_bytes / sizeof(uint4);
+  const int64_t blocks = (packs + threads - 1) / threads;
+  const unsigned grid = static_cast<unsigned>(blocks > 64 ? 64 : blocks);
+  auto slot = [&](int peer, int k) {
+    return reinterpret_cast<uint4*>(ce.piped_scratch[peer]) + k * slot_packs;
+  };
+  auto exchange = [&](int peer, int k, const uint4* first,
+                      const uint4* second = nullptr) -> cudaError_t {
+    FI_CE_CHECK(cudaMemcpyAsync(slot(peer, k), first, bytes, cudaMemcpyDeviceToDevice, stream));
+    if (second != nullptr) {
+      FI_CE_CHECK(
+          cudaMemcpyAsync(slot(peer, k + 2), second, bytes, cudaMemcpyDeviceToDevice, stream));
+    }
+    const int flag = k * kCeMaxPieces * (kCeFlagStride / sizeof(int32_t));
+    FI_CE_CHECK(ce_binary_write(stream, ce.piped_flags[peer] + flag, 1));
+    return ce_binary_wait_clear(stream, ce.piped_flags[rank] + flag);
+  };
+
+  // Chunk c starts on c. Form its prefix at c+1, then finish at c+3 with
+  // the raw c+2 addend waiting there. Never add the last pair together first.
+  FI_CE_CHECK(exchange(next, 0, in + rank * packs, in + opposite * packs));
+  ce_add_kernel<T><<<grid, threads, 0, stream>>>(out + prev * packs, in + prev * packs,
+                                                 slot(rank, 0), packs);
+  FI_CE_CHECK(exchange(opposite, 1, out + prev * packs));
+  ce_fold_finish_kernel<T><<<grid, threads, 0, stream>>>(
+      out + next * packs, in + next * packs, slot(rank, 2), slot(rank, 1), packs);
+
+  // Exchange the two completed chunks, then forward both to the next rank.
+  FI_CE_CHECK(exchange(opposite, 4, out + next * packs));
+  FI_CE_CHECK(exchange(next, 3, slot(rank, 4), out + next * packs));
+  ce_fold_gather_kernel<<<dim3(grid, 3), threads, 0, stream>>>(out, slot(rank, 3), slot_packs,
+                                                              packs, rank);
+  return cudaGetLastError();
+}
+
 // SM120 pipelined ring with stream publication.
 //
 // The single-piece memop ring (ce_ring_all_reduce_flat<T, true>) pays the flag
@@ -426,6 +507,9 @@ cudaError_t ce_ring_all_reduce_piped(const T* input, T* output, int64_t numel, i
   CePipedGeometry g;
   if (!ce_piped_geometry(numel / kPackElems, world_size, ce.slow_hops, depth, &g)) {
     return cudaErrorInvalidValue;
+  }
+  if (world_size == 4 && depth == 1 && ce.slow_hops == 0 && numel % (4 * kPackElems) == 0) {
+    return ce_ring_fold_tp4(input, output, g.start[1], rank, ce, threads, stream);
   }
   const int steps = 2 * (world_size - 1);
   const int next = (rank + 1) % world_size;
