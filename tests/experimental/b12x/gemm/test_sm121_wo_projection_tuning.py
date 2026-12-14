@@ -671,14 +671,15 @@ def test_run_inv_rope_wo_a_rejects_invalid_positions_and_cos_sin_cache_cpu(monke
     a16_scratch = torch.empty(
         a16_scratch_state.scratch_specs()[0].shape, dtype=torch.uint8
     )
-    weights = SimpleNamespace(
-        groups=2,
-        group_width=4096,
-        rank=1024,
-        hidden=5120,
-        sfb_k_replicated=False,
-        wo_a=wo_a,
-        wo_b=None,
+    monkeypatch.setattr(wo_mxfp8, "_check_gpu_tensor", lambda *_: None)
+    rows = wo_mxfp8.empty_mxfp8_rows_for_dense_gemm
+    weights = wo_mxfp8.WOProjectionMXFP8Weights(
+        rows(1024, 4096, num_groups=2, device="cpu"),
+        rows(5120, 2048, num_groups=1, device="cpu"),
+        2,
+        4096,
+        1024,
+        5120,
     )
     st_a16_bind = _PreparedWO(
         _scratch_state=a16_scratch_state,

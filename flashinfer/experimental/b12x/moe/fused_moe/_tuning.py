@@ -499,6 +499,18 @@ def _validate_query(query: MoeDecodeQuery, _device: DeviceIdentity | None) -> No
         or query.reserve_sms < 0
     ):
         raise ValueError("MoE reserve_sms must be a non-negative integer")
+    if (
+        _device is not None
+        and _device.compute_capability == (8, 9)
+        and query.quant_mode in {"w4a8_mx", "w8a8_mx"}
+        and not (_is_sm89_w4a8_mx(query, _device) or _is_sm89_w8a8_mx(query, _device))
+    ):
+        raise ValueError(
+            "SM89 MX MoE requires activation in ('silu', 'situ', 'relu2'), "
+            "BF16/FP16 I/O, 32-aligned intermediate_size, hidden_size divisible by "
+            "32 (w4a8_mx) or 128 (w8a8_mx), 1D w1_alphas, and no "
+            "apply_router_weight_on_input, collect_activation_amax, or skip_zero_scatter"
+        )
     if query.trellis_bits is not None and (
         type(query.trellis_bits) is not int or query.trellis_bits <= 0
     ):
@@ -738,8 +750,15 @@ def _w4a8_repacked_and_materialized(query: MoeDecodeQuery) -> tuple[bool, bool]:
     return True, bool(materialized)
 
 
-def _csf_inline_eligible(query, config):
+def _csf_inline_eligible(query, config, device=None):
     """Only prepared compact CSF payloads expose inline scale candidates."""
+    if _is_sm89_w4a8_mx(query, device):
+        return bool(
+            query.csf_inline_scales
+            and config.backend == "dynamic"
+            and config.dynamic_route_mode == "grouped"
+            and config.dynamic_tile_m in {32, 64, 128}
+        )
     tile = query.controls.get("dynamic_tile_mn")
     tile_n_ok = tile is None or tuple(tile)[1] == 128
     if config.backend == "dynamic" and config.dynamic_tile_m not in {16, 32}:
@@ -1148,7 +1167,7 @@ def validate_moe_decode_config(
         raise ValueError(
             "nvfp4_decode_tc requires SM120+ NVFP4 micro execution with a supported activation"
         )
-    if config.csf_inline_scales and not _csf_inline_eligible(query, config):
+    if config.csf_inline_scales and not _csf_inline_eligible(query, config, _device):
         raise ValueError(
             "Inline scales require prepared compressed planes and a compatible native FP4 kernel"
         )
@@ -1156,13 +1175,17 @@ def validate_moe_decode_config(
         raise ValueError(
             "csf_inline_phase2 cannot be combined with full csf_inline_scales"
         )
-    if config.csf_inline_phase2 and not _csf_inline_phase2_eligible(query, config):
+    if config.csf_inline_phase2 and (
+        _is_sm89_w4a8_mx(query, _device)
+        or not _csf_inline_phase2_eligible(query, config)
+    ):
         raise ValueError(
             "Asymmetric Phase-2 inline CSF requires prepared compressed W4A8 MX "
             "planes and a compatible repacked dynamic kernel"
         )
     if (
-        _compact_n64_w4a8_query(query)
+        not _is_sm89_w4a8_mx(query, _device)
+        and _compact_n64_w4a8_query(query)
         and config.backend == "dynamic"
         and (
             config.dynamic_tile_m not in {16, 64, 128}
@@ -1189,11 +1212,13 @@ def validate_moe_decode_config(
             and not config.compact_fuse_input_quantization
         )
         dynamic_tiles = (
-            {16, 64, 128} if _compact_n64_w4a8_query(query) else {32, 64, 128}
+            {16, 64, 128}
+            if (not _is_sm89_w4a8_mx(query, _device) and _compact_n64_w4a8_query(query))
+            else {32, 64, 128}
         )
         dynamic_ok = (
             config.backend == "dynamic"
-            and query.quant_mode == "w4a8_mx"
+            and (query.quant_mode == "w4a8_mx" or _is_sm89_w8a8_mx(query, _device))
             and config.dynamic_route_mode != "direct"
             and config.dynamic_tile_m in dynamic_tiles
         )
@@ -1250,7 +1275,14 @@ def validate_moe_decode_config(
             query.prequantized_input
             and query.quant_mode == "w4a8_mx"
             and config.dynamic_tile_m
-            in ({16, 64, 128} if _compact_n64_w4a8_query(query) else {32, 64, 128})
+            in (
+                {16, 64, 128}
+                if (
+                    not _is_sm89_w4a8_mx(query, _device)
+                    and _compact_n64_w4a8_query(query)
+                )
+                else {32, 64, 128}
+            )
             and not query.deterministic_output
             and query.activation in {"silu", "situ"}
             and 0 < query.routed_rows <= 131072
@@ -1484,12 +1516,90 @@ def _sm121_csf_default_config(
     return config
 
 
+_SM89_SUPPORTED_ACTIVATIONS = frozenset({"silu", "situ", "relu2"})
+
+
+def _sm89_mx_common_supported(
+    query: MoeDecodeQuery, device: DeviceIdentity | None
+) -> bool:
+    return bool(
+        device is not None
+        and device.compute_capability == (8, 9)
+        and query.activation in _SM89_SUPPORTED_ACTIVATIONS
+        and query.io_dtype in {"bfloat16", "float16"}
+        and not query.apply_router_weight_on_input
+        and not query.collect_activation_amax
+        and not query.split_fc1_scales
+        and not query.skip_zero_scatter
+    )
+
+
+def _is_sm89_w4a8_mx(query: MoeDecodeQuery, device: DeviceIdentity | None) -> bool:
+    return bool(
+        _sm89_mx_common_supported(query, device)
+        and query.quant_mode == "w4a8_mx"
+        and query.source_format == "fp4_e8m0_k32"
+        and query.hidden_size % 32 == 0
+        and query.intermediate_size % 32 == 0
+    )
+
+
+def _is_sm89_w8a8_mx(query: MoeDecodeQuery, device: DeviceIdentity | None) -> bool:
+    return bool(
+        _sm89_mx_common_supported(query, device)
+        and query.quant_mode == "w8a8_mx"
+        and query.source_format == "mxfp8_e8m0_k32"
+        and query.hidden_size % 128 == 0
+        and query.intermediate_size % 32 == 0
+    )
+
+
+def _sm89_w8a8_default_config(query: MoeDecodeQuery) -> MoeDecodeConfig:
+    del query
+    return MoeDecodeConfig(
+        backend="dynamic",
+        route_planner="internal",
+        max_active_clusters=None,
+        dynamic_tile_m=128,
+        dynamic_route_mode="grouped",
+        w4a16_route_mode=None,
+        csf_inline_scales=False,
+    )
+
+
+def _sm89_w4a8_default_config(query: MoeDecodeQuery) -> MoeDecodeConfig:
+    from b12x.moe._shared.kernels.activations import is_gated_moe_activation
+    from b12x.moe._shared.kernels.w4a8_sm89 import (
+        sm89_csf_inline_enabled,
+        sm89_prefill_v3_enabled,
+        sm89_use_prefill,
+    )
+
+    prefill = sm89_use_prefill(query.num_tokens)
+    use_v3 = (
+        prefill
+        and sm89_prefill_v3_enabled(query.num_tokens)
+        and is_gated_moe_activation(query.activation)
+        and query.hidden_size % 128 == 0
+    )
+    return MoeDecodeConfig(
+        backend="dynamic",
+        route_planner="internal",
+        max_active_clusters=None,
+        dynamic_tile_m=128 if use_v3 else (64 if prefill else 32),
+        dynamic_route_mode="grouped",
+        w4a16_route_mode=None,
+        csf_inline_scales=bool(query.csf_inline_scales and sm89_csf_inline_enabled()),
+    )
+
+
 def _csf_default_config(query, config, device):
-    """Choose conservative SM120/SM121 scale and tile defaults from routing density."""
+    """Choose conservative SM89/SM120/SM121 scale and tile defaults from routing density."""
     if (
         not query.csf_inline_scales
         or device is None
-        or device.compute_capability not in {(12, 0), (12, 1)}
+        or device.compute_capability not in {(8, 9), (12, 0), (12, 1)}
+        or _is_sm89_w4a8_mx(query, device)
     ):
         return config
     from ._impl import _MOE_W4A8_PREFILL_CSF_INLINE_MIN_TOKENS
@@ -1775,6 +1885,10 @@ def _default_config(
                 "multi-recipe MoE requires an explicit default recipe route"
             )
         query = replace(query, quant_mode=non_a16[0])
+    if _is_sm89_w4a8_mx(query, device):
+        return _sm89_w4a8_default_config(query)
+    if _is_sm89_w8a8_mx(query, device):
+        return _sm89_w8a8_default_config(query)
     config = _heuristic_moe_decode_config(query, device)
     if config.backend == "w4a16":
         pinned_occ = _w4a16_small_m_occupancy_pinned(query)
@@ -2020,6 +2134,38 @@ def _launch_parameter_space(query, device):
 
 
 def _tuning_parameters(query, device):
+    if _is_sm89_w4a8_mx(query, device):
+        cfg = _sm89_w4a8_default_config(query)
+        return ParameterSpace.create(
+            TUNING.knobs,
+            values={
+                "backend": (cfg.backend,),
+                "route_planner": (cfg.route_planner,),
+                "max_active_clusters": (None,),
+                "dynamic_tile_m": (cfg.dynamic_tile_m,),
+                "dynamic_mma_warps": (None,),
+                "dynamic_route_mode": (cfg.dynamic_route_mode,),
+                "csf_inline_scales": (cfg.csf_inline_scales,),
+                "csf_inline_phase2": (False,),
+            },
+            autotune_effort=query.autotune_effort,
+        )
+    if _is_sm89_w8a8_mx(query, device):
+        cfg = _sm89_w8a8_default_config(query)
+        return ParameterSpace.create(
+            TUNING.knobs,
+            values={
+                "backend": (cfg.backend,),
+                "route_planner": (cfg.route_planner,),
+                "max_active_clusters": (None,),
+                "dynamic_tile_m": (cfg.dynamic_tile_m,),
+                "dynamic_mma_warps": (None,),
+                "dynamic_route_mode": (cfg.dynamic_route_mode,),
+                "csf_inline_scales": (False,),
+                "csf_inline_phase2": (False,),
+            },
+            autotune_effort=query.autotune_effort,
+        )
     launch_query = query
     if query.quant_mode == "multi":
         non_a16 = tuple(mode for mode in query.quant_modes if mode != "w4a16")

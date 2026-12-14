@@ -30,9 +30,13 @@
 
 from typing import Optional
 from b12x._lib.utils.dtypes import cutlass_to_torch_dtype
+from b12x._lib.sm80_pipeline import target_smem_arch
 from b12x._lib.utils.dtypes import get_cutlass_dtype
 import torch
-from b12x._lib.dense_gemm.buffers import _empty_dense_gemm_output
+from b12x._lib.dense_gemm.buffers import (
+    _empty_dense_gemm_output,
+    _require_current_stream,
+)
 from b12x._lib.dense_gemm.compile import _get_compiled_dense_gemm
 from b12x._lib.dense_gemm.config import (
     _DenseGemmPolicy,
@@ -86,6 +90,9 @@ def _dense_gemm_launch_flat(
     swizzle_cap: int = 16,
     split_k_all_m: bool = False,
 ) -> None:
+    # Also guard at custom-op execution: a traced stream handle can be stale.
+    if split_k_slices > 1:
+        _require_current_stream(a_tensor_gpu.device, stream_int)
     b_tile_major = b_tensor_gpu.ndim == 5
     policy = _DenseGemmPolicy(
         single_work_tile_per_cta=single_work_tile_per_cta,
@@ -115,7 +122,7 @@ def _dense_gemm_launch_flat(
         cluster_shape_mn=(cluster_shape_m, cluster_shape_n),
         policy=policy,
         sm_count=sm_count,
-        sm_version="sm_120",
+        sm_version=target_smem_arch(),
         load_path=load_path,
         swap_ab=swap_ab,
         sfb_k_reuse=sfb_k_reuse,
@@ -334,6 +341,8 @@ def _dense_gemm_launch_functional_op(
     swizzle_cap: int = 16,
     split_k_all_m: bool = False,
 ) -> torch.Tensor:
+    if split_k_slices > 1:
+        _require_current_stream(a_tensor_gpu.device, stream_int)
     m = int(a_tensor_gpu.shape[0])
     out = _empty_dense_gemm_output(
         m,

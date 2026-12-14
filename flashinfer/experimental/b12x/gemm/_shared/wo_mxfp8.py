@@ -10,13 +10,14 @@ import torch
 import triton
 import triton.language as tl
 
-from b12x._lib.dense_gemm.buffers import _cached_alpha_one
+from b12x._lib.dense_gemm.buffers import _cached_alpha_one, _require_current_stream
 from b12x._lib.dense_gemm.config import _WO_SPARK_MAX_SMS
 from b12x._lib.dense_gemm.policy import _select_default_dense_gemm_plan
 from b12x._lib.dense_gemm.execution import dense_gemm, dense_gemm_fused_quant_a
 from b12x._lib.dense_gemm.compile import dense_gemm_fused_quant_a_grouped
 from b12x._lib.scratch import (
     ScratchBufferSpec,
+    require_disjoint,
     scratch_buffer_spec,
     scratch_tensor,
 )
@@ -101,7 +102,8 @@ class MXFP8Rows:
     operand used by every fallback path. Immutable matrix weights may omit
     `scale_rows` when their kernels consume `scale_mma`; preparation/reference
     consumers can recover compact bytes with `materialize_mxfp8_scale_rows`.
-    Activation quantization destinations still require both scale buffers.
+    Prepared activation quantizers may omit `scale_rows` but always write
+    tiled `scale_mma` storage.
     """
 
     values: torch.Tensor
@@ -902,6 +904,50 @@ def _dtype_from_name(name: str) -> torch.dtype:
     return dtype
 
 
+def _wo_scale_rows_arg(out, write_rows, source, width, groups, *extra_inputs):
+    """Validate all stores against the live grid, including its compact group pitch."""
+    from b12x._lib.dense_gemm.layout import (
+        _require_dense_value,
+        check_mxfp8_outputs,
+        mxfp8_scale_view,
+    )
+
+    _require_current_stream(source.device, None)
+    tokens = source.shape[0]
+    rows = out.scale_rows if write_rows else None
+    if out.values is None or out.scale_mma is None or (write_rows and rows is None):
+        raise ValueError("WO quantization requires storage for every enabled store")
+    # Dense views may outlive a resize of their backing pool. Check the byte
+    # extent before constructing any more views or passing raw pointers.
+    for tensor in (source, *extra_inputs, out.values, rows, out.scale_mma):
+        if tensor is not None and (
+            (tensor.storage_offset() + tensor.numel()) * tensor.element_size()
+            > tensor.untyped_storage().nbytes()
+        ):
+            raise ValueError("WO quantization exceeds the backing storage")
+    values = out.values.unsqueeze(-1) if groups == 1 else out.values
+    _require_dense_value(
+        values, (tokens, width, groups), torch.float8_e4m3fn, source.device, "WO values"
+    )
+    mxfp8_scale_view(
+        out.scale_mma, tokens, width, source.device, groups=groups, allow_linear=False
+    )
+    if rows is not None and (
+        rows.shape != (groups, tokens, width // MXFP8_SCALE_VEC_SIZE)
+        or not rows.is_contiguous()
+        or rows.dtype not in (torch.uint8, torch.float8_e8m0fnu)
+        or rows.device != source.device
+        or rows.data_ptr() % 16
+    ):
+        raise ValueError("WO needs aligned, compact [groups, tokens, K/32] scale bytes")
+    check_mxfp8_outputs(values, rows, out.scale_mma)
+    for store in (values, rows, out.scale_mma):
+        if store is not None:
+            require_disjoint(store, (source, *extra_inputs), owner="WO destination")
+    # Only the no-row specialization may pass the MMA pointer as a dummy.
+    return (rows if write_rows else out.scale_mma).view(torch.uint8)
+
+
 @dataclass
 class _WOQuantizers:
     """Retained Triton launchers for one prepared WO invocation."""
@@ -929,14 +975,12 @@ class _WOQuantizers:
         chunks = self.a_chunks
         use_write_scale_rows = write_scale_rows or self.grouped_no_scale_rows is None
         launcher = self.grouped if use_write_scale_rows else self.grouped_no_scale_rows
-        if use_write_scale_rows and out.scale_rows is None:
-            raise ValueError(
-                "write_scale_rows=True requires out.scale_rows to be allocated"
-            )
-        scale_rows_arg = (
-            out.scale_rows.view(torch.uint8)
-            if out.scale_rows is not None
-            else out.scale_mma.view(torch.uint8)
+        scale_rows_arg = _wo_scale_rows_arg(
+            out,
+            use_write_scale_rows,
+            source_tgd,
+            source_tgd.shape[2],
+            source_tgd.shape[1],
         )
         launcher[
             (
@@ -982,21 +1026,15 @@ class _WOQuantizers:
         rope_dim: int,
         write_scale_rows: bool = True,
     ) -> None:
-        group_width = int(out.values.shape[1])
+        group_width = heads_per_group * (nope_dim + rope_dim)
         chunks = self.a_chunks
         tokens = int(o.shape[0])
         use_write_scale_rows = write_scale_rows or self.inv_rope_no_scale_rows is None
         launcher = (
             self.inv_rope if use_write_scale_rows else self.inv_rope_no_scale_rows
         )
-        if use_write_scale_rows and out.scale_rows is None:
-            raise ValueError(
-                "write_scale_rows=True requires out.scale_rows to be allocated"
-            )
-        scale_rows_arg = (
-            out.scale_rows.view(torch.uint8)
-            if out.scale_rows is not None
-            else out.scale_mma.view(torch.uint8)
+        scale_rows_arg = _wo_scale_rows_arg(
+            out, use_write_scale_rows, o, group_width, groups, positions, cos_sin_cache
         )
         launcher[(tokens, groups, group_width // 32 // chunks)](
             o,
@@ -1052,14 +1090,8 @@ class _WOQuantizers:
         launcher = (
             self.group_major if use_write_scale_rows else self.group_major_no_scale_rows
         )
-        if use_write_scale_rows and out.scale_rows is None:
-            raise ValueError(
-                "write_scale_rows=True requires out.scale_rows to be allocated"
-            )
-        scale_rows_arg = (
-            out.scale_rows.view(torch.uint8)
-            if out.scale_rows is not None
-            else out.scale_mma.view(torch.uint8)
+        scale_rows_arg = _wo_scale_rows_arg(
+            out, use_write_scale_rows, source_trg, width, 1
         )
         launcher[(tokens, width // 32 // chunks, 1)](
             source_trg,
@@ -1915,6 +1947,7 @@ def _check_mxfp8_rows_storage(
     k: int,
     num_groups: int,
     require_scale_rows: bool = True,
+    writable: bool = True,
 ) -> None:
     if require_scale_rows and out.scale_rows is None:
         raise ValueError("MXFP8 quantization destinations require compact row scales")
@@ -1975,18 +2008,21 @@ def _check_mxfp8_rows_storage(
             f"out.scale_rows must have shape {(num_groups, m, sf_k)}, "
             f"got {tuple(out.scale_rows.shape)}"
         )
-    expected_scale_mma = (
-        32,
-        4,
-        math.ceil(m / MXFP8_SCALE_ROW_TILE),
-        4,
-        math.ceil(sf_k / MXFP8_SCALE_K_TILE),
-        num_groups,
+    from b12x._lib.dense_gemm.layout import check_mxfp8_outputs, mxfp8_scale_view
+
+    # Only read-only weights may reuse one linear table for both fields.
+    mxfp8_scale_view(
+        out.scale_mma,
+        m,
+        k,
+        out.values.device,
+        groups=num_groups,
+        allow_linear=False if writable else None,
     )
-    if out.scale_mma.shape != expected_scale_mma:
-        raise ValueError(
-            f"out.scale_mma must have shape {expected_scale_mma}, got {tuple(out.scale_mma.shape)}"
-        )
+    if writable:
+        if out.scale_rows is not None and not out.scale_rows.is_contiguous():
+            raise ValueError("MXFP8 scale rows must be contiguous")
+        check_mxfp8_outputs(out.values, out.scale_rows, out.scale_mma)
 
 
 def quantize_wo_a_input_mxfp8(
@@ -2645,6 +2681,12 @@ def materialize_mxfp8_scale_rows(rows: MXFP8Rows) -> torch.Tensor:
         raise ValueError("MXFP8 values must have two or three logical dimensions")
     m, k = rows.values.shape[:2]
     groups = 1 if rows.values.ndim == 2 else rows.values.shape[2]
+    if (
+        k % MXFP8_SCALE_VEC_SIZE == 0
+        and rows.scale_mma.shape == (groups, m, k // MXFP8_SCALE_VEC_SIZE)
+        and rows.scale_mma.is_contiguous()
+    ):
+        return rows.scale_mma
     if k % MXFP8_SCALE_VEC_SIZE or rows.scale_mma.shape != (
         32,
         4,
@@ -2746,6 +2788,7 @@ def _check_wo_projection_weights(weights: WOProjectionMXFP8Weights) -> None:
         raise ValueError("WO projection dimensions must be positive")
     _check_mxfp8_rows_storage(
         weights.wo_a,
+        writable=False,
         m=weights.rank,
         k=weights.group_width,
         num_groups=weights.groups,
@@ -2753,6 +2796,7 @@ def _check_wo_projection_weights(weights: WOProjectionMXFP8Weights) -> None:
     )
     _check_mxfp8_rows_storage(
         weights.wo_b,
+        writable=False,
         m=weights.hidden,
         k=weights.rank * weights.groups,
         num_groups=1,
@@ -3115,6 +3159,7 @@ def wo_a_dense_gemm_mxfp8(
     if quantized_out is not None:
         _check_mxfp8_rows_storage(
             quantized_out,
+            require_scale_rows=False,
             m=tokens,
             k=rank * groups,
             num_groups=1,
@@ -3156,7 +3201,7 @@ def wo_a_dense_gemm_mxfp8(
                 (
                     None
                     if quantized_out.scale_rows is None
-                    else quantized_out.scale_rows.reshape(tokens, -1)
+                    else quantized_out.scale_rows.view(tokens, -1)
                 ),
                 quantized_out.scale_mma,
             )
@@ -3450,6 +3495,7 @@ def wo_projection_mxfp8(
     if x_q is None or tmp is None or tmp_q is None or output is None:
         raise TypeError("wo_projection_mxfp8 requires binding for caller-owned scratch")
 
+    _require_current_stream(source_tgd.device, stream)
     alpha_one = _cached_alpha_one(source_tgd.device)
     # WO-A stays on the standalone quantizer + GEMM; fusing quant into the
     # WO-A GEMM measured ~2x slower at M=1 (small N, deep K, per-n-tile
@@ -3524,6 +3570,7 @@ def _wo_projection_inv_rope_mxfp8_fused_op(
     # view graph value (which trips torch AOT merge_view_inputs under dynamic
     # shapes). Weight views passed in are static-shaped. Returns the contiguous
     # [tokens, hidden, 1] base.
+    _require_current_stream(o.device, stream_int)
     weights = WOProjectionMXFP8Weights(
         wo_a=MXFP8Rows(
             values=wo_a_values,

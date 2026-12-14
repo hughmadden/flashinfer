@@ -37,6 +37,7 @@ from b12x._lib.intrinsics.quantization import max_abs_32, quantize_block_fp8_mx
 from b12x._lib.runtime_control import (
     raise_if_kernel_resolution_frozen,
 )
+from b12x._lib.sm80_pipeline import target_is_pre_hopper
 from b12x._lib.utils.device import current_cuda_stream
 from b12x._lib.utils.pointers import make_ptr
 
@@ -78,7 +79,8 @@ class _MXFP8RowsQuantLaunch:
         self._warps_per_cta = self._threads // 32
         self._trellis_native_mma_order = bool(trellis_native_mma_order)
         self._min_amax = float(min_amax)
-        self._release_dependents = bool(release_dependents)
+        self._pre_hopper = target_is_pre_hopper()
+        self._release_dependents = bool(release_dependents) and not self._pre_hopper
         self._write_scale_rows = bool(write_scale_rows)
 
     @cute.jit
@@ -112,7 +114,7 @@ class _MXFP8RowsQuantLaunch:
         self.kernel(source, values_u32, scale_rows, scale_mma, m, source_k).launch(
             grid=(grid_x, 1, 1),
             block=[self._threads, 1, 1],
-            cluster=(1, 1, 1),
+            cluster=None if self._pre_hopper else (1, 1, 1),
             stream=stream,
         )
 
@@ -519,6 +521,7 @@ def _get_compiled_mxfp8_rows_quant(
         min_amax,
         release_dependents,
         write_scale_rows,
+        bool(launch._pre_hopper),
     )
     raise_if_kernel_resolution_frozen(
         "cute.compile",
@@ -699,7 +702,8 @@ class _SwiGLUMXFP8RowsQuantLaunch:
         self._swiglu_alpha = float(swiglu_alpha)
         self._swiglu_beta = float(swiglu_beta)
         self._min_amax = float(min_amax)
-        self._release_dependents = bool(release_dependents)
+        self._pre_hopper = target_is_pre_hopper()
+        self._release_dependents = bool(release_dependents) and not self._pre_hopper
         self._write_scale_rows = bool(write_scale_rows)
         self._vec_loads = (self._width % 8) == 0 and (self._k % 8) == 0
 
@@ -835,7 +839,7 @@ class _SwiGLUMXFP8RowsQuantLaunch:
         ).launch(
             grid=(grid_x, 1, 1),
             block=[self._threads, 1, 1],
-            cluster=(1, 1, 1),
+            cluster=None if self._pre_hopper else (1, 1, 1),
             stream=stream,
         )
 
@@ -1087,6 +1091,7 @@ def _get_compiled_swiglu_mxfp8_rows_quant(
         float(min_amax),
         bool(release_dependents),
         bool(write_scale_rows),
+        bool(launch._pre_hopper),
     )
     raise_if_kernel_resolution_frozen(
         "cute.compile",

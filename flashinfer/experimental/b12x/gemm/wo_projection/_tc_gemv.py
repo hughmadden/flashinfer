@@ -29,6 +29,7 @@ from b12x._lib.intrinsics.memory import (
 )
 from b12x._lib.intrinsics.mma import bf16_mma_m16n8k16_f32
 from b12x._lib.program_cache import program_cache
+from b12x._lib.sm80_pipeline import target_is_pre_hopper
 from b12x._lib.utils.device import (
     cuda_stream_from_int_or_current,
     current_cuda_stream,
@@ -46,15 +47,15 @@ from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 from b12x._lib.utils.pointers import make_ptr
 from b12x.gemm.blockscaled._mxfp8_tc_gemv import (
     _atomic_add_gpu_u32,
-    _e4m3x4_scaled_to_bf16x2x2_sm120,
-    _f8_128x4_offset,
+    _e4m3x8_scaled_to_bf16x2x4,
     _ld_global_cg_v4_f32,
     _load_u8,
     _load_v4_u32,
     _load_weight_v8_u32,
+    _scale_offset,
     _st_global_release_u32,
     _st_global_wb_v4_f32,
-    _ue8m0_to_bf16x2_sm120,
+    _ue8m0_to_scale,
     effective_mxfp8_tc_gemv_warps,
 )
 
@@ -193,8 +194,11 @@ class GroupedWoaTCGemvKernel:
         self.n_blocks_per_group = (self.rank + 15) // 16
         self.total_n_blocks = self.groups * self.n_blocks_per_group
         self.total_out_cols = self.groups * self.rank
+        self.sf_k = self.k // 32
         self.k_blocks4 = (self.k // 32 + 3) // 4
         self.s_group_bytes = ((self.rank + 127) // 128) * self.k_blocks4 * 512
+        self.s_group_bytes_linear = self.rank * self.sf_k
+        self._is_sm89 = target_is_pre_hopper()
         self.w_group_bytes = self.rank * self.k
         self.chunks_per_split = (self.k // 64) // self.split_k
         self.warps = effective_mxfp8_tc_gemv_warps(self.k, self.split_k, warps)
@@ -230,6 +234,7 @@ class GroupedWoaTCGemvKernel:
         x_row_bytes: Int64,
         x_group_bytes: Int64,
         cos_sin_stride: Int64,
+        linear_scales: Int32,
         stream: cuda.CUstream,
     ):
         launch_call = self.kernel(
@@ -245,6 +250,7 @@ class GroupedWoaTCGemvKernel:
             x_row_bytes,
             x_group_bytes,
             cos_sin_stride,
+            linear_scales,
         )
         if cutlass.const_expr(self.use_dsmem):
             launch_call.launch(
@@ -277,6 +283,7 @@ class GroupedWoaTCGemvKernel:
         x_row_bytes: Int64,
         x_group_bytes: Int64,
         cos_sin_stride: Int64,
+        linear_scales: Int32,
     ):
         tid, _, _ = cute.arch.thread_idx()
         gn_tile, k_split, _ = cute.arch.block_idx()
@@ -292,7 +299,12 @@ class GroupedWoaTCGemvKernel:
         row_b = cutlass.min(first_n + group + 8, Int32(self.rank - 1))
 
         w_base = Int64(w_u8.toint()) + Int64(g_idx) * Int64(self.w_group_bytes)
-        s_base = Int64(s_u8.toint()) + Int64(g_idx) * Int64(self.s_group_bytes)
+        s_group_stride = (
+            Int64(self.s_group_bytes_linear)
+            if linear_scales != Int32(0)
+            else Int64(self.s_group_bytes)
+        )
+        s_base = Int64(s_u8.toint()) + Int64(g_idx) * s_group_stride
         x_base = Int64(x.toint()) + Int64(g_idx) * x_group_bytes
         cs_base = Int64(cos_sin.toint())
 
@@ -324,31 +336,51 @@ class GroupedWoaTCGemvKernel:
             x_off = Int64(k_col) * Int64(2)
 
             pa0, pa1, pa2, pa3, pa4, pa5, pa6, pa7 = _load_weight_v8_u32(
-                w_base, w_base + Int64(row_a) * Int64(self.k) + w_off, self.use_pdl
+                w_base,
+                w_base + Int64(row_a) * Int64(self.k) + w_off,
+                self.use_pdl,
+                self._is_sm89,
             )
             pb0, pb1, pb2, pb3, pb4, pb5, pb6, pb7 = _load_weight_v8_u32(
-                w_base, w_base + Int64(row_b) * Int64(self.k) + w_off, self.use_pdl
+                w_base,
+                w_base + Int64(row_b) * Int64(self.k) + w_off,
+                self.use_pdl,
+                self._is_sm89,
             )
-            sa = _ue8m0_to_bf16x2_sm120(
+            sa = _ue8m0_to_scale(
                 _load_u8(
-                    s_base + _f8_128x4_offset(row_a, sf_g, self.k_blocks4), self.use_pdl
-                )
+                    s_base
+                    + _scale_offset(
+                        row_a, sf_g, self.k_blocks4, self.sf_k, linear_scales
+                    ),
+                    self.use_pdl,
+                ),
+                self._is_sm89,
             )
-            sb = _ue8m0_to_bf16x2_sm120(
+            sb = _ue8m0_to_scale(
                 _load_u8(
-                    s_base + _f8_128x4_offset(row_b, sf_g, self.k_blocks4), self.use_pdl
-                )
+                    s_base
+                    + _scale_offset(
+                        row_b, sf_g, self.k_blocks4, self.sf_k, linear_scales
+                    ),
+                    self.use_pdl,
+                ),
+                self._is_sm89,
             )
             pa_words = (pa0, pa1, pa2, pa3, pa4, pa5, pa6, pa7)
             pb_words = (pb0, pb1, pb2, pb3, pb4, pb5, pb6, pb7)
             for quarter in cutlass.range_constexpr(4):
-                wa0, wa1 = _e4m3x4_scaled_to_bf16x2x2_sm120(pa_words[quarter * 2], sa)
-                wa2, wa3 = _e4m3x4_scaled_to_bf16x2x2_sm120(
-                    pa_words[quarter * 2 + 1], sa
+                wa0, wa1, wa2, wa3 = _e4m3x8_scaled_to_bf16x2x4(
+                    pa_words[quarter * 2],
+                    pa_words[quarter * 2 + 1],
+                    sa,
+                    self._is_sm89,
                 )
-                wb0, wb1 = _e4m3x4_scaled_to_bf16x2x2_sm120(pb_words[quarter * 2], sb)
-                wb2, wb3 = _e4m3x4_scaled_to_bf16x2x2_sm120(
-                    pb_words[quarter * 2 + 1], sb
+                wb0, wb1, wb2, wb3 = _e4m3x8_scaled_to_bf16x2x4(
+                    pb_words[quarter * 2],
+                    pb_words[quarter * 2 + 1],
+                    sb,
+                    self._is_sm89,
                 )
                 h_off = x_off + Int64(quarter * 16)
                 head_d = (k_col + Int32(quarter * 8)) % Int32(self.head_dim)
@@ -417,29 +449,39 @@ class GroupedWoaTCGemvKernel:
             pb0, pb1, pb2, pb3 = ld_global_cs_v4_u32(
                 w_base + Int64(row_b) * Int64(self.k) + w_off
             )
-            sa = _ue8m0_to_bf16x2_sm120(
+            sa = _ue8m0_to_scale(
                 _load_u8(
-                    s_base + _f8_128x4_offset(row_a, sf_g, self.k_blocks4), self.use_pdl
-                )
+                    s_base
+                    + _scale_offset(
+                        row_a, sf_g, self.k_blocks4, self.sf_k, linear_scales
+                    ),
+                    self.use_pdl,
+                ),
+                self._is_sm89,
             )
-            sb = _ue8m0_to_bf16x2_sm120(
+            sb = _ue8m0_to_scale(
                 _load_u8(
-                    s_base + _f8_128x4_offset(row_b, sf_g, self.k_blocks4), self.use_pdl
-                )
+                    s_base
+                    + _scale_offset(
+                        row_b, sf_g, self.k_blocks4, self.sf_k, linear_scales
+                    ),
+                    self.use_pdl,
+                ),
+                self._is_sm89,
             )
 
             for half in cutlass.range_constexpr(2):
-                wa0, wa1 = _e4m3x4_scaled_to_bf16x2x2_sm120(
-                    pa0 if cutlass.const_expr(half == 0) else pa2, sa
+                wa0, wa1, wa2, wa3 = _e4m3x8_scaled_to_bf16x2x4(
+                    pa0 if cutlass.const_expr(half == 0) else pa2,
+                    pa1 if cutlass.const_expr(half == 0) else pa3,
+                    sa,
+                    self._is_sm89,
                 )
-                wa2, wa3 = _e4m3x4_scaled_to_bf16x2x2_sm120(
-                    pa1 if cutlass.const_expr(half == 0) else pa3, sa
-                )
-                wb0, wb1 = _e4m3x4_scaled_to_bf16x2x2_sm120(
-                    pb0 if cutlass.const_expr(half == 0) else pb2, sb
-                )
-                wb2, wb3 = _e4m3x4_scaled_to_bf16x2x2_sm120(
-                    pb1 if cutlass.const_expr(half == 0) else pb3, sb
+                wb0, wb1, wb2, wb3 = _e4m3x8_scaled_to_bf16x2x4(
+                    pb0 if cutlass.const_expr(half == 0) else pb2,
+                    pb1 if cutlass.const_expr(half == 0) else pb3,
+                    sb,
+                    self._is_sm89,
                 )
                 h_off = x_off + Int64(half * 16)
                 head_d = (k_col + Int32(half * 8)) % Int32(self.head_dim)
@@ -766,6 +808,7 @@ def _compile_grouped_woa_tc_gemv_cached(
         positions_dtype if fuse_inv_rope else "",
         use_pdl,
         use_dsmem,
+        kernel._is_sm89,
     )
     fake = (
         make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16),
@@ -790,9 +833,10 @@ def _compile_grouped_woa_tc_gemv_cached(
             Int64(groups * group_width * 2),
             Int64(group_width * 2),
             Int64(rope_dim),
+            Int32(0),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "gemm.wo_projection.grouped_woa_tc_gemv", 11, key
+                "gemm.wo_projection.grouped_woa_tc_gemv", 12, key
             ),
         )
 
@@ -810,6 +854,8 @@ def _compile_grouped_woa_tc_gemv_cached(
         scratch,
         flags,
         stream,
+        *,
+        linear_scales: bool = False,
     ):
         x_row_bytes, x_group_bytes = validate_a16_tc_gemv_source_strides(
             source,
@@ -907,6 +953,7 @@ def _compile_grouped_woa_tc_gemv_cached(
                 Int64(x_row_bytes),
                 Int64(x_group_bytes),
                 cs_stride,
+                Int32(1 if linear_scales else 0),
                 cu_stream,
             ),
         )

@@ -17,6 +17,7 @@ from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
 from b12x._lib.utils.device import current_cuda_stream, get_active_sm_count
 from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 from b12x._lib.utils.pointers import make_ptr
+from b12x.moe._shared.mxfp8_sidecars import validate_mxfp8_sidecars
 from b12x.moe._shared.kernels.w4a8_compact_projection import (
     W4A8CompactCoalesceRoutesKernel,
     W4A8CompactCoalescedFC1Kernel,
@@ -792,11 +793,11 @@ def launch_w4a8_compact_micro(
     """Run compact W4A8 projections and ordered route reduction into output."""
     if max_active_clusters is not None and max_active_clusters <= 0:
         raise ValueError("max_active_clusters must be positive when set")
-    has_prequant = (
-        not fuse_input_quantization
-        and prequant_a_values is not None
-        and prequant_a_scales is not None
+    has_prequant = validate_mxfp8_sidecars(
+        a, prequant_a_values, prequant_a_scales, scale_alignment=16
     )
+    if has_prequant and fuse_input_quantization:
+        raise ValueError("MXFP8 sidecars cannot be used with fused input quantization")
     if (
         (
             a.dtype != torch.bfloat16
@@ -842,19 +843,6 @@ def launch_w4a8_compact_micro(
     split_k_partials = region("split_k_partials")
     split_k_arrive = region("split_k_arrive")
     if has_prequant:
-        if (
-            prequant_a_values.dtype != torch.uint8
-            or prequant_a_scales.dtype != torch.uint8
-            or not prequant_a_values.is_contiguous()
-            or not prequant_a_scales.is_contiguous()
-            or prequant_a_values.device != a.device
-            or prequant_a_scales.device != a.device
-            or prequant_a_values.numel() < num_tokens * k
-            or prequant_a_scales.numel() < num_tokens * (k // 32)
-        ):
-            raise ValueError(
-                "prequantized MXFP8 buffers must be contiguous uint8 covering [tokens, K] and [tokens, K//32]"
-            )
         values = prequant_a_values
         scale_rows = prequant_a_scales
     else:

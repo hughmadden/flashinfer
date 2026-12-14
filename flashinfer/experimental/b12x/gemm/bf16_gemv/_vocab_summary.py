@@ -57,6 +57,7 @@ from b12x._lib.intrinsics.memory import (
 )
 from b12x._lib.intrinsics.mma import bf16_mma_m16n8k16_f32
 from b12x._lib.program_cache import program_cache
+from b12x._lib.sm80_pipeline import target_is_pre_hopper
 from b12x._lib.utils.device import current_cuda_stream
 from b12x._lib.utils.pointers import make_ptr
 
@@ -3090,7 +3091,12 @@ def bf16_gemv_vocab_summary_stage1(
         if (write_logits and logits_out is not None)
         else "bfloat16"
     )
-    if bucket > _SMALL_M_THRESHOLD and k % 64 == 0:
+    if (
+        bucket > _SMALL_M_THRESHOLD
+        and k % 64 == 0
+        and not target_is_pre_hopper()
+        and torch.cuda.get_device_capability(x.device)[0] >= 9
+    ):
         tma_tile_m = 64 if bucket <= 64 else 128
         launcher = _compile_vocab_summary_stage1_tma(
             int(x.device.index or 0),

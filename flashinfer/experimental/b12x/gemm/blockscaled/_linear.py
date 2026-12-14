@@ -150,6 +150,13 @@ def _mxfp8_scale_mma_from_input(
     else:
         scale_u8 = scale.view(torch.uint8)
 
+    if scale.ndim == 3:
+        from b12x._lib.gating import is_sm89
+        from b12x._lib.dense_gemm.layout import mxfp8_scale_view
+
+        if is_sm89(scale.device):
+            return mxfp8_scale_view(scale, rows, width, scale.device, allow_linear=True)
+
     compact_shape = (rows, logical_width // MXFP8_SCALE_VEC_SIZE)
     if scale.ndim == 2 and tuple(scale.shape) == compact_shape:
         padded_scale = _pad_scale_rows_k(

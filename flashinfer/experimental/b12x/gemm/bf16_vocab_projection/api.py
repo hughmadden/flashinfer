@@ -12,7 +12,7 @@ from ._tuning import Bf16VocabProjectionConfig, Bf16VocabProjectionQuery
 
 def is_supported(device=None) -> bool:
     """True on supported b12x devices with Triton available."""
-    return default_is_supported(device, requires=META.requires)
+    return default_is_supported(device, requires=META.requires, allow_sm89=True)
 
 
 __all__ = [
