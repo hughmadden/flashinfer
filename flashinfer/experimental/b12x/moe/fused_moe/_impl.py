@@ -15584,7 +15584,7 @@ def _get_dynamic_kernel(
         ),
         compile_spec=KernelCompileSpec.from_key(
             "integration.tp_moe.dynamic",
-            42,
+            43,
             cache_key,
         ),
         dsl_compile_options=dsl_compile_options,
