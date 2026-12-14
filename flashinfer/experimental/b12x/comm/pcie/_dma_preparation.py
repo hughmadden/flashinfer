@@ -176,6 +176,8 @@ class _DmaExecutionState:
             raise ValueError("DMA runtime rank or world size differs from preparation")
 
     def run(self, inp, *, out=None):
+        if self.runtime._fp8 != self.query.call["wire_mode"]:
+            raise ValueError("DMA wire mode differs from preparation")
         return self.runtime._run_prepared(inp, out=out, state=self)
 
     def run_all_gather(
@@ -304,6 +306,8 @@ def plan(
     if (runtime.rank, runtime.world_size) != (query.rank, query.world_size):
         raise ValueError("DMA query does not match its runtime channel")
 
+    if query.call["wire_mode"] != runtime._fp8:
+        raise ValueError("DMA wire mode differs from the agreed channel")
     payload = TUNING.encode_query(query)
 
     def compile_jobs(config, device):

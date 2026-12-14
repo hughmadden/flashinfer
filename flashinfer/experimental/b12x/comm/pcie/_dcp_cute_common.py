@@ -1,9 +1,7 @@
 """CuTe DSL primitives shared by the PCIe DCP collectives.
 
-The synchronization operations in this module intentionally spell the same
-PTX instructions as the former CUDA implementations.  In particular, these
-are system-scope operations: ordinary CuTe tensor loads/stores are not a safe
-substitute for CUDA-IPC communication between devices.
+CUDA-IPC communication between devices requires system-scope synchronization.
+Ordinary CuTe tensor loads and stores cannot replace these operations.
 """
 
 from __future__ import annotations
@@ -15,6 +13,8 @@ import cutlass.cute as cute
 from cutlass import Int32, Int64, Uint32
 from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass._mlir.dialects import llvm
+
+from b12x._lib.sm80_pipeline import target_is_pre_hopper
 
 
 _FLAG_STRIDE = 32
@@ -68,6 +68,11 @@ def _fence_acq_rel_sys(*, loc=None, ip=None) -> None:
 
 @dsl_user_op
 def _fence_acquire_sys(*, loc=None, ip=None) -> None:
+    # Acquire-only fences require SM90. Earlier targets need the stronger
+    # acquire-release fence at the same system scope, including non-polling warps.
+    if target_is_pre_hopper():
+        _fence_acq_rel_sys(loc=loc, ip=ip)
+        return
     llvm.inline_asm(
         None,
         [],

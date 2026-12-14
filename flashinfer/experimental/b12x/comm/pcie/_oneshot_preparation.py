@@ -31,9 +31,11 @@ from .pcie_oneshot import (
     IPC_SLAB_ALIGNMENT,
     _align_up,
     _eager_storage_shards,
+    _is_sm89_cuda_device,
     _is_weak_contiguous,
     _validate_plain_io,
 )
+from ._allreduce_policy import SM89_TP8_PULL
 from ._tuning import PcieConfig, PcieQuery, TUNING
 
 _PLAIN_SURFACES = frozenset(
@@ -373,10 +375,10 @@ def query_from_metadata(
         pack_elems = 16 // tensor.element_size()
         hidden_packs = int(tensor.shape[-1]) // pack_elems
         rows = tensor.numel() // int(tensor.shape[-1])
-        min_ctas = (hidden_packs + threads * 3 - 1) // (threads * 3)
-        override = int(os.getenv("B12X_PCIE_FUSED_CTAS_PER_ROW", "0"))
-        ctas = override if override > 0 else max(max(1, 3 // rows), min_ctas)
-        ctas = max(1, min(ctas, 36 // rows))
+        ctas = backend._fused_ctas_per_row(
+            native, tensor.device, mode, hidden_packs, rows, threads
+        )
+        blocks = backend._fused_blocks(native, tensor.device, mode, rows, ctas)
         launcher = {
             **_fused_semantics(
                 dtype,
@@ -401,7 +403,7 @@ def query_from_metadata(
             "hidden_packs": hidden_packs,
             "rows": rows,
             "ctas_per_row": ctas,
-            "blocks": min(rows * ctas, 36),
+            "blocks": blocks,
             "stage_input": stage_input,
         }
         registered = not stage_input
@@ -435,6 +437,8 @@ def query_from_metadata(
     payload_ready_max_blocks = int(getattr(runtime, "_payload_ready_max_blocks", 36))
     if payload_ready_max_blocks > 36:
         setup["payload_ready_max_blocks"] = payload_ready_max_blocks
+    if int(runtime.world_size) == 8 and _is_sm89_cuda_device(runtime.device):
+        setup["sm89_tp8_policy"] = SM89_TP8_PULL
     return PcieQuery(
         surface=surface,
         world_size=int(runtime.world_size),
@@ -518,10 +522,10 @@ def query_from_runtime(runtime, *, surface, call) -> PcieQuery:
         pack_elems = 16 // inp.element_size()
         hidden_packs = int(inp.shape[-1]) // pack_elems
         rows = inp.numel() // int(inp.shape[-1])
-        min_ctas = (hidden_packs + threads * 3 - 1) // (threads * 3)
-        override = int(os.getenv("B12X_PCIE_FUSED_CTAS_PER_ROW", "0"))
-        ctas = override if override > 0 else max(max(1, 3 // rows), min_ctas)
-        ctas = max(1, min(ctas, 36 // rows))
+        ctas = backend._fused_ctas_per_row(
+            native, inp.device, mode, hidden_packs, rows, threads
+        )
+        blocks = backend._fused_blocks(native, inp.device, mode, rows, ctas)
         launcher = {
             **_fused_semantics(
                 inp.dtype,
@@ -546,7 +550,7 @@ def query_from_runtime(runtime, *, surface, call) -> PcieQuery:
             "hidden_packs": hidden_packs,
             "rows": rows,
             "ctas_per_row": ctas,
-            "blocks": min(rows * ctas, 36),
+            "blocks": blocks,
             "stage_input": stage_input,
         }
     rank_data_nbytes, slab_nbytes, owned_slab_count = _owned_resident_layout(
@@ -579,6 +583,8 @@ def query_from_runtime(runtime, *, surface, call) -> PcieQuery:
     payload_ready_max_blocks = int(getattr(runtime, "_payload_ready_max_blocks", 36))
     if payload_ready_max_blocks > 36:
         setup["payload_ready_max_blocks"] = payload_ready_max_blocks
+    if int(runtime.world_size) == 8 and _is_sm89_cuda_device(runtime.device):
+        setup["sm89_tp8_policy"] = SM89_TP8_PULL
     return PcieQuery(
         surface=surface,
         world_size=int(runtime.world_size),
@@ -587,6 +593,16 @@ def query_from_runtime(runtime, *, surface, call) -> PcieQuery:
         call=FrozenMapping(launcher),
         setup=FrozenMapping(setup),
     )
+
+
+def _validate_target(query, device):
+    TUNING.validate_query(query, None)
+    if (
+        query.world_size == 8
+        and query.setup.get("sm89_tp8_policy") != SM89_TP8_PULL
+        and _is_sm89_cuda_device(device)
+    ):
+        raise ValueError("SM89 TP8 requires a precise pull declaration")
 
 
 @program_cache(scope="preparation")
@@ -601,6 +617,7 @@ def compile_oneshot_surface(query_payload, ordinal):
         call=FrozenMapping(payload["call"]),
         setup=FrozenMapping(payload["setup"]),
     )
+    _validate_target(query, torch.device("cuda", int(ordinal)))
     call, setup = dict(query.call), dict(query.setup)
     variants = tuple(tuple(value) for value in setup["variants"])
     with torch.cuda.device(int(ordinal)):
@@ -829,6 +846,8 @@ def _prepare_plain_call(
     *,
     inp: torch.Tensor,
     out: torch.Tensor,
+    addend: torch.Tensor | None = None,
+    live_rows: torch.Tensor | None = None,
     produce=None,
     reset=None,
     restore=None,
@@ -838,7 +857,7 @@ def _prepare_plain_call(
     _validate_plain_io(inp, out)
     state.bind_input(inp)
     return PreparedCall(
-        run=lambda: state.run_plain(inp, out),
+        run=lambda: state.run_plain(inp, out, addend=addend, live_rows=live_rows),
         output=out,
         produce=produce,
         reset=reset,
@@ -905,6 +924,7 @@ def plan(
         )
     if invocation:
         raise ValueError("oneshot invocation semantics belong in PcieQuery")
+    _validate_target(query, runtime.device)
 
     def materialize(selection, device):
         launchers = load_programs(

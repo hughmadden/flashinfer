@@ -571,6 +571,211 @@ def test_prepare_plain_graph_all_reduce_retains_immutable_plan(monkeypatch) -> N
     ] == [(True, 0, "tp2_remote_push_simple"), (True, 1, "tp2_remote_push_simple")]
 
 
+@pytest.mark.parametrize("rows", (1, 3, 4, 32, 64, 65, 128))
+@pytest.mark.parametrize("dtype", (torch.bfloat16, torch.float32))
+@pytest.mark.parametrize("trimmed", (False, True))
+def test_sm89_tp8_eager_and_capture_use_pull_even_with_payload_storage(
+    monkeypatch, rows, dtype, trimmed
+):
+    from b12x.comm.pcie import pcie_oneshot as native
+    from b12x.comm.pcie._allreduce_policy import tp8_bf16_transport
+
+    monkeypatch.setattr(native, "_is_sm89_cuda_device", lambda _: True)
+    state = _make_cute_state(8, eager_buffer_bytes=4 << 20)
+    state.plain_payload_ready_region_packs = 1 << 20
+    inp = torch.empty((rows, 5120), dtype=dtype)
+    configs = [
+        _CuTeOneshotBackend._plain_launch_config(
+            state, inp, graph_channel=graph, has_live_rows=trimmed
+        )
+        for graph in (False, True)
+    ]
+    assert configs[0] == configs[1]
+    assert configs[0][0] == "pull"
+    assert 0 < configs[0][2] <= native.ONESHOT_REQUIRED_SMS
+    assert tp8_bf16_transport(inp.nbytes, payload_ready=True) == "pull"
+    assert (
+        native._resolve_sm89_w11b_quant_min_packs(
+            None, dtype_name=str(dtype).split(".")[-1]
+        )
+        == 0
+    )
+
+
+@pytest.mark.parametrize("trimmed", (False, True))
+@pytest.mark.parametrize(
+    "dtype,addend",
+    [(torch.float32, False), (torch.bfloat16, False), (torch.bfloat16, True)],
+)
+def test_sm89_tp8_prepared_cached_eager_and_both_graph_biases(
+    monkeypatch, dtype, addend, trimmed
+):
+    from b12x.comm.pcie import _collective_tuning as collective
+    from b12x.comm.pcie import _oneshot_cute as kernels
+    from b12x.comm.pcie import _oneshot_preparation as prep
+    from b12x.comm.pcie import pcie_oneshot as native
+    from b12x.comm.pcie._allreduce_policy import SM89_TP8_PULL
+    from b12x.preparation import autotune_effort
+
+    monkeypatch.setattr(native, "_is_sm89_cuda_device", lambda _: True)
+    monkeypatch.setattr(prep, "_is_sm89_cuda_device", lambda _: True)
+    runtime = _make_runtime(world_size=8, eager=True)
+    _cpu_prepared_backend(monkeypatch, runtime)
+    inp = torch.empty((128, 5120), dtype=dtype)
+    out = torch.empty_like(inp)
+    surface = "OneshotAllReduce.all_reduce"
+    flags = dict(has_live_rows=trimmed, has_addend=addend)
+    query = prep.query_from_runtime(
+        runtime, surface=surface, call={"inp": inp, **flags}
+    )
+    assert query == prep.query_from_metadata(
+        runtime, surface=surface, dtype=dtype, shape=tuple(inp.shape), **flags
+    )
+    assert query.setup["sm89_tp8_policy"] == SM89_TP8_PULL
+    alternatives = collective.oneshot_alternatives(query, runtime)
+    assert tuple(alternatives) == ("pull",)
+    logical = collective.plan(alternatives, default="pull")
+    signature = collective._collective_signature(logical.query)
+    assert (
+        dict(signature["alternatives"]["pull"]["setup"]["sm89_tp8_policy"])[
+            "quant_min_packs"
+        ]
+        == 0
+    )
+    for effort in ("off", "default"):
+        with autotune_effort(effort):
+            space = collective.TUNING.configure(logical.query, device=None)
+            configs = [c for _, c in collective.TUNING.iterate(space)]
+            assert {c.implementation for c in configs} == {"pull"}
+            collective.TUNING.validate_config(
+                logical.query, logical.query.default, None
+            )
+            for transport in (
+                "hier4x2_sentinel_rsag",
+                "twoshot",
+                "remote_push_full",
+                "tp8_topo224_rsag",
+            ):
+                with pytest.raises(ValueError):
+                    collective.TUNING.validate_config(
+                        logical.query,
+                        collective.CollectiveConfig(
+                            implementation=transport, threads=256, blocks=8
+                        ),
+                        None,
+                    )
+
+    from dataclasses import replace
+    from b12x.preparation import FrozenMapping
+
+    for key, value in (
+        ("sm89_tp8_policy", (*SM89_TP8_PULL[:-1], ("synchronization", "relaxed"))),
+        ("hier4x2_quant_min_packs", 2560),
+        ("hier4x2_2stage_max_packs", 2560),
+    ):
+        stale = replace(query, setup=FrozenMapping({**query.setup, key: value}))
+        with pytest.raises(ValueError, match="policy"):
+            prep.plan(stale, runtime=runtime)
+        with pytest.raises(ValueError, match="policy"):
+            prep.compile_oneshot_surface(prep.TUNING.encode_query(stale), 0)
+    missing = dict(query.setup)
+    del missing["sm89_tp8_policy"]
+    stale = replace(query, setup=FrozenMapping(missing))
+    with pytest.raises(ValueError, match="precise pull declaration"):
+        prep.plan(stale, runtime=runtime)
+    with pytest.raises(ValueError, match="precise pull declaration"):
+        prep.compile_oneshot_surface(prep.TUNING.encode_query(stale), 0)
+    for key in ("transport", "eager_transport"):
+        stale = replace(
+            query, call=FrozenMapping({**query.call, key: "remote_push_full"})
+        )
+        with pytest.raises(ValueError, match="precise pull"):
+            prep.plan(stale, runtime=runtime)
+    # Resolve no environment controls after declaration, even on a cold compile.
+    monkeypatch.setenv("B12X_PCIE_HIER4X2_2STAGE_MAX_BYTES", "40960")
+    monkeypatch.setenv("B12X_ONESHOT_HIER4X2_QUANT", "auto")
+    compiled = []
+    executed = []
+
+    def compile_launcher(*args, **kwargs):
+        compiled.append((args[4:7], kwargs))
+        return lambda *values, **options: executed.append((args[4:7], options))
+
+    monkeypatch.setattr(kernels, "get_oneshot_launcher", compile_launcher)
+    payload = prep.TUNING.encode_query(query)
+    from b12x._lib.program_cache import PreparationProgramCache
+
+    cache = PreparationProgramCache()
+    try:
+        with cache.activate():
+            launchers = prep.compile_oneshot_surface(payload, 0)
+            assert prep.compile_oneshot_surface(payload, 0) is launchers
+        variants = [(False, 0), (True, 0), (True, 1)]
+        assert compiled == [((*variant, "pull"), flags) for variant in variants]
+        state = prep._OneshotExecutionState(query, runtime, launchers)
+        state.bind_input(inp)
+        live_rows = torch.tensor([64], dtype=torch.int32) if trimmed else None
+        extra = torch.ones_like(inp) if addend else None
+        owner = runtime._ext._state(runtime._ptr)
+        for device_slots, bias in variants:
+            owner.device_slot_selection = device_slots
+            owner.slot_bias = bias
+            state.run_plain(inp, out, addend=extra, live_rows=live_rows)
+        assert [key for key, _ in executed] == [
+            (*variant, "pull") for variant in variants
+        ]
+        for _, options in executed:
+            if trimmed:
+                assert options["live_rows_address"] == live_rows.data_ptr()
+                assert options["row_packs"] == 5120 * dtype.itemsize // 16
+            if addend:
+                assert options["addend_address"] == extra.data_ptr()
+    finally:
+        cache.clear()
+        runtime.close()
+
+
+@pytest.mark.parametrize("world", (4, 8))
+@pytest.mark.parametrize("addend", (False, True))
+def test_reduction_reference_checks_cancellation_and_zero_bits(world, addend):
+    from b12x.comm.pcie._benchmark import _ReductionInputs, _reduction_reference
+
+    query = SimpleNamespace(world_size=world, rank=0, call={"has_addend": addend})
+    reference = _reduction_reference(query, (1, 8), torch.bfloat16, "cpu", False)
+    fixture = SimpleNamespace(
+        reference=reference,
+        step=0,
+        fused=False,
+        state=SimpleNamespace(query=query),
+        out=reference.expected[0].clone(),
+    )
+    assert fixture.out[0, 0].item() == 1 / 256
+    _ReductionInputs.validate(fixture)
+    fixture.out[0, 0] = 0
+    with pytest.raises(AssertionError):
+        _ReductionInputs.validate(fixture)
+    if not addend:
+        fixture.step = 1
+        fixture.out.zero_()
+        _ReductionInputs.validate(fixture)
+        fixture.out[0, 0] = -0.0
+        with pytest.raises(AssertionError):
+            _ReductionInputs.validate(fixture)
+
+
+def test_canonical_bf16x2_does_not_change_nonzero_lanes(monkeypatch):
+    from inspect import unwrap
+    from b12x.comm.pcie import _cute_intrinsics as ops
+
+    # Evaluate both packed lanes as host integers without creating a CUDA context.
+    monkeypatch.setattr(ops, "Uint32", int)
+    canonical = unwrap(ops.canonical_bf16x2)
+    for word in range(1 << 16):
+        expected = 0 if word == 0x8000 else word
+        assert canonical(word | 0x80000000) == expected
+        assert canonical(word << 16 | 0x8000) == expected << 16
+
+
 def test_capture_binds_unseen_shape_for_a_prepared_launcher(monkeypatch) -> None:
     monkeypatch.setenv("B12X_PCIE_TP2_PLAIN_REMOTE_PUSH", "1")
     monkeypatch.setattr(
@@ -1594,6 +1799,67 @@ def test_import_status_exchange_failure_retains_imports_for_retry(monkeypatch):
     assert ipc.closed == [2000]
     assert ipc.freed == [1000]
     assert _RETAINED_FAILED_IPC_EXPORTS == {}
+
+
+@pytest.mark.parametrize("failed_vote", [None, "open", "classification", "unmap"])
+def test_import_retry_consults_provider_even_without_returned_pointers(
+    monkeypatch, failed_vote
+):
+    from b12x.comm.pcie import pcie_oneshot
+    from b12x.comm.pcie._cuda_ipc import CudaRTError
+
+    freed = []
+    open_error = CudaRTError("cudaIpcOpenMemHandle", 711, "peer resources exhausted")
+
+    def fail_open(handle):
+        raise open_error
+
+    def veto():
+        raise RuntimeError("import still mapped")
+
+    ipc = SimpleNamespace(
+        cudaMalloc=lambda size: 1000,
+        cudaIpcGetMemHandleBytes=lambda ptr: b"local",
+        cudaIpcOpenMemHandleBytes=fail_open,
+        check_ipc_export_release=veto,
+        cudaFree=freed.append,
+    )
+    votes = iter(("gate", "prepare", "open", "classification", "unmap"))
+    retry_votes = []
+
+    def exchange(local, group):
+        if isinstance(local, bytes):
+            return [local, b"remote"]
+        if next(votes, "free") == failed_vote:
+            raise RuntimeError("vote interrupted")
+        return [local, ()]
+
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda group: 2)
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda group: 0)
+    monkeypatch.setattr(pcie_oneshot, "_broadcast_gather_object", exchange)
+    with pytest.raises(RuntimeError) as caught:
+        PCIeOneshotAllReduce._allocate_shared_buffer(
+            object(), 256, zero_fill=False, ipc=ipc
+        )
+    assert not isinstance(caught.value, pcie_oneshot.DirectMappingUnavailable)
+    assert caught.value.__cause__.__cause__ is open_error
+    if failed_vote == "classification":
+        assert any("vote interrupted" in note for note in caught.value.__notes__)
+    if failed_vote is None:
+        assert "rollback unmap" in str(caught.value)
+    retained = caught.value.retryable_setup
+    assert retained.state == "unmap" and not retained.remote_ptrs
+
+    def retry_exchange(local, group):
+        retry_votes.append(local)
+        return [local, ()]
+
+    monkeypatch.setattr(pcie_oneshot, "_broadcast_gather_object", retry_exchange)
+    with pytest.raises(RuntimeError, match="retry unmap.*import still mapped"):
+        retained.retry()
+    assert len(retry_votes) == 1 and retry_votes[0]
+    assert not freed and retained.local_ptr == 1000
+    assert _RETAINED_FAILED_IPC_EXPORTS[retained.key] is retained
 
 
 def test_failed_native_cleanup_is_owned_and_retried_before_export_free(monkeypatch):
@@ -3377,6 +3643,8 @@ def test_remote_ipc_classification_coordinates_rollback(monkeypatch, verdict):
             object(), 256, zero_fill=True, ipc=IPC()
         )
     assert isinstance(caught.value, DirectMappingUnavailable) == (verdict == "eligible")
+    if verdict == "exchange_failure":
+        assert str(caught.value.__cause__) == "classification exchange failed"
     if verdict in ("exchange_failure", "malformed"):
         assert events == []
         assert caught.value.retryable_setup.remote_ptrs == [2000]

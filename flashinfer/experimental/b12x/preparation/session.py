@@ -55,6 +55,8 @@ from ._discovery import discovery_key, discovery_record, restore_discovery
 from ._measurement import (
     COLLECTIVE_MAX_ROUNDS,
     DEFAULT_SAMPLES,
+    _check_queued_gate,
+    _queued_gate,
     rounds_for_race,
 )
 from ._ledger import RaceLedger
@@ -78,7 +80,12 @@ from .types import (
     TuningRequirement,
     _CompositePlan,
     _Prepared,
+    _DRAIN_OWNERS,
     _close_all,
+    _confirm_drain,
+    check_cuda_work,
+    cuda_work_quarantined,
+    quarantine_cuda_work,
     _plan_scope,
     _prime,
     _set_lazy_preparer,
@@ -152,10 +159,12 @@ class _TuningBatch:
 class _CallGuard:
     """Run a prepared call's restore and close callbacks at most once each."""
 
-    def __init__(self, call):
+    def __init__(self, call, *owners):
         if not isinstance(call, PreparedCall):
             raise TypeError("call factory must return PreparedCall")
-        self.call = call
+        # A suspended trial may have no published plan or result yet.
+        self.call, self._owners = call, owners
+        _DRAIN_OWNERS.add(self)
         self._restored = self._closed = False
 
     def restore(self):
@@ -173,9 +182,11 @@ class _CallGuard:
 
     def finish(self):
         try:
-            _close_all((self.restore, self.close))
+            _close_all((self.restore, self.close), independent=True)
         finally:
-            self.call = None
+            if not cuda_work_quarantined():
+                self.call = None
+                self._owners = ()
 
 
 @dataclass
@@ -193,7 +204,8 @@ class _Trial:
         try:
             self.guard.finish()
         finally:
-            self.call = self.state = self.retained = None
+            if not cuda_work_quarantined():
+                self.call = self.state = self.retained = None
 
 
 # Local metadata and GPU steps share one time slice. Collective readiness and
@@ -770,6 +782,8 @@ class PreparationSession:
         Prepare-call factories, synchronization, program checks, resource
         retention, and restore/close hooks run regardless of this setting.
         """
+        check_cuda_work()
+        _DRAIN_OWNERS.add(self)
         if type(prime) is not bool:
             raise TypeError("prime must be a bool")
         self.prime = prime
@@ -939,12 +953,14 @@ class PreparationSession:
         """Reject use from another thread or after the session closes."""
         self._check_thread()
 
-    def _check_thread(self):
+    def _check_thread(self, *, allow_owner=False):
         """Reject use from another thread or after the session closes."""
         if threading.get_ident() != self._thread:
             raise RuntimeError("only cancel_tuning may run on another thread")
+        check_cuda_work()
         if self.state == "CLOSED":
             raise RuntimeError("preparation session is closed")
+        self._check_queued_gate(allow_owner=allow_owner)
 
     def selection_cache(self):
         """Return the session selection cache, creating it for CUDA devices."""
@@ -984,16 +1000,29 @@ class PreparationSession:
 
         return torch.cuda.device(self.device.ordinal)
 
+    def _check_queued_gate(self, *, allow_owner=False):
+        # A callback running inside the generator cannot close or advance it.
+        suspended = allow_owner and self._job is not None and not self._job._steps.gi_running
+        _check_queued_gate(
+            self.device.ordinal,
+            allowed_owner=self.session_id if suspended else None,
+            session_thread=self._thread,
+        )
+
+    def _queued_gate(self):
+        return _queued_gate(self.device.ordinal, self.session_id)
+
     def synchronize(self) -> None:
         """Synchronize the preparation device when it is CUDA-backed."""
-        self._synchronize()
+        self._check_queued_gate()
+        _confirm_drain(self._synchronize, self)
 
     def _synchronize(self):
         """Synchronize the preparation device when it is CUDA-backed."""
         if self.device.ordinal is not None:
             import torch
 
-            torch.cuda.synchronize(self.device.ordinal)
+            _confirm_drain(lambda: torch.cuda.synchronize(self.device.ordinal), self)
 
     def begin(self, requests, *, autotune=None, selected_configs=None):
         """Start a job, optionally replacing scalar plans' selected configurations.
@@ -1093,6 +1122,19 @@ class PreparationSession:
         ):
             raise ValueError("collective preparation requires a coordinator")
         job = self.begin(requests, autotune=autotune, selected_configs=selected_configs)
+        try:
+            return self._drive_job(job, coordinator, progress)
+        except BaseException as error:
+            # A coordinator can fail while the sampler is suspended inside
+            # hold(). Unwind it here, not at GC or after a device wait.
+            if job._gated_measurement is not None:
+                try:
+                    job.close()
+                except BaseException as cleanup:
+                    error.add_note(f"measurement cleanup failed: {cleanup!r}")
+            raise
+
+    def _drive_job(self, job, coordinator, progress):
         authorization = {}
         while True:
             state = job.advance(**authorization)
@@ -1234,13 +1276,17 @@ class PreparationSession:
         if prepared.users or prepared.closed:
             return
         prepared.closed = True
-        closers, prepared.closers = prepared.closers, ()
+        closers = prepared.closers
         try:
-            _close_all(closers)
+            _close_all(closers, independent=True)
         finally:
-            prepared.retained = None
-            prepared.state = None
-            prepared.owners = ()
+            if cuda_work_quarantined():
+                quarantine_cuda_work(prepared)
+            else:
+                prepared.closers = ()
+                prepared.retained = None
+                prepared.state = None
+                prepared.owners = ()
 
     def release(self, plan):
         """Drop a plan's prepared state; destroy graphs that replay it first."""
@@ -1273,8 +1319,9 @@ class PreparationSession:
         ]
         if not closers:
             return
+        self.synchronize()
         try:
-            _close_all((self._synchronize, *closers))
+            _close_all(closers, independent=True)
         finally:
             _close_all((self._reclaim_programs,))
 
@@ -1295,8 +1342,10 @@ class PreparationSession:
         No-op when ``reclaim_programs=False`` (including during ``release()``
         and ``close()``).
         """
+        check_cuda_work()
         if not self.reclaim_programs_enabled:
             return
+        self._check_queued_gate()  # CUDA library unload can wait for queued work.
         timing = PreparationTiming("cleanup", rank=self._tuning_rank)
         keep = frozenset(
             program
@@ -1335,11 +1384,19 @@ class PreparationSession:
         """Release preparation resources and mark the session closed."""
         if self.state == "CLOSED":
             return
-        self._check_thread()
-        synchronize = bool(self._plans) or self._job is not None
-        closers = []
+        if cuda_work_quarantined():
+            if self._job is not None:
+                self._job.close()
+            return
+        self._check_thread(allow_owner=True)
+        # A suspended measurement may hold a host gate. Unwind the job before
+        # synchronizing; queued samples cannot complete with the gate closed.
         if self._job is not None:
-            closers.append(self._job.close)
+            self._job.close()
+            check_cuda_work()
+        if self._plans:
+            self.synchronize()
+        closers = []
         if self._pool is not None:
             pool, self._pool = self._pool, None
             pool.cancel_optional()
@@ -1362,12 +1419,13 @@ class PreparationSession:
             closers.append(cache.close)
         self.state = "CLOSED"
         try:
-            _close_all(((self._synchronize,) if synchronize else ()) + tuple(closers))
+            _close_all(closers, independent=True)
         finally:
-            self._plans.clear()
-            self._shared.clear()
-            self._enumeration_cache.clear()
-            self._described_candidates.clear()
+            if not cuda_work_quarantined():
+                self._plans.clear()
+                self._shared.clear()
+                self._enumeration_cache.clear()
+                self._described_candidates.clear()
             _close_all((self._reclaim_programs,))
 
     def __enter__(self):
@@ -1392,6 +1450,7 @@ class PreparationJob:
         self.autotune = autotune
         self._selected_configs = dict(selected_configs or {})
         self._steps = self._run()
+        self._gated_measurement = None
         self._blocked = None
         self._result = None
         self._error = None
@@ -1576,7 +1635,9 @@ class PreparationJob:
                     collective_tuning=collective_tuning,
                 )
         finally:
-            if self._result is not None or self._closed:
+            if cuda_work_quarantined():
+                quarantine_cuda_work(self)
+            elif self._result is not None or self._closed:
                 self._program_cache.clear()
             self._timing.add("advance", time.perf_counter() - started)
             self._timing.record(
@@ -1595,7 +1656,7 @@ class PreparationJob:
         self, *, collective_key=None, tuning=None, cache=None, collective_tuning=None
     ):
         """Run work until it reaches a readiness boundary or time slice."""
-        self.session._check_thread()
+        self.session._check_thread(allow_owner=self.session._job is self)
         if self._error is not None:
             raise self._error
         if self._result is not None:
@@ -1764,9 +1825,22 @@ class PreparationJob:
     def close(self):
         if self._closed:
             return
+        if cuda_work_quarantined():
+            # Releasing an already queued host wait is mandatory even when a
+            # different failure has barred the usual generator cleanup chain.
+            if self._gated_measurement is not None:
+                quarantine_cuda_work(self)
+                self._gated_measurement.close()
+            return
+        self.session._check_queued_gate(allow_owner=self.session._job is self)
         self._closed = True
+        # Closing the generator releases any measurement gate. A partially
+        # installed job may still own queued bind or restore work.
+        self._steps.close()
+        if self._result is None:
+            self.session.synchronize()
         self._release_race_resources()
-        closers = [self._steps.close, *reversed(self._temporaries)]
+        closers = list(reversed(self._temporaries))
         self._temporaries.clear()
         closers.extend(lock.release for lock in list(self._discovery_locks))
         self._discovery_locks.clear()
@@ -1789,9 +1863,10 @@ class PreparationJob:
             closers.append(lambda: pool.close(terminate=self._error is not None))
         self.session._job = None
         try:
-            _close_all(closers)
+            _close_all(closers, independent=True)
         finally:
-            self._program_cache.clear()
+            if not cuda_work_quarantined():
+                self._program_cache.clear()
             snapshot, self._cache_snapshot = self._cache_snapshot, None
             if self._result is None:
                 if snapshot is None:
@@ -1906,6 +1981,8 @@ class PreparationJob:
             return False
         self._validate_retained_scratch(obligation, prepared)
         previous = plan._prepared
+        if previous is not None and previous is not prepared:
+            self.session.synchronize()
         prepared.users.append(plan)
         plan._install(prepared)
         if previous is not None and previous is not prepared:
@@ -2660,13 +2737,13 @@ class PreparationJob:
             return
         from b12x._lib.program_cache import reclaim_device_memory
 
-        if release_eviction:
-            self._release_race_resources()
         # evict_unretained() and reclaim_device_memory() also union
         # retained_program_keys(), keeping live trials' programs and stack limits
         # intact even during mid-batch OOM recovery.
         keep = self._retained_programs() | extra_keep
-        self.session._synchronize()
+        self.session.synchronize()
+        if release_eviction:
+            self._release_race_resources()
         if clear_cache:
             self._program_cache.clear()
         evict_unretained(keep)
@@ -2783,7 +2860,7 @@ class PreparationJob:
                                     f"preparation left unloaded programs for "
                                     f"{request.name}: {', '.join(unloaded)}"
                                 )
-                            guard = _CallGuard(call)
+                            guard = _CallGuard(call, state, retained)
                             self._temporaries.append(guard.finish)
                     if rejected is None:
                         try:
@@ -2798,10 +2875,23 @@ class PreparationJob:
                                 raise
                             rejected = error
                     if rejected is None and synchronize:
-                        self.session._synchronize()
+                        self.session.synchronize()
                 except _CandidateLaunchRejected:
                     raise
-                except Exception as error:
+                except BaseException as error:
+                    if cuda_work_quarantined():
+                        quarantine_cuda_work(self, state, retained, call)
+                        raise
+                    # A failed producer or factory can already have submitted work.
+                    # Keep even unpublished owners until the device confirms drain.
+                    try:
+                        self.session.synchronize()
+                    except BaseException as drain:
+                        quarantine_cuda_work(self, state, retained, call)
+                        error.add_note(f"preparation drain failed: {drain!r}")
+                        raise error from None
+                    if not isinstance(error, Exception):
+                        raise
                     if (
                         attempt == 0
                         and self.session.reclaim_programs_enabled
@@ -2818,7 +2908,11 @@ class PreparationJob:
                     # runs outside the retriable handler so its failures stay fatal
                     # while preserving prepare error context.
                     try:
-                        self.session._synchronize()
+                        self.session.synchronize()
+                    except BaseException as drain:
+                        quarantine_cuda_work(self, state, retained, call)
+                        raise drain from rejected
+                    try:
                         if guard is not None:
                             guard.finish()
                             self._temporaries.remove(guard.finish)
@@ -2836,7 +2930,6 @@ class PreparationJob:
                     # retain_compiled_programs() and reclaiming device memory.
                     if guard is not None:
                         try:
-                            self.session._synchronize()
                             guard.finish()
                             self._temporaries.remove(guard.finish)
                             guard = None
@@ -3010,8 +3103,13 @@ class PreparationJob:
                 adaptive_repeats=adaptive_repeats,
                 sample_exchange=sample_exchange,
                 launch_exchange=launch_exchange,
+                gate_scope=(
+                    self.session._queued_gate if launch_exchange is not None else nullcontext
+                ),
                 sample_observer=sample_observer,
             )
+            if launch_exchange is not None:
+                self._gated_measurement = measuring
             response = None
             while sample_exchange is not None or not self.session._stop.is_set():
                 try:
@@ -3023,8 +3121,12 @@ class PreparationJob:
                 response = yield "gpu" if signal is None else signal
             return None
         finally:
+            self._gated_measurement = None
+            if cuda_work_quarantined() and measuring is not None:
+                quarantine_cuda_work(self, race)
+                measuring.close()
             closers = []
-            for generator in (steps, measuring):
+            for generator in (measuring, steps):
                 if generator is not None:
                     closers.append(generator.close)
             if race is not None:
@@ -3444,11 +3546,23 @@ class PreparationJob:
             completed = True
             return selection
         finally:
-            closers = [self.session._synchronize, discard_prefetched_cute_objects]
-            closers.extend(trial.close for trial in live)
-            _close_all(closers)
-            if completed:
-                self._maybe_reclaim_device_pressure()
+            # A failed drain must not retire the champion or evict trial code.
+            if not cuda_work_quarantined():
+                try:
+                    self.session.synchronize()
+                except BaseException as drain:
+                    quarantine_cuda_work(self, live)
+                    primary = drain.__context__
+                    if primary is None or isinstance(primary, GeneratorExit):
+                        raise
+                    primary.add_note(f"race drain failed: {drain!r}")
+                else:
+                    _close_all(
+                        (discard_prefetched_cute_objects, *(trial.close for trial in live)),
+                        independent=True,
+                    )
+                    if completed:
+                        self._maybe_reclaim_device_pressure()
 
     def _publish(
         self,
@@ -3753,10 +3867,11 @@ class PreparationJob:
                 plans=self._plans_by_name,
                 benchmark_calls=self._benchmark_calls,
                 benchmark_closers=self._benchmark_closers,
+                benchmark_drain=self.session.synchronize,
             )
             self._benchmark_closers = []
             closers, self._temporaries = self._temporaries, []
-            _close_all(reversed(closers))
+            _close_all(reversed(closers), independent=True)
             return result
         requests, composites = self._expand()
         groups = _coalesce_requests(requests)
@@ -3898,7 +4013,6 @@ class PreparationJob:
                 request, None, state, None, None, programs, variants=plan.variants
             )
             yield "metadata"
-        self._release_race_resources()
         self._phase = "finishing"
         summary = yield from self.session._drain()
         if summary is not None:
@@ -3906,7 +4020,8 @@ class PreparationJob:
         from b12x._lib.program_cache import evict_unretained
 
         keep = self._retained_programs()
-        self.session._synchronize()
+        self.session.synchronize()
+        self._release_race_resources()
         self._program_cache.clear()
         if self.session.reclaim_programs_enabled:
             evict_unretained(keep)
@@ -3915,6 +4030,7 @@ class PreparationJob:
             coverage=self._coverage,
             benchmark_calls=self._benchmark_calls,
             benchmark_closers=self._benchmark_closers,
+            benchmark_drain=self.session.synchronize,
             cache_hits=self._cache_hits,
             benchmarked_candidates=self._benchmarked,
             restored_candidates=self._restored,
@@ -3931,14 +4047,14 @@ class PreparationJob:
         )
         self._benchmark_closers = []
         closers, self._temporaries = self._temporaries, []
-        _close_all(reversed(closers))
+        _close_all(reversed(closers), independent=True)
         del closers
         if self._benchmarked and self.session.reclaim_programs_enabled:
             # Losing candidates were launched: their executables are now
             # unreferenced and their local memory growth is undone.
             from b12x._lib.program_cache import reclaim_device_memory
 
-            self.session._synchronize()
+            self.session.synchronize()
             with self.session._gpu_scope():
                 reclaim_device_memory(keep, stack_limit=self._stack_limit)
         return result

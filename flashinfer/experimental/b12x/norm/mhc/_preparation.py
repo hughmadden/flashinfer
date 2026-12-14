@@ -33,6 +33,9 @@ from ._tuning import (
 
 _CONTROL_NAMES = (
     "B12X_AUTOTUNE_EFFORT",
+    "B12X_MHC_SM89_W10C",
+    "B12X_MHC_SM89_W12B",
+    "B12X_MHC_SM89_FUSED_PREFILL",
     "B12X_MHC_PREFILL_TF32_MMA",
     "B12X_MHC_PREFILL_BF16_MMA",
     "B12X_MHC_PREFILL_BF16_MIN_TOKENS",
@@ -358,6 +361,10 @@ def _compile_mhc(query_payload, config_payload, native_payload, ordinal):
         if native.route == "tf32_fused":
             from . import _fused_tf32
 
+            sm89_w12b = (
+                query.controls.get("B12X_MHC_SM89_W10C", "1") != "0"
+                and query.controls.get("B12X_MHC_SM89_W12B", "1") != "0"
+            )
             mix = operands["mix"] if query.lagged_mix else None
             y = operands["y"] if query.lagged_mix else x
             programs["partial"] = _fused_tf32.partial(
@@ -375,6 +382,7 @@ def _compile_mhc(query_payload, config_payload, native_payload, ordinal):
                 k_splits=config.projection_k_splits,
                 fuse_norm=query.has_norm_weight,
                 lagged=query.lagged_mix,
+                sm89_w12b=sm89_w12b,
                 use_pdl=native.fused_pdl,
             )
             programs["finalize"] = _fused_tf32.finalize(
@@ -390,6 +398,8 @@ def _compile_mhc(query_payload, config_payload, native_payload, ordinal):
                 pre_out=mix,
                 k_splits=config.projection_k_splits,
                 lagged=query.lagged_mix,
+                tile_m=config.projection_tile_m,
+                sm89_w12b=sm89_w12b,
                 use_pdl=native.fused_pdl,
                 **_fused_numerics(query),
             )
@@ -485,6 +495,7 @@ def _compile_mhc(query_payload, config_payload, native_payload, ordinal):
                                 out=out,
                                 fn=fn,
                                 partials=partials,
+                                split_fp32_fn=query.lagged_mix,
                                 **_projection_options(config),
                             )
                         )
@@ -550,6 +561,7 @@ def _compile_mhc(query_payload, config_payload, native_payload, ordinal):
                     out=out,
                     fn=fn,
                     partials=partials,
+                    split_fp32_fn=True,
                     **_projection_options(config),
                 )
             elif query.operation == "pre" and native.route == "tf32_gram_proj":
@@ -811,6 +823,7 @@ def _launchers(query, config, native, programs):
                     _fused_tf32.finalize,
                     k_splits=config.projection_k_splits,
                     lagged=query.lagged_mix,
+                    tile_m=config.projection_tile_m,
                     use_pdl=native.fused_pdl,
                     _prepared=programs["finalize"],
                     **_fused_numerics(query),

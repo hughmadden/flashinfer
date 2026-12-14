@@ -110,6 +110,10 @@ def _validate_query(query: DsaIndexerQuery, _device: DeviceIdentity | None) -> N
     validate_reserve_sms(query.reserve_sms, name="DSA reserve_sms")
     validate_active_sm_count(query.active_sm_count, name="DSA active_sm_count")
     if _device is not None:
+        if _device.compute_capability not in ((12, 0), (12, 1)) and not (
+            _device.compute_capability == (8, 9) and query.cache_format == "mxfp4"
+        ):
+            raise ValueError("DSA requires SM120 or SM121, or SM89 with MXFP4")
         if query.active_sm_count > int(_device.sm_count):
             raise ValueError("DSA active_sm_count exceeds device SM count")
         effective_device_sms(query, _device)

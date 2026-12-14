@@ -12,6 +12,7 @@ if TYPE_CHECKING:
     from b12x.preparation import Plan
 
 from b12x.attention._shared.mla.compressed_config import (
+    _v41_decode_maps_in_grid,
     compressed_sparse_mla_split_config_for_contract,
 )
 from b12x.attention._shared.mla.compressed_reference import (
@@ -314,7 +315,9 @@ def _mapped_index_width(caps, execution_config):
         caps.cache_format == "deepseek_v41"
         and execution_config is not None
         and not execution_config.single_pass
-        and execution_config.v41_compute_mode == "bf16"
+        and _v41_decode_maps_in_grid(
+            caps.device, fp8=execution_config.v41_compute_mode == "fp8"
+        )
     ):
         return 0
     return int(caps.indexed_width)

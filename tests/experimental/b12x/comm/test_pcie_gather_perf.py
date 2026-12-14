@@ -26,7 +26,7 @@ def test_all_gather_heads_uses_all_warps_staggered_push_and_cg_receive() -> None
 
     compile_src = inspect.getsource(kernels._get_compiled_all_gather_heads)
     assert '"comm.pcie.dcp_a2a.all_gather_heads",' in compile_src
-    assert "\n            21,\n" in compile_src
+    assert "\n            22,\n" in compile_src
 
 
 @pytest.mark.parametrize("world", [4, 8, 9, 10, 12, 16])
@@ -120,7 +120,7 @@ def test_phased_gather_inlines_own_shard_and_uses_cg_receive() -> None:
 
     compile_src = inspect.getsource(runtime_gather.compile_selected_gather)
     assert '"comm.pcie.selected_gather",' in compile_src
-    assert "\n            25,\n" in compile_src
+    assert "\n            26,\n" in compile_src
 
 
 def test_varlen_ring_kernel_has_zero_byte_fast_path_and_active_cta_scaling() -> None:

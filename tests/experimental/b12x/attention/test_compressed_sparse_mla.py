@@ -132,6 +132,75 @@ def test_compressed_sparse_mla_dispatch_uses_physical_page_stride(
     )
 
 
+@pytest.mark.parametrize(
+    "cache_format,mapped",
+    [("deepseek_v41", False), ("deepseek_v41", True), ("deepseek_v4", False)],
+)
+def test_prepared_prefill_id_row_widths(cache_format, mapped) -> None:
+    from b12x.attention.compressed_sparse_mla import _preparation as prep
+    from b12x.preparation import DeviceIdentity
+
+    def cache(kind):
+        size = compressed_sparse_mla.page_nbytes(
+            64, cache_kind=kind, cache_format=cache_format
+        )
+        return torch.empty((8, size), dtype=torch.uint8)
+
+    v4 = cache_format == "deepseek_v4"
+    swa_width = 256 if v4 else 128
+    caps = compressed_sparse_mla.Caps(
+        device="cpu",
+        num_q_heads=16,
+        max_q_rows=2,
+        max_width=swa_width + 512,
+        swa_width=swa_width,
+        indexed_width=512,
+        max_page_table_width=8,
+        cache_format=cache_format,
+        compute_mode="auto" if v4 else "bf16",
+        mode="extend",
+    )
+    q = torch.empty((2, 16, 512), dtype=torch.bfloat16)
+    plan = compressed_sparse_mla.plan(
+        caps,
+        invocation=compressed_sparse_mla.invocation_from_tensors(
+            q=q, swa_k_cache=cache("swa"), indexed_k_cache=cache("indexed")
+        ),
+    )
+    device = DeviceIdentity("nvidia", (12, 0), 188, "SM120")
+    config = plan.contract.configure(plan.query, device=device).default
+    assert config.single_pass
+    scratch = prep.plan_compressed_sparse_mla_scratch(caps, execution_config=config)
+    mapper = object() if mapped else None
+    state = prep._PreparedCompressedSparseMla(
+        plan.query, config, scratch, launch=(object(),), mapper=mapper
+    )
+    (spec,) = state.scratch_specs()
+    # V4 widens both 256 and 192 to 512, but keeps 128 exact. V4.1 never pads.
+    args = dict(
+        scratch=torch.empty(spec.shape, dtype=spec.dtype),
+        q=q,
+        swa_indices=torch.zeros((2, 1, 192 if v4 else 128), dtype=torch.int32),
+        swa_lengths=torch.tensor([1, 0], dtype=torch.int32),
+        indexed_indices=torch.zeros((2, 512), dtype=torch.int32),
+        indexed_lengths=torch.tensor([0, 1], dtype=torch.int32),
+        indexed_page_table=torch.zeros((2, 1), dtype=torch.int32) if mapped else None,
+    )
+    # Row 1 begins at 256, not the retained launch's 512 (also after mapping).
+    short_indexed = torch.zeros((2, 256), dtype=torch.int32)
+    with pytest.raises(ValueError, match="indexed.*width.*512"):
+        state.bind(plan, **dict(args, indexed_indices=short_indexed))
+    short_swa = torch.zeros((2, 128 if v4 else 64), dtype=torch.int32)
+    with pytest.raises(ValueError, match="SWA.*width"):
+        state.bind_for_preparation(**dict(args, swa_indices=short_swa))
+
+    binding = state.bind(plan, **args)
+    args["swa_lengths"].fill_(3)
+    args["indexed_lengths"].zero_()
+    assert binding.swa_lengths.tolist() == [3, 3]
+    assert binding.indexed_lengths.tolist() == [0, 0]
+
+
 def _make_split_merge_tensors(
     *,
     rows: int,

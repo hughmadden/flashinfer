@@ -352,6 +352,12 @@ def _sm121_default_fused_config(
     return None
 
 
+def _state_reset_pdl_supported(device):
+    # Tuning receives DeviceIdentity; compilation wraps it in Device.
+    identity = getattr(device, "identity", device)
+    return getattr(identity, "compute_capability", (12, 0))[0] >= 9
+
+
 def default_fused_config(query, device, *, ctas_per_row=None, sms: int | None = None):
     """Resolve a resource-based backup, including explicitly pinned CTA counts."""
     width = query.max_candidates or query.max_page_table_width * query.page_size
@@ -384,12 +390,12 @@ def default_fused_config(query, device, *, ctas_per_row=None, sms: int | None = 
     return FusedMXFP4Config(
         ctas_per_row=ctas,
         tile_schedule="cyclic" if not serial and ctas > 1 else "contiguous",
-        grid_layout="row_major"
-        if query.max_q_rows <= 65535
-        else "slice_major"
-        if ctas <= 65535
-        else "flat",
-        state_reset_pdl=ctas > 1,
+        grid_layout=(
+            "row_major"
+            if query.max_q_rows <= 65535
+            else "slice_major" if ctas <= 65535 else "flat"
+        ),
+        state_reset_pdl=ctas > 1 and _state_reset_pdl_supported(device),
         mxfp4_aligned_q=aligned_q,
         mxfp4_serial_state_words=2 if serial else 8968,
         mxfp4_histogram_count_bits=16,

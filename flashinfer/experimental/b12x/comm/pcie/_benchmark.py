@@ -78,6 +78,14 @@ def _reduction_reference(query, shape, dtype, device, fused):
         torch.randint(-16, 17, (query.world_size, *shape), generator=generator).float()
         / 32
     )
+    if not fused and dtype == torch.bfloat16 and query.world_size in (4, 8):
+        # A BF16 partial sum erases 1/256 at 1.0. Include this cancellation
+        # case even when the caller requests the local BF16 pre-add.
+        lane = values.flatten(1)[:, 0]
+        lane.zero_()
+        lane[0], lane[1], lane[query.world_size // 2] = 1.0, 1 / 256, -1.0
+        if has_addend:
+            lane.sub_(0.125)
     sources = (values, torch.zeros_like(values), -values)
     seeds = tuple(value[query.rank].to(device=device, dtype=dtype) for value in sources)
     expected_outputs, expected_residuals = [], []
@@ -343,7 +351,15 @@ class _ReductionInputs:
 
     def validate(self):
         if not self.fused:
-            _assert_output(self.out, self.reference.expected[self.step])
+            expected = self.reference.expected[self.step]
+            if self.out.dtype == torch.bfloat16 and self.state.query.world_size in (
+                4,
+                8,
+            ):
+                # Numerical comparison cannot distinguish sentinel -0 from +0.
+                _assert_output(self.out.view(torch.int16), expected.view(torch.int16))
+            else:
+                _assert_output(self.out, expected)
             return
         _assert_output(self.residual, self.reference.residual[self.step])
         if self.out is not None:

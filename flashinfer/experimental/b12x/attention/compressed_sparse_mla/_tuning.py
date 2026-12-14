@@ -252,6 +252,8 @@ def _single_pass_q_angles_compatible(
     )
 
 
+def _is_sm89_device(device: DeviceIdentity | None) -> bool:
+    return device is not None and device.compute_capability == (8, 9)
 def _default_config(
     query: SparseMlaQuery, device: DeviceIdentity | None
 ) -> SparseMlaConfig:
@@ -268,6 +270,7 @@ def _default_config(
             if query.cache_format == "deepseek_v41"
             and (
                 is_sm12x
+                or _is_sm89_device(device)
                 or (
                     single_pass
                     and query.q_angles_present
@@ -318,6 +321,8 @@ def _validate_query(query: SparseMlaQuery, _device: DeviceIdentity | None) -> No
         raise ValueError("compressed MLA requires the compressed_dsv4 layout")
     if query.cache_format not in ("deepseek_v4", "deepseek_v41"):
         raise ValueError("unsupported compressed MLA cache_format")
+    if _device is not None and _device.compute_capability not in ((8, 9), (12, 0), (12, 1)):
+        raise ValueError("compressed MLA requires SM89, SM120 or SM121")
     if query.compute_mode not in ("auto", "bf16"):
         raise ValueError("compute_mode must be 'auto' or 'bf16'")
     if query.compute_mode != "auto" and query.cache_format != "deepseek_v41":
@@ -347,6 +352,8 @@ def _validate_query(query: SparseMlaQuery, _device: DeviceIdentity | None) -> No
     ):
         raise ValueError("invalid compressed MLA numerical/output contract")
     if query.fused_mxfp8_wo:
+        if _is_sm89_device(_device):
+            raise ValueError("Fused MLA -> MXFP8 WO requires SM120/SM121")
         from b12x.attention._shared.mla.compressed_reference import (
             COMPRESSED_SPARSE_MLA_HEAD_DIM,
         )
@@ -403,7 +410,11 @@ def _validate_query(query: SparseMlaQuery, _device: DeviceIdentity | None) -> No
         raise ValueError(
             "mxfp8_inv_rope_heads_per_group must be a non-negative integer"
         )
+    if _is_sm89_device(_device) and query.q_angles_present:
+        raise ValueError("Fused MLA Q-RoPE requires SM120/SM121")
     if query.mxfp8_inv_rope_heads_per_group > 0:
+        if _is_sm89_device(_device):
+            raise ValueError("Fused MLA -> MXFP8 output requires SM120/SM121")
         if query.fused_mxfp8_wo:
             raise ValueError(
                 "mxfp8_inv_rope_heads_per_group is mutually exclusive with fused_mxfp8_wo=True"
@@ -499,6 +510,8 @@ def _validate_config(
         raise ValueError("V4.1 H16 decode requires complete 16-head groups")
     if query.cache_format == "deepseek_v4" and config.v41_compute_mode != "fp8":
         raise ValueError("V4.1 precision controls require the V4.1 cache format")
+    if config.swa32_pipe and _is_sm89_device(device):
+        raise ValueError("MLA swa32_pipe requires SM120/SM121")
     if config.swa32_pipe and not (
         config.single_pass
         and query.cache_format == "deepseek_v41"
@@ -538,14 +551,16 @@ def _parameters(query: SparseMlaQuery, device: DeviceIdentity | None) -> Paramet
         head_blocks = (default.v41_heads_per_block,)
         swa32_pipes = (False,)
     else:
-        modes = (
-            ("fp8", "bf16") if query.compute_mode == "auto" else (query.compute_mode,)
-        )
+        if query.compute_mode == "auto":
+            modes = ("bf16", "fp8") if _is_sm89_device(device) else ("fp8", "bf16")
+        else:
+            modes = (query.compute_mode,)
         head_blocks = (8, 16)
         swa32_pipes = (
             (False, True)
             if (
-                True in single_pass_values
+                not _is_sm89_device(device)
+                and True in single_pass_values
                 and query.num_q_heads % 32 == 0
                 and "bf16" in modes
             )
