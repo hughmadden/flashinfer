@@ -69,9 +69,16 @@ bytes of one two-shot all-reduce and reproduces its bits, which lets a caller
 run row-local work on its shard between the halves. On closed rings
 (`ring=True, ring_open=False, world_size >= 3`), eligible messages whose byte
 size divides by `2 * world_size * 16` dispatch 1-hop bidirectional ring kernels
-instead: `KIND_RING_RS` (op kind 7, `>= 4 MiB`), `KIND_RING_AG` (op kind 8,
-`>= 256 KiB`), and opt-in `KIND_RING_RSAG` (op kind 9, `ring_rsag_allreduce=True`).
-Op kinds 5 and 6 are used by the 4-rank 2-step direct-neighbor ring all-reduce.
+instead (`DEFAULT_RING_CHUNK_BYTES = 128 KiB`): `KIND_RING_RS` (op kind 7,
+`>= 4 MiB`, with in-kernel fused `addend`), `KIND_RING_AG` (op kind 8,
+`>= 256 KiB`, supporting both flat and 2D `col_row_bytes` column-sharded
+gathers), and opt-in `KIND_RING_RSAG` (op kind 9, `ring_rsag_allreduce=True`,
+with in-kernel fused `addend`). Op kinds 5 and 6 are used by the 4-rank 2-step
+direct-neighbor ring all-reduce (`ring2`), which handles `ring2`-eligible
+`bfloat16` all-reduces below `768 KiB` by default on 4-rank closed rings while
+non-`ring2` all-reduces (`float16`, `float32`, odd-pack `bfloat16`, or plans
+without a `ring2` launcher) still switch to two-shot at `256 KiB` unless
+`pipe_threshold` is passed explicitly.
 `KIND_RING_RS` executes hop-by-hop `dtype`-rounded ring reduction, which is
 cross-rank bit-exact and bit-exact with `KIND_RING_RSAG` after `gather_shards`,
 and matches single-rounding rank-order FP32 `KIND_TWOSHOT` within standard

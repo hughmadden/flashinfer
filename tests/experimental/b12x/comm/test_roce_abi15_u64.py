@@ -646,3 +646,215 @@ def test_error_publication_order(compiled_gpu, observer_gpu, gpu, mode, failure)
         0xFFFF_FFFF,
         0x1_0000_0000,
     ]
+
+
+def _run_ring_sg_launcher_synthetic(
+    gpu: torch.device,
+    mode: str,
+    dtype: torch.dtype,
+    nbytes: int,
+    *,
+    col_row_bytes: int = 0,
+    use_addend: bool = False,
+    epoch: int = 0xFFFF_FFFF,
+) -> None:
+    """Execute ``_ring_scatter_gather_cute.get_launcher`` on synthetic ABI-15 peer state."""
+    world = 4
+    rank = 0
+    layout = Layout(world, 4096, max(nbytes, 65536), 0)
+    max_chunks = layout.max_chunks
+    region = torch.zeros(layout.total_bytes, dtype=torch.uint8, device=gpu)
+    counters = torch.zeros(32 + 4 * (2 * max_chunks + 4), dtype=torch.uint8, device=gpu)
+    counters[:8].view(torch.uint64)[0] = epoch
+    ctrl = region[layout.ctrl_off : layout.ctrl_off + 8192]
+    seq = epoch + 1
+    ctrl[128:136].view(torch.uint64)[0] = seq
+
+    elem_bytes = torch.empty((), dtype=dtype).element_size()
+    elems = nbytes // elem_bytes
+    shard = elems // world
+    half = shard // 2
+    half_cap = layout.shard_cap // 2
+    size_packs = nbytes // 16
+    half_shard_packs = size_packs // (2 * world)
+    chunk_packs = max(1, half_shard_packs // 4)
+    chunks = (half_shard_packs + chunk_packs - 1) // chunk_packs
+
+    sources = [
+        ((torch.arange(elems, device=gpu, dtype=torch.int64) % 13) + r * 3 + 1).to(
+            dtype
+        )
+        for r in range(world)
+    ]
+    addend = (
+        ((torch.arange(elems, device=gpu, dtype=torch.int64) % 7) + 2).to(dtype)
+        if use_addend
+        else None
+    )
+    eff0 = (sources[0].float() + addend.float()).to(dtype) if use_addend else sources[0]
+    eff_sources = [eff0, *sources[1:]]
+    summed = torch.stack(eff_sources).float().sum(0).to(dtype)
+
+    def put(offset: int, tensor: torch.Tensor) -> None:
+        raw = tensor.contiguous().view(torch.uint8)
+        region[offset : offset + raw.numel()].copy_(raw)
+
+    for direction in range(2):
+        for step in range(world - 1):
+            shard_rank = ((-2 - step) if direction == 0 else (2 + step)) % world
+            start = shard_rank * shard + direction * half
+            ranks = [
+                ((-j) if direction == 0 else j) % world for j in range(1, step + 2)
+            ]
+            partial = (
+                torch.stack([eff_sources[r][start : start + half] for r in ranks])
+                .float()
+                .sum(0)
+                .to(dtype)
+            )
+            put(
+                layout.pipe_recv_off + (direction * (world - 1) + step) * half_cap,
+                partial,
+            )
+
+            gather_rank = ((-1 - step) if direction == 0 else (1 + step)) % world
+            start = gather_rank * shard + direction * half
+            gathered = sources[gather_rank] if mode == "ring_ag" else summed
+            put(
+                layout.pipe_recv_off
+                + ((2 + direction) * (world - 1) + step) * half_cap,
+                gathered[start : start + half],
+            )
+
+    for row in range(2 * world):
+        for ch in range(chunks * (world - 1)):
+            for rail in range(2):
+                off = layout.pipe_flag_off + ((row * max_chunks + ch) * 2 + rail) * 128
+                region[off : off + 8].view(torch.uint64)[0] = seq
+
+    if mode == "ring_ag":
+        inp = sources[0][:shard].contiguous()
+        flat_ref = torch.cat(
+            [sources[r][r * shard : (r + 1) * shard] for r in range(world)]
+        )
+        if col_row_bytes > 0:
+            col_elems = col_row_bytes // elem_bytes
+            rows = shard // col_elems
+            ref = (
+                flat_ref.view(world, rows, col_elems)
+                .transpose(0, 1)
+                .contiguous()
+                .view(-1)
+            )
+        else:
+            ref = flat_ref
+    elif mode == "ring_rs":
+        inp = sources[0].contiguous()
+        ref = summed[:shard]
+    else:
+        inp = sources[0].contiguous()
+        ref = summed
+
+    out = torch.full_like(ref, -99)
+    launcher = _ring_scatter_gather_cute.get_launcher(
+        mode, dtype, world, rank, 256, 128, 2, max_chunks, gpu.index or 0
+    )
+    base = region.data_ptr()
+    cbase = counters.data_ptr()
+    launcher(
+        inp.data_ptr(),
+        out.data_ptr(),
+        size_packs,
+        nbytes,
+        chunk_packs,
+        chunks,
+        base + layout.pipe_send_off,
+        base + layout.pipe_recv_off,
+        base + layout.pipe_flag_off,
+        layout.shard_cap,
+        base + layout.ctrl_off,
+        cbase,
+        cbase + 32,
+        cbase + 8,
+        1_000_000,
+        4,
+        col_row_bytes // 16,
+        addend.data_ptr() if use_addend else 0,
+    )
+    torch.cuda.synchronize(gpu)
+    assert counters[:16].view(torch.uint64).cpu().tolist() == [seq, 0]
+    assert torch.equal(out, ref)
+
+    if use_addend and mode in ("ring_rs", "ring_rsag"):
+        half_p_bytes = (size_packs // 2) * 16
+        half_shard_bytes = half * elem_bytes
+        # Verify step-0 staged CW/CCW shards include inp + addend.
+        cw_sh0, ccw_sh0 = 3, 1
+        sent_cw0 = region[
+            layout.pipe_send_off + cw_sh0 * half_shard_bytes : layout.pipe_send_off
+            + (cw_sh0 + 1) * half_shard_bytes
+        ].view(dtype)
+        sent_ccw0 = region[
+            layout.pipe_send_off
+            + half_p_bytes
+            + ccw_sh0 * half_shard_bytes : layout.pipe_send_off
+            + half_p_bytes
+            + (ccw_sh0 + 1) * half_shard_bytes
+        ].view(dtype)
+        assert torch.equal(sent_cw0, eff0[cw_sh0 * shard : cw_sh0 * shard + half])
+        assert torch.equal(
+            sent_ccw0, eff0[ccw_sh0 * shard + half : (ccw_sh0 + 1) * shard]
+        )
+
+        # Verify step-1 intermediate CW/CCW reductions include inp + addend.
+        cw_sh1, ccw_sh1 = 2, 2
+        sent_cw1 = region[
+            layout.pipe_send_off + cw_sh1 * half_shard_bytes : layout.pipe_send_off
+            + (cw_sh1 + 1) * half_shard_bytes
+        ].view(dtype)
+        sent_ccw1 = region[
+            layout.pipe_send_off
+            + half_p_bytes
+            + ccw_sh1 * half_shard_bytes : layout.pipe_send_off
+            + half_p_bytes
+            + (ccw_sh1 + 1) * half_shard_bytes
+        ].view(dtype)
+        exp_cw1 = (
+            eff0[cw_sh1 * shard : cw_sh1 * shard + half].float()
+            + eff_sources[3][cw_sh1 * shard : cw_sh1 * shard + half].float()
+        ).to(dtype)
+        exp_ccw1 = (
+            eff0[ccw_sh1 * shard + half : (ccw_sh1 + 1) * shard].float()
+            + eff_sources[1][ccw_sh1 * shard + half : (ccw_sh1 + 1) * shard].float()
+        ).to(dtype)
+        assert torch.equal(sent_cw1, exp_cw1)
+        assert torch.equal(sent_ccw1, exp_ccw1)
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize(
+    ("rows", "col_row_bytes"),
+    [
+        # Even row count (half_shard % col_row_packs == 0).
+        (16, 128),
+        # Odd row counts (half_shard % col_row_packs != 0): middle row splits across CW/CCW halves.
+        (3, 256),
+        (17, 1024),
+    ],
+)
+def test_ring_ag_2d_col_row_packs_gpu(gpu, dtype, rows, col_row_bytes):
+    world = 4
+    nbytes = world * rows * col_row_bytes
+    half_shard_packs = (nbytes // 16) // (2 * world)
+    col_row_packs = col_row_bytes // 16
+    assert (rows % 2 == 1) == (half_shard_packs % col_row_packs != 0)
+    _run_ring_sg_launcher_synthetic(
+        gpu, "ring_ag", dtype, nbytes, col_row_bytes=col_row_bytes
+    )
+
+
+@pytest.mark.parametrize("mode", ["ring_rs", "ring_rsag"])
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("nbytes", [4096, 65536, 262144])
+def test_ring_rs_and_rsag_fused_addend_gpu(gpu, mode, dtype, nbytes):
+    _run_ring_sg_launcher_synthetic(gpu, mode, dtype, nbytes, use_addend=True)

@@ -339,19 +339,27 @@ def test_ring_rs_ag_fallbacks_gating_and_partial_tail_geometry(monkeypatch):
 
     rt._launch_pipelined = record_launch_with_inp
     rt._launch_twoshot(x, y, 8 << 20, prepared, False)
-    assert calls[-1] == (ring_rsag_sentinel, 8 << 20, {"ring_bidir": True})
+    assert calls[-1] == (
+        ring_rsag_sentinel,
+        8 << 20,
+        {"addend": None, "ring_bidir": True},
+    )
     assert ring_inputs[-1] is x
 
     rt._launch_twoshot(x, y, 8 << 20, prepared, False, addend=addend)
-    assert calls[-1] == (ring_rsag_sentinel, 8 << 20, {"ring_bidir": True})
-    assert torch.equal(ring_inputs[-1], x + addend)
+    assert calls[-1] == (
+        ring_rsag_sentinel,
+        8 << 20,
+        {"addend": addend, "ring_bidir": True},
+    )
+    assert ring_inputs[-1] is x
 
     # Below RS threshold falls back to two-shot even with ring_rsag_allreduce=True.
     rt._launch_twoshot(x, y, 2 << 20, prepared, False, addend=addend)
     assert calls[-1] == (twoshot_sentinel, 2 << 20, {"addend": addend})
     rt._launch_pipelined = record_launch
 
-    # 2. _run_prepared_sharded fallback when col_row_bytes > 0 (col_row_packs > 0).
+    # 2. _run_prepared_sharded 2D col_row_bytes dispatch to ring_ag and RS threshold fallback.
     monkeypatch.setattr(torch.cuda, "device", lambda _: contextlib.nullcontext())
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     sg_ag_sentinel = object()
@@ -381,7 +389,11 @@ def test_ring_rs_ag_fallbacks_gating_and_partial_tail_geometry(monkeypatch):
         stream=None,
         col_row_bytes=512,
     )
-    assert calls[-1] == (sg_ag_sentinel, 256 << 10, {"col_row_packs": 32})
+    assert calls[-1] == (
+        ring_ag_sentinel,
+        256 << 10,
+        {"col_row_packs": 32, "ring_bidir": True},
+    )
 
     rt._run_prepared_sharded(
         "gather_shards",
@@ -393,7 +405,11 @@ def test_ring_rs_ag_fallbacks_gating_and_partial_tail_geometry(monkeypatch):
         stream=None,
         col_row_bytes=0,
     )
-    assert calls[-1] == (ring_ag_sentinel, 256 << 10, {"ring_bidir": True})
+    assert calls[-1] == (
+        ring_ag_sentinel,
+        256 << 10,
+        {"col_row_packs": 0, "ring_bidir": True},
+    )
 
     rt._run_prepared_sharded(
         "reduce_scatter",
@@ -415,9 +431,13 @@ def test_ring_rs_ag_fallbacks_gating_and_partial_tail_geometry(monkeypatch):
         out=shard,
         stream=None,
     )
-    assert calls[-1] == (ring_rs_sentinel, 4 << 20, {"ring_bidir": True})
+    assert calls[-1] == (
+        ring_rs_sentinel,
+        4 << 20,
+        {"col_row_packs": 0, "ring_bidir": True},
+    )
 
-    # Closed-ring reduce_scatter with addend keeps ring_rs via pre-addition, matching ring_rsag.
+    # Closed-ring reduce_scatter with addend fuses addend in-kernel in ring_rs.
     rs_inputs = []
 
     def record_rs_with_inp(launcher, inp, out, nbytes, capturing, **kwargs):
@@ -437,8 +457,12 @@ def test_ring_rs_ag_fallbacks_gating_and_partial_tail_geometry(monkeypatch):
         addend=gathered_add,
         stream=None,
     )
-    assert calls[-1] == (ring_rs_sentinel, 4 << 20, {"ring_bidir": True})
-    assert torch.equal(rs_inputs[-1], gathered_ones + gathered_add)
+    assert calls[-1] == (
+        ring_rs_sentinel,
+        4 << 20,
+        {"col_row_packs": 0, "addend": gathered_add, "ring_bidir": True},
+    )
+    assert rs_inputs[-1] is gathered_ones
     rt._launch_pipelined = record_launch
 
     # 3. query_from_runtime / _ring_scatter_gather_operations / compile_roce / _prepare_resources gating.
