@@ -70,6 +70,7 @@ def invocation_from_descriptors(
     cos_sin_dtype: str | None = None,
     cos_sin_stride: int | None = None,
     q_angles_present: bool = False,
+    swa_history_present: bool = False,
     mxfp8_inv_rope_heads_per_group: int = 0,
 ) -> FrozenMapping:
     """Freeze the complete caller-owned storage ABI without allocating tensors."""
@@ -150,6 +151,8 @@ def invocation_from_descriptors(
         )
     if q_angles_present:
         payload["q_angles_present"] = True
+    if swa_history_present:
+        payload["swa_history_present"] = True
     if mxfp8_inv_rope_heads_per_group:
         payload["mxfp8_inv_rope_heads_per_group"] = int(mxfp8_inv_rope_heads_per_group)
     return FrozenMapping(payload)
@@ -169,6 +172,7 @@ def invocation_from_tensors(
     cos_sin_cache: torch.Tensor | None = None,
     mxfp8_heads_per_group: int | None = None,
     q_angles_present: bool = False,
+    swa_history_present: bool = False,
     mxfp8_inv_rope_heads_per_group: int = 0,
 ) -> FrozenMapping:
     """Capture storage ABI from the actual caller-owned tensor owners."""
@@ -240,6 +244,7 @@ def invocation_from_tensors(
         lse_scale=lse_scale,
         output_mode=output_mode,
         q_angles_present=bool(q_angles_present),
+        swa_history_present=bool(swa_history_present),
         mxfp8_inv_rope_heads_per_group=int(mxfp8_inv_rope_heads_per_group),
         **mxfp8_kwargs,
     )
@@ -278,7 +283,11 @@ def _query(
         "mxfp8_cos_sin_stride",
     }
     expected = base_expected | mxfp8_expected if caps.fused_mxfp8_wo else base_expected
-    optional = {"q_angles_present", "mxfp8_inv_rope_heads_per_group"}
+    optional = {
+        "q_angles_present",
+        "swa_history_present",
+        "mxfp8_inv_rope_heads_per_group",
+    }
     keys = set(invocation)
     if not expected.issubset(keys) or not keys.issubset(expected | optional):
         raise ValueError(
@@ -367,6 +376,7 @@ def _query(
             int(invocation["mxfp8_cos_sin_stride"]) if caps.fused_mxfp8_wo else None
         ),
         q_angles_present=bool(invocation.get("q_angles_present", False)),
+        swa_history_present=bool(invocation.get("swa_history_present", False)),
         mxfp8_inv_rope_heads_per_group=int(
             invocation.get("mxfp8_inv_rope_heads_per_group", 0)
         ),
@@ -553,12 +563,27 @@ def _lower_launch(
             if query.cache_format == "deepseek_v41"
             else None,
             q_angles_present=query.q_angles_present,
+            split_swa_present=query.swa_history_present,
         )
+        if query.swa_history_present and not launch.h24_split_swa:
+            raise ValueError(
+                "swa_history_present=True requires an H24 split-SWA eligible decode launch"
+            )
         decode_q_angles = (
             _fake((query.query_rows, 64), dtype=torch.float32, device=device)
             if (launch.native_dsv41_h24 and query.q_angles_present)
             else None
         )
+        if launch.h24_split_swa:
+            from b12x.attention._shared.mla.h24_decode import SPLIT_SWA_HISTORY_TOKENS
+
+            decode_swa_history = _fake(
+                (1, SPLIT_SWA_HISTORY_TOKENS * 528), dtype=torch.uint8, device=device
+            )
+            decode_swa_history_rows = _fake((1,), dtype=torch.int64, device=device)
+        else:
+            decode_swa_history = None
+            decode_swa_history_rows = None
         return compile_unified_decode_launch(
             prepared=launch,
             q_all=binding.q,
@@ -578,6 +603,8 @@ def _lower_launch(
             lse_scale=query.lse_scale,
             out=out,
             q_angles=decode_q_angles,
+            swa_history=decode_swa_history,
+            swa_history_rows=decode_swa_history_rows,
             v41_compute_mode=config.v41_compute_mode,
             v41_heads_per_block=config.v41_heads_per_block
             if query.cache_format == "deepseek_v41"
@@ -861,7 +888,7 @@ def compile_compressed_sparse_mla(query_payload, config_payload, ordinal):
     query = SparseMlaQuery(**dict(query_payload))
     config = SparseMlaConfig.from_config(FrozenMapping(config_payload))
     TUNING.validate_query(query, None)
-    if query.compute_mode != "auto":
+    if query.compute_mode != "auto" or query.swa_history_present:
         from b12x.preparation.device import detect_device
 
         device_identity = detect_device(torch.device("cuda", ordinal)).identity
@@ -909,6 +936,14 @@ class _PreparedCompressedSparseMla:
             )
         return bool(
             self.config.single_pass or bool(getattr(self.launch, "h24_q_rope", False))
+        )
+
+    @property
+    def uses_swa_history(self) -> bool:
+        return bool(
+            self.query.swa_history_present
+            and not self.config.single_pass
+            and bool(getattr(self.launch, "h24_split_swa", False))
         )
 
     @property
@@ -1218,6 +1253,19 @@ class _PreparedCompressedSparseMla:
                     "mxfp8_wo_out.scale_mma",
                     wo_scale_mma,
                 )
+        swa_history = kwargs.pop("swa_history", None)
+        swa_history_rows = kwargs.pop("swa_history_rows", None)
+        if self.uses_swa_history:
+            if swa_history is None or swa_history_rows is None:
+                raise ValueError(
+                    "compressed MLA split-SWA plan requires swa_history and "
+                    "swa_history_rows at run time"
+                )
+        elif swa_history is not None or swa_history_rows is not None:
+            raise ValueError(
+                "swa_history and swa_history_rows require a plan declared with "
+                "swa_history_present=True"
+            )
         if self.h24_split_arrive is not None and kwargs.get("split_arrive") is None:
             kwargs["split_arrive"] = self.h24_split_arrive
         caller_mxfp8_heads_per_group = kwargs.pop("mxfp8_heads_per_group", None)
@@ -1238,6 +1286,8 @@ class _PreparedCompressedSparseMla:
             mapper_launcher=self.mapper,
             cache_format=self.query.cache_format,
             q_angles=q_angles,
+            swa_history=swa_history,
+            swa_history_rows=swa_history_rows,
             out_mxfp8_values=out_mxfp8_values,
             out_mxfp8_scale_mma=out_mxfp8_scale_mma,
             inv_rope_angles=inv_rope_angles,

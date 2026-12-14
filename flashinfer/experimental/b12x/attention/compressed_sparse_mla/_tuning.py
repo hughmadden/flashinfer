@@ -68,6 +68,7 @@ class SparseMlaQuery:
     mxfp8_cos_sin_dtype: str | None = None
     mxfp8_cos_sin_stride: int | None = None
     q_angles_present: bool = False
+    swa_history_present: bool = False
     mxfp8_inv_rope_heads_per_group: int = 0
     autotune_effort: AutotuneEffort = field(default_factory=capture_autotune_effort)
 
@@ -81,6 +82,8 @@ class SparseMlaQuery:
                 del payload[field_name]
         if not self.q_angles_present:
             del payload["q_angles_present"]
+        if not self.swa_history_present:
+            del payload["swa_history_present"]
         if not self.mxfp8_inv_rope_heads_per_group:
             del payload["mxfp8_inv_rope_heads_per_group"]
         return payload
@@ -158,6 +161,7 @@ def _sm121_decode_single_pass_supported(
     if (
         device is None
         or query.mode != "decode"
+        or query.swa_history_present
         or query.cache_format
         not in (
             "deepseek_v4",
@@ -188,6 +192,8 @@ def _single_pass(query: SparseMlaQuery, device: DeviceIdentity | None) -> bool:
 
     if query.mode in ("extend", "verify", "draft_extend"):
         return True
+    if query.swa_history_present:
+        return False
     return query.cache_format in (
         "deepseek_v4",
         "deepseek_v41",
@@ -265,15 +271,18 @@ def _default_config(
     compute_mode = (
         (
             "bf16"
-            if query.cache_format == "deepseek_v41"
-            and (
-                is_sm12x
-                or (
-                    single_pass
-                    and query.q_angles_present
-                    and (
-                        not query.fused_mxfp8_wo
-                        or _fused_mxfp8_wo_q_angles_supported(query)
+            if query.swa_history_present
+            or (
+                query.cache_format == "deepseek_v41"
+                and (
+                    is_sm12x
+                    or (
+                        single_pass
+                        and query.q_angles_present
+                        and (
+                            not query.fused_mxfp8_wo
+                            or _fused_mxfp8_wo_q_angles_supported(query)
+                        )
                     )
                 )
             )
@@ -396,6 +405,25 @@ def _validate_query(query: SparseMlaQuery, _device: DeviceIdentity | None) -> No
             )
         ):
             raise ValueError("MXFP8 WO query metadata requires fused_mxfp8_wo=True")
+    if type(query.swa_history_present) is not bool:
+        raise TypeError("swa_history_present must be a boolean")
+    if query.swa_history_present:
+        if query.mode != "decode":
+            raise ValueError("swa_history_present requires mode='decode'")
+        if query.cache_format != "deepseek_v41":
+            raise ValueError("swa_history_present requires cache_format='deepseek_v41'")
+        if query.num_q_heads != 24:
+            raise ValueError(
+                "swa_history_present requires 24 local Q heads (H24 decode)"
+            )
+        if query.swa_width <= 0:
+            raise ValueError("swa_history_present requires swa_width > 0")
+        if query.qk_head_dim != 512:
+            raise ValueError("swa_history_present requires qk_head_dim == 512")
+        if not query.q_stride or query.q_stride[-1] != 1:
+            raise ValueError(
+                "swa_history_present requires contiguous Q head dim (q_stride[-1] == 1)"
+            )
     if (
         type(query.mxfp8_inv_rope_heads_per_group) is not int
         or query.mxfp8_inv_rope_heads_per_group < 0
@@ -486,6 +514,10 @@ def _validate_config(
         raise ValueError(
             "compressed MLA configuration violates its arithmetic constraint"
         )
+    if query.swa_history_present and (
+        config.single_pass or config.v41_compute_mode != "bf16"
+    ):
+        raise ValueError("swa_history_present requires multi-split BF16 H24 decode")
     if config.v41_heads_per_block not in (8, 16):
         raise ValueError("v41_heads_per_block must be 8 or 16")
     fp8_decode = (
@@ -539,7 +571,11 @@ def _parameters(query: SparseMlaQuery, device: DeviceIdentity | None) -> Paramet
         swa32_pipes = (False,)
     else:
         modes = (
-            ("fp8", "bf16") if query.compute_mode == "auto" else (query.compute_mode,)
+            ("bf16",)
+            if query.swa_history_present
+            else ("fp8", "bf16")
+            if query.compute_mode == "auto"
+            else (query.compute_mode,)
         )
         head_blocks = (8, 16)
         swa32_pipes = (

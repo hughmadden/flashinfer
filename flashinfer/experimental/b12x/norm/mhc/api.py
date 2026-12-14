@@ -50,6 +50,7 @@ from ._impl import (
 )
 from ._ops import (
     _bound as bound_op,
+    _bound_mxfp8 as bound_mxfp8_op,
     post as post_op,
     post_pre_inplace,
     post_pre_lagged_inplace,
@@ -137,6 +138,7 @@ __all__ = [
     "SPLIT_LAGGED_FUSED_MAX_TOKENS",
     "SPLIT_LAGGED_MAX_TOKENS",
     "bound_op",
+    "bound_mxfp8_op",
     "cluster_allreduce_cluster_size",
     "cluster_allreduce_transport",
     "compile_cluster_allreduce_post_y_norm",

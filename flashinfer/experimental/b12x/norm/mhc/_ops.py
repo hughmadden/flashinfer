@@ -70,6 +70,83 @@ def _fake_bound(
 
 
 @torch.library.custom_op(
+    "b12x::mhc_bound_mxfp8",
+    mutates_args=("buffers", "fp8_values", "fp8_scale_mma"),
+)
+def _bound_mxfp8(
+    inputs: list[torch.Tensor],
+    buffers: list[torch.Tensor],
+    norm_weight: torch.Tensor | None,
+    pre_mix: torch.Tensor | None,
+    fn_bf16: torch.Tensor | None,
+    fp8_values: torch.Tensor,
+    fp8_scale_mma: torch.Tensor,
+    write_bf16: bool,
+    min_amax: float,
+    operation: str,
+    plan_handle: int,
+    expected_m: int | None,
+    rms_eps: float,
+    hc_eps: float,
+    sinkhorn_iters: int,
+    norm_eps: float,
+) -> None:
+    from . import _impl
+
+    plan = plan_from_handle(plan_handle)
+    state = require_prepared(plan, "norm.mhc")
+    binding = _impl.B12XMHCBinding(
+        state=state,
+        plan=plan,
+        expected_m=expected_m,
+        pre_out=buffers[5] if len(buffers) == 6 else None,
+        **dict(zip(_BUFFER_FIELDS, buffers[:5], strict=True)),
+    )
+    options = dict(
+        binding=binding,
+        _state=state,
+        norm_weight=norm_weight,
+        pre_mix=pre_mix,
+        rms_eps=rms_eps,
+        hc_eps=hc_eps,
+        sinkhorn_iters=sinkhorn_iters,
+        norm_eps=norm_eps,
+        fp8_values=fp8_values,
+        fp8_scale_mma=fp8_scale_mma,
+        write_bf16=write_bf16,
+        min_amax=min_amax,
+    )
+    if operation == "pre":
+        _impl._b12x_mhc_pre_impl(*inputs, **options)
+    elif operation == "post_pre":
+        _impl._b12x_mhc_post_pre_impl(*inputs, fn_bf16=fn_bf16, **options)
+    else:
+        raise ValueError("bound mHC MXFP8 requires pre or post_pre")
+
+
+@_bound_mxfp8.register_fake
+def _fake_bound_mxfp8(
+    inputs,
+    buffers,
+    norm_weight,
+    pre_mix,
+    fn_bf16,
+    fp8_values,
+    fp8_scale_mma,
+    write_bf16,
+    min_amax,
+    operation,
+    plan_handle,
+    expected_m,
+    rms_eps,
+    hc_eps,
+    sinkhorn_iters,
+    norm_eps,
+):
+    pass
+
+
+@torch.library.custom_op(
     "b12x::mhc_post_pre_lagged_planned_inplace",
     mutates_args=("residual", "partials", "y", "post_out", "comb_out", "pre_out"),
 )

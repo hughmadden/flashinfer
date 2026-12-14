@@ -890,3 +890,172 @@ def test_readonly_fn_fused_m18_matches_reference_and_replays_graph(
         (pre_fused, post_fused, comb_fused), eager, strict=True
     ):
         assert torch.equal(actual, expected)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("tokens", [1, 4, 8, 16, 65])
+def test_readonly_fn_wait_pdl_false_parity_and_cuda_graph_gpu(tokens: int) -> None:
+    """Verify wait_pdl=False numerical parity and CUDA-graph determinism across all 4 ReadOnlyFn kernels."""
+    _sm120_required()
+    device = torch.device("cuda", torch.cuda.current_device())
+    ordinal = int(device.index or 0)
+    hidden = 5120
+    torch.manual_seed(9500 + tokens)
+    residual_out = (
+        torch.randn((tokens, 4, hidden), dtype=torch.bfloat16, device=device) * 0.5
+    )
+    fn = torch.randn((24, 4 * hidden), dtype=torch.float32, device=device) * 0.02
+    scale = torch.tensor([0.1, 0.1, 0.1], dtype=torch.float32, device=device)
+    bias = torch.randn((24,), dtype=torch.float32, device=device) * 0.1
+
+    partials = torch.empty(
+        split_lagged_partials_shape(tokens, hidden), dtype=torch.float32, device=device
+    )
+    pre_ref = torch.empty((tokens, 4), dtype=torch.float32, device=device)
+    post_ref = torch.empty((tokens, 4), dtype=torch.float32, device=device)
+    comb_ref = torch.empty((tokens, 4, 4), dtype=torch.float32, device=device)
+    pre_nowait = torch.empty_like(pre_ref)
+    post_nowait = torch.empty_like(post_ref)
+    comb_nowait = torch.empty_like(comb_ref)
+
+    runner_wait = compile_readonly_fn_sinkhorn(
+        ordinal, hidden, 1e-20, 1e-6, 20, wait_pdl=True
+    )
+    runner_nowait = compile_readonly_fn_sinkhorn(
+        ordinal, hidden, 1e-20, 1e-6, 20, wait_pdl=False
+    )
+    load_programs(runner_wait)
+    load_programs(runner_nowait)
+
+    # 2-kernel path: ReadOnlyFnPartialM8 + _SplitFinalize (M<=8) or ReadOnlyFnPartial 16-lane CG + _SplitFinalize (M>8).
+    runner_wait(residual_out, fn, scale, bias, partials, pre_ref, post_ref, comb_ref)
+    runner_nowait(
+        residual_out, fn, scale, bias, partials, pre_nowait, post_nowait, comb_nowait
+    )
+    torch.cuda.synchronize()
+    torch.testing.assert_close(pre_nowait, pre_ref, atol=2e-5, rtol=2e-5)
+    torch.testing.assert_close(post_nowait, post_ref, atol=2e-5, rtol=2e-5)
+    torch.testing.assert_close(comb_nowait, comb_ref, atol=2e-5, rtol=2e-5)
+
+    # Single-launch ReadOnlyFnFusedM18 path for M <= 8 with wait_pdl=False.
+    arrive_counter = torch.zeros((1,), dtype=torch.int32, device=device)
+    if tokens <= 8:
+        pre_fused = torch.empty_like(pre_ref)
+        post_fused = torch.empty_like(post_ref)
+        comb_fused = torch.empty_like(comb_ref)
+        runner_nowait(
+            residual_out,
+            fn,
+            scale,
+            bias,
+            partials,
+            pre_fused,
+            post_fused,
+            comb_fused,
+            arrive_counter=arrive_counter,
+        )
+        torch.cuda.synchronize()
+        assert int(arrive_counter.item()) == 0
+        torch.testing.assert_close(pre_fused, pre_ref, atol=2e-5, rtol=2e-5)
+        torch.testing.assert_close(post_fused, post_ref, atol=2e-5, rtol=2e-5)
+        torch.testing.assert_close(comb_fused, comb_ref, atol=2e-5, rtol=2e-5)
+
+    # 50x CUDA-graph replay determinism for wait_pdl=False (fused for M<=8, 2-kernel CG for M>8).
+    expected = (pre_nowait.clone(), post_nowait.clone(), comb_nowait.clone())
+    pre_nowait.zero_()
+    post_nowait.zero_()
+    comb_nowait.zero_()
+    stream = torch.cuda.Stream(device=device)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        runner_nowait(
+            residual_out,
+            fn,
+            scale,
+            bias,
+            partials,
+            pre_nowait,
+            post_nowait,
+            comb_nowait,
+            stream=stream,
+            arrive_counter=arrive_counter if tokens <= 8 else None,
+        )
+    with torch.cuda.stream(stream):
+        for _ in range(50):
+            graph.replay()
+    torch.cuda.synchronize()
+    if tokens <= 8:
+        assert int(arrive_counter.item()) == 0
+    for actual, ref in zip(
+        (pre_nowait, post_nowait, comb_nowait), expected, strict=True
+    ):
+        torch.testing.assert_close(actual, ref, atol=2e-5, rtol=2e-5)
+
+
+def test_readonly_fn_wait_pdl_contract_cpu() -> None:
+    """Host-only contract check for wait_pdl plumbing on ReadOnlyFn kernels and cache key."""
+    import inspect
+
+    from b12x.norm.mhc import _split_lagged as sl
+
+    fused_default = sl.ReadOnlyFnFusedM18(5120, 1e-20, 1e-6, 20)
+    assert fused_default.use_pdl is True
+    assert fused_default.wait_pdl is True
+
+    fused_nowait = sl.ReadOnlyFnFusedM18(5120, 1e-20, 1e-6, 20, wait_pdl=False)
+    assert fused_nowait.use_pdl is True
+    assert fused_nowait.wait_pdl is False
+
+    partial_m8 = sl.ReadOnlyFnPartialM8(5120, wait_pdl=False)
+    assert partial_m8.use_pdl is True
+    assert partial_m8.wait_pdl is False
+
+    partial_wide = sl.ReadOnlyFnPartial(5120, wait_pdl=False)
+    assert partial_wide.use_pdl is True
+    assert partial_wide.wait_pdl is False
+
+    sig = inspect.signature(sl.compile_readonly_fn_sinkhorn)
+    assert "wait_pdl" in sig.parameters
+    assert sig.parameters["wait_pdl"].default is True
+
+    ctx_sig = inspect.signature(sl._readonly_fn_cache_context_key)
+    assert "wait_pdl" in ctx_sig.parameters
+    assert ctx_sig.parameters["wait_pdl"].default is True
+
+    import ast
+
+    compile_tree = ast.parse(
+        inspect.getsource(sl.compile_readonly_fn_sinkhorn.__wrapped__)
+    )
+    finalize_wait_pdl_calls = [
+        node
+        for node in ast.walk(compile_tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "_SplitFinalize"
+        and any(
+            kw.arg == "use_pdl"
+            and isinstance(kw.value, ast.Name)
+            and kw.value.id == "wait_pdl"
+            for kw in node.keywords
+        )
+    ]
+    assert len(finalize_wait_pdl_calls) == 2
+
+    for cls in (sl.ReadOnlyFnFusedM18, sl.ReadOnlyFnPartialM8, sl.ReadOnlyFnPartial):
+        src = inspect.getsource(cls.kernel)
+        # Both entry wait and exit launch_dependents must be gated on self.use_pdl and self.wait_pdl.
+        assert src.count("self.use_pdl and self.wait_pdl") == 2
+        assert "griddepcontrol_launch_dependents()" in src
+        # Non-wait_pdl path must bypass L1 via ld_global_cg_v4_u32 for res_ptr loads.
+        assert "ld_global_cg_v4_u32(" in src
+        assert "if cutlass.const_expr(self.wait_pdl):" in src
+        assert src.index("if cutlass.const_expr(self.wait_pdl):") < src.index(
+            "ld_global_cg_v4_u32("
+        )
+        # _load_b_stage hoists fn_base 16B alignment check outside the 3-iteration loop.
+        load_src = inspect.getsource(cls._load_b_stage)
+        assert load_src.index(
+            "fn_aligned = (fn_base & Int64(15)) == Int64(0)"
+        ) < load_src.index("for i in cutlass.range_constexpr(3):")

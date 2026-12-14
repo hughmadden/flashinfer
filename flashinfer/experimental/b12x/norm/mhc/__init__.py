@@ -61,6 +61,7 @@ META = OpMeta(
         "SPLIT_LAGGED_FUSED_MAX_TOKENS",
         "SPLIT_LAGGED_MAX_TOKENS",
         "bound_op",
+        "bound_mxfp8_op",
         "cluster_allreduce_cluster_size",
         "cluster_allreduce_transport",
         "compile_cluster_allreduce_post_y_norm",
