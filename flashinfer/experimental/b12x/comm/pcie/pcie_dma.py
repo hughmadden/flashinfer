@@ -1642,6 +1642,7 @@ class PCIeDmaAllReduce:
         *,
         use_memop: bool,
         extra_streams: Sequence[torch.cuda.Stream] = (),
+        fused_wait: bool = False,
     ) -> None:
         """Drain auxiliary streams and complete the end-of-collective credit handshake."""
         main.wait_stream(self._copy_stream)
@@ -1673,15 +1674,8 @@ class PCIeDmaAllReduce:
                 self._kernels.dma_memop_wait_reset([self._flag_ptr(self.rank, done)])
             return
         main.wait_stream(self._flag_stream)
-        done = FLAG_SLOTS - 2
         prv = getattr(self, "_ring_prev", (self.rank - 1) % self.world_size)
-        self._kernels.dma_set_flag(
-            self._flag_ptr(prv, done), self._send_counter_ptr(done)
-        )
-        self._kernels.dma_wait_flag(
-            self._flag_ptr(self.rank, done),
-            self._wait_counter_ptr(done),
-        )
+        self._ring_done_handshake(prv, fused_wait)
 
     def _pick_pieces(
         self,
@@ -1720,10 +1714,23 @@ class PCIeDmaAllReduce:
         return 1
 
     def _pick_ag_pieces(self, shard_elems: int, shard_bytes: int) -> int:
-        """Select piece count for all-gather: pieces=1 for <= 3 MiB (5 -> 3 CopyLaunches)."""
-        override = self._pieces_override
+        """Select piece count for all-gather.
+
+        SM89 TP8 (or explicit min-wire-piece override) delegates directly to
+        ``_pick_pieces`` so 256 KiB wire-piece pipelining applies on dual-socket
+        Gen4 links; SM120 keeps ``pieces=1`` for ``<= 3 MiB`` (5 -> 3 CopyLaunches).
+        """
+        override = getattr(self, "_pieces_override", 0)
         if 1 <= override <= MAX_PIECES:
             return self._pick_pieces(shard_elems, shard_bytes)
+        if getattr(self, "_is_sm89_tp8", False) or getattr(
+            self, "_min_wire_piece_bytes_explicit", False
+        ):
+            return self._pick_pieces(
+                shard_elems,
+                shard_bytes,
+                elem_align=16 if shard_bytes == shard_elems else 8,
+            )
         if shard_bytes <= _AG_SINGLE_PIECE_MAX_BYTES:
             return 1
         return self._pick_pieces(shard_elems, shard_bytes)
@@ -1809,11 +1816,24 @@ class PCIeDmaAllReduce:
         return inp.is_contiguous() and size_bytes <= self.max_bytes
 
     def _pick_a2a_pieces(self, slice_bytes: int) -> int:
-        override = self._pieces_override
-        candidates = (override,) if 1 <= override <= MAX_PIECES else (2,)
-        for pieces in candidates:
-            if slice_bytes % (pieces * 16) == 0 and slice_bytes // pieces >= 512 << 10:
-                return pieces
+        override = getattr(self, "_pieces_override", 0)
+        if 1 <= override <= MAX_PIECES:
+            if slice_bytes % (override * 16) == 0:
+                return override
+            return 1
+        configured = getattr(self, "_min_wire_piece_bytes", None)
+        if configured is not None:
+            threshold = int(configured)
+        elif getattr(self, "_is_sm89_tp8", False):
+            threshold = (
+                DEFAULT_SM89_TP8_MIN_WIRE_PIECE_BYTES
+                if getattr(self, "_w11c_enabled", True)
+                else _LEGACY_W10A_SM89_TP8_MIN_WIRE_PIECE_BYTES
+            )
+        else:
+            threshold = 512 << 10
+        if slice_bytes % 32 == 0 and slice_bytes // 2 >= threshold:
+            return 2
         return 1
 
     def should_all_to_all(self, inp: torch.Tensor) -> bool:
@@ -2562,38 +2582,76 @@ class PCIeDmaAllReduce:
                         )
                         sent[s_idx].record(flag_stream)
                 main.wait_event(sent[s_idx])
-                self._wait_flags((s_idx,), use_memop)
+                fused_wait = bool(getattr(self, "_fused_wait", False)) and not use_memop
                 if reduce_phase:
+                    wait = self._wait_tuple(s_idx) if fused_wait else None
+                    if not fused_wait:
+                        self._wait_flags((s_idx,), use_memop)
                     if compressed_reduce:
                         payload = fp8_scratch_piece(rank, k, p)
                         reduced = fp8_stage_piece(recv_chunk, p)
-                        dequantize_add_quant(
-                            piece_ptr(recv_chunk, p),
-                            in_piece_ptr(recv_chunk, p),
-                            payload,
-                            payload + piece_payload_bytes,
-                            reduced,
-                            reduced + piece_payload_bytes,
-                            piece_elems,
-                            False,
-                        )
+                        if fused_wait:
+                            dequantize_add_quant(
+                                piece_ptr(recv_chunk, p),
+                                in_piece_ptr(recv_chunk, p),
+                                payload,
+                                payload + piece_payload_bytes,
+                                reduced,
+                                reduced + piece_payload_bytes,
+                                piece_elems,
+                                False,
+                                wait=wait,
+                            )
+                        else:
+                            dequantize_add_quant(
+                                piece_ptr(recv_chunk, p),
+                                in_piece_ptr(recv_chunk, p),
+                                payload,
+                                payload + piece_payload_bytes,
+                                reduced,
+                                reduced + piece_payload_bytes,
+                                piece_elems,
+                                False,
+                            )
                     else:
-                        kernels.dma_add(
-                            piece_ptr(recv_chunk, p),
-                            in_piece_ptr(recv_chunk, p),
-                            scratch_piece(rank, k, p),
-                            piece_elems,
-                            dtype_code,
-                        )
+                        if fused_wait:
+                            kernels.dma_add(
+                                piece_ptr(recv_chunk, p),
+                                in_piece_ptr(recv_chunk, p),
+                                scratch_piece(rank, k, p),
+                                piece_elems,
+                                dtype_code,
+                                wait=wait,
+                            )
+                        else:
+                            kernels.dma_add(
+                                piece_ptr(recv_chunk, p),
+                                in_piece_ptr(recv_chunk, p),
+                                scratch_piece(rank, k, p),
+                                piece_elems,
+                                dtype_code,
+                            )
                 elif compressed_step:
                     payload = fp8_scratch_piece(rank, k, p)
-                    add_done[p].record(main)
-                    dequantize_store(
-                        piece_ptr(recv_chunk, p),
-                        payload,
-                        payload + piece_payload_bytes,
-                        piece_elems,
-                    )
+                    if fused_wait:
+                        dequantize_store(
+                            piece_ptr(recv_chunk, p),
+                            payload,
+                            payload + piece_payload_bytes,
+                            piece_elems,
+                            wait=self._wait_tuple(s_idx),
+                        )
+                        if k < steps - 1:
+                            add_done[p].record(main)
+                    else:
+                        self._wait_flags((s_idx,), use_memop)
+                        add_done[p].record(main)
+                        dequantize_store(
+                            piece_ptr(recv_chunk, p),
+                            payload,
+                            payload + piece_payload_bytes,
+                            piece_elems,
+                        )
                 else:
                     # Forwarding reads scratch_piece(rank, k, p) verbatim, so
                     # publish readiness right after waiting to overlap the
@@ -2602,21 +2660,30 @@ class PCIeDmaAllReduce:
                     # when direct-dst is enabled, skip the unused add_done event
                     # record and transfer directly into out via 0-SM Copy Engine
                     # dma_copy (eliminating 4x CopyLaunch per AR).
-                    if k == steps - 1 and getattr(
-                        self, "_use_halfslot_direct_dst", True
+                    dst_p = piece_ptr(recv_chunk, p)
+                    src_p = scratch_piece(rank, k, p)
+                    if (
+                        fused_wait
+                        and piece_bytes % 16 == 0
+                        and ((dst_p | src_p) & 15) == 0
                     ):
-                        kernels.dma_copy(
-                            piece_ptr(recv_chunk, p),
-                            scratch_piece(rank, k, p),
+                        kernels.dma_wait_copy(
+                            dst_p,
+                            src_p,
                             piece_bytes,
+                            wait=self._wait_tuple(s_idx),
                         )
+                        if k < steps - 1:
+                            add_done[p].record(main)
                     else:
-                        add_done[p].record(main)
-                        kernels.dma_sm_copy(
-                            piece_ptr(recv_chunk, p),
-                            scratch_piece(rank, k, p),
-                            piece_bytes,
-                        )
+                        self._wait_flags((s_idx,), use_memop)
+                        if k == steps - 1 and getattr(
+                            self, "_use_halfslot_direct_dst", True
+                        ):
+                            kernels.dma_copy(dst_p, src_p, piece_bytes)
+                        else:
+                            add_done[p].record(main)
+                            kernels.dma_sm_copy(dst_p, src_p, piece_bytes)
                 if reduce_phase:
                     add_done[p].record(main)
 
@@ -2628,7 +2695,10 @@ class PCIeDmaAllReduce:
         rs_p2p_ev = getattr(self, "_p2p_done_event", None)
         if rs_p2p_ev is not None:
             rs_p2p_ev.record(main)
-        self._finish_done_barrier(main, use_memop=use_memop)
+        ring_fused_wait = bool(getattr(self, "_fused_wait", False)) and not use_memop
+        self._finish_done_barrier(
+            main, use_memop=use_memop, fused_wait=ring_fused_wait
+        )
         return out
 
     def _resolve_hier4x2_variant(
@@ -4901,6 +4971,7 @@ class PCIeDmaAllReduce:
         if not use_memop:
             flag_stream.wait_event(self._input_ready)
 
+        ag_fused_wait = bool(getattr(self, "_fused_wait", False)) and not use_memop
         for k in range(steps):
             send_chunk = order[(pos - k) % world]
             recv_chunk = order[(pos - k - 1) % world]
@@ -4940,21 +5011,38 @@ class PCIeDmaAllReduce:
                         )
                         sent[s_idx].record(flag_stream)
                 main.wait_event(sent[s_idx])
-                self._wait_flags((s_idx,), use_memop)
-                # Forwarding reads the received scratch piece verbatim, so hop k + 1
-                # depends only on the receive flag, not on local D2D output placement.
-                add_done[p].record(main)
-                if recv_len > 0:
-                    with torch.cuda.stream(local_stream):
-                        local_stream.wait_event(add_done[p])
-                        local_copy(
-                            piece_ptr(recv_chunk, p),
-                            scratch_piece(rank, k, p),
-                            recv_len,
-                        )
+                dst_p = piece_ptr(recv_chunk, p)
+                src_p = scratch_piece(rank, k, p)
+                if (
+                    ag_fused_wait
+                    and not eff_zero_sm_copy
+                    and recv_len > 0
+                    and recv_len % 16 == 0
+                    and ((dst_p | src_p) & 15) == 0
+                ):
+                    kernels.dma_wait_copy(
+                        dst_p,
+                        src_p,
+                        recv_len,
+                        wait=self._wait_tuple(s_idx),
+                    )
+                    if k < steps - 1:
+                        add_done[p].record(main)
+                else:
+                    self._wait_flags((s_idx,), use_memop)
+                    # Forwarding reads the received scratch piece verbatim, so hop k + 1
+                    # depends only on the receive flag, not on local D2D output placement.
+                    add_done[p].record(main)
+                    if recv_len > 0:
+                        with torch.cuda.stream(local_stream):
+                            local_stream.wait_event(add_done[p])
+                            local_copy(dst_p, src_p, recv_len)
 
         self._finish_done_barrier(
-            main, use_memop=use_memop, extra_streams=(local_stream,)
+            main,
+            use_memop=use_memop,
+            extra_streams=(local_stream,),
+            fused_wait=ag_fused_wait,
         )
         return out
 
@@ -5806,40 +5894,78 @@ class PCIeDmaAllReduce:
                         )
                         sent[s_idx].record(flag_stream)
                 main.wait_event(sent[s_idx])
-                self._wait_flags((s_idx,), use_memop)
+                rs_fused_wait = (
+                    bool(getattr(self, "_fused_wait", False)) and not use_memop
+                )
+                wait = self._wait_tuple(s_idx) if rs_fused_wait else None
+                if not rs_fused_wait:
+                    self._wait_flags((s_idx,), use_memop)
                 if compressed_ring:
                     payload = fp8_recv_scratch_piece(rank, k, p)
                     if final_step and dequantize_add_store is not None:
-                        dequantize_add_store(
-                            out_piece_ptr(p),
-                            in_piece_ptr(recv_chunk, p),
-                            payload,
-                            payload + piece_payload_bytes,
-                            piece_elems,
-                        )
+                        if rs_fused_wait:
+                            dequantize_add_store(
+                                out_piece_ptr(p),
+                                in_piece_ptr(recv_chunk, p),
+                                payload,
+                                payload + piece_payload_bytes,
+                                piece_elems,
+                                wait=wait,
+                            )
+                        else:
+                            dequantize_add_store(
+                                out_piece_ptr(p),
+                                in_piece_ptr(recv_chunk, p),
+                                payload,
+                                payload + piece_payload_bytes,
+                                piece_elems,
+                            )
                     else:
                         reduced = fp8_stage_piece(recv_chunk, p)
-                        dequantize_add_quant(
-                            out_piece_ptr(p),
-                            in_piece_ptr(recv_chunk, p),
-                            payload,
-                            payload + piece_payload_bytes,
-                            reduced,
-                            reduced + piece_payload_bytes,
-                            piece_elems,
-                            final_step,
-                        )
+                        if rs_fused_wait:
+                            dequantize_add_quant(
+                                out_piece_ptr(p),
+                                in_piece_ptr(recv_chunk, p),
+                                payload,
+                                payload + piece_payload_bytes,
+                                reduced,
+                                reduced + piece_payload_bytes,
+                                piece_elems,
+                                final_step,
+                                wait=wait,
+                            )
+                        else:
+                            dequantize_add_quant(
+                                out_piece_ptr(p),
+                                in_piece_ptr(recv_chunk, p),
+                                payload,
+                                payload + piece_payload_bytes,
+                                reduced,
+                                reduced + piece_payload_bytes,
+                                piece_elems,
+                                final_step,
+                            )
                 else:
                     dst_ptr = (
                         out_piece_ptr(p) if final_step else accum_scratch_piece(rank, k, p)
                     )
-                    kernels.dma_add(
-                        dst_ptr,
-                        in_piece_ptr(recv_chunk, p),
-                        recv_scratch_piece(rank, k, p),
-                        piece_elems,
-                        dtype_code,
-                    )
+                    if rs_fused_wait:
+                        kernels.dma_add(
+                            dst_ptr,
+                            in_piece_ptr(recv_chunk, p),
+                            recv_scratch_piece(rank, k, p),
+                            piece_elems,
+                            dtype_code,
+                            wait=wait,
+                        )
+                    else:
+                        kernels.dma_add(
+                            dst_ptr,
+                            in_piece_ptr(recv_chunk, p),
+                            recv_scratch_piece(rank, k, p),
+                            piece_elems,
+                            dtype_code,
+                        )
                 if not final_step or not compressed_ring:
                     add_done[p].record(main)
 
@@ -5849,7 +5975,11 @@ class PCIeDmaAllReduce:
             rs_p2p_ev.record(main)
         if p2p_done_event is not None:
             p2p_done_event.record(main)
-        self._finish_done_barrier(main, use_memop=use_memop)
+        self._finish_done_barrier(
+            main,
+            use_memop=use_memop,
+            fused_wait=bool(getattr(self, "_fused_wait", False)) and not use_memop,
+        )
         return out
 
     def _run_prepared_all_to_all(

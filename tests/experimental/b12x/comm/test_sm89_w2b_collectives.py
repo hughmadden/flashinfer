@@ -552,3 +552,88 @@ def test_p2_3_and_p2_4_simt_equivalence_and_sm89_plain_wo_tuning():
     sk_src = inspect.getsource(wo_tc_gemv._compile_grouped_woa_streamk_tc_gemv_cached)
     assert "if kernel.max_contrib > 1 and (scratch is None or flags is None):" in sk_src
     assert "raise ValueError(" in sk_src
+
+
+def test_w2c_sm89_pcie_dma_piece_sizing_handshake_and_recursive_barriers(monkeypatch):
+    """Verify Commit 2 SM89 piece sizing, opt-in fused_wait handshake, and RecursiveGather barriers."""
+    import inspect
+    from b12x.comm.pcie import _dcp_cute_common as dcp_common
+    from b12x.comm.pcie import _recursive_gather_cute as rec_gather
+    from b12x.comm.pcie import _runtime_gather_cute as runtime_gather
+
+    # Guardrails: DMA FUSED_WAIT defaults False; B12X_PCIE_DMA_RING_ORDER parsing intact.
+    monkeypatch.delenv("B12X_PCIE_DMA_FUSED_WAIT", raising=False)
+    assert dma._pcie_dma_fused_wait_enabled() is False
+    monkeypatch.setenv("B12X_PCIE_DMA_RING_ORDER", "0,2,1,3,5,7,6,4")
+    assert dma._parse_ring_order(None, 8) == (0, 2, 1, 3, 5, 7, 6, 4)
+    monkeypatch.delenv("B12X_PCIE_DMA_RING_ORDER", raising=False)
+
+    # _pick_a2a_pieces & _pick_ag_pieces: SM89 TP8 uses 256 KiB floor; SM120 retains 512 KiB / 3 MiB.
+    sm89_rt = dma.PCIeDmaAllReduce.__new__(dma.PCIeDmaAllReduce)
+    sm89_rt._pieces_override = 0
+    sm89_rt._is_sm89_tp8 = True
+    sm89_rt._w11c_enabled = True
+    sm89_rt._min_wire_piece_bytes = None
+    sm89_rt._min_wire_piece_bytes_explicit = False
+    assert sm89_rt._pick_a2a_pieces(512 << 10) == 2
+    assert sm89_rt._pick_a2a_pieces(256 << 10) == 1
+    assert sm89_rt._pick_ag_pieces(256 << 10, 512 << 10) == 2
+    assert sm89_rt._pick_ag_pieces(128 << 10, 256 << 10) == 1
+    sm89_rt._pieces_override = 2
+    assert sm89_rt._pick_a2a_pieces(64) == 2
+
+    sm120_rt = dma.PCIeDmaAllReduce.__new__(dma.PCIeDmaAllReduce)
+    sm120_rt._pieces_override = 0
+    sm120_rt._is_sm89_tp8 = False
+    sm120_rt._min_wire_piece_bytes = None
+    sm120_rt._min_wire_piece_bytes_explicit = False
+    assert sm120_rt._pick_a2a_pieces(512 << 10) == 1
+    assert sm120_rt._pick_a2a_pieces(1024 << 10) == 2
+    assert sm120_rt._pick_ag_pieces(1024 << 10, 2048 << 10) == 1
+    assert sm120_rt._pick_ag_pieces(2048 << 10, 4096 << 10) == 2
+
+    # _finish_done_barrier routes through _ring_done_handshake for both default and opt-in fused_wait.
+    ops = []
+    stub = dma.PCIeDmaAllReduce.__new__(dma.PCIeDmaAllReduce)
+    stub.rank = 1
+    stub.world_size = 8
+    stub._ring_prev = 0
+    stub._copy_stream = object()
+    stub._flag_stream = object()
+    stub._flag_ptr = lambda r, s: (r, s)
+    stub._send_counter_ptr = lambda s: ("send", s)
+    stub._wait_counter_ptr = lambda s: ("wait", s)
+    stub._kernels = SimpleNamespace(
+        dma_set_flag=lambda fp, cp: ops.append(("set", fp, cp)),
+        dma_wait_flag=lambda fp, cp: ops.append(("wait", fp, cp)),
+        dma_sync_peer1=lambda dst, src, cp: ops.append(("sync1", dst, src, cp)),
+    )
+    main = SimpleNamespace(wait_stream=lambda s: ops.append(("wait_stream", s)))
+    stub._finish_done_barrier(main, use_memop=False, fused_wait=False)
+    assert ("set", (0, dma.FLAG_SLOTS - 2), ("send", dma.FLAG_SLOTS - 2)) in ops
+    assert ("wait", (1, dma.FLAG_SLOTS - 2), ("wait", dma.FLAG_SLOTS - 2)) in ops
+    ops.clear()
+    stub._finish_done_barrier(main, use_memop=False, fused_wait=True)
+    assert (
+        "sync1",
+        (0, dma._RING_FUSED_DONE_SLOT),
+        (1, dma._RING_FUSED_DONE_SLOT),
+        ("send", dma._RING_FUSED_DONE_SLOT),
+    ) in ops
+
+    # Hier4x2 midpoint / partner sync helpers remain intact on PCIeDmaAllReduce.
+    assert hasattr(dma.PCIeDmaAllReduce, "_hier4x2_ring_sync2")
+    assert hasattr(dma.PCIeDmaAllReduce, "_hier4x2_sync3")
+    assert "_DONE_CROSS_SLOT" in inspect.getsource(dma.PCIeDmaAllReduce._run_prepared_hier4x2)
+
+    # RecursiveGather inherits all 5 strengthened barriers from SelectedGather,
+    # with SM89-safe _fence_acquire_sys -> _fence_acq_rel_sys fallback.
+    assert issubclass(rec_gather.RecursiveGather, runtime_gather.SelectedGather)
+    for method in ("_flag", "_signal_arrive", "_signal_wait", "_pair_barrier", "_switch4_barrier"):
+        assert hasattr(rec_gather.RecursiveGather, method)
+    wait_src = inspect.getsource(runtime_gather.SelectedGather._signal_wait)
+    assert "_load_acquire_sys_u32" in wait_src and "_fence_acquire_sys" in wait_src
+    sw4_src = inspect.getsource(runtime_gather.SelectedGather._switch4_barrier)
+    assert "_fence_acq_rel_sys" in sw4_src and "_store_release_sys_u32" in sw4_src
+    fence_src = inspect.getsource(dcp_common._fence_acquire_sys)
+    assert "if target_is_pre_hopper():" in fence_src and "_fence_acq_rel_sys" in fence_src
