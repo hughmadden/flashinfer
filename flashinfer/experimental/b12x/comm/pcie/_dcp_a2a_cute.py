@@ -3550,7 +3550,18 @@ def _get_compiled_all_gather_heads(
             launch_stream,
         )
 
-    _PREPARED_GATHER_LAUNCHERS.add(key)
+    _PREPARED_GATHER_LAUNCHERS.add(
+        _gather_launcher_key(
+            world_size,
+            rank,
+            threads,
+            device_slot_selection,
+            has_gate=has_gate,
+            rank_major_out=rank_major_out,
+            gather_pull=gather_pull,
+            pull_min_bytes=pull_min_bytes,
+        )
+    )
     return attach_programs(run, raw)
 
 
