@@ -14,6 +14,7 @@ from b12x._lib.compiler import (
     compile as b12x_compile,
 )
 from b12x._lib.program_cache import program_cache
+from b12x._lib.sm80_pipeline import target_is_pre_hopper
 from b12x._lib.intrinsics.constants import FLOAT8_E4M3_MAX
 from b12x._lib.intrinsics.packed import bfloat2_to_float2_scaled
 from b12x._lib.intrinsics.conversion import (
@@ -138,7 +139,7 @@ class _WOQuantCuTeLaunch:
             ).launch(
                 grid=(grid_x, 1, 1),
                 block=[self._threads, 1, 1],
-                cluster=(1, 1, 1),
+                cluster=None if target_is_pre_hopper() else (1, 1, 1),
                 stream=stream,
             )
 
@@ -412,8 +413,8 @@ def _get_compiled_wo_quant(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "gemm.wo_quant_cute",
-            2,
-            cache_key,
+            3,
+            (*cache_key, target_is_pre_hopper()),
         ),
     )
 

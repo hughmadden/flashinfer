@@ -74,6 +74,22 @@ ISLAND_RS_MAX_BYTES = 160 * 1024
 PARTIAL_ISLAND_MAX_BYTES = 32 * 1024
 
 
+def _sm89_tp8_twoshot_allowed(device: object, world_size: int) -> bool:
+    """Disallow multi-CTA BF16 two-shot on SM89 TP8 unless explicitly forced.
+
+    On 2-socket 8x SM89 PCIe hosts, ``PCIeTwoShotBF16`` hits the multi-target
+    BAR1 write-combining cliff (10-14x slower than ``hier4x2_sentinel_rsag``).
+    """
+    if world_size != 8 or not _is_sm89_cuda_device(device):
+        return True
+    return os.getenv("B12X_PCIE_SM89_ALLOW_TWOSHOT", "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
 def _bf16_twoshot_supported(*, exchange_group, device, world_size) -> bool:
     visible_sms = _run_collective_preallocation_setup(
         owner="PCIe twoshot-bf16 capability query",
@@ -211,7 +227,9 @@ class PCIeAllReduce:
                 )
             return value
 
-        allow_twoshot = True
+        allow_twoshot = _sm89_tp8_twoshot_allowed(
+            _normalize_device(device), world_size
+        )
         if world_size == 8:
             # All ranks participate, even if their local configuration would
             # skip the optional capability exchange or reject an override.
@@ -222,11 +240,12 @@ class PCIeAllReduce:
                     from ._allreduce_policy import validate_sm89_tp8_overrides
 
                     validate_sm89_tp8_overrides()
-                    if choice != "auto":
-                        raise ValueError(
-                            "SM89 TP8 requires the default precise pull algorithm"
-                        )
-                return choice, not sm89, bool(single_channel), int(max_size)
+                return (
+                    choice,
+                    _sm89_tp8_twoshot_allowed(_normalize_device(device), world_size),
+                    bool(single_channel),
+                    int(max_size),
+                )
 
             policy = _run_collective_preallocation_setup(
                 owner="PCIe TP8 provisioning",
@@ -693,7 +712,7 @@ class PCIeAllReduce:
                     operation == "all_reduce"
                     and not has_live_rows
                     and twoshot is not None
-                    and "sm89_tp8_policy" not in query.setup
+                    and _sm89_tp8_twoshot_allowed(self.device, self.world_size)
                     and twoshot.accepts(inp)
                     and (inplace or disjoint)
                 ):

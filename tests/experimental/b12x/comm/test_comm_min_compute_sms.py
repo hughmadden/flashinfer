@@ -1418,7 +1418,7 @@ def test_dma_wait_add_uses_launch_partition_and_device(
         launch(15, 32)
         launch(5, 12, grid_cap=5)
         launch(15, 32, grid_cap=64)
-        launch(64, 0, wait=None)
+        launch(128, 0, wait=None)
         ordinal = 0
         launch(64, 1)
         ordinal = 1

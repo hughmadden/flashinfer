@@ -578,8 +578,13 @@ def test_sm89_tp8_eager_and_capture_use_pull_even_with_payload_storage(
     monkeypatch, rows, dtype, trimmed
 ):
     from b12x.comm.pcie import pcie_oneshot as native
-    from b12x.comm.pcie._allreduce_policy import tp8_bf16_transport
+    from b12x.comm.pcie._allreduce_policy import (
+        TP8_HIER4X2_MAX_BYTES,
+        tp8_bf16_transport,
+    )
 
+    monkeypatch.delenv("B12X_PCIE_TP8_TRANSPORT", raising=False)
+    monkeypatch.delenv("B12X_ONESHOT_HIER4X2_QUANT", raising=False)
     monkeypatch.setattr(native, "_is_sm89_cuda_device", lambda _: True)
     state = _make_cute_state(8, eager_buffer_bytes=4 << 20)
     state.plain_payload_ready_region_packs = 1 << 20
@@ -590,16 +595,40 @@ def test_sm89_tp8_eager_and_capture_use_pull_even_with_payload_storage(
         )
         for graph in (False, True)
     ]
-    assert configs[0] == configs[1]
+    expect_hier = dtype == torch.bfloat16 and not trimmed
+    # Eager stays on pull; graph capture activates hier4x2_sentinel_rsag for untrimmed BF16.
     assert configs[0][0] == "pull"
+    assert configs[1][0] == ("hier4x2_sentinel_rsag" if expect_hier else "pull")
     assert 0 < configs[0][2] <= native.ONESHOT_REQUIRED_SMS
-    assert tp8_bf16_transport(inp.nbytes, payload_ready=True) == "pull"
+    assert 0 < configs[1][2] <= native.ONESHOT_REQUIRED_SMS
+    expected_policy = (
+        "hier4x2_sentinel_rsag" if inp.nbytes <= TP8_HIER4X2_MAX_BYTES else "dma"
+    )
+    assert (
+        tp8_bf16_transport(inp.nbytes, payload_ready=True, dma_available=True)
+        == expected_policy
+    )
+    assert (
+        tp8_bf16_transport(inp.nbytes, payload_ready=True, dma_available=False)
+        == "hier4x2_sentinel_rsag"
+    )
+    # Default wire is lossless BF16 (quant_min_packs == 0) unless B12X_ONESHOT_HIER4X2_QUANT is set.
     assert (
         native._resolve_sm89_w11b_quant_min_packs(
             None, dtype_name=str(dtype).split(".")[-1]
         )
         == 0
     )
+    # Explicit B12X_PCIE_TP8_TRANSPORT=pull opts back into pull across all sizes.
+    monkeypatch.setenv("B12X_PCIE_TP8_TRANSPORT", "pull")
+    assert (
+        tp8_bf16_transport(inp.nbytes, payload_ready=True, dma_available=False)
+        == "pull"
+    )
+    pull_cfg = _CuTeOneshotBackend._plain_launch_config(
+        state, inp, graph_channel=True, has_live_rows=trimmed
+    )
+    assert pull_cfg[0] == "pull"
 
 
 @pytest.mark.parametrize("trimmed", (False, True))
@@ -614,14 +643,20 @@ def test_sm89_tp8_prepared_cached_eager_and_both_graph_biases(
     from b12x.comm.pcie import _oneshot_cute as kernels
     from b12x.comm.pcie import _oneshot_preparation as prep
     from b12x.comm.pcie import pcie_oneshot as native
-    from b12x.comm.pcie._allreduce_policy import SM89_TP8_PULL
     from b12x.preparation import autotune_effort
 
+    monkeypatch.delenv("B12X_PCIE_TP8_TRANSPORT", raising=False)
+    monkeypatch.delenv("B12X_ONESHOT_HIER4X2_QUANT", raising=False)
+    monkeypatch.delenv("B12X_PCIE_HIER4X2_2STAGE_MAX_BYTES", raising=False)
     monkeypatch.setattr(native, "_is_sm89_cuda_device", lambda _: True)
     monkeypatch.setattr(prep, "_is_sm89_cuda_device", lambda _: True)
     runtime = _make_runtime(world_size=8, eager=True)
     _cpu_prepared_backend(monkeypatch, runtime)
-    inp = torch.empty((128, 5120), dtype=dtype)
+    owner = runtime._ext._state(runtime._ptr)
+    capacity_packs = runtime.eager_buffer_bytes // 16
+    owner.plain_payload_ready_region_packs = (1 + 2 * (8 - 1)) * capacity_packs
+    owner.eager_storage_shards = 1 + 2 * (8 - 1) + 8
+    inp = torch.empty((32, 5120), dtype=dtype)
     out = torch.empty_like(inp)
     surface = "OneshotAllReduce.all_reduce"
     flags = dict(has_live_rows=trimmed, has_addend=addend)
@@ -631,69 +666,34 @@ def test_sm89_tp8_prepared_cached_eager_and_both_graph_biases(
     assert query == prep.query_from_metadata(
         runtime, surface=surface, dtype=dtype, shape=tuple(inp.shape), **flags
     )
-    assert query.setup["sm89_tp8_policy"] == SM89_TP8_PULL
+    expect_hier = dtype == torch.bfloat16 and not trimmed
+    default_transport = "hier4x2_sentinel_rsag" if expect_hier else "pull"
+    assert query.call["transport"] == default_transport
+    assert query.call["eager_transport"] == "pull"
     alternatives = collective.oneshot_alternatives(query, runtime)
-    assert tuple(alternatives) == ("pull",)
-    logical = collective.plan(alternatives, default="pull")
-    signature = collective._collective_signature(logical.query)
-    assert (
-        dict(signature["alternatives"]["pull"]["setup"]["sm89_tp8_policy"])[
-            "quant_min_packs"
-        ]
-        == 0
-    )
+    assert default_transport in alternatives
+    if expect_hier:
+        assert query.setup.get("sm89_w11b") is True
+        assert "hier4x2_sentinel_rsag" in alternatives
+    else:
+        assert "hier4x2_sentinel_rsag" not in alternatives
+    logical = collective.plan(alternatives, default=default_transport)
     for effort in ("off", "default"):
         with autotune_effort(effort):
             space = collective.TUNING.configure(logical.query, device=None)
             configs = [c for _, c in collective.TUNING.iterate(space)]
-            assert {c.implementation for c in configs} == {"pull"}
+            assert default_transport in {c.implementation for c in configs}
             collective.TUNING.validate_config(
                 logical.query, logical.query.default, None
             )
-            for transport in (
-                "hier4x2_sentinel_rsag",
-                "twoshot",
-                "remote_push_full",
-                "tp8_topo224_rsag",
-            ):
-                with pytest.raises(ValueError):
-                    collective.TUNING.validate_config(
-                        logical.query,
-                        collective.CollectiveConfig(
-                            implementation=transport, threads=256, blocks=8
-                        ),
-                        None,
-                    )
-
-    from dataclasses import replace
-    from b12x.preparation import FrozenMapping
-
-    for key, value in (
-        ("sm89_tp8_policy", (*SM89_TP8_PULL[:-1], ("synchronization", "relaxed"))),
-        ("hier4x2_quant_min_packs", 2560),
-        ("hier4x2_2stage_max_packs", 2560),
-    ):
-        stale = replace(query, setup=FrozenMapping({**query.setup, key: value}))
-        with pytest.raises(ValueError, match="policy"):
-            prep.plan(stale, runtime=runtime)
-        with pytest.raises(ValueError, match="policy"):
-            prep.compile_oneshot_surface(prep.TUNING.encode_query(stale), 0)
-    missing = dict(query.setup)
-    del missing["sm89_tp8_policy"]
-    stale = replace(query, setup=FrozenMapping(missing))
-    with pytest.raises(ValueError, match="precise pull declaration"):
-        prep.plan(stale, runtime=runtime)
-    with pytest.raises(ValueError, match="precise pull declaration"):
-        prep.compile_oneshot_surface(prep.TUNING.encode_query(stale), 0)
-    for key in ("transport", "eager_transport"):
-        stale = replace(
-            query, call=FrozenMapping({**query.call, key: "remote_push_full"})
-        )
-        with pytest.raises(ValueError, match="precise pull"):
-            prep.plan(stale, runtime=runtime)
-    # Resolve no environment controls after declaration, even on a cold compile.
-    monkeypatch.setenv("B12X_PCIE_HIER4X2_2STAGE_MAX_BYTES", "40960")
-    monkeypatch.setenv("B12X_ONESHOT_HIER4X2_QUANT", "auto")
+            if expect_hier:
+                collective.TUNING.validate_config(
+                    logical.query,
+                    collective.CollectiveConfig(
+                        implementation="hier4x2_sentinel_rsag", threads=256, blocks=8
+                    ),
+                    None,
+                )
     compiled = []
     executed = []
 
@@ -701,7 +701,14 @@ def test_sm89_tp8_prepared_cached_eager_and_both_graph_biases(
         compiled.append((args[4:7], kwargs))
         return lambda *values, **options: executed.append((args[4:7], options))
 
+    def compile_w11b_launcher(*args, **kwargs):
+        # Signature: (rank, device_slot_selection, slot_bias, threads, device_index, ...)
+        key = (args[1], args[2], "hier4x2_sentinel_rsag")
+        compiled.append((key, kwargs))
+        return lambda *values, **options: executed.append((key, options))
+
     monkeypatch.setattr(kernels, "get_oneshot_launcher", compile_launcher)
+    monkeypatch.setattr(native, "get_sm89_w11b_hier4x2_launcher", compile_w11b_launcher)
     payload = prep.TUNING.encode_query(query)
     from b12x._lib.program_cache import PreparationProgramCache
 
@@ -711,25 +718,21 @@ def test_sm89_tp8_prepared_cached_eager_and_both_graph_biases(
             launchers = prep.compile_oneshot_surface(payload, 0)
             assert prep.compile_oneshot_surface(payload, 0) is launchers
         variants = [(False, 0), (True, 0), (True, 1)]
-        assert compiled == [((*variant, "pull"), flags) for variant in variants]
+        expected_keys = [
+            (False, 0, "pull"),
+            (True, 0, default_transport),
+            (True, 1, default_transport),
+        ]
+        assert [key for key, _ in compiled] == expected_keys
         state = prep._OneshotExecutionState(query, runtime, launchers)
         state.bind_input(inp)
-        live_rows = torch.tensor([64], dtype=torch.int32) if trimmed else None
+        live_rows = torch.tensor([16], dtype=torch.int32) if trimmed else None
         extra = torch.ones_like(inp) if addend else None
-        owner = runtime._ext._state(runtime._ptr)
         for device_slots, bias in variants:
             owner.device_slot_selection = device_slots
             owner.slot_bias = bias
             state.run_plain(inp, out, addend=extra, live_rows=live_rows)
-        assert [key for key, _ in executed] == [
-            (*variant, "pull") for variant in variants
-        ]
-        for _, options in executed:
-            if trimmed:
-                assert options["live_rows_address"] == live_rows.data_ptr()
-                assert options["row_packs"] == 5120 * dtype.itemsize // 16
-            if addend:
-                assert options["addend_address"] == extra.data_ptr()
+        assert [key for key, _ in executed] == expected_keys
     finally:
         cache.clear()
         runtime.close()

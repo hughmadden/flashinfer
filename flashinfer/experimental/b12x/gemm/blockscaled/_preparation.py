@@ -151,10 +151,20 @@ def _packed_pdl_key(
         sm_count,
         capability,
     )
+    from ..bf16_gemv._tensor_core import (
+        sm89_w11a_gemv_enabled,
+        sm89_w12d_gemv_enabled,
+    )
+    from b12x._lib.sm80_pipeline import target_is_pre_hopper
+
+    is_sm89 = target_is_pre_hopper()
     return (
         sm120_consumer_pdl_enabled(ordinal, env_var="B12X_MXFP8_TC_GEMV_PDL"),
         sm120_consumer_pdl_enabled(ordinal, env_var="B12X_NVFP4_TC_GEMV_PDL"),
         sm120_dsmem_context_key(ordinal, env_var="B12X_TC_GEMV_DSMEM_SPLIT"),
+        is_sm89,
+        sm89_w11a_gemv_enabled() if is_sm89 else False,
+        sm89_w12d_gemv_enabled() if is_sm89 else False,
     )
 
 
@@ -229,6 +239,38 @@ def compile_packed(
                         config.split_k,
                         config.mma_warps or 8,
                         config.tile_n or 16,
+                    ),
+                    **activation_program,
+                }
+            if config.a16_backend == "simt_gemv":
+                if config.split_k is not None and config.split_k < 0:
+                    from ._mxfp8_simt_gemv import compile_mxfp8_simt_streamk_gemv
+
+                    num_ctas = abs(int(config.split_k)) * int(sm_count)
+                    return {
+                        "gemm": compile_mxfp8_simt_streamk_gemv(
+                            ordinal,
+                            query.out_features,
+                            query.in_features,
+                            query.padded_in_features,
+                            rows_per_tile=config.tile_m,
+                            cols_per_tile=config.tile_n,
+                            block_threads=(config.mma_warps or 4) * 32,
+                            num_ctas=num_ctas,
+                        ),
+                        **activation_program,
+                    }
+                from ._mxfp8_simt_gemv import compile_mxfp8_simt_gemv
+
+                return {
+                    "gemm": compile_mxfp8_simt_gemv(
+                        ordinal,
+                        query.out_features,
+                        query.in_features,
+                        query.padded_in_features,
+                        rows_per_tile=config.tile_m,
+                        cols_per_cta=config.tile_n,
+                        block_threads=(config.mma_warps or 2) * 32,
                     ),
                     **activation_program,
                 }
@@ -509,14 +551,36 @@ def _projection_workspace_bytes(query, config, device):
                     config.split_k,
                     config.tile_n or 16,
                 )
-            from ._mxfp8_tc_gemv import mxfp8_tc_gemv_workspace_bytes
+            from ._mxfp8_tc_gemv import (
+                mxfp8_tc_gemv_active_k,
+                mxfp8_tc_gemv_workspace_bytes,
+            )
 
+            active_k = mxfp8_tc_gemv_active_k(
+                query.in_features, query.padded_in_features
+            )
+            sms = 114 if device is None else device.sm_count
             return mxfp8_tc_gemv_workspace_bytes(
                 query.num_tokens,
                 query.out_features,
                 config.split_k,
                 config.tile_n or 16,
+                active_k=active_k,
+                sm_count=sms,
             )
+        if config.a16_backend == "simt_gemv":
+            if config.split_k is not None and config.split_k < 0:
+                from ._mxfp8_simt_gemv import mxfp8_simt_streamk_workspace_bytes
+
+                sms = 114 if device is None else device.sm_count
+                return mxfp8_simt_streamk_workspace_bytes(
+                    config.tile_m,
+                    query.out_features,
+                    query.in_features,
+                    abs(config.split_k) * sms,
+                    cols_per_tile=config.tile_n,
+                )
+            return 0
         slices = effective_a16_config(query, config)[2]
         partials = (
             slices * query.num_tokens * query.out_features * 4 if slices > 1 else 0
@@ -660,7 +724,7 @@ class _PackedExecutionState:
             raise ValueError(
                 "packed execution exceeds its capacity or differs from its exact M"
             )
-        is_tc_gemv = config.mode == "a16" and config.a16_backend == "tc_gemv"
+        is_tc_gemv = config.mode == "a16" and config.a16_backend in ("tc_gemv", "simt_gemv")
         source_layout_ok = source.is_contiguous() or (
             is_tc_gemv
             and source.ndim == 2
@@ -857,6 +921,29 @@ class _PackedExecutionState:
                     out=out.view(m, q.out_features),
                 )
                 return out
+            if config.mode == "a16" and config.a16_backend == "simt_gemv":
+                src_2d = source if source.ndim == 2 else source.view(m, q.in_features)
+                if config.split_k is not None and config.split_k < 0:
+                    self.programs["gemm"](
+                        src_2d,
+                        values,
+                        scale_bytes,
+                        out.view(m, q.out_features),
+                        workspace,
+                        self.tc_flags,
+                        cuda_stream_to_int(stream),
+                        linear_scales=(scales.ndim == 3),
+                    )
+                else:
+                    self.programs["gemm"](
+                        src_2d,
+                        values,
+                        scale_bytes,
+                        out.view(m, q.out_features),
+                        cuda_stream_to_int(stream),
+                        linear_scales=(scales.ndim == 3),
+                    )
+                return out
             if config.mode == "a16" and config.a16_backend == "tc_gemv":
                 src_2d = source if source.ndim == 2 else source.view(m, q.in_features)
                 if nvfp4:
@@ -877,7 +964,7 @@ class _PackedExecutionState:
                         values,
                         scale_bytes,
                         out.view(m, q.out_features),
-                        workspace if (config.split_k > 1 and not uses_dsmem) else None,
+                        workspace if (config.split_k != 1 and not uses_dsmem) else None,
                         None if uses_dsmem else self.tc_flags,
                         cuda_stream_to_int(stream),
                         linear_scales=(scales.ndim == 3),

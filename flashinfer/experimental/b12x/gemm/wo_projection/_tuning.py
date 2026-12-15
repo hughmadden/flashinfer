@@ -46,6 +46,17 @@ class WoProjectionQuery:
         )
 
 
+_SM89_WO_MXFP8_TILES = (
+    "",
+    "16x64",
+    "32x64",
+    "32x128",
+    "64x64",
+    "64x128",
+    "128x64",
+)
+
+
 @dataclass(frozen=True, kw_only=True)
 class WoProjectionConfig:
     backend: str = "mxfp8"
@@ -53,6 +64,10 @@ class WoProjectionConfig:
     wo_a_split_k: int = 1
     wo_a_warps: int = 4
     wo_b_warps: int = 4
+    wo_a_tile_n: int = 16
+    wo_b_split_k: int = 1
+    wo_a_mxfp8_tile: str = ""
+    wo_b_mxfp8_tile: str = ""
     wo_a_mma_tiler_mn: tuple[int, int] | None = None
     wo_b_mma_tiler_mn: tuple[int, int] | None = None
     wo_a_tile_k: int | None = None
@@ -331,6 +346,21 @@ def _dense_autotune_geometry(query, device):
     }
 
 
+def _sm89_wo_mxfp8_tile_eligible(query, device) -> bool:
+    if (
+        device is None
+        or device.compute_capability != (8, 9)
+        or query.dynamic_tokens
+        or query.wo_a_tiled
+        or query.wo_b_tiled
+        or query.max_tokens <= 8
+    ):
+        return False
+    from b12x._lib.sm89_fp8 import sm89_dense_w13d_enabled
+
+    return sm89_dense_w13d_enabled()
+
+
 def _a16_tc_gemv_eligible(query, device):
     return (
         device is not None
@@ -441,16 +471,41 @@ def _validate(query, config, device):
             raise ValueError(
                 "WO A16 TC-GEMV backend cannot override explicit wo_b_fused_tile"
             )
+        sm89_dev = device is not None and device.compute_capability == (8, 9)
+        valid_tile_n = (8, 16, 32) if sm89_dev else (16, 32)
+        valid_woa_tn = (8, 16) if sm89_dev else (16,)
+        woa_is_streamk = (
+            type(config.wo_a_split_k) is int and config.wo_a_split_k in (-1, -2)
+        )
+        wob_is_streamk = (
+            type(config.wo_b_split_k) is int and config.wo_b_split_k in (-1, -2, -4)
+        )
         if (
             type(config.decode_tile_n) is not int
-            or config.decode_tile_n not in (16, 32)
+            or config.decode_tile_n not in valid_tile_n
+            or type(config.wo_a_tile_n) is not int
+            or config.wo_a_tile_n not in valid_woa_tn
             or type(config.wo_a_split_k) is not int
-            or config.wo_a_split_k not in (1, 2, 4)
-            or (query.group_width // 64) % config.wo_a_split_k != 0
+            or (
+                (not sm89_dev or config.wo_a_tile_n != 8)
+                if woa_is_streamk
+                else (
+                    config.wo_a_split_k not in (1, 2, 4)
+                    or (query.group_width // 64) % config.wo_a_split_k != 0
+                )
+            )
+            or type(config.wo_b_split_k) is not int
+            or (
+                (not sm89_dev or config.decode_tile_n != 8)
+                if wob_is_streamk
+                else config.wo_b_split_k != 1
+            )
             or type(config.wo_a_warps) is not int
             or config.wo_a_warps not in (4, 8)
             or type(config.wo_b_warps) is not int
-            or config.wo_b_warps not in (4, 8)
+            or config.wo_b_warps not in ((2, 4, 8) if sm89_dev else (4, 8))
+            or config.wo_a_mxfp8_tile != ""
+            or config.wo_b_mxfp8_tile != ""
             or config.wo_a_mma_tiler_mn is not None
             or config.wo_b_mma_tiler_mn is not None
             or config.wo_a_tile_k is not None
@@ -469,8 +524,23 @@ def _validate(query, config, device):
         ):
             raise ValueError("invalid WO A16 TC-GEMV configuration")
         return
-    if config.wo_a_split_k != 1 or config.wo_a_warps != 4 or config.wo_b_warps != 4:
+    if (
+        config.wo_a_split_k != 1
+        or config.wo_a_warps != 4
+        or config.wo_b_warps != 4
+        or config.wo_a_tile_n != 16
+        or config.wo_b_split_k != 1
+    ):
         raise ValueError("WO A16 TC-GEMV knobs require backend='a16_tc_gemv'")
+    if (
+        config.wo_a_mxfp8_tile not in _SM89_WO_MXFP8_TILES
+        or config.wo_b_mxfp8_tile not in _SM89_WO_MXFP8_TILES
+    ):
+        raise ValueError("invalid SM89 WO MXFP8 tile selection")
+    if (config.wo_a_mxfp8_tile != "" or config.wo_b_mxfp8_tile != "") and not (
+        _sm89_wo_mxfp8_tile_eligible(query, device)
+    ):
+        raise ValueError("SM89 WO MXFP8 tile knobs require static SM89 W13D M>8")
     if type(config.decode_tile_n) is not int or config.decode_tile_n not in (
         0,
         64,
@@ -817,12 +887,37 @@ def _default(query, device):
             )
         wo_b_tn = 32 if query.max_tokens >= 25 else 16
         warps = 8 if query.max_tokens <= 8 else 4
+        sm89 = device is not None and device.compute_capability == (8, 9)
+        n_blocks = query.groups * ((query.rank + 15) // 16)
+        wo_a_split_k = (
+            2
+            if (
+                sm89
+                and (query.group_width // 64) % 2 == 0
+                and n_blocks < device.sm_count
+                and n_blocks <= 192
+            )
+            else 1
+        )
+        wo_b_n_blocks = (query.hidden + wo_b_tn - 1) // wo_b_tn
+        wo_b_chunks = (query.groups * query.rank) // 64
+        wo_b_warps = (
+            2
+            if (
+                sm89
+                and wo_b_tn == 16
+                and wo_b_n_blocks >= 2 * device.sm_count
+                and wo_b_chunks <= 16
+                and wo_b_chunks % 2 == 0
+            )
+            else warps
+        )
         return WoProjectionConfig(
             backend="a16_tc_gemv",
             decode_tile_n=wo_b_tn,
-            wo_a_split_k=1,
+            wo_a_split_k=wo_a_split_k,
             wo_a_warps=warps,
-            wo_b_warps=warps,
+            wo_b_warps=wo_b_warps,
         )
     dense_geo = _dense_autotune_geometry(query, device)
     if dense_geo is not None:
@@ -844,6 +939,27 @@ def _default(query, device):
             programmatic_serialization=False,
         )
     if not _decode_tuning_geometry(query):
+        if _sm89_wo_mxfp8_tile_eligible(query, device):
+            from b12x._lib.sm89_fp8 import select_sm89_w13d_tile
+
+            a_t = select_sm89_w13d_tile(
+                query.max_tokens,
+                query.rank,
+                query.group_width,
+                query.groups,
+                device.sm_count,
+            )
+            b_t = select_sm89_w13d_tile(
+                query.max_tokens,
+                query.hidden,
+                query.groups * query.rank,
+                1,
+                device.sm_count,
+            )
+            return WoProjectionConfig(
+                wo_a_mxfp8_tile=f"{a_t[0]}x{a_t[1]}",
+                wo_b_mxfp8_tile=f"{b_t[0]}x{b_t[1]}",
+            )
         return WoProjectionConfig()
     override = query.codegen.get("wo_b_fused_tile", "")
     tile_n = (
@@ -872,13 +988,75 @@ def _parameters(query, device):
     sm121_plain_a16_default_ok = _sm121_plain_a16_default_eligible(query, device)
     a16_ok = inv_rope_a16_ok or sm121_plain_a16_ok
     dense_geo = _dense_autotune_geometry(query, device)
-    a16_tiles = (16, 32) if query.max_tokens >= 17 else (16,)
-    a16_splits = [1]
-    if a16_ok and query.groups * ((query.rank + 15) // 16) <= 192:
-        for sk in (2, 4):
-            if (query.group_width // 64) % sk == 0:
-                a16_splits.append(sk)
-    a16_splits = tuple(a16_splits)
+    from b12x.gemm.bf16_gemv._tensor_core import sm89_w12d_gemv_enabled
+
+    sm89 = device is not None and device.compute_capability == (8, 9)
+    w12d = sm89 and sm89_w12d_gemv_enabled()
+    a16_tiles = (
+        (
+            (8, 16, 32)
+            if (query.max_tokens >= 17 or (w12d and query.max_tokens >= 8))
+            else (8, 16)
+        )
+        if sm89
+        else ((16, 32) if query.max_tokens >= 17 else (16,))
+    )
+    n_blocks = query.groups * ((query.rank + 15) // 16)
+    wo_a_chunks = query.group_width // 64
+    a16_splits_list = [1]
+    if a16_ok and n_blocks <= 192:
+        if wo_a_chunks % 2 == 0:
+            a16_splits_list.append(2)
+        if wo_a_chunks % 4 == 0 and (not sm89 or n_blocks * 4 <= 384):
+            a16_splits_list.append(4)
+    if a16_ok and w12d:
+        a16_splits_list.extend((-1, -2))
+    a16_splits = tuple(a16_splits_list)
+    wo_a_tile_choices = (8, 16) if (a16_ok and w12d) else (16,)
+    wo_b_n_blocks_8 = (query.hidden + 7) // 8
+    wo_b_split_choices = (
+        ((1, -2, -4) if wo_b_n_blocks_8 >= 4 * device.sm_count else (1, -2))
+        if (a16_ok and w12d)
+        else (1,)
+    )
+    wo_b_warp_choices = (2, 4, 8) if sm89 else (4, 8)
+    wo_b_chunks = (query.groups * query.rank) // 64
+    wo_b_n_blocks_16 = (query.hidden + 15) // 16
+    sm89_mxfp8_tiles_on = _sm89_wo_mxfp8_tile_eligible(query, device)
+    if sm89_mxfp8_tiles_on:
+        from b12x._lib.sm89_fp8 import select_sm89_w13d_tile
+
+        def_a = select_sm89_w13d_tile(
+            query.max_tokens,
+            query.rank,
+            query.group_width,
+            query.groups,
+            device.sm_count,
+        )
+        def_b = select_sm89_w13d_tile(
+            query.max_tokens,
+            query.hidden,
+            query.groups * query.rank,
+            1,
+            device.sm_count,
+        )
+        a_list = [f"{def_a[0]}x{def_a[1]}", "64x64", "64x128", "32x64"]
+        if query.max_tokens <= 128 or query.groups == 1:
+            a_list.append("16x64")
+        if query.max_tokens <= 256 and query.rank >= 128:
+            a_list.append("32x128")
+        wo_a_mxfp8_choices = tuple(dict.fromkeys(a_list))
+        b_list = [f"{def_b[0]}x{def_b[1]}", "64x64", "64x128", "32x64"]
+        if query.max_tokens <= 128:
+            b_list.append("16x64")
+        if query.max_tokens <= 256:
+            b_list.append("32x128")
+        if query.max_tokens >= 512:
+            b_list.append("128x64")
+        wo_b_mxfp8_choices = tuple(dict.fromkeys(b_list))
+    else:
+        wo_a_mxfp8_choices = ("",)
+        wo_b_mxfp8_choices = ("",)
     backends = ("mxfp8", "a16_tc_gemv") if a16_ok else ("mxfp8",)
     all_tiles = tuple(dict.fromkeys((*mxfp8_tiles, *(a16_tiles if a16_ok else ()))))
 
@@ -916,6 +1094,10 @@ def _parameters(query, device):
                 and choice["wo_a_split_k"] == 1
                 and choice["wo_a_warps"] == 4
                 and choice["wo_b_warps"] == 4
+                and choice["wo_a_tile_n"] == 16
+                and choice["wo_b_split_k"] == 1
+                and choice["wo_a_mxfp8_tile"] in wo_a_mxfp8_choices
+                and choice["wo_b_mxfp8_tile"] in wo_b_mxfp8_choices
             )
             if not base_ok:
                 return False
@@ -1005,12 +1187,16 @@ def _parameters(query, device):
             ):
                 return False
             return True
-        return (
+        if not (
             a16_ok
             and choice["decode_tile_n"] in a16_tiles
             and choice["wo_a_split_k"] in a16_splits
+            and choice["wo_a_tile_n"] in wo_a_tile_choices
+            and choice["wo_b_split_k"] in wo_b_split_choices
             and choice["wo_a_warps"] in (4, 8)
-            and choice["wo_b_warps"] in (4, 8)
+            and choice["wo_b_warps"] in wo_b_warp_choices
+            and choice["wo_a_mxfp8_tile"] == ""
+            and choice["wo_b_mxfp8_tile"] == ""
             and choice["wo_a_mma_tiler_mn"] is None
             and choice["wo_b_mma_tiler_mn"] is None
             and choice["wo_a_tile_k"] is None
@@ -1026,7 +1212,44 @@ def _parameters(query, device):
             and choice["wo_a_prefill_variant"] is None
             and choice["wo_b_prefill_variant"] is None
             and not choice["programmatic_serialization"]
-        )
+        ):
+            return False
+        if choice["wo_a_split_k"] < 0:
+            if choice["wo_a_tile_n"] != 8:
+                return False
+            if choice["wo_a_split_k"] == -2 and choice["wo_a_warps"] != 4:
+                return False
+        elif choice["wo_a_tile_n"] == 8 and choice["wo_a_split_k"] == 4:
+            return False
+        if choice["wo_b_split_k"] < 0:
+            if choice["decode_tile_n"] != 8:
+                return False
+            if choice["wo_b_split_k"] == -2 and choice["wo_b_warps"] != 4:
+                return False
+            if choice["wo_b_split_k"] == -4 and choice["wo_b_warps"] not in (2, 4):
+                return False
+        return True
+
+    def sm89_wo_occupancy(choice):
+        if not (sm89 and a16_ok and choice["backend"] == "a16_tc_gemv"):
+            return True
+        if (
+            choice["wo_a_tile_n"] == 16
+            and n_blocks < device.sm_count
+            and any(sk > 1 for sk in a16_splits)
+        ):
+            if choice["wo_a_split_k"] == 1:
+                return False
+        if (
+            choice["wo_b_split_k"] == 1
+            and choice["decode_tile_n"] in (8, 16)
+            and wo_b_n_blocks_16 >= 2 * device.sm_count
+            and wo_b_chunks <= 16
+            and wo_b_chunks % 2 == 0
+            and choice["wo_b_warps"] == 8
+        ):
+            return False
+        return True
 
     def prefer_a16(choice):
         # Single-launch grouped A16 TC-GEMV streams WO-A and WO-B once from DRAM
@@ -1158,7 +1381,15 @@ def _parameters(query, device):
             "decode_tile_n": all_tiles,
             "wo_a_split_k": a16_splits if a16_ok else (1,),
             "wo_a_warps": (4, 8) if a16_ok else (4,),
-            "wo_b_warps": (4, 8) if a16_ok else (4,),
+            "wo_b_warps": wo_b_warp_choices if a16_ok else (4,),
+            "wo_a_tile_n": wo_a_tile_choices,
+            "wo_b_split_k": wo_b_split_choices,
+            "wo_a_mxfp8_tile": tuple(dict.fromkeys(("", *wo_a_mxfp8_choices)))
+            if a16_ok
+            else wo_a_mxfp8_choices,
+            "wo_b_mxfp8_tile": tuple(dict.fromkeys(("", *wo_b_mxfp8_choices)))
+            if a16_ok
+            else wo_b_mxfp8_choices,
             "wo_a_mma_tiler_mn": (
                 dense_geo["a_tiles"] if dense_geo is not None else (None,)
             ),
@@ -1198,7 +1429,7 @@ def _parameters(query, device):
             ),
         },
         predicates=(eligible,),
-        efficiency_predicates=(prefer_a16, compact_dense_search),
+        efficiency_predicates=(prefer_a16, sm89_wo_occupancy, compact_dense_search),
         autotune_effort=query.autotune_effort,
     )
 
@@ -1206,7 +1437,7 @@ def _parameters(query, device):
 TUNING = TuningContract(
     component_id="gemm.wo_projection",
     query_schema_version=23,
-    config_schema_version=26,
+    config_schema_version=27,
     query_fields=frozenset(WoProjectionQuery.__dataclass_fields__),
     config_fields=frozenset(WoProjectionConfig.__dataclass_fields__),
     encode_query=lambda query: {
@@ -1224,9 +1455,29 @@ TUNING = TuningContract(
             binding=ParameterBinding.COMPILE,
         ),
         Knob(name="decode_tile_n", values=None, binding=ParameterBinding.COMPILE),
-        Knob(name="wo_a_split_k", values=(1, 2, 4), binding=ParameterBinding.COMPILE),
+        Knob(
+            name="wo_a_split_k",
+            values=(1, 2, 4, -1, -2),
+            binding=ParameterBinding.COMPILE,
+        ),
         Knob(name="wo_a_warps", values=(4, 8), binding=ParameterBinding.COMPILE),
-        Knob(name="wo_b_warps", values=(4, 8), binding=ParameterBinding.COMPILE),
+        Knob(name="wo_b_warps", values=(2, 4, 8), binding=ParameterBinding.COMPILE),
+        Knob(name="wo_a_tile_n", values=(8, 16), binding=ParameterBinding.COMPILE),
+        Knob(
+            name="wo_b_split_k",
+            values=(1, -1, -2, -4),
+            binding=ParameterBinding.COMPILE,
+        ),
+        Knob(
+            name="wo_a_mxfp8_tile",
+            values=_SM89_WO_MXFP8_TILES,
+            binding=ParameterBinding.COMPILE,
+        ),
+        Knob(
+            name="wo_b_mxfp8_tile",
+            values=_SM89_WO_MXFP8_TILES,
+            binding=ParameterBinding.COMPILE,
+        ),
         Knob(
             name="wo_a_mma_tiler_mn",
             values=None,
@@ -1303,7 +1554,7 @@ TUNING = TuningContract(
             binding=ParameterBinding.COMPILE,
         ),
     ),
-    candidate_contract_version=16,
+    candidate_contract_version=17,
     parameters=_parameters,
     materialize=lambda query, device, choice: _decode_wo_config(choice),
 )

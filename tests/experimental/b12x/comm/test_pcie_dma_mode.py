@@ -70,6 +70,7 @@ def test_dma_rejects_implicit_compression_and_disagreement_before_ipc(
     from b12x.comm.pcie import pcie_oneshot as native
 
     monkeypatch.setenv("B12X_PCIE_DMA_FP8", "i8" if divergence == "local" else "0")
+    monkeypatch.setattr(dma, "_is_sm89_cuda_device", lambda _: False)
     monkeypatch.setattr(dma.dist, "get_rank", lambda group: 0)
     monkeypatch.setattr(dma.dist, "get_world_size", lambda group: world)
     monkeypatch.setattr(

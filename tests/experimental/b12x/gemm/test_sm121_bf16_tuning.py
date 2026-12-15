@@ -75,7 +75,7 @@ def _assert_contract_invariants(
 
 
 def test_bf16_gemv_candidate_contract_version():
-    assert TUNING.candidate_contract_version == 36
+    assert TUNING.candidate_contract_version == 37
 
 
 @pytest.mark.parametrize(
@@ -352,8 +352,10 @@ def test_sm121_m3_small_n_uses_rows_per_tile_1(n: int, k: int) -> None:
         assert _assert_contract_invariants(q, other) == GemvConfig(
             backend="simt", rows_per_tile=8, block_threads=128
         )
-    for high_sm in (SM120, SM103, SM89):
+    for high_sm in (SM120, SM103):
         assert _assert_contract_invariants(q, high_sm).backend == "tc"
+    # SM89 restores Wave 12D/14 BN=8 Tensor-Core GEMV (tc_n8) on small N <= 128.
+    assert _assert_contract_invariants(q, SM89).backend == "tc_n8"
 
 
 @pytest.mark.parametrize(

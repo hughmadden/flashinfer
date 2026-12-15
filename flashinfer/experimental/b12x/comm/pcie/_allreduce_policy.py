@@ -31,20 +31,46 @@ def tp3_bf16_uses_twoshot(nbytes: int, *, max_size: int | None = None) -> bool:
     return bf16_twoshot_tp3_enabled() and BF16_TWOSHOT_TP3_MIN_BYTES <= nbytes <= cap
 
 
-# SM89 TP8 uses the ordinary pull epoch and full peer barrier, including
-# trimmed calls. 4+4 rounds socket partials even without a wire codec and its
-# pacing barrier is unqualified. Keep its dormant source out of live plans.
-SM89_TP8_PULL = (
-    ("transport", "pull"),
-    ("codec", "none"),
-    ("quant_min_packs", 0),
-    ("two_stage_max_packs", 0),
-    ("synchronization", "peer_barrier"),
-)
+# Graph replay measurements on eight SM89 GPUs across a 2-socket (4+4) PCIe Gen4
+# x16 direct-attach host (RO=1, ACS OFF):
+# - 3-stage Hier-4+4 RSAG beats 2-stage across EVERY token count T=1..8
+#   (T=1: 10.02 vs 15.60 us; T=2: 12.61 vs 27.64 us; T=3: 15.19 vs 42.67 us)
+#   because intra-socket RS quarters cross-socket xGMI payload before Phase 2.
+# - <= 640 KiB (decode/verify/short prefill/Engram):
+#   3-stage Hier-4+4 SM-push RSAG (lossless BF16 wire default; INT7 opt-in via
+#   B12X_ONESHOT_HIER4X2_QUANT / B12X_PCIE_HIER4X2_W12D_QUANT_MIN_BYTES).
+# - > 640 KiB (prefill): CE-DMA auto (Dual-Socket Hier4x2 Butterfly <= cap,
+#   pipelined 2-Phase Hier4x2 4-Ring + Twin / 1D ring > cap, controlled by
+#   B12X_PCIE_DMA_HIER4X2).
 TP8_HIER4X2_2STAGE_MAX_BYTES = 0
 TP8_HIER4X2_QUANT_MIN_BYTES = 0
 TP8_HIER4X2_QUANT_AUTO_MIN_BYTES = 40 * 1024
-TP8_DMA_MIN_BYTES = 640 * 1024 + 1
+TP8_HIER4X2_MAX_BYTES = 640 * 1024
+TP8_DMA_MIN_BYTES = TP8_HIER4X2_MAX_BYTES + 1
+
+
+def tp8_dma_hier4x2_mode() -> str:
+    """Return the normalized ``B12X_PCIE_DMA_HIER4X2`` policy mode.
+
+    Returns one of ``"auto"``, ``"2phase"``, ``"butterfly"``, or ``"off"``.
+    Default is ``"auto"``, which activates Dual-Socket Hier4x2 (Butterfly for
+    small/medium payloads and 2-Phase 4-Ring + Twin / 1D ring for large prefill
+    payloads) on 8-GPU SM89 hosts or whenever ``B12X_PCIE_DMA_TWIN_PAIRS`` is
+    configured.
+    """
+    raw = os.getenv("B12X_PCIE_DMA_HIER4X2", "").strip().lower()
+    if raw in ("", "auto"):
+        return "auto"
+    if raw in ("0", "off", "false", "no", "ring1d", "flat"):
+        return "off"
+    if raw in ("1", "on", "true", "yes", "2phase", "ring", "ring4x2", "hier4x2"):
+        return "2phase"
+    if raw in ("butterfly", "bfly"):
+        return "butterfly"
+    raise ValueError(
+        "B12X_PCIE_DMA_HIER4X2 must be auto, 1/on/2phase, butterfly, or 0/off; "
+        f"got {raw!r}"
+    )
 
 
 def tp8_hier4x2_2stage_max_bytes() -> int:
@@ -113,62 +139,62 @@ def tp8_bf16_transport(
     twoshot_available: bool = False,
     dma_available: bool = False,
 ) -> str:
-    """Keep an explicitly available precision DMA path, otherwise use pull."""
-    del payload_ready, twoshot_available
+    """Choose the SM89 2-socket (4+4) TP8 BF16 transport from measured crossovers.
+
+    Multi-CTA ``twoshot`` (``TwoShotBf16Launch``) hits the 16.4x multi-target
+    BAR1 write-combining cliff on 2-socket EPYC PCIe hosts (1,250-1,793 us/call
+    vs 127 us for ``hier4x2_sentinel_rsag``) and is never selected by policy on
+    SM89 TP8. Set ``B12X_PCIE_TP8_TRANSPORT=pull`` to force full peer-barrier
+    pull for A/B or debug checks.
+    """
+    del twoshot_available
     if dma_available and nbytes >= TP8_DMA_MIN_BYTES:
         return "dma"
+    if os.getenv("B12X_PCIE_TP8_TRANSPORT", "").strip().lower() == "pull":
+        return "pull"
+    if payload_ready and nbytes <= TP8_HIER4X2_MAX_BYTES:
+        return "hier4x2_sentinel_rsag"
+    if payload_ready and not dma_available:
+        return "hier4x2_sentinel_rsag"
     return "pull"
 
 
 def validate_oneshot_policy(query, device=None) -> None:
-    """Fail closed on stale declarations, including untuned fixed plans."""
+    """Validate SM89 TP8 Hier-4+4 and plain oneshot declaration invariants."""
+    del device
     call, setup = query.call, query.setup
-    if "hier4x2_sentinel_rsag" in (
-        call.get("transport"),
-        call.get("eager_transport"),
-    ) or any(
-        key.startswith(("hier4x2_", "sm89_w11b", "sm89_w13c"))
-        for key in (*setup, *call)
+    transports = (call.get("transport"), call.get("eager_transport"))
+    if "hier4x2_sentinel_rsag" in transports:
+        if query.world_size != 8:
+            raise ValueError("hier4x2_sentinel_rsag requires world_size=8")
+        if call.get("dtype") != "bfloat16":
+            raise ValueError("hier4x2_sentinel_rsag requires bfloat16 dtype")
+        if not call.get("stage_input", False):
+            raise ValueError("hier4x2_sentinel_rsag requires staged collective storage")
+        if call.get("has_live_rows", False):
+            raise ValueError(
+                "hier4x2_sentinel_rsag does not support dynamic live_rows trimming; use pull"
+            )
+    for key in (
+        "hier4x2_2stage_max_packs",
+        "hier4x2_quant_min_packs",
+        "hier4x2_sync_min_packs",
+        "hier4x2_i7_sync_min_packs",
     ):
-        raise ValueError("unqualified PCIe 4+4 transport or policy")
-    policy = setup.get("sm89_tp8_policy")
-    if policy is None and not (
-        query.world_size == 8 and getattr(device, "compute_capability", None) == (8, 9)
-    ):
-        return
-    if query.world_size != 8 or policy != SM89_TP8_PULL:
-        raise ValueError("missing or invalid SM89 TP8 pull policy")
-    if query.surface.endswith(".all_reduce"):
-        if call.get("transport") != "pull" or call.get("eager_transport") != "pull":
-            raise ValueError("SM89 TP8 requires precise pull for eager and graph calls")
-    elif call.get("mode") != ("stage_pull" if call["stage_input"] else "registered"):
-        raise ValueError("SM89 TP8 requires precise pull for fused calls")
+        if key in setup:
+            val = setup[key]
+            if type(val) is not int or val < 0:
+                raise ValueError(f"{key} must be a non-negative integer, got {val!r}")
 
 
 def validate_sm89_tp8_overrides() -> None:
-    """Reject unsupported protocols during coordinated pre-allocation setup."""
-    for name in (
-        "B12X_PCIE_SM89_ALLOW_TWOSHOT",
-        "B12X_PCIE_ONESHOT_W11B",
-        "B12X_SM89_W13C_ONESHOT",
-        "B12X_PCIE_HIER4X2_W12D_QUANT_MIN_BYTES",
-        "B12X_PCIE_HIER4X2_FP32_QUANT_MIN_BYTES",
-        "B12X_PCIE_HIER4X2_2STAGE_MAX_BYTES",
-        "B12X_PCIE_TP8_OWNER_REDUCE",
-        "B12X_PCIE_ONESHOT_PUSH",
-    ):
-        if os.getenv(name, "").strip().lower() not in ("", "0", "off", "false", "no"):
-            raise ValueError(f"{name} is unsupported on SM89 TP8; use precise pull")
-    if tp8_hier4x2_quant_min_bytes():
-        raise ValueError("B12X_ONESHOT_HIER4X2_QUANT is unsupported on SM89 TP8")
-    for name in (
-        "B12X_PCIE_HIER4X2_BLOCKS",
-        "B12X_PCIE_HIER4X2_THREADS",
-        "B12X_PCIE_HIER4X2_SYNC_MIN_BYTES",
-        "B12X_SM89_W13C_I7_SYNC_MIN_BYTES",
-        "B12X_PCIE_TP8_FUSED_BLOCKS",
-        "B12X_PCIE_FUSED_THREADS",
-        "B12X_PCIE_FUSED_CTAS_PER_ROW",
-    ):
-        if os.getenv(name, "").strip():
-            raise ValueError(f"{name} is unsupported on SM89 TP8; use precise pull")
+    """Validate SM89 TP8 collective environment overrides during pre-allocation."""
+    tp8_hier4x2_2stage_max_bytes()
+    tp8_hier4x2_quant_min_bytes()
+    tp8_dma_hier4x2_mode()
+    transport = os.getenv("B12X_PCIE_TP8_TRANSPORT", "").strip().lower()
+    if transport not in ("", "auto", "hier4x2", "pull"):
+        raise ValueError(
+            "B12X_PCIE_TP8_TRANSPORT must be auto, hier4x2, or pull; "
+            f"got {transport!r}"
+        )

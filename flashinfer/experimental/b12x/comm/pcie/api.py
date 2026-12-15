@@ -22,6 +22,7 @@ from .pcie_dcp_topk import (
     owner_stage_reference,
 )
 from .pcie_dma import (
+    Hier4x2DmaAllReduce,
     PCIeDmaAllReduce as DmaAllReduce,
     supports_segmented_all_gather,
 )
@@ -117,6 +118,7 @@ __all__ = [
     "OneshotAllReduce",
     "OneshotAllReducePool",
     "DmaAllReduce",
+    "Hier4x2DmaAllReduce",
     "supports_segmented_all_gather",
     "PCIeTwoShotBF16",
     "WireMxfp8RSAG",

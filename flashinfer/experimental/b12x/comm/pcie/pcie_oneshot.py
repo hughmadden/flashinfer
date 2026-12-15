@@ -287,20 +287,34 @@ def _is_sm89_cuda_device(device: object) -> bool:
 
 
 def sm89_pcie_oneshot_w11b_enabled() -> bool:
-    """The specialized 4+4 transport is not qualified for selection."""
-
-    return False
+    """Enable Wave 11B SM89 Hier-4+4 oneshot optimizations (set B12X_PCIE_ONESHOT_W11B=0 for baseline)."""
+    raw = os.getenv("B12X_PCIE_ONESHOT_W11B", "1").strip().lower()
+    return raw not in ("", "0", "false", "no", "off")
 
 
 def sm89_w13c_oneshot_enabled() -> bool:
-    return False
+    """Enable Wave 13C SM89 Hier-4+4 tuned Pareto candidate space & barrier threshold (default ON)."""
+    raw = os.getenv("B12X_SM89_W13C_ONESHOT", "1").strip().lower()
+    return raw not in ("", "0", "false", "no", "off")
 
 
 def sm89_w12d_hier4x2_quant_min_bytes() -> int:
+    """Opt-in INT7 wire-quantization threshold in bytes for Hier-4+4 BF16 (0 = lossless BF16 default).
+
+    Controlled by ``B12X_PCIE_HIER4X2_W12D_QUANT_MIN_BYTES`` when explicitly set,
+    otherwise falls through to ``B12X_ONESHOT_HIER4X2_QUANT`` (default 0 = lossless BF16).
+    """
+    raw = os.getenv("B12X_PCIE_HIER4X2_W12D_QUANT_MIN_BYTES", "").strip()
+    if raw:
+        return max(0, int(raw))
     return 0
 
 
 def sm89_w12d_hier4x2_fp32_quant_min_bytes() -> int:
+    """Opt-in INT7 wire-quantization threshold in bytes for Hier-4+4 FP32 (0 = lossless default)."""
+    raw = os.getenv("B12X_PCIE_HIER4X2_FP32_QUANT_MIN_BYTES", "").strip()
+    if raw:
+        return max(0, int(raw))
     return 0
 
 
@@ -430,10 +444,16 @@ def _transport_policy_contract(
         from ._allreduce_policy import validate_sm89_tp8_overrides
 
         validate_sm89_tp8_overrides()
-        # Pull needs only the staging shard; never provision a second protocol
-        # in either the tagged or Lamport bank on this channel.
-        return False, False, False, False, False
     tp2_plain = _tp2_plain_remote_push_enabled()
+    if (
+        world_size == 8
+        and _is_sm89_cuda_device(device)
+        and os.getenv("B12X_PCIE_TP2_PLAIN_REMOTE_PUSH") is None
+        and os.getenv("B12X_PCIE_TP2_REMOTE_PUSH") is None
+    ):
+        # Skip the unused 14-shard tagged LL region on SM89 TP8 so the IPC slab
+        # stays lean while keeping stage_tp8_owner and all payload-ready modes.
+        tp2_plain = False
     return (
         _push_mode_enabled(),
         _tp2_remote_push_enabled(),
@@ -1982,6 +2002,31 @@ class _CuTeOneshotBackend:
                 else 16
             )
             return transport, tp4_threads, tp4_blocks
+        if (
+            graph_channel
+            and not has_live_rows
+            and state.world_size == 8
+            and state.plain_payload_ready_region_packs > 0
+            and state.eager_tables is not None
+            and state.eager_buffer_bytes is not None
+            and inp.dtype == torch.bfloat16
+            and 0 < nbytes <= state.eager_buffer_bytes
+            and (
+                _is_sm89_cuda_device(inp.device)
+                or os.getenv("B12X_PCIE_TP8_HIER4X2", "0") not in ("", "0")
+            )
+        ):
+            from ._allreduce_policy import tp8_bf16_transport
+
+            transport = tp8_bf16_transport(
+                nbytes, payload_ready=True, twoshot_available=False
+            )
+            if transport == "hier4x2_sentinel_rsag":
+                return (
+                    transport,
+                    _hier4x2_default_threads(nbytes),
+                    _hier4x2_default_blocks(nbytes),
+                )
         return "pull", threads, blocks
 
     @classmethod
@@ -2070,9 +2115,14 @@ class _CuTeOneshotBackend:
             state.world_size == 8
             and tp8_owner
             and inp.dtype in (torch.float16, torch.bfloat16)
-            and not _is_sm89_cuda_device(inp.device)
-            and hidden in (4096, 6144)
-            and 2 <= rows <= 8
+            and (
+                (
+                    _is_sm89_cuda_device(inp.device)
+                    and hidden in (4096, 5120, 6144)
+                    and 1 <= rows <= 8
+                )
+                or (hidden in (4096, 6144) and 2 <= rows <= 8)
+            )
         ):
             return "stage_tp8_owner"
         if (
@@ -2101,11 +2151,7 @@ class _CuTeOneshotBackend:
         rows: int,
         threads: int,
     ) -> int:
-        override = (
-            0
-            if state.world_size == 8 and _is_sm89_cuda_device(device)
-            else int(os.getenv("B12X_PCIE_FUSED_CTAS_PER_ROW", "0"))
-        )
+        override = int(os.getenv("B12X_PCIE_FUSED_CTAS_PER_ROW", "0"))
         if override > 0:
             ctas_per_row = override
         else:
@@ -2124,6 +2170,22 @@ class _CuTeOneshotBackend:
         rows: int,
         ctas_per_row: int,
     ) -> int:
+        if (
+            mode == "stage_tp8_owner"
+            and ctas_per_row == 1
+            and state.world_size == 8
+            and _is_sm89_cuda_device(device)
+            and int(os.getenv("B12X_PCIE_FUSED_CTAS_PER_ROW", "0")) <= 0
+        ):
+            raw = os.getenv("B12X_PCIE_TP8_FUSED_BLOCKS", "").strip()
+            if raw:
+                blocks = int(raw)
+                if blocks <= 0 or blocks > _MAX_BLOCKS:
+                    raise ValueError(
+                        f"B12X_PCIE_TP8_FUSED_BLOCKS must be in [1, {_MAX_BLOCKS}]"
+                    )
+                return min(blocks, rows)
+            return min(rows * ctas_per_row, _MAX_BLOCKS)
         return min(rows * ctas_per_row, _MAX_BLOCKS)
 
     @classmethod
@@ -2138,17 +2200,12 @@ class _CuTeOneshotBackend:
         hidden_packs = int(inp.shape[-1]) // pack_elems
         rows = inp.numel() // int(inp.shape[-1])
         topology_mode = cls._fused_topology_mode(state, inp)
-        default_threads = (
+        threads = cls._fused_threads(
             512
             if state.world_size == 4
             and inp.dtype == torch.float32
             and topology_mode == "stage_remote_push"
             else 256
-        )
-        threads = (
-            default_threads
-            if state.world_size == 8 and _is_sm89_cuda_device(inp.device)
-            else cls._fused_threads(default_threads)
         )
         ctas_per_row = cls._fused_ctas_per_row(
             state, inp.device, topology_mode, hidden_packs, rows, threads
@@ -2197,21 +2254,44 @@ class _CuTeOneshotBackend:
             raise RuntimeError("input buffer is not registered")
         plan = self._plain_graph_plan(state, inp)
         eager_transport, eager_threads, _ = self._plain_launch_config(state, inp)
+        from ._allreduce_policy import tp8_hier4x2_2stage_max_bytes
         from ._oneshot_cute import get_oneshot_launcher
 
+        dtype_name = _dtype_name(inp.dtype)
+        two_stage_max_bytes = tp8_hier4x2_2stage_max_bytes()
+        use_w11b = (
+            _HAS_SM89_W11B_CUTE
+            and sm89_pcie_oneshot_w11b_enabled()
+            and dtype_name == "bfloat16"
+            and state.world_size == 8
+            and stage_input
+            and two_stage_max_bytes == 0
+            and _is_sm89_cuda_device(inp.device)
+        )
         variants = ((False, 0), (True, 0), (True, 1)) if stage_input else ((False, 0),)
         for device_slot_selection, slot_bias in variants:
-            get_oneshot_launcher(
-                _dtype_name(inp.dtype),
-                state.world_size,
-                state.rank,
-                stage_input,
-                device_slot_selection,
-                slot_bias,
-                plan.transport if device_slot_selection else eager_transport,
-                plan.threads if device_slot_selection else eager_threads,
-                plan.device_index,
-            )
+            v_transport = plan.transport if device_slot_selection else eager_transport
+            v_threads = plan.threads if device_slot_selection else eager_threads
+            if use_w11b and v_transport == "hier4x2_sentinel_rsag":
+                get_sm89_w11b_hier4x2_launcher(
+                    state.rank,
+                    device_slot_selection,
+                    slot_bias,
+                    v_threads,
+                    plan.device_index,
+                )
+            else:
+                get_oneshot_launcher(
+                    dtype_name,
+                    state.world_size,
+                    state.rank,
+                    stage_input,
+                    device_slot_selection,
+                    slot_bias,
+                    v_transport,
+                    v_threads,
+                    plan.device_index,
+                )
         state.plain_graph_plans[self._plain_graph_plan_key(inp)] = plan
 
     def _prepare_fused_all_reduce(self, handle: int, inp: torch.Tensor) -> None:
@@ -2323,20 +2403,43 @@ class _CuTeOneshotBackend:
         prospective_slot_bias = (
             state.slot_bias if state.device_slot_selection else state.eager_slot & 1
         )
-        if capturing:
-            from ._oneshot_cute import is_oneshot_launcher_prepared
+        from ._allreduce_policy import tp8_hier4x2_2stage_max_bytes
 
-            if not is_oneshot_launcher_prepared(
-                _dtype_name(inp.dtype),
-                state.world_size,
-                state.rank,
-                state.eager_tables is not None,
-                prospective_device_selection,
-                prospective_slot_bias,
-                transport,
-                threads,
-                device_index,
-            ):
+        dtype_name = _dtype_name(inp.dtype)
+        use_w11b = (
+            _HAS_SM89_W11B_CUTE
+            and sm89_pcie_oneshot_w11b_enabled()
+            and transport == "hier4x2_sentinel_rsag"
+            and dtype_name == "bfloat16"
+            and state.world_size == 8
+            and state.eager_tables is not None
+            and tp8_hier4x2_2stage_max_bytes() == 0
+            and _is_sm89_cuda_device(inp.device)
+        )
+        if capturing:
+            if use_w11b:
+                prepared = is_sm89_w11b_hier4x2_launcher_prepared(
+                    state.rank,
+                    prospective_device_selection,
+                    prospective_slot_bias,
+                    threads,
+                    device_index,
+                )
+            else:
+                from ._oneshot_cute import is_oneshot_launcher_prepared
+
+                prepared = is_oneshot_launcher_prepared(
+                    dtype_name,
+                    state.world_size,
+                    state.rank,
+                    state.eager_tables is not None,
+                    prospective_device_selection,
+                    prospective_slot_bias,
+                    transport,
+                    threads,
+                    device_index,
+                )
+            if not prepared:
                 raise RuntimeError(
                     "cold PCIe oneshot CUDA graph capture is not allowed; "
                     "call prepare_graph_all_reduce() before capture"
@@ -2356,17 +2459,26 @@ class _CuTeOneshotBackend:
         from ._oneshot_cute import get_oneshot_launcher
 
         with torch.cuda.device(inp.device):
-            launcher = get_oneshot_launcher(
-                _dtype_name(inp.dtype),
-                state.world_size,
-                state.rank,
-                stage_input,
-                state.device_slot_selection,
-                state.slot_bias,
-                transport,
-                threads,
-                device_index,
-            )
+            if use_w11b and stage_input:
+                launcher = get_sm89_w11b_hier4x2_launcher(
+                    state.rank,
+                    state.device_slot_selection,
+                    state.slot_bias,
+                    threads,
+                    device_index,
+                )
+            else:
+                launcher = get_oneshot_launcher(
+                    dtype_name,
+                    state.world_size,
+                    state.rank,
+                    stage_input,
+                    state.device_slot_selection,
+                    state.slot_bias,
+                    transport,
+                    threads,
+                    device_index,
+                )
             launcher(
                 table_address,
                 state.signal_table_address,
@@ -4957,7 +5069,15 @@ try:
     from cutlass._mlir.dialects import llvm
     from cutlass.cutlass_dsl import T, dsl_user_op
 
+    from b12x._lib.compiler import KernelCompileSpec
+    from b12x._lib.compiler import compile as b12x_compile
+    from b12x._lib.compile_plan import attach_programs
+    from b12x._lib.program_cache import program_cache
+    from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
+    from b12x._lib.utils.device import current_cuda_stream
+    from b12x._lib.utils.pointers import make_ptr
     from b12x._lib.intrinsics.math import div_rn_f32, fabs_f32, fmax_f32
+    from ._allreduce_policy import tp8_hier4x2_quant_min_bytes
     from b12x._lib.intrinsics.memory import (
         ld_global_v4_f32,
         ld_global_v4_u32,
@@ -5215,7 +5335,7 @@ if _HAS_SM89_W11B_CUTE:
                     Int64(addr).ir_value(loc=loc, ip=ip),
                     Uint32(val).ir_value(loc=loc, ip=ip),
                 ],
-                "atom.relaxed.gpu.global.add.u32 $0, [$1], $2;",
+                "atom.acq_rel.gpu.global.add.u32 $0, [$1], $2;",
                 "=r,l,r",
                 has_side_effects=True,
                 is_align_stack=False,
@@ -7052,22 +7172,297 @@ if _HAS_SM89_W11B_CUTE:
                 )
 
 
-# Keep the historical kernel source for review, not as a runnable escape
-# hatch. In particular, an absent codec limit must never re-enable INT7.
-def _resolve_sm89_w11b_quant_min_packs(
-    hier4x2_quant_min_packs: Optional[int], *, dtype_name: str = "bfloat16"
-) -> int:
-    if hier4x2_quant_min_packs not in (None, 0):
-        raise ValueError("SM89 4+4 compression is not qualified")
-    return 0
+    _PREPARED_SM89_W11B_LAUNCHERS: set[tuple[object, ...]] = set()
 
+    def _resolve_sm89_w11b_quant_min_packs(
+        hier4x2_quant_min_packs: Optional[int], *, dtype_name: str = "bfloat16"
+    ) -> int:
+        if hier4x2_quant_min_packs is not None:
+            return max(0, int(hier4x2_quant_min_packs))
+        if dtype_name == "float32":
+            w12d_fp32_bytes = sm89_w12d_hier4x2_fp32_quant_min_bytes()
+            return max(1, w12d_fp32_bytes // 16) if w12d_fp32_bytes > 0 else 0
+        w12d_bytes = sm89_w12d_hier4x2_quant_min_bytes()
+        if w12d_bytes > 0:
+            return max(1, w12d_bytes // 16)
+        nbytes = tp8_hier4x2_quant_min_bytes()
+        return max(1, nbytes // 16) if nbytes > 0 else 0
 
-def is_sm89_w11b_hier4x2_launcher_prepared(*_args, **_kwargs) -> bool:
-    return False
+    def _resolve_sm89_w11b_sync_min_packs(sync_min_packs: Optional[int]) -> int:
+        if sync_min_packs is not None:
+            return max(0, int(sync_min_packs))
+        return _hier4x2_sync_min_packs()
 
+    def _resolve_sm89_w11b_i7_sync_min_packs(
+        i7_sync_min_packs: Optional[int],
+    ) -> int:
+        if i7_sync_min_packs is not None:
+            return max(0, int(i7_sync_min_packs))
+        return _hier4x2_i7_sync_min_packs()
 
-def get_sm89_w11b_hier4x2_launcher(*_args, **_kwargs) -> Callable[..., None]:
-    raise ValueError("unqualified PCIe 4+4 transport; use precise pull")
+    def _resolve_sm89_w11b_w13c(w13c: Optional[bool]) -> bool:
+        if w13c is not None:
+            return bool(w13c)
+        return sm89_w13c_oneshot_enabled()
+
+    def _sm89_w11b_process_key(
+        rank: int,
+        device_slot_selection: bool,
+        slot_bias: int,
+        threads: int,
+        device_index: int,
+        *,
+        has_addend: bool,
+        quant_min_packs: int,
+        sync_min_packs: int,
+        i7_sync_min_packs: int,
+        w13c: bool,
+        dtype_name: str = "bfloat16",
+    ) -> tuple[object, ...]:
+        return (
+            int(rank),
+            bool(device_slot_selection),
+            int(slot_bias) & 1 if device_slot_selection else 0,
+            int(threads),
+            int(device_index),
+            bool(has_addend),
+            int(quant_min_packs),
+            int(sync_min_packs),
+            int(i7_sync_min_packs),
+            bool(w13c),
+            str(dtype_name),
+        )
+
+    def is_sm89_w11b_hier4x2_launcher_prepared(
+        rank: int,
+        device_slot_selection: bool,
+        slot_bias: int,
+        threads: int,
+        device_index: int,
+        *,
+        has_addend: bool = False,
+        hier4x2_quant_min_packs: Optional[int] = None,
+        sync_min_packs: Optional[int] = None,
+        i7_sync_min_packs: Optional[int] = None,
+        w13c: Optional[bool] = None,
+        dtype_name: str = "bfloat16",
+    ) -> bool:
+        return (
+            _sm89_w11b_process_key(
+                rank,
+                device_slot_selection,
+                slot_bias,
+                threads,
+                device_index,
+                has_addend=has_addend,
+                quant_min_packs=_resolve_sm89_w11b_quant_min_packs(
+                    hier4x2_quant_min_packs, dtype_name=dtype_name
+                ),
+                sync_min_packs=_resolve_sm89_w11b_sync_min_packs(sync_min_packs),
+                i7_sync_min_packs=_resolve_sm89_w11b_i7_sync_min_packs(
+                    i7_sync_min_packs
+                ),
+                w13c=_resolve_sm89_w11b_w13c(w13c),
+                dtype_name=dtype_name,
+            )
+            in _PREPARED_SM89_W11B_LAUNCHERS
+        )
+
+    @program_cache
+    def _get_sm89_w11b_hier4x2_launcher_cached(
+        rank: int,
+        device_slot_selection: bool,
+        slot_bias: int,
+        threads: int,
+        device_index: int,
+        has_addend: bool,
+        quant_min_packs: int,
+        sync_min_packs: int,
+        i7_sync_min_packs: int,
+        w13c: bool,
+        dtype_name: str = "bfloat16",
+    ) -> Callable[..., None]:
+        slot_bias = int(slot_bias) & 1 if device_slot_selection else 0
+        process_key = _sm89_w11b_process_key(
+            rank,
+            device_slot_selection,
+            slot_bias,
+            threads,
+            device_index,
+            has_addend=has_addend,
+            quant_min_packs=quant_min_packs,
+            sync_min_packs=sync_min_packs,
+            i7_sync_min_packs=i7_sync_min_packs,
+            w13c=w13c,
+            dtype_name=dtype_name,
+        )
+        del device_index
+        launch = _Sm89Hier4x2OneshotLaunch(
+            rank,
+            device_slot_selection,
+            slot_bias,
+            threads,
+            has_addend=has_addend,
+            hier4x2_quant_min_packs=quant_min_packs,
+            sync_min_packs=sync_min_packs,
+            i7_sync_min_packs=i7_sync_min_packs,
+            w13c=w13c,
+            dtype_name=dtype_name,
+        )
+        cache_key = (
+            int(rank),
+            bool(device_slot_selection),
+            slot_bias,
+            int(threads),
+            ("has_addend", bool(has_addend)),
+            ("quant_min_packs", int(quant_min_packs)),
+            ("sync_min_packs", int(sync_min_packs)),
+            ("i7_sync_min_packs", int(i7_sync_min_packs)),
+            ("w13c", bool(w13c)),
+            ("dtype_name", str(dtype_name)),
+        )
+        raise_if_kernel_resolution_frozen(
+            "cute.compile", target=launch, cache_key=cache_key
+        )
+        raw = b12x_compile(
+            launch,
+            make_ptr(cutlass.Uint64, 16, cute.AddressSpace.gmem, assumed_align=8),
+            make_ptr(cutlass.Uint64, 16, cute.AddressSpace.gmem, assumed_align=8),
+            make_ptr(cutlass.Uint32, 16, cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(cutlass.Uint32, 16, cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(cutlass.Uint32, 16, cute.AddressSpace.gmem, assumed_align=16),
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            current_cuda_stream(),
+            compile_spec=KernelCompileSpec.from_key(
+                "comm.pcie.oneshot_sm89_w11b", 4, cache_key
+            ),
+        )
+
+        def run(
+            peer_table_address: int,
+            signal_table_address: int,
+            input_address: int,
+            output_address: int,
+            size_packs: int,
+            plain_region_packs: int,
+            plain_capacity_packs: int,
+            plain_local_slot0: int,
+            plain_peer_slot0: int,
+            plain_local_slot1: int,
+            plain_peer_slot1: int,
+            grid_x: int,
+            *,
+            addend_address: int = 0,
+        ) -> None:
+            if has_addend and addend_address == 0:
+                raise ValueError("fused addend launcher requires an addend address")
+            if not has_addend and addend_address != 0:
+                raise ValueError(
+                    "plain oneshot launcher does not accept an addend address"
+                )
+            raw(
+                make_ptr(
+                    cutlass.Uint64,
+                    peer_table_address,
+                    cute.AddressSpace.gmem,
+                    assumed_align=8,
+                ),
+                make_ptr(
+                    cutlass.Uint64,
+                    signal_table_address,
+                    cute.AddressSpace.gmem,
+                    assumed_align=8,
+                ),
+                make_ptr(
+                    cutlass.Uint32,
+                    input_address,
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                ),
+                make_ptr(
+                    cutlass.Uint32,
+                    addend_address if has_addend else input_address,
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                ),
+                make_ptr(
+                    cutlass.Uint32,
+                    output_address,
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                ),
+                int(size_packs),
+                int(plain_region_packs),
+                int(plain_capacity_packs),
+                int(plain_local_slot0),
+                int(plain_peer_slot0),
+                int(plain_local_slot1),
+                int(plain_peer_slot1),
+                int(grid_x),
+                current_cuda_stream(),
+            )
+
+        _PREPARED_SM89_W11B_LAUNCHERS.add(process_key)
+        return attach_programs(run, raw)
+
+    def get_sm89_w11b_hier4x2_launcher(
+        rank: int,
+        device_slot_selection: bool,
+        slot_bias: int,
+        threads: int,
+        device_index: int,
+        *,
+        has_addend: bool = False,
+        hier4x2_quant_min_packs: Optional[int] = None,
+        sync_min_packs: Optional[int] = None,
+        i7_sync_min_packs: Optional[int] = None,
+        w13c: Optional[bool] = None,
+        dtype_name: str = "bfloat16",
+    ) -> Callable[..., None]:
+        return _get_sm89_w11b_hier4x2_launcher_cached(
+            int(rank),
+            bool(device_slot_selection),
+            int(slot_bias) & 1 if device_slot_selection else 0,
+            int(threads),
+            int(device_index),
+            bool(has_addend),
+            _resolve_sm89_w11b_quant_min_packs(
+                hier4x2_quant_min_packs, dtype_name=dtype_name
+            ),
+            _resolve_sm89_w11b_sync_min_packs(sync_min_packs),
+            _resolve_sm89_w11b_i7_sync_min_packs(i7_sync_min_packs),
+            _resolve_sm89_w11b_w13c(w13c),
+            str(dtype_name),
+        )
+
+    def _clear_sm89_w11b_caches() -> None:
+        _get_sm89_w11b_hier4x2_launcher_cached.cache_clear()
+        _PREPARED_SM89_W11B_LAUNCHERS.clear()
+
+    get_sm89_w11b_hier4x2_launcher.cache_clear = _clear_sm89_w11b_caches  # type: ignore[attr-defined]
+
+else:
+
+    def _resolve_sm89_w11b_quant_min_packs(
+        hier4x2_quant_min_packs: Optional[int], *, dtype_name: str = "bfloat16"
+    ) -> int:
+        del dtype_name
+        return 0 if hier4x2_quant_min_packs is None else max(0, int(hier4x2_quant_min_packs))
+
+    def is_sm89_w11b_hier4x2_launcher_prepared(*_args, **_kwargs) -> bool:
+        return False
+
+    def get_sm89_w11b_hier4x2_launcher(*_args, **_kwargs) -> Callable[..., None]:
+        raise RuntimeError(
+            "SM89 Wave 11B Hier-4+4 launcher requires CuTe DSL / cutlass runtime"
+        )
 
 
 __all__ = [

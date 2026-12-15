@@ -60,7 +60,7 @@ def _query(
 
 
 def test_candidate_contract_version():
-    assert TUNING.candidate_contract_version == 16
+    assert TUNING.candidate_contract_version == 17
 
 
 @pytest.mark.parametrize(
@@ -408,9 +408,11 @@ def test_non_sm121_devices_unchanged():
         c.wo_a_mma_tiler_mn == (128, 256) or c.wo_b_mma_tiler_mn == (128, 256)
         for _, c in TUNING.choices(q_pf, SM120_LOW_SM)
     )
-    for dev in (SM103, SM89, None):
+    for dev in (SM103, None):
         assert TUNING.default_config(q_pf, dev) == WoProjectionConfig()
         assert {c for _, c in TUNING.choices(q_pf, dev)} == {WoProjectionConfig()}
+    sm89_pf = TUNING.default_config(q_pf, SM89)
+    assert sm89_pf.wo_a_mxfp8_tile != "" and sm89_pf.wo_b_mxfp8_tile != ""
 
 
 @pytest.mark.parametrize(

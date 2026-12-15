@@ -449,15 +449,15 @@ def test_plain_catalog_uses_storage_bounds_instead_of_shape_policy(shape, world,
 
 
 @pytest.mark.parametrize(
-    ("setup_flag", "reject_legacy"),
+    ("setup_flag", "expect_hier4x2"),
     [
         ({}, False),
         ({"sm89_w11b": True}, True),
-        ({"sm89_w13c_oneshot": True}, True),
+        ({"sm89_w11b": True, "sm89_w13c_oneshot": True}, True),
     ],
 )
 def test_sm89_tp8_setup_gates_hier4x2_sentinel_rsag_alternative(
-    setup_flag, reject_legacy
+    setup_flag, expect_hier4x2
 ):
     from b12x.comm.pcie._collective_tuning import oneshot_alternatives
     from b12x.comm.pcie._tuning import PcieQuery
@@ -498,14 +498,11 @@ def test_sm89_tp8_setup_gates_hier4x2_sentinel_rsag_alternative(
         candidate = replace(
             native, call=FrozenMapping({**native.call, "has_live_rows": trimmed})
         )
-        if reject_legacy:
-            # A legacy opt-in must not resurrect the unqualified protocol.
-            with pytest.raises(ValueError, match="unqualified PCIe 4\\+4"):
-                oneshot_alternatives(candidate, object())
+        alts = oneshot_alternatives(candidate, object())
+        if expect_hier4x2 and not trimmed:
+            assert "hier4x2_sentinel_rsag" in alts
         else:
-            assert "hier4x2_sentinel_rsag" not in oneshot_alternatives(
-                candidate, object()
-            )
+            assert "hier4x2_sentinel_rsag" not in alts
 
 
 def test_collective_signature_distinguishes_shapes_but_not_rank_ordinals():

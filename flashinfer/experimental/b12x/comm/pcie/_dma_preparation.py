@@ -19,6 +19,12 @@ from b12x.preparation import (
 
 from ._dma_kernels import DmaLaunchers, compile_launchers
 from ._tuning import PcieConfig, PcieQuery, TUNING
+from .pcie_dma import (
+    DEFAULT_HIER4X2_AG_MAX_BYTES,
+    DEFAULT_HIER4X2_AR_COMPRESSED_MAX_BYTES,
+    DEFAULT_HIER4X2_MAX_BYTES,
+    DEFAULT_HIER4X2_RS_MAX_BYTES,
+)
 
 _SURFACE = "DmaAllReduce.all_reduce"
 
@@ -77,21 +83,59 @@ def query_from_runtime(runtime, *, surface: str, call) -> PcieQuery:
         )
         local_accum_nbytes = 0
         counter_bytes = 0
-    setup = FrozenMapping(
-        {
-            "shard_capacity": int(runtime.shard_capacity),
-            "flag_slots": flag_slots,
-            "flag_stride": 128,
-            "steps": steps,
-            "slab_nbytes": slab_nbytes,
-            "local_accum_nbytes": local_accum_nbytes,
-            "counter_bytes": counter_bytes,
-            "stage_nbytes": 0
-            if runtime._fp8_stage is None
-            else int(runtime._fp8_stage.numel()),
-            "stage_stride": int(runtime._fp8_stage_stride),
-        }
-    )
+    setup_dict: dict[str, object] = {
+        "shard_capacity": int(runtime.shard_capacity),
+        "flag_slots": flag_slots,
+        "flag_stride": 128,
+        "steps": steps,
+        "slab_nbytes": slab_nbytes,
+        "local_accum_nbytes": local_accum_nbytes,
+        "counter_bytes": counter_bytes,
+        "stage_nbytes": 0
+        if runtime._fp8_stage is None
+        else int(runtime._fp8_stage.numel()),
+        "stage_stride": int(runtime._fp8_stage_stride),
+    }
+    ring_order = getattr(runtime, "_ring_order", None)
+    if ring_order is not None and tuple(ring_order) != tuple(range(world)):
+        setup_dict["ring_order"] = tuple(int(r) for r in ring_order)
+    schedule = getattr(runtime, "_schedule", "ring")
+    if schedule != "ring":
+        setup_dict["schedule"] = str(schedule)
+    if schedule == "auto":
+        setup_dict["hier4x2_max_bytes"] = int(
+            getattr(runtime, "_hier4x2_max_bytes", DEFAULT_HIER4X2_MAX_BYTES)
+        )
+        ar_comp_max = int(
+            getattr(
+                runtime,
+                "_hier4x2_ar_compressed_max_bytes",
+                DEFAULT_HIER4X2_AR_COMPRESSED_MAX_BYTES,
+            )
+        )
+        if ar_comp_max != DEFAULT_HIER4X2_AR_COMPRESSED_MAX_BYTES:
+            setup_dict["hier4x2_ar_compressed_max_bytes"] = ar_comp_max
+    if schedule in ("auto", "hier4x2") and getattr(runtime, "_hier4x2_staged", False):
+        setup_dict["hier4x2_staged"] = True
+    rs_ag_schedule = getattr(runtime, "_rs_ag_schedule", "ring")
+    if rs_ag_schedule != "ring":
+        setup_dict["rs_ag_schedule"] = str(rs_ag_schedule)
+    if rs_ag_schedule == "auto":
+        rs_max = int(
+            getattr(runtime, "_hier4x2_rs_max_bytes", DEFAULT_HIER4X2_RS_MAX_BYTES)
+        )
+        ag_max = int(
+            getattr(runtime, "_hier4x2_ag_max_bytes", DEFAULT_HIER4X2_AG_MAX_BYTES)
+        )
+        if rs_max != DEFAULT_HIER4X2_RS_MAX_BYTES:
+            setup_dict["hier4x2_rs_max_bytes"] = rs_max
+        if ag_max != DEFAULT_HIER4X2_AG_MAX_BYTES:
+            setup_dict["hier4x2_ag_max_bytes"] = ag_max
+    if getattr(runtime, "_min_wire_piece_bytes_explicit", False):
+        min_wire = getattr(runtime, "_min_wire_piece_bytes", None)
+        if min_wire is not None:
+            setup_dict["min_wire_piece_bytes"] = int(min_wire)
+    setup = FrozenMapping(setup_dict)
     return PcieQuery(
         surface=surface,
         world_size=int(runtime.world_size),

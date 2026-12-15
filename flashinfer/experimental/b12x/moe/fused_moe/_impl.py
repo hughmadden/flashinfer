@@ -10593,6 +10593,80 @@ def plan_tp_moe_execution(
     )
 
 
+def _uses_sm89_native_dynamic_moe(plan: TPMoEPlan) -> bool:
+    """Return True iff ``plan`` routes to the native SM89 W4A8/W8A8 MoE path.
+
+    Must match the exact allocation/launch predicate in ``_plan_core_workspace``,
+    ``plan_tp_moe_execution``, and ``run_tp_moe_fp4_binding``.
+    """
+    if plan.implementation != "dynamic":
+        return False
+    if not _is_sm89_device(plan.device):
+        return False
+    if plan.activation not in _SM89_SUPPORTED_ACTIVATIONS:
+        return False
+    if plan.dtype not in (torch.bfloat16, torch.float16):
+        return False
+    if plan.n % 32 != 0:
+        return False
+    source_format = plan.spec.source_format
+    if (
+        plan.quant_mode == "w4a8_mx"
+        and source_format == "fp4_e8m0_k32"
+        and plan.k % 32 == 0
+    ):
+        return True
+    if (
+        plan.quant_mode == "w8a8_mx"
+        and source_format == "mxfp8_e8m0_k32"
+        and plan.k % 128 == 0
+    ):
+        return True
+    return False
+
+
+def _sm89_native_dynamic_moe_scratch_nbytes(
+    plan: TPMoEPlan, *, raw_routes: bool = False
+) -> int:
+    max_tokens_cap = max(1, plan.routed_rows // max(1, plan.num_topk))
+    sm_count = (
+        get_num_sm(plan.device)
+        if plan.device is not None and plan.device.type == "cuda"
+        else None
+    )
+    if plan.quant_mode == "w8a8_mx":
+        from b12x.moe._shared.kernels.w8a8_sm89 import sm89_w8a8_scratch_nbytes
+
+        return int(
+            sm89_w8a8_scratch_nbytes(
+                max_tokens=max_tokens_cap,
+                num_topk=plan.num_topk,
+                num_experts=plan.weight_E,
+                hidden_size=plan.k,
+                intermediate_size=plan.n,
+                deterministic_output=bool(plan.deterministic_output),
+                raw_routes=raw_routes,
+                prequantized_input=False,
+                sm_count=sm_count,
+            )
+        )
+    from b12x.moe._shared.kernels.w4a8_sm89 import sm89_w4a8_scratch_nbytes
+
+    return int(
+        sm89_w4a8_scratch_nbytes(
+            max_tokens=max_tokens_cap,
+            num_topk=plan.num_topk,
+            num_experts=plan.weight_E,
+            hidden_size=plan.k,
+            intermediate_size=plan.n,
+            deterministic_output=bool(plan.deterministic_output),
+            raw_routes=raw_routes,
+            prequantized_input=False,
+            sm_count=sm_count,
+        )
+    )
+
+
 def _validate_workspace(
     workspace: object,
     *,
@@ -10740,12 +10814,22 @@ def _validate_workspace(
             "workspace task capacity mismatch: "
             f"expected at least {plan.dynamic_task_capacity}, got {workspace.task_capacity}"
         )
+    sm89_native = _uses_sm89_native_dynamic_moe(plan)
+    if (
+        isinstance(workspace, TPDynamicWorkspace)
+        and sm89_native
+    ):
+        req_sm89_bytes = _sm89_native_dynamic_moe_scratch_nbytes(plan)
+        if workspace.materialized_intermediate.nbytes < req_sm89_bytes:
+            raise ValueError(
+                "workspace SM89 scratch capacity mismatch: "
+                f"expected at least {req_sm89_bytes} bytes, got "
+                f"{workspace.materialized_intermediate.nbytes}"
+            )
     if (
         isinstance(workspace, TPDynamicWorkspace)
         and plan.deterministic_output
-        and not (
-            plan.quant_mode in ("w4a8_mx", "w8a8_mx") and _is_sm89_device(plan.device)
-        )
+        and not sm89_native
         and workspace.route_output.numel() < plan.routed_rows * plan.k
     ):
         raise ValueError(
@@ -10757,9 +10841,7 @@ def _validate_workspace(
         isinstance(workspace, TPDynamicWorkspace)
         and plan.dynamic_physical_tiles is not None
         and plan.execution.tile_m is not None
-        and not (
-            plan.quant_mode in ("w4a8_mx", "w8a8_mx") and _is_sm89_device(plan.device)
-        )
+        and not sm89_native
     ):
         req_packed_shape, req_scale_shape = _dynamic_packed_input_shapes(
             quant_mode=plan.quant_mode,
@@ -11205,12 +11287,20 @@ def _resolve_workspace(
                 plan.num_topk,
             )
         )
+    sm89_native = _uses_sm89_native_dynamic_moe(plan)
+    sm89_scratch_too_small = False
+    if isinstance(resolved, TPDynamicWorkspace) and sm89_native:
+        sm89_scratch_too_small = (
+            resolved.materialized_intermediate.nbytes
+            < _sm89_native_dynamic_moe_scratch_nbytes(plan)
+        )
     req_packed_numel = 0
     req_scale_numel = 0
     if (
         isinstance(resolved, TPDynamicWorkspace)
         and plan.dynamic_physical_tiles is not None
         and plan.execution.tile_m is not None
+        and not sm89_native
     ):
         req_packed_shape, req_scale_shape = _dynamic_packed_input_shapes(
             quant_mode=plan.quant_mode,
@@ -11233,6 +11323,7 @@ def _resolve_workspace(
         resolved.state_E < plan.state_E
         or resolved.max_rows < plan.max_rows
         or nvfp4_tc_too_small
+        or sm89_scratch_too_small
         or (
             isinstance(resolved, (TPDynamicWorkspace, TPMicroWorkspace))
             and resolved.routed_rows_capacity < plan.routed_rows
@@ -11254,10 +11345,12 @@ def _resolve_workspace(
         or (
             isinstance(resolved, TPDynamicWorkspace)
             and plan.deterministic_output
+            and not sm89_native
             and resolved.route_output.numel() < plan.routed_rows * plan.k
         )
         or (
             isinstance(resolved, TPDynamicWorkspace)
+            and not sm89_native
             and (
                 resolved.packed_input.numel() < req_packed_numel
                 or resolved.packed_input_scale.numel() < req_scale_numel
@@ -13472,7 +13565,18 @@ def build_tp_moe_fp4_binding(
         )
     elif isinstance(workspace, TPDynamicWorkspace):
         deterministic_output = requested_deterministic_output
-        if deterministic_output and workspace.route_output.numel() < m * num_topk * k:
+        if _uses_sm89_native_dynamic_moe(plan):
+            req_sm89_bytes = _sm89_native_dynamic_moe_scratch_nbytes(
+                plan, raw_routes=(output_layout == "routes")
+            )
+            if workspace.materialized_intermediate.nbytes < req_sm89_bytes:
+                raise ValueError(
+                    "dynamic workspace was planned without enough SM89 native "
+                    "scratch capacity: "
+                    f"expected at least {req_sm89_bytes} bytes, got "
+                    f"{workspace.materialized_intermediate.nbytes}"
+                )
+        elif deterministic_output and workspace.route_output.numel() < m * num_topk * k:
             raise ValueError(
                 "dynamic workspace was planned without enough deterministic "
                 "route-output capacity: "

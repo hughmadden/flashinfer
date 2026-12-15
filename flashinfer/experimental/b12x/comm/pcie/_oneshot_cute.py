@@ -836,11 +836,12 @@ class _OneshotLaunch(_PackedMath):
         self._transport = transport
         self._threads = int(threads)
         self._has_addend = bool(has_addend)
-        _require_plain_policy(
-            transport, hier4x2_2stage_max_packs, hier4x2_quant_min_packs
+        self._hier4x2_2stage_max_packs = _resolve_hier4x2_2stage_max_packs(
+            transport, hier4x2_2stage_max_packs
         )
-        self._hier4x2_2stage_max_packs = 0
-        self._hier4x2_quant_min_packs = 0
+        self._hier4x2_quant_min_packs = _resolve_hier4x2_quant_min_packs(
+            transport, hier4x2_quant_min_packs
+        )
         self._pdl = (
             bool(use_pdl)
             and not target_is_pre_hopper()
@@ -5614,22 +5615,70 @@ def _dummy(dtype, alignment: int):
     return make_ptr(dtype, 16, cute.AddressSpace.gmem, assumed_align=alignment)
 
 
-def _require_plain_policy(transport, two_stage_max_packs, quant_min_packs):
-    # Reject before looking up either launcher cache. A trimmed call must not
-    # silently discard a specialization that an untrimmed call would reject.
-    if (
-        transport == "hier4x2_sentinel_rsag"
-        or two_stage_max_packs not in (None, 0)
-        or quant_min_packs not in (None, 0)
-    ):
-        raise ValueError("unqualified PCIe 4+4 transport or policy")
+def _resolve_hier4x2_2stage_max_packs(
+    transport: str, hier4x2_2stage_max_packs: int | None
+) -> int:
+    if transport != "hier4x2_sentinel_rsag":
+        return 0
+    if hier4x2_2stage_max_packs is None:
+        return tp8_hier4x2_2stage_max_bytes() // 16
+    value = int(hier4x2_2stage_max_packs)
+    if value < 0:
+        raise ValueError(
+            f"hier4x2_2stage_max_packs must be non-negative, got {value}"
+        )
+    return value
+
+
+def _resolve_hier4x2_quant_min_packs(
+    transport: str, hier4x2_quant_min_packs: int | None
+) -> int:
+    if transport != "hier4x2_sentinel_rsag":
+        return 0
+    if hier4x2_quant_min_packs is None:
+        nbytes = tp8_hier4x2_quant_min_bytes()
+        return max(1, nbytes // 16) if nbytes > 0 else 0
+    value = int(hier4x2_quant_min_packs)
+    if value < 0:
+        raise ValueError(
+            f"hier4x2_quant_min_packs must be non-negative, got {value}"
+        )
+    return value
+
+
+def _require_plain_policy(
+    transport, two_stage_max_packs, quant_min_packs, *, has_live_rows: bool = False
+):
+    if has_live_rows and transport == "hier4x2_sentinel_rsag":
+        raise ValueError(
+            "hier4x2_sentinel_rsag does not support dynamic live_rows trimming"
+        )
+    if two_stage_max_packs is not None and int(two_stage_max_packs) < 0:
+        raise ValueError(
+            f"hier4x2_2stage_max_packs must be non-negative, got {two_stage_max_packs}"
+        )
+    if quant_min_packs is not None and int(quant_min_packs) < 0:
+        raise ValueError(
+            f"hier4x2_quant_min_packs must be non-negative, got {quant_min_packs}"
+        )
 
 
 def _plain_oneshot_launch_options(
-    transport, wait_nanosleep_ns, use_pdl, two_stage_max_packs, quant_min_packs
+    transport,
+    wait_nanosleep_ns,
+    use_pdl,
+    two_stage_max_packs,
+    quant_min_packs,
+    *,
+    has_live_rows: bool = False,
 ):
     # Prepared lookups and both compiler entry points must agree on the ABI.
-    _require_plain_policy(transport, two_stage_max_packs, quant_min_packs)
+    _require_plain_policy(
+        transport,
+        two_stage_max_packs,
+        quant_min_packs,
+        has_live_rows=has_live_rows,
+    )
     return _validate_wait_nanosleep_ns(wait_nanosleep_ns), (
         bool(use_pdl)
         and not target_is_pre_hopper()
@@ -5650,6 +5699,7 @@ def _oneshot_process_key(
     has_addend: bool = False,
     wait_nanosleep_ns: int = _DEFAULT_WAIT_NANOSLEEP_NS,
     use_pdl: bool = True,
+    has_live_rows: bool = False,
     hier4x2_2stage_max_packs: int | None = None,
     hier4x2_quant_min_packs: int | None = None,
 ) -> tuple[object, ...]:
@@ -5659,8 +5709,9 @@ def _oneshot_process_key(
         use_pdl,
         hier4x2_2stage_max_packs,
         hier4x2_quant_min_packs,
+        has_live_rows=has_live_rows,
     )
-    base = (
+    base: tuple[object, ...] = (
         str(dtype_name),
         int(world_size),
         int(rank),
@@ -5674,6 +5725,11 @@ def _oneshot_process_key(
         resolved_nanosleep_ns,
         bool(resolved_pdl),
     )
+    if transport == "hier4x2_sentinel_rsag":
+        base += (
+            _resolve_hier4x2_2stage_max_packs(transport, hier4x2_2stage_max_packs),
+            _resolve_hier4x2_quant_min_packs(transport, hier4x2_quant_min_packs),
+        )
     return base
 
 
@@ -5709,6 +5765,7 @@ def is_oneshot_launcher_prepared(
         has_addend=has_addend,
         wait_nanosleep_ns=wait_nanosleep_ns,
         use_pdl=use_pdl,
+        has_live_rows=has_live_rows,
         hier4x2_2stage_max_packs=hier4x2_2stage_max_packs,
         hier4x2_quant_min_packs=hier4x2_quant_min_packs,
     )
@@ -5807,7 +5864,7 @@ def _get_oneshot_launcher_cached(
         1,
         1,
         current_cuda_stream(),
-        compile_spec=KernelCompileSpec.from_key("comm.pcie.oneshot", 13, cache_key),
+        compile_spec=KernelCompileSpec.from_key("comm.pcie.oneshot", 14, cache_key),
     )
 
     def run(
@@ -6105,6 +6162,7 @@ def get_oneshot_launcher(
         use_pdl,
         hier4x2_2stage_max_packs,
         hier4x2_quant_min_packs,
+        has_live_rows=bool(has_live_rows),
     )
     if has_live_rows:
         return _get_trimmed_oneshot_launcher_cached(
@@ -6134,8 +6192,8 @@ def get_oneshot_launcher(
         bool(has_addend),
         resolved_nanosleep_ns,
         resolved_pdl,
-        0,
-        0,
+        _resolve_hier4x2_2stage_max_packs(transport, hier4x2_2stage_max_packs),
+        _resolve_hier4x2_quant_min_packs(transport, hier4x2_quant_min_packs),
     )
 
 
@@ -6162,6 +6220,7 @@ def _get_oneshot_launcher_uncached(
         use_pdl,
         hier4x2_2stage_max_packs,
         hier4x2_quant_min_packs,
+        has_live_rows=bool(has_live_rows),
     )
     if has_live_rows:
         return _get_trimmed_oneshot_launcher_cached.__wrapped__(
@@ -6191,8 +6250,8 @@ def _get_oneshot_launcher_uncached(
         bool(has_addend),
         resolved_nanosleep_ns,
         resolved_pdl,
-        0,
-        0,
+        _resolve_hier4x2_2stage_max_packs(transport, hier4x2_2stage_max_packs),
+        _resolve_hier4x2_quant_min_packs(transport, hier4x2_quant_min_packs),
     )
 
 
