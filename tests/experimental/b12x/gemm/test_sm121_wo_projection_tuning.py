@@ -384,9 +384,15 @@ def test_non_sm121_devices_unchanged():
         max_tokens=8,
         operation="plain",
     )
-    for dev in (SM120_PRO, SM120_5080, SM120_LOW_SM, SM103, SM89, None):
+    for dev in (SM120_PRO, SM120_5080, SM120_LOW_SM, SM103, None):
         assert TUNING.default_config(q_plain, dev) == WoProjectionConfig()
         assert all(c.backend == "mxfp8" for _, c in TUNING.choices(q_plain, dev))
+    sm89_plain = TUNING.default_config(q_plain, SM89)
+    assert sm89_plain.backend == "a16_tc_gemv"
+    TUNING.validate_config(q_plain, sm89_plain, SM89)
+    sm89_plain_choices = [c for _, c in TUNING.choices(q_plain, SM89)]
+    assert sm89_plain in sm89_plain_choices
+    assert any(c.backend == "mxfp8" for c in sm89_plain_choices)
 
     q_pf = _query(
         groups=8,

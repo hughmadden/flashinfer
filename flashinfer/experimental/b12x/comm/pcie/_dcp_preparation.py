@@ -80,6 +80,8 @@ def query_from_runtime(runtime, *, surface, call) -> PcieQuery:
                 {"device_index": logits.device.index, "max_rows": int(logits.shape[0])}
             ),
         )
+    from ._ring_gather_cute import _ring_gather_compile_facts
+
     runtime = _runtime(runtime)
     setup = FrozenMapping(
         {
@@ -95,6 +97,9 @@ def query_from_runtime(runtime, *, surface, call) -> PcieQuery:
             "signal_words": len(runtime._signal_ptrs),
             "threads_override": int(runtime._threads_override),
             "blocks_override": int(runtime._block_limit_override),
+            "ring_gather_compile_facts": _ring_gather_compile_facts(
+                int(runtime.world_size)
+            ),
         }
     )
     if surface.endswith(".all_gather_varlen"):

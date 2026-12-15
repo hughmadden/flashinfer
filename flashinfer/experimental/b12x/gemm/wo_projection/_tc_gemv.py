@@ -3635,6 +3635,11 @@ def _compile_grouped_woa_streamk_tc_gemv_cached(
             )
         )
         cs_stride = Int64(cos_sin.stride(0)) if cos_sin is not None else Int64(rope_dim)
+        if kernel.max_contrib > 1 and (scratch is None or flags is None):
+            raise ValueError(
+                "grouped_woa_streamk_tc_gemv requires non-None scratch and flags "
+                f"when max_contrib={kernel.max_contrib} > 1"
+            )
         sc_ptr = (
             make_ptr(
                 Float32, scratch.data_ptr(), cute.AddressSpace.gmem, assumed_align=16

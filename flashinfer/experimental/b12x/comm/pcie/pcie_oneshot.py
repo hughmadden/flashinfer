@@ -5087,9 +5087,11 @@ try:
     )
     from ._cute_intrinsics import (
         add_bf16x2,
+        canonical_bf16x2,
         ld_global_nc_u64,
         ld_relaxed_gpu_u32,
         pack_f32x2_to_bf16x2,
+        pack_reduced_bf16x2,
         plain_graph_epoch_arrive,
         spin_until_changed_acquire_gpu,
         st_relaxed_sys_global_v4_u32,
@@ -5102,8 +5104,8 @@ try:
         _HIER4X2_LANE,
         _HIER4X2_PARTNER,
         _HIER4X2_SOCKET_RANKS,
-        _PLAIN_GRAPH_ARRIVED_OFFSET,
-        _PLAIN_GRAPH_EPOCH_OFFSET,
+        _LAMPORT_GRAPH_ARRIVED_OFFSET,
+        _LAMPORT_GRAPH_EPOCH_OFFSET,
         _i7_encode_scale_u32,
         _pack_i7x4_with_sc3,
         _unpack_i7x4,
@@ -5530,7 +5532,7 @@ if _HAS_SM89_W11B_CUTE:
         ) -> Uint32:
             if cutlass.const_expr(self._is_fp32):
                 return _w11b_canon_f32_zero_u32(_w11b_f32_as_u32(accumulator[wi]))
-            return pack_f32x2_to_bf16x2(accumulator[wi * 2], accumulator[wi * 2 + 1])
+            return pack_reduced_bf16x2(accumulator[wi * 2], accumulator[wi * 2 + 1])
 
         @cute.jit
         def _store_final_pack(
@@ -5551,7 +5553,13 @@ if _HAS_SM89_W11B_CUTE:
                     _w11b_canon_f32_zero_u32(w3),
                 )
             else:
-                st_global_v4_u32(output_base + offset, w0, w1, w2, w3)
+                st_global_v4_u32(
+                    output_base + offset,
+                    canonical_bf16x2(w0),
+                    canonical_bf16x2(w1),
+                    canonical_bf16x2(w2),
+                    canonical_bf16x2(w3),
+                )
 
         @cute.jit
         def _load_pack(self, input_base: Int64, addend_base: Int64, offset: Int64):
@@ -5954,8 +5962,8 @@ if _HAS_SM89_W11B_CUTE:
                 gdim, _, _ = cute.arch.grid_dim()
                 if Int32(tidx) == Int32(self._threads - 1):
                     plain_graph_epoch_arrive(
-                        self_signal + Int64(_PLAIN_GRAPH_EPOCH_OFFSET),
-                        self_signal + Int64(_PLAIN_GRAPH_ARRIVED_OFFSET),
+                        self_signal + Int64(_LAMPORT_GRAPH_EPOCH_OFFSET),
+                        self_signal + Int64(_LAMPORT_GRAPH_ARRIVED_OFFSET),
                         Uint32(gdim),
                     )
 
@@ -7073,7 +7081,7 @@ if _HAS_SM89_W11B_CUTE:
             peer_table_base = Int64(peer_ptrs.toint())
             if cutlass.const_expr(self._device_slot_selection):
                 generation = ld_relaxed_gpu_u32(
-                    self_signal + Int64(_PLAIN_GRAPH_EPOCH_OFFSET)
+                    self_signal + Int64(_LAMPORT_GRAPH_EPOCH_OFFSET)
                 )
                 generation = sync_threads_after_u32(generation)
                 slot = (generation + Uint32(self._slot_bias)) & Uint32(1)
@@ -7341,7 +7349,7 @@ if _HAS_SM89_W11B_CUTE:
             1,
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "comm.pcie.oneshot_sm89_w11b", 4, cache_key
+                "comm.pcie.oneshot_sm89_w11b", 5, cache_key
             ),
         )
 

@@ -157,6 +157,27 @@ def test_uses_sm89_native_dynamic_moe_predicate(monkeypatch):
     assert not impl._uses_sm89_native_dynamic_moe(
         _make_plan(implementation="micro", quant_mode="w4a8_mx", source_format="fp4_e8m0_k32")
     )
+    # apply_router_weight_on_input / collect_activation_amax must reject native SM89 stub guard (P2-2).
+    assert not impl._uses_sm89_native_dynamic_moe(
+        replace(
+            _make_plan(quant_mode="w4a8_mx", source_format="fp4_e8m0_k32", k=5120, n=288),
+            apply_router_weight_on_input=True,
+        )
+    )
+    assert not impl._uses_sm89_native_dynamic_moe(
+        replace(
+            _make_plan(quant_mode="w8a8_mx", source_format="mxfp8_e8m0_k32", k=5120, n=288),
+            collect_activation_amax=True,
+        )
+    )
+    assert not impl._uses_sm89_native_dynamic_moe(
+        _make_plan(quant_mode="w4a8_mx", source_format="fp4_e8m0_k32", k=5120, n=288),
+        apply_router_weight_on_input=True,
+    )
+    assert not impl._uses_sm89_native_dynamic_moe(
+        _make_plan(quant_mode="w4a8_mx", source_format="fp4_e8m0_k32", k=5120, n=288),
+        collect_activation_amax=True,
+    )
     # Non-SM89 device is rejected.
     monkeypatch.setattr(impl, "_is_sm89_device", lambda dev: False)
     assert not impl._uses_sm89_native_dynamic_moe(

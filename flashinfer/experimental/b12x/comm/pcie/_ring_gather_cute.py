@@ -236,6 +236,27 @@ def _resolve_hier4x2_ring_config() -> tuple[
     return enabled, s0_ring, s1_ring, twin_map  # type: ignore[return-value]
 
 
+def _ring_gather_compile_facts(world: int) -> tuple[object, ...]:
+    """Return resolved compile-time arch/topology/mode facts baked into RingGather."""
+    pre_hopper = bool(target_is_pre_hopper())
+    if int(world) == 8:
+        hier4x2, s0_ring, s1_ring, twin_map = _resolve_hier4x2_ring_config()
+        w11c_mode, hier_max_bytes = _resolve_ring_gather_w11c_config()
+        w13b_mode, w13b_thresh = _resolve_ring_gather_w13b_config(w11c_mode=w11c_mode)
+        return (
+            pre_hopper,
+            hier4x2,
+            s0_ring,
+            s1_ring,
+            twin_map,
+            w11c_mode,
+            hier_max_bytes,
+            w13b_mode,
+            w13b_thresh,
+        )
+    return (pre_hopper,)
+
+
 @dsl_user_op
 def _invalid_count(*, loc=None, ip=None):
     llvm.inline_asm(
@@ -2051,8 +2072,14 @@ class VarlenRingGather(RingGather):
                         )
 
 
-@program_cache(scope="preparation")
+def _varlen_ring_context_key(world, rank, capacity, bank_bytes):
+    del rank, capacity, bank_bytes
+    return _ring_gather_compile_facts(world)
+
+
+@program_cache(scope="preparation", context_key=_varlen_ring_context_key)
 def compile_varlen_ring(world, rank, capacity, bank_bytes):
+    facts = _ring_gather_compile_facts(world)
     operation = VarlenRingGather(world, rank, capacity, bank_bytes)
 
     def pointer(dtype, address=16, alignment=16):
@@ -2069,7 +2096,7 @@ def compile_varlen_ring(world, rank, capacity, bank_bytes):
         Int64(256),
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
-            "comm.pcie.varlen_ring", 4, (world, rank, capacity, bank_bytes)
+            "comm.pcie.varlen_ring", 5, (world, rank, capacity, bank_bytes, facts)
         ),
     )
 

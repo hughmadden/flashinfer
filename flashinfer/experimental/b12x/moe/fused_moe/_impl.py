@@ -876,6 +876,8 @@ class TPMoEPlan:
     dynamic_task_capacity: int | None = None
     reserve_sms: int = 0
     skip_zero_scatter: bool = False
+    apply_router_weight_on_input: bool = False
+    collect_activation_amax: bool = False
     trellis_bits: int | None = None
     trellis_codebook: str | None = None
     trellis_tile_config: tuple[int, int, int, int] | None = None
@@ -6054,6 +6056,8 @@ def _plan_core_workspace(
         and _is_sm89_device(device)
         and activation_spec.activation in _SM89_SUPPORTED_ACTIVATIONS
         and dtype in (torch.bfloat16, torch.float16)
+        and not apply_router_weight_on_input
+        and not collect_activation_amax
     )
     sm89_w4a8_ok = (
         sm89_common_ok
@@ -10332,6 +10336,7 @@ def plan_tp_moe_execution(
     swiglu_alpha: float | None = None,
     swiglu_beta: float | None = None,
     apply_router_weight_on_input: bool = False,
+    collect_activation_amax: bool = False,
     deterministic_output: bool | None = None,
     decode_config: MoeDecodeConfig,
     reserve_sms: int = 0,
@@ -10415,6 +10420,8 @@ def plan_tp_moe_execution(
             _is_sm89_device(device)
             and activation in _SM89_SUPPORTED_ACTIVATIONS
             and dtype in (torch.bfloat16, torch.float16)
+            and not apply_router_weight_on_input
+            and not collect_activation_amax
             and (
                 (
                     quant_mode == "w4a8_mx"
@@ -10585,6 +10592,8 @@ def plan_tp_moe_execution(
         decode_config=decode_config,
         reserve_sms=reserve_sms,
         skip_zero_scatter=bool(skip_zero_scatter),
+        apply_router_weight_on_input=bool(apply_router_weight_on_input),
+        collect_activation_amax=bool(collect_activation_amax),
         trellis_bits=weight_plan.trellis_bits,
         trellis_codebook=_derive_trellis_codebook(
             weight_plan.source_format, weight_plan.trellis_codebook
@@ -10593,7 +10602,12 @@ def plan_tp_moe_execution(
     )
 
 
-def _uses_sm89_native_dynamic_moe(plan: TPMoEPlan) -> bool:
+def _uses_sm89_native_dynamic_moe(
+    plan: TPMoEPlan,
+    *,
+    apply_router_weight_on_input: bool = False,
+    collect_activation_amax: bool = False,
+) -> bool:
     """Return True iff ``plan`` routes to the native SM89 W4A8/W8A8 MoE path.
 
     Must match the exact allocation/launch predicate in ``_plan_core_workspace``,
@@ -10606,6 +10620,16 @@ def _uses_sm89_native_dynamic_moe(plan: TPMoEPlan) -> bool:
     if plan.activation not in _SM89_SUPPORTED_ACTIVATIONS:
         return False
     if plan.dtype not in (torch.bfloat16, torch.float16):
+        return False
+    if (
+        apply_router_weight_on_input
+        or bool(getattr(plan, "apply_router_weight_on_input", False))
+        or bool(
+            getattr(getattr(plan, "spec", None), "apply_router_weight_on_input", False)
+        )
+    ):
+        return False
+    if collect_activation_amax or bool(getattr(plan, "collect_activation_amax", False)):
         return False
     if plan.n % 32 != 0:
         return False
@@ -11287,7 +11311,11 @@ def _resolve_workspace(
                 plan.num_topk,
             )
         )
-    sm89_native = _uses_sm89_native_dynamic_moe(plan)
+    sm89_native = _uses_sm89_native_dynamic_moe(
+        plan,
+        apply_router_weight_on_input=apply_router_weight_on_input,
+        collect_activation_amax=collect_activation_amax,
+    )
     sm89_scratch_too_small = False
     if isinstance(resolved, TPDynamicWorkspace) and sm89_native:
         sm89_scratch_too_small = (
@@ -11533,6 +11561,7 @@ def plan_tp_moe_arena_layout(
             swiglu_alpha=swiglu_alpha,
             swiglu_beta=swiglu_beta,
             apply_router_weight_on_input=apply_router_weight_on_input,
+            collect_activation_amax=collect_activation_amax,
             deterministic_output=deterministic_output,
             decode_config=decode_config,
         )
@@ -12515,6 +12544,7 @@ def plan_tp_moe_scratch(
         swiglu_alpha=caps.swiglu_alpha,
         swiglu_beta=caps.swiglu_beta,
         apply_router_weight_on_input=caps.apply_router_weight_on_input,
+        collect_activation_amax=caps.collect_activation_amax,
         deterministic_output=deterministic_output,
         decode_config=caps.decode_config,
         reserve_sms=caps.reserve_sms,
@@ -13201,6 +13231,7 @@ def materialize_tp_moe_arena_workspaces(
             swiglu_alpha=swiglu_alpha,
             swiglu_beta=swiglu_beta,
             apply_router_weight_on_input=apply_router_weight_on_input,
+            collect_activation_amax=collect_activation_amax,
             deterministic_output=deterministic_output,
             decode_config=caps.decode_config,
             reserve_sms=caps.reserve_sms,
@@ -13524,6 +13555,7 @@ def build_tp_moe_fp4_binding(
         swiglu_alpha=swiglu_alpha,
         swiglu_beta=swiglu_beta,
         apply_router_weight_on_input=apply_router_weight_on_input,
+        collect_activation_amax=collect_activation_amax,
         deterministic_output=requested_deterministic_output,
         decode_config=decode_config,
     )
@@ -13565,7 +13597,11 @@ def build_tp_moe_fp4_binding(
         )
     elif isinstance(workspace, TPDynamicWorkspace):
         deterministic_output = requested_deterministic_output
-        if _uses_sm89_native_dynamic_moe(plan):
+        if _uses_sm89_native_dynamic_moe(
+            plan,
+            apply_router_weight_on_input=apply_router_weight_on_input,
+            collect_activation_amax=collect_activation_amax,
+        ):
             req_sm89_bytes = _sm89_native_dynamic_moe_scratch_nbytes(
                 plan, raw_routes=(output_layout == "routes")
             )

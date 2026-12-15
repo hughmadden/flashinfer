@@ -153,8 +153,20 @@ class SelectedGather(_AllGatherHeadsLaunch):
             )
 
 
-@program_cache(scope="preparation")
+def _selected_gather_context_key(
+    world, rank, row_words, threads, blocks, chunks, transport
+):
+    del rank, row_words, threads, blocks, chunks
+    if transport == "ring":
+        from ._ring_gather_cute import _ring_gather_compile_facts
+
+        return _ring_gather_compile_facts(world)
+    return ()
+
+
+@program_cache(scope="preparation", context_key=_selected_gather_context_key)
 def compile_selected_gather(world, rank, row_words, threads, blocks, chunks, transport):
+    ring_facts = ()
     if transport in (
         "recursive",
         "recursive_ready",
@@ -176,8 +188,9 @@ def compile_selected_gather(world, rank, row_words, threads, blocks, chunks, tra
             pix_last=transport == "recursive_pix_last",
         )
     elif transport == "ring":
-        from ._ring_gather_cute import RingGather
+        from ._ring_gather_cute import RingGather, _ring_gather_compile_facts
 
+        ring_facts = _ring_gather_compile_facts(world)
         operation = RingGather(world, rank, row_words, threads, blocks, chunks)
     elif transport == "switch_push":
         from ._island_gather_cute import SwitchPushGather
@@ -207,6 +220,17 @@ def compile_selected_gather(world, rank, row_words, threads, blocks, chunks, tra
             dtype, address, mem_space=cute.AddressSpace.gmem, assumed_align=alignment
         )
 
+    cache_key: tuple[object, ...] = (
+        world,
+        rank,
+        row_words,
+        threads,
+        blocks,
+        chunks,
+        transport,
+    )
+    if transport == "ring":
+        cache_key = (*cache_key, ring_facts)
     raw = compile_kernel(
         operation,
         pointer(Uint32),
@@ -221,8 +245,8 @@ def compile_selected_gather(world, rank, row_words, threads, blocks, chunks, tra
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "comm.pcie.selected_gather",
-            27,
-            (world, rank, row_words, threads, blocks, chunks, transport),
+            28,
+            cache_key,
         ),
     )
 

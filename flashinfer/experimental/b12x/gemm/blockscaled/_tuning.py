@@ -1047,15 +1047,6 @@ def _validate_config(query, config, device):
         ):
             raise ValueError("invalid MXFP8 SIMT GEMV A16 configuration")
         return
-    if config.a16_backend == "simt_gemv":
-        return {
-            "mode": "a16",
-            "backend": "simt_gemv",
-            "tile_m": config.tile_m,
-            "tile_n": config.tile_n,
-            "split_k": config.split_k,
-            "warps": config.mma_warps,
-        }
     if config.a16_backend == "tc_gemv":
         sm89_dev = device is not None and device.compute_capability == (8, 9)
         if query.recipe == "nvfp4":
@@ -1963,6 +1954,15 @@ def _equivalence(query, device, config):
             "fuse_swiglu": config.fuse_swiglu,
             "dense_config": None if dense is None else dense.to_dict(),
             "prefill_variant": pv,
+        }
+    if config.a16_backend == "simt_gemv":
+        return {
+            "mode": "a16",
+            "backend": "simt_gemv",
+            "tile_m": config.tile_m,
+            "tile_n": config.tile_n,
+            "split_k": config.split_k,
+            "warps": config.mma_warps,
         }
     if config.a16_backend == "tc_gemv":
         if query.recipe == "nvfp4":

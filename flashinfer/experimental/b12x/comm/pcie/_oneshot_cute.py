@@ -37,7 +37,11 @@ from b12x._lib.utils.device import current_cuda_stream, require_min_compute_sms
 from b12x._lib.utils.pointers import make_ptr
 
 from ._dcp_cute_common import _fence_acq_rel_sys, _fence_acquire_sys
-from ._allreduce_policy import TP8_HIER4X2_2STAGE_MAX_BYTES
+from ._allreduce_policy import (
+    TP8_HIER4X2_2STAGE_MAX_BYTES,
+    tp8_hier4x2_2stage_max_bytes,
+    tp8_hier4x2_quant_min_bytes,
+)
 from ._cute_intrinsics import (
     add_bf16x2,
     canonical_bf16x2,
@@ -93,6 +97,7 @@ _LAMPORT_GRAPH_ARRIVED_OFFSET = _SELF_COUNTER_BYTES + 24
 _LAMPORT_TRANSPORTS = (
     "remote_push_full",
     "remote_push_rsag",
+    "hier4x2_sentinel_rsag",
     "tp8_island2_oneshot",
     "tp8_island2_rsag",
     "tp8_topo224_rsag",
@@ -776,6 +781,7 @@ class _OneshotLaunch(_PackedMath):
             "remote_push_simple",
             "remote_push_full",
             "remote_push_rsag",
+            "hier4x2_sentinel_rsag",
             "tp8_island2_oneshot",
             "tp8_island2_rsag",
             "tp8_topo224_rsag",
@@ -808,6 +814,7 @@ class _OneshotLaunch(_PackedMath):
         if transport in (
             "remote_push_full",
             "remote_push_rsag",
+            "hier4x2_sentinel_rsag",
             "tp8_island2_oneshot",
             "tp8_island2_rsag",
             "tp8_topo224_rsag",
@@ -815,7 +822,12 @@ class _OneshotLaunch(_PackedMath):
             allowed_worlds = (
                 (8,)
                 if transport
-                in ("tp8_island2_oneshot", "tp8_island2_rsag", "tp8_topo224_rsag")
+                in (
+                    "hier4x2_sentinel_rsag",
+                    "tp8_island2_oneshot",
+                    "tp8_island2_rsag",
+                    "tp8_topo224_rsag",
+                )
                 else (2, 3, 4, 6, 8, 10)
             )
             if (
@@ -1247,7 +1259,7 @@ class _OneshotLaunch(_PackedMath):
                     )
                     result = cute.make_rmem_tensor((4,), Uint32)
                     for word in cutlass.range_constexpr(4):
-                        raw_w = pack_f32x2_to_bf16x2(
+                        raw_w = pack_reduced_bf16x2(
                             accumulator[word * 2], accumulator[word * 2 + 1]
                         )
                         result[word] = raw_w
@@ -1361,7 +1373,7 @@ class _OneshotLaunch(_PackedMath):
                 )
                 result = cute.make_rmem_tensor((4,), Uint32)
                 for word in cutlass.range_constexpr(4):
-                    result[word] = pack_f32x2_to_bf16x2(
+                    result[word] = pack_reduced_bf16x2(
                         accumulator[word * 2], accumulator[word * 2 + 1]
                     )
                 st_global_v4_u32(
@@ -1412,10 +1424,10 @@ class _OneshotLaunch(_PackedMath):
                 )
                 st_global_v4_u32(
                     output_base + Int64(p) * Int64(16),
-                    gathered[0],
-                    gathered[1],
-                    gathered[2],
-                    gathered[3],
+                    canonical_bf16x2(gathered[0]),
+                    canonical_bf16x2(gathered[1]),
+                    canonical_bf16x2(gathered[2]),
+                    canonical_bf16x2(gathered[3]),
                 )
                 p += Int32(self._threads)
 
@@ -2098,7 +2110,7 @@ class _OneshotLaunch(_PackedMath):
                                 )
                                 result = cute.make_rmem_tensor((4,), Uint32)
                                 for word in cutlass.range_constexpr(4):
-                                    result[word] = pack_f32x2_to_bf16x2(
+                                    result[word] = pack_reduced_bf16x2(
                                         accumulator[word * 2], accumulator[word * 2 + 1]
                                     )
                                 st_global_v4_u32(
@@ -2206,7 +2218,7 @@ class _OneshotLaunch(_PackedMath):
                             )
                             result = cute.make_rmem_tensor((4,), Uint32)
                             for word in cutlass.range_constexpr(4):
-                                result[word] = pack_f32x2_to_bf16x2(
+                                result[word] = pack_reduced_bf16x2(
                                     accumulator[word * 2], accumulator[word * 2 + 1]
                                 )
                             st_global_v4_u32(
@@ -5864,7 +5876,7 @@ def _get_oneshot_launcher_cached(
         1,
         1,
         current_cuda_stream(),
-        compile_spec=KernelCompileSpec.from_key("comm.pcie.oneshot", 14, cache_key),
+        compile_spec=KernelCompileSpec.from_key("comm.pcie.oneshot", 15, cache_key),
     )
 
     def run(

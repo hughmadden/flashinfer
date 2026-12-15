@@ -109,9 +109,13 @@ def test_validate_oneshot_policy_and_ring_gather_w13b_resolvers(monkeypatch):
     monkeypatch.delenv("B12X_ONESHOT_HIER4X2_QUANT", raising=False)
 
     # 4-band bidirectional RingGather resolvers activate on SM89 TP8.
-    monkeypatch.delenv("B12X_PCIE_RING_GATHER_W11C", raising=False)
-    monkeypatch.delenv("B12X_PCIE_RING_GATHER_W13B", raising=False)
-    monkeypatch.delenv("B12X_PCIE_RING_GATHER_HIER4X2", raising=False)
+    monkeypatch.delenv("B12X_RING_GATHER_W11C", raising=False)
+    monkeypatch.delenv("B12X_RING_GATHER_W13B", raising=False)
+    monkeypatch.delenv("B12X_PCIE_DMA_HIER4X2", raising=False)
+    monkeypatch.delenv("B12X_PCIE_DMA_TWIN_PAIRS", raising=False)
+    monkeypatch.delenv("B12X_PCIE_DMA_SOCKET_RINGS", raising=False)
+    monkeypatch.delenv("B12X_RING_GATHER_HIER4X2_MAX_SHARD_BYTES", raising=False)
+    monkeypatch.delenv("B12X_RING_GATHER_W13B_HIER_MAX_SHARD_BYTES", raising=False)
     w11c_mode, _ = ring_gather._resolve_ring_gather_w11c_config()
     w13b_mode, w13b_thresh = ring_gather._resolve_ring_gather_w13b_config(
         w11c_mode=w11c_mode
@@ -334,3 +338,217 @@ def test_sm89_static_safety_audit_cluster_v8_and_pdl():
     # Verify _quant_cute.py fixed unguarded cluster=(1,1,1).
     quant_cute_src = (b12x_root / "gemm" / "wo_projection" / "_quant_cute.py").read_text()
     assert "cluster=None if target_is_pre_hopper() else (1, 1, 1)" in quant_cute_src
+
+
+def test_p0_1_and_p1_1_hier4x2_sentinel_canonicalization_and_lamport_epoch():
+    """Verify P0-1 canonical BF16 zero stripping and P1-1 _OneshotLaunch/Lamport epoch wiring."""
+    import inspect
+
+    # P1-1: _OneshotLaunch accepts hier4x2_sentinel_rsag on world=8 and rejects non-8.
+    assert "hier4x2_sentinel_rsag" in oneshot_cute._LAMPORT_TRANSPORTS
+    launch = oneshot_cute._OneshotLaunch(
+        dtype_name="bfloat16",
+        world_size=8,
+        rank=0,
+        stage_input=True,
+        device_slot_selection=True,
+        slot_bias=0,
+        transport="hier4x2_sentinel_rsag",
+        threads=256,
+    )
+    assert launch._transport == "hier4x2_sentinel_rsag"
+    with pytest.raises(ValueError, match="Payload-ready push"):
+        oneshot_cute._OneshotLaunch(
+            dtype_name="bfloat16",
+            world_size=4,
+            rank=0,
+            stage_input=True,
+            device_slot_selection=True,
+            slot_bias=0,
+            transport="hier4x2_sentinel_rsag",
+            threads=256,
+        )
+
+    # P0-1 + P1-1 on _Sm89Hier4x2OneshotLaunch (pcie_oneshot.py).
+    if oneshot._HAS_SM89_W11B_CUTE:
+        w11b_cls = oneshot._Sm89Hier4x2OneshotLaunch
+        pack_src = inspect.getsource(w11b_cls._pack_acc_raw_word)
+        assert "pack_reduced_bf16x2(" in pack_src
+        assert "pack_f32x2_to_bf16x2(" not in pack_src
+        store_src = inspect.getsource(w11b_cls._store_final_pack)
+        assert "canonical_bf16x2(w0)" in store_src
+        assert "canonical_bf16x2(w3)" in store_src
+        epoch_src = inspect.getsource(w11b_cls._epoch_arrive_in_shadow)
+        assert "_LAMPORT_GRAPH_EPOCH_OFFSET" in epoch_src
+        assert "_LAMPORT_GRAPH_ARRIVED_OFFSET" in epoch_src
+        assert "_PLAIN_GRAPH_" not in epoch_src
+        kern_src = inspect.getsource(w11b_cls.kernel)
+        assert "_LAMPORT_GRAPH_EPOCH_OFFSET" in kern_src
+        assert "_PLAIN_GRAPH_" not in kern_src
+        compile_src = inspect.getsource(oneshot._get_sm89_w11b_hier4x2_launcher_cached)
+        assert '"comm.pcie.oneshot_sm89_w11b", 5,' in compile_src
+
+    # P0-1 on _OneshotLaunch (_oneshot_cute.py).
+    rsag_src = inspect.getsource(oneshot_cute._OneshotLaunch._hier4x2_rsag_3stage)
+    assert "canonical_bf16x2(gathered[0])" in rsag_src
+    assert "canonical_bf16x2(gathered[3])" in rsag_src
+    assert rsag_src.count("pack_reduced_bf16x2(") >= 2
+    okern_src = inspect.getsource(oneshot_cute._OneshotLaunch.kernel)
+    hier_section = okern_src.split('self._transport == "hier4x2_sentinel_rsag"', 1)[1]
+    assert hier_section.count("pack_reduced_bf16x2(") >= 2
+    oneshot_compile_src = inspect.getsource(oneshot_cute._get_oneshot_launcher_cached)
+    assert '"comm.pcie.oneshot", 15,' in oneshot_compile_src
+
+
+def test_p1_2_ring_gather_and_dcp_compile_facts_cache_sensitivity(monkeypatch):
+    """Verify P1-2 _ring_gather_compile_facts and pre_hopper cache key sensitivity."""
+    from b12x.comm.pcie import _dcp_a2a_cute as dcp_cute
+    from b12x.comm.pcie import _dcp_preparation as dcp_prep
+    from b12x.comm.pcie import _runtime_gather_cute as runtime_gather
+
+    for var in (
+        "B12X_RING_GATHER_W11C",
+        "B12X_RING_GATHER_W13B",
+        "B12X_PCIE_DMA_HIER4X2",
+        "B12X_PCIE_DMA_TWIN_PAIRS",
+        "B12X_PCIE_DMA_SOCKET_RINGS",
+        "B12X_RING_GATHER_HIER4X2_MAX_SHARD_BYTES",
+        "B12X_RING_GATHER_W13B_HIER_MAX_SHARD_BYTES",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    monkeypatch.setattr(ring_gather, "target_is_pre_hopper", lambda: True)
+    base8 = ring_gather._ring_gather_compile_facts(8)
+    assert len(base8) == 9
+    assert base8[0] is True
+    assert ring_gather._ring_gather_compile_facts(4) == (True,)
+
+    monkeypatch.setattr(ring_gather, "target_is_pre_hopper", lambda: False)
+    assert ring_gather._ring_gather_compile_facts(8)[0] is False
+    assert ring_gather._ring_gather_compile_facts(8) != base8
+    assert ring_gather._ring_gather_compile_facts(4) == (False,)
+
+    monkeypatch.setattr(ring_gather, "target_is_pre_hopper", lambda: True)
+    monkeypatch.setenv("B12X_RING_GATHER_W11C", "ring_flat")
+    assert ring_gather._ring_gather_compile_facts(8) != base8
+    monkeypatch.delenv("B12X_RING_GATHER_W11C", raising=False)
+
+    monkeypatch.setenv("B12X_RING_GATHER_W13B", "bidir_ring")
+    assert ring_gather._ring_gather_compile_facts(8) != base8
+    monkeypatch.delenv("B12X_RING_GATHER_W13B", raising=False)
+
+    monkeypatch.setenv("B12X_PCIE_DMA_HIER4X2", "0")
+    assert ring_gather._ring_gather_compile_facts(8) != base8
+    monkeypatch.delenv("B12X_PCIE_DMA_HIER4X2", raising=False)
+
+    monkeypatch.setenv("B12X_PCIE_DMA_TWIN_PAIRS", "0:4,1:5,2:6,3:7")
+    assert ring_gather._ring_gather_compile_facts(8) != base8
+    monkeypatch.delenv("B12X_PCIE_DMA_TWIN_PAIRS", raising=False)
+
+    # Verify @program_cache context keys react to topology/arch changes.
+    assert runtime_gather._selected_gather_context_key(8, 0, 128, 128, 8, 1, "ring") == base8
+    assert runtime_gather._selected_gather_context_key(8, 0, 128, 128, 8, 1, "recursive") == ()
+    assert ring_gather._varlen_ring_context_key(8, 0, 4096, 1024) == base8
+
+    # Verify _dcp_a2a_cute context key and launcher key track target_is_pre_hopper().
+    monkeypatch.setattr(dcp_cute, "target_is_pre_hopper", lambda: True)
+    ctx_sm89 = dcp_cute._gather_pull_context_key(8, 0, 256, True)
+    lkey_sm89 = dcp_cute._gather_launcher_key(8, 0, 256, True)
+    monkeypatch.setattr(dcp_cute, "target_is_pre_hopper", lambda: False)
+    ctx_sm120 = dcp_cute._gather_pull_context_key(8, 0, 256, True)
+    lkey_sm120 = dcp_cute._gather_launcher_key(8, 0, 256, True)
+    assert ctx_sm89 != ctx_sm120
+    assert lkey_sm89 != lkey_sm120
+
+    # Verify _dcp_preparation query setup captures ring_gather_compile_facts.
+    monkeypatch.setattr(ring_gather, "target_is_pre_hopper", lambda: True)
+    owner = SimpleNamespace(
+        device=torch.device("cpu"),
+        world_size=8,
+        rank=0,
+        max_batch_size=8,
+        total_heads=16,
+        heads_per_rank=2,
+        head_dim=128,
+        query_head_dim=128,
+        _slot_bytes=4096,
+        _signal_ptrs=(0,) * 8,
+        _threads_override=0,
+        _block_limit_override=0,
+        _slab=torch.empty(4096, dtype=torch.uint8),
+        _lse_offset=0,
+        _exchange_offset=0,
+        _exchange_counter_offset=0,
+        _resolve_launch_config=lambda *, threads, block_limit, max_threads=512: (
+            threads,
+            block_limit,
+        ),
+    )
+    q = dcp_prep.query_from_runtime(
+        owner,
+        surface="DcpAllToAll.all_gather_heads",
+        call={
+            "local_input": torch.zeros((4, 2, 128), dtype=torch.bfloat16),
+            "out": torch.zeros((4, 16, 128), dtype=torch.bfloat16),
+            "threads": 256,
+        },
+    )
+    assert q.setup["ring_gather_compile_facts"] == base8
+
+
+def test_p2_3_and_p2_4_simt_equivalence_and_sm89_plain_wo_tuning():
+    """Verify P2-3 simt_gemv _equivalence and P2-4 SM89 plain WO A16 TC-GEMV + Stream-K guard."""
+    import inspect
+    from b12x.gemm.blockscaled import _tuning as bs_tuning
+    from b12x.gemm.wo_projection import _tc_gemv as wo_tc_gemv
+    from b12x.gemm.wo_projection import _tuning as wo_tuning
+
+    # P2-3: blockscaled _equivalence handles simt_gemv explicitly.
+    bs_q = bs_tuning.BlockscaledQuery(
+        recipe="mxfp8",
+        num_tokens=4,
+        out_features=512,
+        in_features=5120,
+        padded_in_features=5120,
+        activation_mode="a16",
+        autotune_effort="default",
+    )
+    simt_cfg = next(
+        c
+        for _, c in bs_tuning.TUNING.choices(bs_q, _SM89_DEVICE)
+        if c.a16_backend == "simt_gemv"
+    )
+    eq = bs_tuning._equivalence(bs_q, _SM89_DEVICE, simt_cfg)
+    assert eq["mode"] == "a16"
+    assert eq["backend"] == "simt_gemv"
+    assert eq["tile_m"] == simt_cfg.tile_m
+    assert eq["tile_n"] == simt_cfg.tile_n
+    assert eq["split_k"] == simt_cfg.split_k
+    assert eq["warps"] == simt_cfg.mma_warps
+
+    # P2-4: SM89 operation="plain" WO projection admits a16_tc_gemv default & candidates.
+    wo_plain_q = wo_tuning.WoProjectionQuery(
+        dtype="bfloat16",
+        max_tokens=8,
+        dynamic_tokens=False,
+        groups=4,
+        group_width=4096,
+        rank=1024,
+        hidden=4096,
+        operation="plain",
+        autotune_effort="default",
+    )
+    default_cfg = wo_tuning.TUNING.default_config(wo_plain_q, _SM89_DEVICE)
+    assert default_cfg.backend == "a16_tc_gemv"
+    wo_tuning.TUNING.validate_config(wo_plain_q, default_cfg, _SM89_DEVICE)
+    choices = [c for _, c in wo_tuning.TUNING.choices(wo_plain_q, _SM89_DEVICE)]
+    assert default_cfg in choices
+    assert any(c.backend == "a16_tc_gemv" and c.wo_a_tile_n == 8 for c in choices)
+    assert any(c.backend == "mxfp8" for c in choices)
+    # SM120 plain remains unchanged (mxfp8).
+    assert wo_tuning.TUNING.default_config(wo_plain_q, _SM120_DEVICE).backend == "mxfp8"
+
+    # P2-4: Stream-K WO-A run() guards scratch/flags is None when max_contrib > 1.
+    sk_src = inspect.getsource(wo_tc_gemv._compile_grouped_woa_streamk_tc_gemv_cached)
+    assert "if kernel.max_contrib > 1 and (scratch is None or flags is None):" in sk_src
+    assert "raise ValueError(" in sk_src

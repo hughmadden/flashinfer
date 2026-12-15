@@ -120,6 +120,21 @@ def _is_sm121(device) -> bool:
     )
 
 
+def _is_sm89(device) -> bool:
+    if device is None:
+        return False
+    cap = getattr(device, "compute_capability", None)
+    if cap is None:
+        identity = getattr(device, "identity", None)
+        cap = getattr(identity, "compute_capability", None)
+    return (
+        isinstance(cap, (tuple, list))
+        and len(cap) == 2
+        and all(type(v) is int and v >= 0 for v in cap)
+        and (cap[0], cap[1]) == (8, 9)
+    )
+
+
 def _device_sm_count(device) -> int:
     if device is None:
         return 0
@@ -758,9 +773,9 @@ def _validate(query, config, device):
 
 
 def _sm121_plain_a16_default_eligible(query, device) -> bool:
-    """Return True when SM121 plain WO decode benefits from A16 TC-GEMV default."""
+    """Return True when SM121/SM89 plain WO decode benefits from A16 TC-GEMV default."""
     return (
-        _is_sm121(device)
+        (_is_sm121(device) or _is_sm89(device))
         and _a16_tc_gemv_eligible(query, device)
         and query.operation == "plain"
         and not query.dynamic_tokens
@@ -887,14 +902,16 @@ def _default(query, device):
             )
         wo_b_tn = 32 if query.max_tokens >= 25 else 16
         warps = 8 if query.max_tokens <= 8 else 4
-        sm89 = device is not None and device.compute_capability == (8, 9)
+        sm89 = _is_sm89(device)
+        sm_count = _device_sm_count(device)
         n_blocks = query.groups * ((query.rank + 15) // 16)
         wo_a_split_k = (
             2
             if (
                 sm89
+                and sm_count > 0
                 and (query.group_width // 64) % 2 == 0
-                and n_blocks < device.sm_count
+                and n_blocks < sm_count
                 and n_blocks <= 192
             )
             else 1
@@ -905,8 +922,9 @@ def _default(query, device):
             2
             if (
                 sm89
+                and sm_count > 0
                 and wo_b_tn == 16
-                and wo_b_n_blocks >= 2 * device.sm_count
+                and wo_b_n_blocks >= 2 * sm_count
                 and wo_b_chunks <= 16
                 and wo_b_chunks % 2 == 0
             )
@@ -980,7 +998,7 @@ def _parameters(query, device):
         and query.cos_sin_dtype == "float32"
     )
     sm121_plain_a16_ok = (
-        _is_sm121(device)
+        (_is_sm121(device) or _is_sm89(device))
         and _a16_tc_gemv_eligible(query, device)
         and query.operation == "plain"
         and not override

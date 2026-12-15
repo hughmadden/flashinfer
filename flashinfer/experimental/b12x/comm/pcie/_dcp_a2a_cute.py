@@ -3372,6 +3372,7 @@ def _gather_launcher_key(
         bool(resolved_pull),
         int(resolved_min if resolved_pull else 0),
         bool(rank_major_out),
+        bool(target_is_pre_hopper()),
     )
 
 
@@ -3409,7 +3410,7 @@ def _gather_pull_context_key(
     rank_major_out: bool = False,
     gather_pull: bool | None = None,
     pull_min_bytes: int | None = None,
-) -> tuple[bool, int]:
+) -> tuple[bool, int, bool]:
     resolved_pull = (
         _gather_pull_enabled(world_size) if gather_pull is None else bool(gather_pull)
     )
@@ -3418,7 +3419,11 @@ def _gather_pull_context_key(
         if pull_min_bytes is None
         else max(0, int(pull_min_bytes))
     )
-    return (bool(resolved_pull), int(resolved_min if resolved_pull else 0))
+    return (
+        bool(resolved_pull),
+        int(resolved_min if resolved_pull else 0),
+        bool(target_is_pre_hopper()),
+    )
 
 
 @program_cache(context_key=_gather_pull_context_key)
@@ -3463,6 +3468,7 @@ def _get_compiled_all_gather_heads(
         bool(resolved_pull),
         int(resolved_min_bytes),
         rank_major_out,
+        ("pre_hopper", target_is_pre_hopper()),
     )
     raise_if_kernel_resolution_frozen("cute.compile", target=launch, cache_key=key)
     p_u32 = _u32_ptr(16, align=4)
@@ -3482,7 +3488,7 @@ def _get_compiled_all_gather_heads(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "comm.pcie.dcp_a2a.all_gather_heads",
-            24,
+            25,
             key,
             labels=(
                 "world_size",
@@ -3493,6 +3499,7 @@ def _get_compiled_all_gather_heads(
                 "gather_pull",
                 "pull_min_bytes",
                 "rank_major_out",
+                "pre_hopper",
             ),
         ),
     )
