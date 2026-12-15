@@ -3544,7 +3544,6 @@ def _compile_grouped_woa_streamk_tc_gemv_cached(
         positions_dtype=positions_dtype,
         sm89_dequant=sm89_dequant,
         cache_hint=cache_hint,
-        w12d=w12d_flag,
     )
     key = (
         int(groups),
