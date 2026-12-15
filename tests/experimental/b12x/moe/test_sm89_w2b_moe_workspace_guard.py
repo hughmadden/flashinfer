@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""CPU unit tests for Carbon High Wave 2A P1-1 unified SM89 MoE stub workspace guard."""
+"""CPU unit tests for Wave 2A audit P1-1 unified SM89 MoE stub workspace guard."""
 
 from __future__ import annotations
 
