@@ -24,6 +24,7 @@ from b12x._lib.intrinsics.memory import (
     u32_as_f32,
 )
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
+from b12x._lib.sm80_pipeline import target_is_pre_hopper
 from b12x._lib.utils.device import current_cuda_stream, require_min_compute_sms
 from b12x._lib.utils.pointers import make_ptr
 
@@ -471,6 +472,8 @@ class _LseReduceScatterLaunch(_DCPA2ABase):
         self._dtype_name = str(dtype_name)
         if pairwise and world_size != 4:
             raise ValueError("pairwise payloads require world size four")
+        if pairwise and target_is_pre_hopper():
+            raise ValueError("pairwise DCP requires Hopper or newer")
         self._pairwise = bool(pairwise)
         self._hier_dcp8 = bool(
             hier_dcp8 and self._world_size == 8 and not self._pairwise
@@ -585,7 +588,9 @@ class _LseReduceScatterLaunch(_DCPA2ABase):
                 1,
             ),
             min_blocks_per_mp=1,
-            cluster=(8 if self._pairwise else 1, 1, 1),
+            cluster=(
+                None if target_is_pre_hopper() else (8 if self._pairwise else 1, 1, 1)
+            ),
             stream=stream,
         )
 
@@ -1654,7 +1659,7 @@ class _AllGatherHeadsLaunch(_DCPA2ABase):
         ).launch(
             grid=(grid_x, 1, 1),
             block=(self._threads, 1, 1),
-            cluster=(1, 1, 1),
+            cluster=None if target_is_pre_hopper() else (1, 1, 1),
             stream=stream,
         )
 
@@ -2295,7 +2300,7 @@ class _AllGatherPairLaunch(_DCPA2ABase):
             block=(self._threads, 1, 1),
             max_number_threads=(512, 1, 1),
             min_blocks_per_mp=1,
-            cluster=(1, 1, 1),
+            cluster=None if target_is_pre_hopper() else (1, 1, 1),
             stream=stream,
         )
 
@@ -2843,7 +2848,7 @@ class _KimiTopK16Launch:
             block=(self._threads, 1, 1),
             max_number_threads=(512, 1, 1),
             min_blocks_per_mp=1,
-            cluster=(1, 1, 1),
+            cluster=None if target_is_pre_hopper() else (1, 1, 1),
             stream=stream,
         )
 
@@ -3112,7 +3117,7 @@ def _get_compiled_lse_reduce_scatter(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "comm.pcie.dcp_a2a.lse_reduce_scatter",
-            46,
+            47,
             cache_key,
             labels=(
                 "world_size",
@@ -3319,7 +3324,7 @@ def _get_compiled_all_gather_heads(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "comm.pcie.dcp_a2a.all_gather_heads",
-            22,
+            23,
             key,
             labels=(
                 "world_size",
@@ -3484,7 +3489,7 @@ def _get_compiled_all_gather_pair(
                 if kimi_topk
                 else "comm.pcie.dcp_a2a.all_gather_pair"
             ),
-            6,
+            7,
             key,
             labels=(
                 "world_size",
@@ -3572,7 +3577,7 @@ def _get_compiled_kimi_topk16(threads: int = 256) -> Callable:
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "comm.pcie.dcp_a2a.kimi_topk16",
-            2,
+            3,
             (normalized_threads,),
             labels=("threads",),
         ),

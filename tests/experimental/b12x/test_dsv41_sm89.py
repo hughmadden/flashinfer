@@ -123,3 +123,67 @@ def test_tp8_mxfp8_k288_tail_is_zero_with_unit_scale(monkeypatch):
     assert (data[:, :288] == 56).all() and (data[:, 288:] == 0).all()
     sf = packed.weight.scale_rows.view(torch.uint8).reshape(8, 10)
     assert (sf[:, :9] == 124).all() and (sf[:, 9:] == 127).all()
+
+
+def test_mxfp8_tc_gemv_passes_sm89_guard_to_weight_loads():
+    import ast
+    import inspect
+    import textwrap
+
+    from b12x.gemm.blockscaled import _mxfp8_tc_gemv
+
+    load_src = inspect.getsource(_mxfp8_tc_gemv._load_weight_v8_u32)
+    assert "is_sm89 or target_is_pre_hopper()" in load_src
+    kernel_tree = ast.parse(
+        textwrap.dedent(inspect.getsource(_mxfp8_tc_gemv.MXFP8MultiRowTCGemvKernel.kernel))
+    )
+    calls = [
+        node
+        for node in ast.walk(kernel_tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "_load_weight_v8_u32"
+    ]
+    assert len(calls) == 2
+    for call in calls:
+        assert len(call.args) >= 4
+        assert ast.unparse(call.args[3]) == "self._is_sm89"
+
+
+def test_sm89_pcie_and_quant_kernels_guard_cluster_launch():
+    import inspect
+
+    from b12x._lib.quant import mxfp8_rows
+    from b12x.comm.pcie import (
+        _dcp_a2a_cute,
+        _dcp_topk_cute,
+        _dma_kernels,
+        _hierarchical_cute,
+        _island_rs_cute,
+        _oneshot_cute,
+        _tp8_ro_fused_cute,
+        _wire_mxfp8_cute,
+    )
+
+    for module in (
+        mxfp8_rows,
+        _dcp_a2a_cute,
+        _dcp_topk_cute,
+        _dma_kernels,
+        _hierarchical_cute,
+        _island_rs_cute,
+        _oneshot_cute,
+        _tp8_ro_fused_cute,
+        _wire_mxfp8_cute,
+    ):
+        src = inspect.getsource(module)
+        assert "cluster=(1, 1, 1)" not in src, f"unguarded cluster=(1, 1, 1) in {module.__name__}"
+
+
+def test_mla_reduce_norm_disables_pdl_on_sm89(monkeypatch):
+    from b12x.quantization.mla_norm_mxfp8 import _reduce_norm
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda dev=None: (8, 9))
+    assert _reduce_norm._has_pdl_hw(0) is False
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda dev=None: (12, 0))
+    assert _reduce_norm._has_pdl_hw(0) is True

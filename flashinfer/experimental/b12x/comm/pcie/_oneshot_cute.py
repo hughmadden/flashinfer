@@ -3572,7 +3572,7 @@ class _TrimmedOneshotLaunch(_OneshotLaunch):
         ).launch(
             grid=(grid_x, 1, 1),
             block=[self._threads, 1, 1],
-            cluster=(1, 1, 1),
+            cluster=None if target_is_pre_hopper() else (1, 1, 1),
             stream=stream,
             use_pdl=self._pdl,
         )
@@ -5980,7 +5980,7 @@ def _get_trimmed_oneshot_launcher_cached(
         1,
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
-            "comm.pcie.oneshot_trimmed", 2, cache_key
+            "comm.pcie.oneshot_trimmed", 3, cache_key
         ),
     )
 

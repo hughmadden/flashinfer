@@ -43,6 +43,7 @@ from b12x._lib.intrinsics.memory import (
 )
 from b12x._lib.intrinsics.packed import pack_f32x2_to_half2
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
+from b12x._lib.sm80_pipeline import target_is_pre_hopper
 from b12x._lib.utils.device import (
     current_cuda_stream,
     get_active_sm_count,
@@ -640,7 +641,7 @@ class _FlagLaunch:
         self.kernel(_one_tensor(flag_ptr), _one_tensor(counter_ptr)).launch(
             grid=(1, 1, 1),
             block=(1, 1, 1),
-            cluster=(1, 1, 1),
+            cluster=None if target_is_pre_hopper() else (1, 1, 1),
             stream=stream,
         )
 
@@ -679,7 +680,7 @@ class _AddLaunch:
         ).launch(
             grid=(grid_x, 1, 1),
             block=(_THREADS, 1, 1),
-            cluster=(1, 1, 1),
+            cluster=None if target_is_pre_hopper() else (1, 1, 1),
             stream=stream,
         )
 
@@ -777,7 +778,7 @@ class _SmCopyLaunch:
         ).launch(
             grid=(grid_x, 1, 1),
             block=(_THREADS, 1, 1),
-            cluster=(1, 1, 1),
+            cluster=None if target_is_pre_hopper() else (1, 1, 1),
             stream=stream,
         )
 
@@ -826,7 +827,7 @@ class _Add3Launch:
         ).launch(
             grid=(grid_x, 1, 1),
             block=(_THREADS, 1, 1),
-            cluster=(1, 1, 1),
+            cluster=None if target_is_pre_hopper() else (1, 1, 1),
             stream=stream,
         )
 
@@ -906,7 +907,7 @@ class _QuantLaunch:
         ).launch(
             grid=(grid_x, 1, 1),
             block=(_THREADS, 1, 1),
-            cluster=(1, 1, 1),
+            cluster=None if target_is_pre_hopper() else (1, 1, 1),
             stream=stream,
         )
 
@@ -1020,7 +1021,7 @@ class _DequantStoreLaunch:
         ).launch(
             grid=(grid_x, 1, 1),
             block=(_THREADS, 1, 1),
-            cluster=(1, 1, 1),
+            cluster=None if target_is_pre_hopper() else (1, 1, 1),
             stream=stream,
         )
 
@@ -1099,7 +1100,7 @@ class _DequantAccumLaunch:
         ).launch(
             grid=(grid_x, 1, 1),
             block=(_THREADS, 1, 1),
-            cluster=(1, 1, 1),
+            cluster=None if target_is_pre_hopper() else (1, 1, 1),
             stream=stream,
         )
 
@@ -1218,7 +1219,7 @@ class _DequantAccum9Launch:
         ).launch(
             grid=(grid_x, 1, 1),
             block=(_THREADS, 1, 1),
-            cluster=(1, 1, 1),
+            cluster=None if target_is_pre_hopper() else (1, 1, 1),
             stream=stream,
         )
 
@@ -1304,7 +1305,7 @@ class _DequantAddQuantLaunch:
         ).launch(
             grid=(grid_x, 1, 1),
             block=(_THREADS, 1, 1),
-            cluster=(1, 1, 1),
+            cluster=None if target_is_pre_hopper() else (1, 1, 1),
             stream=stream,
         )
 
@@ -1415,7 +1416,7 @@ def _compile(
         launch,
         *args,
         current_cuda_stream(),
-        compile_spec=KernelCompileSpec.from_key(kernel_id, 1, key),
+        compile_spec=KernelCompileSpec.from_key(kernel_id, 2, key),
     )
 
 

@@ -180,7 +180,7 @@ class GroupedWoaTCGemvKernel:
         self.max_m_tiles = int(max_m_tiles)
         self.split_k = int(split_k)
         self.fuse_inv_rope = bool(fuse_inv_rope)
-        self.use_pdl = bool(use_pdl)
+        self.use_pdl = bool(use_pdl) and not target_is_pre_hopper()
         self.use_dsmem = bool(use_dsmem)
         if self.use_dsmem and self.split_k not in SM120_DSMEM_CLUSTER_SIZES:
             raise ValueError(
@@ -836,7 +836,7 @@ def _compile_grouped_woa_tc_gemv_cached(
             Int32(0),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "gemm.wo_projection.grouped_woa_tc_gemv", 12, key
+                "gemm.wo_projection.grouped_woa_tc_gemv", 13, key
             ),
         )
 

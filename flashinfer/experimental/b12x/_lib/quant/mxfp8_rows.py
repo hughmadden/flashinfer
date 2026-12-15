@@ -1262,6 +1262,7 @@ class _QuantizePackFFNShardLaunch:
         self._total_bytes = self._hidden + self._groups_k + 8 * self._top_k
         self._threads = int(threads)
         self._warps_per_cta = self._threads // 32
+        self._pre_hopper = target_is_pre_hopper()
 
     @cute.jit
     def __call__(
@@ -1298,7 +1299,7 @@ class _QuantizePackFFNShardLaunch:
         ).launch(
             grid=(grid_x, 1, 1),
             block=[self._threads, 1, 1],
-            cluster=(1, 1, 1),
+            cluster=None if self._pre_hopper else (1, 1, 1),
             stream=stream,
         )
 
@@ -1484,7 +1485,7 @@ def _get_compiled_quantize_pack_ffn_shard(
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
                 "gemm.quantize_pack_ffn_shard_cute",
-                2,
+                3,
                 cache_key,
             ),
         )

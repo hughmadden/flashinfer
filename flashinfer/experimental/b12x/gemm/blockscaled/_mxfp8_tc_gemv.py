@@ -291,7 +291,7 @@ def _load_weight_v8_u32(
     coherent: cutlass.Constexpr[bool] = False,
     is_sm89: cutlass.Constexpr[bool] = False,
 ):
-    if cutlass.const_expr(is_sm89):
+    if cutlass.const_expr(is_sm89 or target_is_pre_hopper()):
         p0, p1, p2, p3 = _load_v4_u32(addr, coherent)
         p4, p5, p6, p7 = _load_v4_u32(addr + Int64(16), coherent)
         return (p0, p1, p2, p3, p4, p5, p6, p7)
@@ -699,11 +699,13 @@ class MXFP8MultiRowTCGemvKernel:
                     w_base,
                     w_base + Int64(row_a) * Int64(self.k) + w_off,
                     self.use_pdl,
+                    self._is_sm89,
                 )
                 pb0, pb1, pb2, pb3, pb4, pb5, pb6, pb7 = _load_weight_v8_u32(
                     w_base,
                     w_base + Int64(row_b) * Int64(self.k) + w_off,
                     self.use_pdl,
+                    self._is_sm89,
                 )
                 sa = _ue8m0_to_scale(
                     _load_u8(
@@ -1350,7 +1352,7 @@ def _compile_mxfp8_tc_gemv_cached(
             Int32(0),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "gemm.blockscaled.mxfp8_tc_gemv", 18, key
+                "gemm.blockscaled.mxfp8_tc_gemv", 19, key
             ),
         )
 
@@ -1633,7 +1635,7 @@ def _compile_mxfp8_tc_gemv_rope_cached(
             Int32(0),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "gemm.blockscaled.mxfp8_tc_gemv_rope", 12, key
+                "gemm.blockscaled.mxfp8_tc_gemv_rope", 13, key
             ),
         )
 
