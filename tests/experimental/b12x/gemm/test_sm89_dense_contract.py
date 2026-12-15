@@ -144,8 +144,9 @@ def test_unsupported_split_fails_before_compile(launches, bad):
     assert not compiled
 
 
-def test_no_private_split_or_streamk_workspace(launches):
+def test_no_private_split_or_streamk_workspace(launches, monkeypatch):
     compiled, calls = launches
+    monkeypatch.setenv("B12X_SM89_W13D_SPLITK", "0")
     runner = _compile()
     assert len(compiled) == 1
     args = (
@@ -162,6 +163,94 @@ def test_no_private_split_or_streamk_workspace(launches):
     with pytest.raises(ValueError):
         runner(args[0], args[1], args[2].transpose(1, 2), args[3], out)
     assert len(calls) == 3
+
+
+def test_w13d_internal_splitk_mode_compile_and_dispatch(launches, monkeypatch):
+    compiled, calls = launches
+
+    # Env parsing: auto / 0 / 2 / 4 / invalid.
+    monkeypatch.delenv("B12X_SM89_W13D_SPLITK", raising=False)
+    assert sm89_fp8.sm89_dense_w13d_splitk_mode() == "auto"
+    for raw, expected in (
+        ("", "auto"),
+        ("auto", "auto"),
+        ("1", "auto"),
+        ("0", "0"),
+        ("off", "0"),
+        ("2", "2"),
+        ("4", "4"),
+    ):
+        monkeypatch.setenv("B12X_SM89_W13D_SPLITK", raw)
+        assert sm89_fp8.sm89_dense_w13d_splitk_mode() == expected
+    monkeypatch.setenv("B12X_SM89_W13D_SPLITK", "8")
+    with pytest.raises(ValueError, match="B12X_SM89_W13D_SPLITK"):
+        sm89_fp8.sm89_dense_w13d_splitk_mode()
+    monkeypatch.delenv("B12X_SM89_W13D_SPLITK", raising=False)
+
+    # _Sm89SplitKReduceKernel validation & key stability.
+    red2 = sm89_fp8._Sm89SplitKReduceKernel(2, cutlass.BFloat16)
+    red4 = sm89_fp8._Sm89SplitKReduceKernel(4, cutlass.Float16)
+    assert red2.key() == ("sm89_splitk_reduce", 2, "BFloat16")
+    assert red4.key() == ("sm89_splitk_reduce", 4, "Float16")
+    with pytest.raises(ValueError, match="slices"):
+        sm89_fp8._Sm89SplitKReduceKernel(3, cutlass.BFloat16)
+    with pytest.raises(ValueError, match="BF16 or FP16"):
+        sm89_fp8._Sm89SplitKReduceKernel(2, cutlass.Float32)
+
+    # Default auto compiles base + 4-way FP32 split + reduce for small N=128, K=5120.
+    attached = []
+    monkeypatch.setattr(
+        sm89_fp8, "attach_programs", lambda f, *progs: (attached.append(progs), f)[1]
+    )
+    runner = _compile(n=128, k=5120, mma_tiler_mn=(64, 64))
+    assert len(compiled) == 3
+    assert len(attached[-1]) == 3
+    assert isinstance(compiled[0], sm89_fp8.Sm89Block32Gemm)
+    assert compiled[0].slices == 1 and compiled[0].c_dtype == cutlass.BFloat16
+    assert isinstance(compiled[1], sm89_fp8.Sm89Block32Gemm)
+    assert compiled[1].slices == 4 and compiled[1].c_dtype == cutlass.Float32
+    assert isinstance(compiled[2], sm89_fp8._Sm89SplitKReduceKernel)
+    assert compiled[2].slices == 4 and compiled[2].c_dtype == cutlass.BFloat16
+
+    # CPU fallback: _get_sm89_splitk_scratch returns None on CPU -> single-slice launch.
+    args = (
+        _values(64, 5120), _values(128, 5120), _linear(64, 5120), _linear(128, 5120)
+    )
+    out = torch.empty((64, 128, 1), dtype=torch.bfloat16)
+    assert runner(*args, out, stream_int=7) is out
+    assert len(calls) == 1
+    assert calls[0][4] == out.data_ptr()
+
+    # Active internal split-K path: when scratch is available, invokes split GEMM + reduce.
+    scratch = torch.empty((4 * 64 * 128,), dtype=torch.float32)
+    monkeypatch.setattr(
+        sm89_fp8, "_get_sm89_splitk_scratch", lambda dev, stream_int: scratch
+    )
+    calls.clear()
+    assert runner(*args, out, stream_int=9) is out
+    assert len(calls) == 2
+    assert calls[0][4] == scratch.data_ptr()
+    assert calls[0][-1] == 9
+    assert calls[1][0] == scratch.data_ptr()
+    assert calls[1][1] == out.data_ptr()
+    assert int(calls[1][2]) == 64 * 128
+    assert calls[1][3] == 9
+
+    # Medium N=1792 selects 2-way split-K in auto mode.
+    compiled.clear()
+    _compile(n=1792, k=5120, mma_tiler_mn=(64, 64))
+    assert len(compiled) == 3
+    assert compiled[1].slices == 2 and compiled[2].slices == 2
+
+    # Epilogue extensions (quantize_c, residual, RoPE) never compile internal split-K.
+    for ext_kw in (
+        dict(quantize_c=True),
+        dict(has_residual=True),
+        dict(rope_dim=64, rope_head_dim=128),
+    ):
+        compiled.clear()
+        _compile(n=128, k=5120, mma_tiler_mn=(64, 64), **ext_kw)
+        assert len(compiled) == 1
 
 
 @pytest.mark.parametrize("tile_m", [16, 64])

@@ -108,8 +108,17 @@ def sm89_dense_w13d_enabled(w13d: Optional[bool] = None) -> bool:
 
 
 def sm89_dense_w13d_splitk_mode() -> str:
-    """Internal split-K is disabled: stream handles do not own replay scratch."""
-    return "0"
+    """Internal SM89 split-K mode from ``B12X_SM89_W13D_SPLITK`` (``auto``, ``0``, ``2``, ``4``)."""
+    raw = os.getenv("B12X_SM89_W13D_SPLITK", "auto").strip().lower()
+    if raw in ("", "auto", "1", "true", "on", "yes"):
+        return "auto"
+    if raw in ("0", "off", "false", "no", "none"):
+        return "0"
+    if raw in ("2", "4"):
+        return raw
+    raise ValueError(
+        f"B12X_SM89_W13D_SPLITK must be 'auto', '0', '2', or '4', got {raw!r}"
+    )
 
 
 def select_sm89_w13d_tile(
@@ -468,6 +477,26 @@ def _st_global_v4_u32(gmem_addr, v0, v1, v2, v3, *, loc=None, ip=None) -> None:
 
 
 @dsl_user_op
+def _st_global_v2_u32(address, v0, v1, *, loc=None, ip=None) -> None:
+    """8-byte vectorized global store (2 x uint32)."""
+    llvm.inline_asm(
+        None,
+        [
+            Int64(address).ir_value(loc=loc, ip=ip),
+            Uint32(v0).ir_value(loc=loc, ip=ip),
+            Uint32(v1).ir_value(loc=loc, ip=ip),
+        ],
+        "st.global.v2.u32 [$0], {$1, $2};",
+        "l,r,r,~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
 def _st_global_v2_f32(address, v0, v1, *, loc=None, ip=None) -> None:
     """8-byte vectorized global store (2 x float32)."""
     llvm.inline_asm(
@@ -484,6 +513,28 @@ def _st_global_v2_f32(address, v0, v1, *, loc=None, ip=None) -> None:
         asm_dialect=llvm.AsmDialect.AD_ATT,
         loc=loc,
         ip=ip,
+    )
+
+
+@dsl_user_op
+def _ld_global_v4_f32(address, *, loc=None, ip=None):
+    """16-byte vectorized global load (4 x float32)."""
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.f32(), T.f32(), T.f32(), T.f32()]),
+        [Int64(address).ir_value(loc=loc, ip=ip)],
+        "ld.global.v4.f32 {$0, $1, $2, $3}, [$4];",
+        "=f,=f,=f,=f,l",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Float32(llvm.extractvalue(T.f32(), result, [0], loc=loc, ip=ip)),
+        Float32(llvm.extractvalue(T.f32(), result, [1], loc=loc, ip=ip)),
+        Float32(llvm.extractvalue(T.f32(), result, [2], loc=loc, ip=ip)),
+        Float32(llvm.extractvalue(T.f32(), result, [3], loc=loc, ip=ip)),
     )
 
 
@@ -3386,6 +3437,111 @@ class Sm89RowSplitLaunch:
                 self.parts[2][1](*args)
 
 
+class _Sm89SplitKReduceKernel:
+    """Vectorized 1D CuTe reduction for Wave 13D internal split-K FP32 -> BF16/FP16."""
+
+    def __init__(self, slices: int, c_dtype: Type[cutlass.Numeric]):
+        self.slices = int(slices)
+        self.c_dtype = c_dtype
+        if self.slices not in (2, 4):
+            raise ValueError(
+                f"SM89 split-K reduce requires slices in (2, 4), got {slices}"
+            )
+        if self.c_dtype not in (cutlass.BFloat16, cutlass.Float16):
+            raise ValueError(
+                f"SM89 split-K reduce requires BF16 or FP16 output, got {c_dtype}"
+            )
+        self.threads = 256
+
+    def key(self) -> tuple:
+        return ("sm89_splitk_reduce", self.slices, self.c_dtype.__name__)
+
+    @cute.jit
+    def __call__(
+        self,
+        partial_ptr: cute.Pointer,
+        out_ptr: cute.Pointer,
+        total_elems: Int32,
+        current_stream: cuda.CUstream,
+    ):
+        total_vecs = (total_elems + Int32(3)) >> Int32(2)
+        grid_x = cutlass.max(
+            (total_vecs + Int32(self.threads - 1)) // Int32(self.threads), Int32(1)
+        )
+        self.kernel(partial_ptr, out_ptr, total_elems).launch(
+            grid=(grid_x, 1, 1),
+            block=(self.threads, 1, 1),
+            stream=current_stream,
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        partial_ptr: cute.Pointer,
+        out_ptr: cute.Pointer,
+        total_elems: Int32,
+    ):
+        tidx = Int32(cute.arch.thread_idx()[0])
+        bidx = Int32(cute.arch.block_idx()[0])
+        elem = (bidx * Int32(self.threads) + tidx) << Int32(2)
+        if elem < total_elems:
+            p_base = Int64(partial_ptr.toint())
+            o_base = Int64(out_ptr.toint())
+            stride_bytes = Int64(total_elems) * Int64(4)
+            elem_f32_off = Int64(elem) * Int64(4)
+            v0, v1, v2, v3 = _ld_global_v4_f32(p_base + elem_f32_off)
+            for s in cutlass.range_constexpr(1, self.slices):
+                t0, t1, t2, t3 = _ld_global_v4_f32(
+                    p_base + Int64(s) * stride_bytes + elem_f32_off
+                )
+                v0 = v0 + t0
+                v1 = v1 + t1
+                v2 = v2 + t2
+                v3 = v3 + t3
+            if const_expr(self.c_dtype == cutlass.Float16):
+                p0 = _pack_f16x2(v0, v1)
+                p1 = _pack_f16x2(v2, v3)
+            else:
+                p0 = _pack_bf16x2(v0, v1)
+                p1 = _pack_bf16x2(v2, v3)
+            _st_global_v2_u32(o_base + Int64(elem) * Int64(2), p0, p1)
+
+
+_SM89_SPLITK_SCRATCH_FLOATS = 2_097_152  # 8 MiB per stream slot (2 slots = 16 MiB/GPU)
+_SM89_SPLITK_SCRATCH_POOL: dict[tuple[int, int], torch.Tensor] = {}
+
+
+def _get_sm89_splitk_scratch(
+    device: torch.device, stream_int: Optional[int]
+) -> Optional[torch.Tensor]:
+    """Return a pre-allocated per-(device, stream-slot) FP32 scratch buffer.
+
+    Slot 0 serves the default stream (``stream_int in (None, 0)``) and slot 1
+    serves an overlap/aux stream. Never allocates during CUDA Graph capture or
+    FakeTensor tracing: if the pool is cold during capture, returns ``None`` so
+    the caller falls back cleanly to the single-slice kernel.
+    """
+    if device.type != "cuda":
+        return None
+    dev_idx = int(
+        device.index if device.index is not None else torch.cuda.current_device()
+    )
+    slot = 0 if (stream_int is None or int(stream_int) == 0) else 1
+    key = (dev_idx, slot)
+    buf = _SM89_SPLITK_SCRATCH_POOL.get(key)
+    if buf is not None:
+        return buf
+    if torch.cuda.is_current_stream_capturing():
+        return None
+    buf = torch.empty(
+        (_SM89_SPLITK_SCRATCH_FLOATS,), dtype=torch.float32, device=device
+    )
+    if getattr(buf, "fake_mode", None) is not None:
+        return None
+    _SM89_SPLITK_SCRATCH_POOL[key] = buf
+    return buf
+
+
 def _select_sm89_launch(
     *,
     n: int,
@@ -3571,6 +3727,7 @@ def compile_sm89_mxfp8_dense(
     mma_mode = sm89_dense_mma_mode()
     use_f16_mma = mma_mode == "f16"
     w13d = sm89_dense_w13d_enabled()
+    splitk_mode = sm89_dense_w13d_splitk_mode() if w13d else "0"
     if c_l != (split_k_slices if split_k_slices > 1 else l):
         raise ValueError("SM89 split-K output plane count differs from the launch")
     launch = _select_sm89_launch(
@@ -3609,6 +3766,7 @@ def compile_sm89_mxfp8_dense(
         quant_c_tensors: Optional[list[torch.Tensor]] = None,
         residual_tensor: Optional[torch.Tensor] = None,
         rope_cos_sin_tensor: Optional[torch.Tensor] = None,
+        c_dtype_override: Optional[Type[cutlass.Numeric]] = None,
     ):
         if input_tensors is None:
             a_p = b_p = sfa_p = sfb_p = c_p = alpha_p = 16
@@ -3632,12 +3790,13 @@ def compile_sm89_mxfp8_dense(
             rope_cos_sin_tensor.data_ptr() if rope_cos_sin_tensor is not None else 16
         )
         gmem = cute.AddressSpace.gmem
+        eff_c_dtype = c_dtype if c_dtype_override is None else c_dtype_override
         return [
             make_ptr(ab_dtype, a_p, gmem, assumed_align=16),
             make_ptr(ab_dtype, b_p, gmem, assumed_align=16),
             make_ptr(sf_dtype, sfa_p, gmem, assumed_align=16),
             make_ptr(sf_dtype, sfb_p, gmem, assumed_align=16),
-            make_ptr(c_dtype, c_p, gmem, assumed_align=16),
+            make_ptr(eff_c_dtype, c_p, gmem, assumed_align=16),
             make_ptr(cutlass.Float8E4M3FN, qc_val_p, gmem, assumed_align=16),
             make_ptr(cutlass.Float8E8M0FNU, qc_srows_p, gmem, assumed_align=16),
             make_ptr(cutlass.Float8E8M0FNU, qc_smma_p, gmem, assumed_align=16),
@@ -3657,6 +3816,121 @@ def compile_sm89_mxfp8_dense(
             "gemm.dense.sm89_mxfp8", 9, compile_key
         ),
     )
+
+    # Wave 13D self-contained internal Split-K for under-occupied M <= 256,
+    # N <= 5120, K >= 2048 shapes (no epilogue extensions, ungrouped BF16/FP16).
+    # Keeps _lib/dense_gemm/preparation.py ABI completely unchanged while lifting
+    # 32..96-CTA grids (e.g. M=64..256, N=576..1792, K=5120) to 128..288 CTAs.
+    compiled_split_gemm = None
+    compiled_reduce = None
+    splitk_min_m = 0
+    splitk_max_m = 0
+    splitk_bm = 64
+    splitk_n_tiles = 1
+    splitk_cta_thresh = 0
+    has_epilogue_ext = bool(quantize_c) or bool(has_residual) or int(rope_dim) > 0
+    k_blocks = (int(k) + 127) // 128
+    base_gemm = (
+        launch.parts[-1][1] if isinstance(launch, Sm89RowSplitLaunch) else launch
+    )
+    if (
+        w13d
+        and splitk_mode != "0"
+        and int(l) == 1
+        and int(split_k_slices) == 1
+        and not has_epilogue_ext
+        and c_dtype in (cutlass.BFloat16, cutlass.Float16)
+        and isinstance(base_gemm, Sm89Block32Gemm)
+        and int(n) % 4 == 0
+        and int(n) <= 5120
+        and int(k) >= 2048
+        and k_blocks >= 16
+        and int(base_gemm.bm) <= 64
+    ):
+        if splitk_mode in ("2", "4"):
+            internal_sl = int(splitk_mode)
+        elif int(n) <= 1024 and int(base_gemm.n_tiles) * 4 < int(sm_count):
+            # E.g. N=576 (n_tiles=9), N=1024 (n_tiles=16): M=224/256 with bm=64
+            # has 36..64 CTAs -> 4-way split lifts to 144..256 CTAs (1.35-1.39x).
+            internal_sl = 4
+        else:
+            internal_sl = 2
+        if internal_sl <= k_blocks:
+            cap_m = min(256, _SM89_SPLITK_SCRATCH_FLOATS // (internal_sl * int(n)))
+            min_m = (
+                int(launch.parts[0][0]) if isinstance(launch, Sm89RowSplitLaunch) else 0
+            )
+            # Activate when live M in (min_m, cap_m] under-occupies or has a
+            # partial second wave (e.g. N=2112 M=256 = 132 CTAs -> 264 CTAs sk=2,
+            # measured 45.1 us vs 61.4 us = 1.36x), or when forced via env.
+            cta_thresh = (
+                (1 << 30)
+                if splitk_mode in ("2", "4")
+                else (
+                    int(1.25 * int(sm_count)) if int(n) <= 2112 else int(sm_count)
+                )
+            )
+            min_live_m = min_m + 1
+            min_live_ctas = (
+                (min_live_m + int(base_gemm.bm) - 1) // int(base_gemm.bm)
+            ) * int(base_gemm.n_tiles)
+            if cap_m > min_m and min_live_ctas < cta_thresh:
+                split_gemm = Sm89Block32Gemm(
+                    n,
+                    k,
+                    groups=1,
+                    tile_mn=(base_gemm.bm, base_gemm.bn),
+                    stages=base_gemm.stages,
+                    warp_layout=(base_gemm.wm, base_gemm.wn),
+                    slices=internal_sl,
+                    c_dtype=cutlass.Float32,
+                    alpha_is_one=alpha_is_one,
+                    promote=not plain_fp8,
+                    use_f16_mma=use_f16_mma,
+                    w11c=base_gemm.w11c,
+                    w13d=True,
+                )
+                reduce_kernel = _Sm89SplitKReduceKernel(internal_sl, c_dtype)
+                split_key = (
+                    "sm89_mxfp8_dense_isk",
+                    split_gemm.key(),
+                    ("mma_mode", mma_mode),
+                )
+                reduce_key = ("sm89_mxfp8_dense_isk_red", reduce_kernel.key())
+                raise_if_kernel_resolution_frozen(
+                    "cute.compile", target=split_gemm, cache_key=split_key
+                )
+                raise_if_kernel_resolution_frozen(
+                    "cute.compile", target=reduce_kernel, cache_key=reduce_key
+                )
+                compiled_split_gemm = b12x_compile(
+                    split_gemm,
+                    *_make_runtime_pointers(None, c_dtype_override=cutlass.Float32),
+                    1,
+                    Int32(0),
+                    Int32(0),
+                    current_cuda_stream(),
+                    compile_spec=KernelCompileSpec.from_key(
+                        "gemm.dense.sm89_mxfp8", 9, split_key
+                    ),
+                )
+                compiled_reduce = b12x_compile(
+                    reduce_kernel,
+                    make_ptr(
+                        cutlass.Float32, 16, cute.AddressSpace.gmem, assumed_align=16
+                    ),
+                    make_ptr(c_dtype, 16, cute.AddressSpace.gmem, assumed_align=16),
+                    Int32(0),
+                    current_cuda_stream(),
+                    compile_spec=KernelCompileSpec.from_key(
+                        "gemm.dense.sm89_mxfp8_reduce", 1, reduce_key
+                    ),
+                )
+                splitk_min_m = min_m
+                splitk_max_m = cap_m
+                splitk_bm = int(base_gemm.bm)
+                splitk_n_tiles = int(base_gemm.n_tiles)
+                splitk_cta_thresh = cta_thresh
 
     def tensor_api(
         a_tensor_gpu: torch.Tensor,
@@ -3745,6 +4019,51 @@ def compile_sm89_mxfp8_dense(
         cu_stream = cuda_stream_from_int_or_current(stream_int)
         sfa_lin = Int32(1 if sfa_tensor_gpu.ndim == 3 else 0)
         sfb_lin = Int32(1 if sfb_tensor_gpu.ndim == 3 else 0)
+        if (
+            compiled_split_gemm is not None
+            and splitk_min_m < m <= splitk_max_m
+            and ((m + splitk_bm - 1) // splitk_bm) * splitk_n_tiles
+            < splitk_cta_thresh
+            and (c_tensor_gpu.data_ptr() & 7) == 0
+            and (m == 1 or c_tensor_gpu.stride(0) == n)
+            and c_tensor_gpu.stride(1) == 1
+        ):
+            scratch = _get_sm89_splitk_scratch(device, stream_int)
+            if scratch is not None:
+                compiled_split_gemm(
+                    *_make_runtime_pointers(
+                        [
+                            a_tensor_gpu,
+                            b_tensor_gpu,
+                            sfa_tensor_gpu,
+                            sfb_tensor_gpu,
+                            scratch,
+                            alpha_tensor_gpu,
+                        ],
+                        c_dtype_override=cutlass.Float32,
+                    ),
+                    m,
+                    sfa_lin,
+                    sfb_lin,
+                    cu_stream,
+                )
+                compiled_reduce(
+                    make_ptr(
+                        cutlass.Float32,
+                        scratch.data_ptr(),
+                        cute.AddressSpace.gmem,
+                        assumed_align=16,
+                    ),
+                    make_ptr(
+                        c_dtype,
+                        c_tensor_gpu.data_ptr(),
+                        cute.AddressSpace.gmem,
+                        assumed_align=16,
+                    ),
+                    Int32(m * n),
+                    cu_stream,
+                )
+                return c_tensor_gpu
         compiled_kernel(
             *_make_runtime_pointers(
                 [
@@ -3766,6 +4085,10 @@ def compile_sm89_mxfp8_dense(
         )
         return c_tensor_gpu
 
+    if compiled_split_gemm is not None and compiled_reduce is not None:
+        return attach_programs(
+            tensor_api, compiled_kernel, compiled_split_gemm, compiled_reduce
+        )
     return attach_programs(tensor_api, compiled_kernel)
 
 
