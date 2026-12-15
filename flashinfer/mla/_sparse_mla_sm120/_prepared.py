@@ -149,6 +149,7 @@ def resolve_execution(
             cpb=max(0, cpb),
             sm_count=sm,
             max_shared_bytes=shared,
+            fixed_split_stride=True,
         )
     selected = selected or policy.plan(
         m.tokens,

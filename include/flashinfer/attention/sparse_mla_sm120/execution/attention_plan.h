@@ -166,7 +166,7 @@ struct ExecutionPlan {
 
 // QkBF16PvFP8 as a request permits that route; the resolver may still select FP8.
 ExecutionPlan resolve_attention(const AttentionMetadata& metadata, NumericRoute requested,
-                                int requested_cpb, DeviceCaps caps);
+                                int requested_cpb, DeviceCaps caps, bool fixed_split_stride = false);
 
 ExecutionPlan resolve_dsv4_nvfp4(int tokens, int heads, int topk, int extra_topk, int page_size,
                                  int extra_page_size, size_t page_stride_bytes,
