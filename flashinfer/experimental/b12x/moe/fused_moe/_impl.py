@@ -10757,6 +10757,9 @@ def _validate_workspace(
         isinstance(workspace, TPDynamicWorkspace)
         and plan.dynamic_physical_tiles is not None
         and plan.execution.tile_m is not None
+        and not (
+            plan.quant_mode in ("w4a8_mx", "w8a8_mx") and _is_sm89_device(plan.device)
+        )
     ):
         req_packed_shape, req_scale_shape = _dynamic_packed_input_shapes(
             quant_mode=plan.quant_mode,
