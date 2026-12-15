@@ -20,6 +20,11 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 
 from b12x._lib.compile_plan import attach_programs
 from b12x._lib.compiler import KernelCompileSpec, compile as b12x_compile, run_compiled
+from b12x._lib.intrinsics.conversion import (
+    e4m3x8_scaled_to_bf16x2x4_sm89_f32,
+    e4m3x8_scaled_to_bf16x2x4_sm89_lowreg,
+    ue8m0_to_f32_sm89,
+)
 from b12x._lib.intrinsics.dsmem import ld_dsm_v4_f32
 from b12x._lib.intrinsics.memory import (
     get_ptr_as_int64,
@@ -64,6 +69,7 @@ from b12x.gemm.blockscaled._mxfp8_tc_gemv import (
     _load_weight_v8_u32,
     _mxfp8_device_sm_count,
     _scale_offset,
+    _sm89_chunk_is_fast,
     _st_global_release_u32,
     _st_global_wb_v4_f32,
     _ue8m0_to_scale,
