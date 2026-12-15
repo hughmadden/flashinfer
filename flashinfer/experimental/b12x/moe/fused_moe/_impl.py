@@ -13603,7 +13603,7 @@ def build_tp_moe_fp4_binding(
             collect_activation_amax=collect_activation_amax,
         ):
             req_sm89_bytes = _sm89_native_dynamic_moe_scratch_nbytes(
-                plan, raw_routes=(output_layout == "routes")
+                plan, raw_routes=False
             )
             if workspace.materialized_intermediate.nbytes < req_sm89_bytes:
                 raise ValueError(
