@@ -156,6 +156,12 @@ def _packed_pdl_key(
         sm89_w12d_gemv_enabled,
     )
     from b12x._lib.sm80_pipeline import target_is_pre_hopper
+    from b12x._lib.sm89_fp8 import (
+        sm89_dense_mma_mode,
+        sm89_dense_w11c_enabled,
+        sm89_dense_w13d_enabled,
+        sm89_dense_w13d_splitk_mode,
+    )
 
     is_sm89 = target_is_pre_hopper()
     return (
@@ -165,6 +171,10 @@ def _packed_pdl_key(
         is_sm89,
         sm89_w11a_gemv_enabled() if is_sm89 else False,
         sm89_w12d_gemv_enabled() if is_sm89 else False,
+        sm89_dense_mma_mode() if is_sm89 else "",
+        sm89_dense_w11c_enabled() if is_sm89 else False,
+        sm89_dense_w13d_enabled() if is_sm89 else False,
+        sm89_dense_w13d_splitk_mode() if is_sm89 else "0",
     )
 
 

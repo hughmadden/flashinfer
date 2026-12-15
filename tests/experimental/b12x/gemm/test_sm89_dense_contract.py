@@ -212,7 +212,10 @@ def test_w13d_internal_splitk_mode_compile_and_dispatch(launches, monkeypatch):
     assert isinstance(compiled[2], sm89_fp8._Sm89SplitKReduceKernel)
     assert compiled[2].slices == 4 and compiled[2].c_dtype == cutlass.BFloat16
 
-    # CPU fallback: _get_sm89_splitk_scratch returns None on CPU -> single-slice launch.
+    # Zero module-global persistent scratch pool (CoreStorage.transient() safety).
+    assert not hasattr(sm89_fp8, "_SM89_SPLITK_SCRATCH_POOL")
+
+    # CPU fallback: _alloc_sm89_splitk_scratch returns None on CPU -> single-slice launch.
     args = (
         _values(64, 5120), _values(128, 5120), _linear(64, 5120), _linear(128, 5120)
     )
@@ -221,13 +224,18 @@ def test_w13d_internal_splitk_mode_compile_and_dispatch(launches, monkeypatch):
     assert len(calls) == 1
     assert calls[0][4] == out.data_ptr()
 
-    # Active internal split-K path: when scratch is available, invokes split GEMM + reduce.
+    # Active internal split-K path: right-sized ephemeral scratch invokes split GEMM + reduce.
     scratch = torch.empty((4 * 64 * 128,), dtype=torch.float32)
-    monkeypatch.setattr(
-        sm89_fp8, "_get_sm89_splitk_scratch", lambda dev, stream_int: scratch
-    )
+    alloc_sizes = []
+
+    def fake_alloc(dev, stream_int, num_floats, c_tensor_gpu):
+        alloc_sizes.append((stream_int, num_floats))
+        return scratch
+
+    monkeypatch.setattr(sm89_fp8, "_alloc_sm89_splitk_scratch", fake_alloc)
     calls.clear()
     assert runner(*args, out, stream_int=9) is out
+    assert alloc_sizes == [(9, 4 * 64 * 128)]
     assert len(calls) == 2
     assert calls[0][4] == scratch.data_ptr()
     assert calls[0][-1] == 9
@@ -235,6 +243,22 @@ def test_w13d_internal_splitk_mode_compile_and_dispatch(launches, monkeypatch):
     assert calls[1][1] == out.data_ptr()
     assert int(calls[1][2]) == 64 * 128
     assert calls[1][3] == 9
+
+    # @program_cache context keys distinguish B12X_SM89_W13D_SPLITK toggles in-process.
+    from b12x._lib.dense_gemm import compile as dense_compile
+    from b12x.gemm.blockscaled import _preparation as bs_prep
+
+    monkeypatch.setattr(dense_compile, "target_is_pre_hopper", lambda: True)
+    monkeypatch.setattr(
+        "b12x._lib.sm80_pipeline.target_is_pre_hopper", lambda: True
+    )
+    monkeypatch.setenv("B12X_SM89_W13D_SPLITK", "0")
+    k0 = dense_compile._sm89_dense_context_key()
+    p0 = bs_prep._packed_pdl_key(None, None, None, None, 0, 114, (8, 9))
+    monkeypatch.setenv("B12X_SM89_W13D_SPLITK", "auto")
+    k1 = dense_compile._sm89_dense_context_key()
+    p1 = bs_prep._packed_pdl_key(None, None, None, None, 0, 114, (8, 9))
+    assert k0 != k1 and p0 != p1
 
     # Medium N=1792 selects 2-way split-K in auto mode.
     compiled.clear()

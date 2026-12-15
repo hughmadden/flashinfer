@@ -3507,39 +3507,34 @@ class _Sm89SplitKReduceKernel:
             _st_global_v2_u32(o_base + Int64(elem) * Int64(2), p0, p1)
 
 
-_SM89_SPLITK_SCRATCH_FLOATS = 2_097_152  # 8 MiB per stream slot (2 slots = 16 MiB/GPU)
-_SM89_SPLITK_SCRATCH_POOL: dict[tuple[int, int], torch.Tensor] = {}
+_SM89_SPLITK_SCRATCH_FLOATS = 2_097_152  # Cap per-call ephemeral FP32 scratch at 8 MiB
 
 
-def _get_sm89_splitk_scratch(
-    device: torch.device, stream_int: Optional[int]
+def _alloc_sm89_splitk_scratch(
+    device: torch.device,
+    stream_int: Optional[int],
+    num_floats: int,
+    c_tensor_gpu: torch.Tensor,
 ) -> Optional[torch.Tensor]:
-    """Return a pre-allocated per-(device, stream-slot) FP32 scratch buffer.
+    """Allocate an ephemeral right-sized FP32 scratch buffer on the launch stream.
 
-    Slot 0 serves the default stream (``stream_int in (None, 0)``) and slot 1
-    serves an overlap/aux stream. Never allocates during CUDA Graph capture or
-    FakeTensor tracing: if the pool is cold during capture, returns ``None`` so
-    the caller falls back cleanly to the single-slice kernel.
+    Matches ``b12x._lib.dense_gemm.execution._dense_split_storage``: releases on
+    return (zero pinned blocks in ``CoreStorage.transient()``), allocates inside
+    the active capture mempool during CUDA Graph capture (100% relocatable in
+    exported cores), and keeps concurrent forked streams disjoint.
     """
-    if device.type != "cuda":
+    if device.type != "cuda" or getattr(c_tensor_gpu, "fake_mode", None) is not None:
         return None
-    dev_idx = int(
-        device.index if device.index is not None else torch.cuda.current_device()
-    )
-    slot = 0 if (stream_int is None or int(stream_int) == 0) else 1
-    key = (dev_idx, slot)
-    buf = _SM89_SPLITK_SCRATCH_POOL.get(key)
-    if buf is not None:
-        return buf
-    if torch.cuda.is_current_stream_capturing():
-        return None
-    buf = torch.empty(
-        (_SM89_SPLITK_SCRATCH_FLOATS,), dtype=torch.float32, device=device
-    )
-    if getattr(buf, "fake_mode", None) is not None:
-        return None
-    _SM89_SPLITK_SCRATCH_POOL[key] = buf
-    return buf
+    cur_stream_int = int(torch.cuda.current_stream(device).cuda_stream)
+    if stream_int is not None and int(stream_int) != cur_stream_int:
+        stream_obj = (
+            torch.cuda.default_stream(device)
+            if int(stream_int) == 0
+            else torch.cuda.ExternalStream(int(stream_int), device=device)
+        )
+        with torch.cuda.stream(stream_obj):
+            return torch.empty((num_floats,), dtype=torch.float32, device=device)
+    return torch.empty((num_floats,), dtype=torch.float32, device=device)
 
 
 def _select_sm89_launch(
@@ -3823,6 +3818,7 @@ def compile_sm89_mxfp8_dense(
     # 32..96-CTA grids (e.g. M=64..256, N=576..1792, K=5120) to 128..288 CTAs.
     compiled_split_gemm = None
     compiled_reduce = None
+    splitk_slices = 1
     splitk_min_m = 0
     splitk_max_m = 0
     splitk_bm = 64
@@ -3926,6 +3922,7 @@ def compile_sm89_mxfp8_dense(
                         "gemm.dense.sm89_mxfp8_reduce", 1, reduce_key
                     ),
                 )
+                splitk_slices = internal_sl
                 splitk_min_m = min_m
                 splitk_max_m = cap_m
                 splitk_bm = int(base_gemm.bm)
@@ -4024,11 +4021,14 @@ def compile_sm89_mxfp8_dense(
             and splitk_min_m < m <= splitk_max_m
             and ((m + splitk_bm - 1) // splitk_bm) * splitk_n_tiles
             < splitk_cta_thresh
-            and (c_tensor_gpu.data_ptr() & 7) == 0
+            and ((m * n) & 3) == 0
+            and (c_tensor_gpu.data_ptr() & 15) == 0
             and (m == 1 or c_tensor_gpu.stride(0) == n)
             and c_tensor_gpu.stride(1) == 1
         ):
-            scratch = _get_sm89_splitk_scratch(device, stream_int)
+            scratch = _alloc_sm89_splitk_scratch(
+                device, stream_int, splitk_slices * m * n, c_tensor_gpu
+            )
             if scratch is not None:
                 compiled_split_gemm(
                     *_make_runtime_pointers(

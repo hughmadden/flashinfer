@@ -2571,7 +2571,26 @@ def _dense_gemm_target_occupancy(
     return 1
 
 
-@program_cache
+def _sm89_dense_context_key(*args, **kwargs):
+    del args, kwargs
+    if not target_is_pre_hopper():
+        return ()
+    from b12x._lib.sm89_fp8 import (
+        sm89_dense_mma_mode,
+        sm89_dense_w11c_enabled,
+        sm89_dense_w13d_enabled,
+        sm89_dense_w13d_splitk_mode,
+    )
+
+    return (
+        sm89_dense_mma_mode(),
+        sm89_dense_w11c_enabled(),
+        sm89_dense_w13d_enabled(),
+        sm89_dense_w13d_splitk_mode(),
+    )
+
+
+@program_cache(context_key=_sm89_dense_context_key)
 def _get_compiled_dense_gemm(
     n: int,
     k: int,
