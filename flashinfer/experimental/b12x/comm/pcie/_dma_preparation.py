@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 import torch
@@ -17,7 +18,13 @@ from b12x.preparation import (
     PreparedCall,
 )
 
-from ._dma_kernels import DmaLaunchers, compile_launchers
+from ._dma_kernels import (
+    DEFAULT_ADD3_LOAD_CS,
+    DEFAULT_ADD3_STORE_CS,
+    DmaLaunchers,
+    _require_bool_flag as _require_kernel_bool_flag,
+    compile_launchers,
+)
 from ._tuning import PcieConfig, PcieQuery, TUNING
 from .pcie_dma import (
     DEFAULT_HIER4X2_AG_MAX_BYTES,
@@ -40,6 +47,14 @@ def _require(call: FrozenMapping, *names: str) -> dict[str, object]:
     return values
 
 
+def _require_bool_flag(
+    values: Mapping[str, object], name: str, *, default: bool
+) -> bool:
+    return _require_kernel_bool_flag(
+        f"DMA preparation {name}", values.get(name, default)
+    )
+
+
 def query_from_runtime(runtime, *, surface: str, call) -> PcieQuery:
     """Snapshot immutable DMA channel metadata without serializing IPC owners."""
 
@@ -51,10 +66,14 @@ def query_from_runtime(runtime, *, surface: str, call) -> PcieQuery:
             "wire_mode": str(runtime._fp8),
             "pieces_override": int(runtime._pieces_override),
             "a2a_chunks_override": int(runtime._a2a_chunks_override),
+            "add3_load_cs": DEFAULT_ADD3_LOAD_CS,
+            "add3_store_cs": DEFAULT_ADD3_STORE_CS,
             **dict(call),
         }
     )
     _require(values, "max_bytes", "wire_mode", "pieces_override", "a2a_chunks_override")
+    _require_bool_flag(values, "add3_load_cs", default=DEFAULT_ADD3_LOAD_CS)
+    _require_bool_flag(values, "add3_store_cs", default=DEFAULT_ADD3_STORE_CS)
     if int(values["max_bytes"]) != int(runtime.max_bytes):
         raise ValueError("DMA preparation max_bytes differs from its runtime channel")
     if str(values["wire_mode"]) != runtime._fp8:
@@ -225,7 +244,14 @@ def compile_dma_surface(query_payload, ordinal: int) -> DmaLaunchers:
     values = _require(query.call, "wire_mode")
     with torch.cuda.device(int(ordinal)):
         return compile_launchers(
-            world_size=query.world_size, wire_mode=str(values["wire_mode"])
+            world_size=query.world_size,
+            wire_mode=str(values["wire_mode"]),
+            add3_load_cs=_require_bool_flag(
+                values, "add3_load_cs", default=DEFAULT_ADD3_LOAD_CS
+            ),
+            add3_store_cs=_require_bool_flag(
+                values, "add3_store_cs", default=DEFAULT_ADD3_STORE_CS
+            ),
         )
 
 
@@ -244,7 +270,17 @@ class _DmaExecutionState:
         ):
             raise ValueError("DMA runtime rank or world size differs from preparation")
 
+    def _sync_launchers(self) -> None:
+        if self.launchers is not None:
+            kernels = getattr(self.runtime, "_kernels", None)
+            if (
+                kernels is not None
+                and getattr(kernels, "_launchers", None) is not self.launchers
+            ):
+                kernels.install(self.launchers)
+
     def run(self, inp, *, out=None):
+        self._sync_launchers()
         if self.runtime._fp8 != self.query.call["wire_mode"]:
             raise ValueError("DMA wire mode differs from preparation")
         return self.runtime._run_prepared(inp, out=out, state=self)
@@ -252,6 +288,7 @@ class _DmaExecutionState:
     def run_all_gather(
         self, inp, *, out=None, shard_bytes_per_rank=None, segments=None
     ):
+        self._sync_launchers()
         return self.runtime._run_prepared_all_gather(
             inp,
             out=out,
@@ -263,6 +300,7 @@ class _DmaExecutionState:
     def run_all_gather_to_scratch(
         self, inp, *, shard_bytes_per_rank=None, segments=None
     ):
+        self._sync_launchers()
         return self.runtime._run_prepared_all_gather_to_scratch(
             inp,
             state=self,
@@ -279,6 +317,7 @@ class _DmaExecutionState:
         shard_bytes_per_rank=None,
         local_view=None,
     ):
+        self._sync_launchers()
         return self.runtime._run_prepared_all_gather_to_scratch(
             None,
             state=self,
@@ -290,11 +329,13 @@ class _DmaExecutionState:
         )
 
     def release_all_gather_scratch(self):
+        self._sync_launchers()
         return self.runtime._release_prepared_all_gather_scratch(state=self)
 
     def run_reduce_scatter(
         self, inp, *, out=None, piece_slice=None, p2p_done_event=None
     ):
+        self._sync_launchers()
         if p2p_done_event is None:
             return self.runtime._run_prepared_reduce_scatter(
                 inp, out=out, state=self, piece_slice=piece_slice
@@ -308,6 +349,7 @@ class _DmaExecutionState:
         )
 
     def run_all_to_all(self, inp, *, out=None):
+        self._sync_launchers()
         return self.runtime._run_prepared_all_to_all(inp, out=out, state=self)
 
     def prime(self, inp, *, out) -> None:
