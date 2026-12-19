@@ -180,6 +180,7 @@ from .persistent_layer._layout import (
     LAYER_WARPS,
     LAYER_WOA_EVEN_PARTS,
     LAYER_WOA_UNEVEN_PARTS,
+    aligned_workspace_layout_oa,
     attach_compiled_meta,
     materialize_default_executor,
     resolve_cuda_device_index,
@@ -293,8 +294,9 @@ def _trellismx_persistent_layer_workspace_layout_cached(
     router_n_blocks = max_experts // 16
     inter_half_tiles = inter // 64
     inter_k128_ceil = (inter + 127) // 128
-    oa_blocks = oa_dim // 64
-    oa_k128 = oa_dim // 128
+    layout_oa = aligned_workspace_layout_oa(inter, oa_dim)
+    oa_blocks = layout_oa // 64
+    oa_k128 = layout_oa // 128
 
     layout: Dict[str, Tuple[int, int]] = {}
     off = 0
@@ -307,7 +309,7 @@ def _trellismx_persistent_layer_workspace_layout_cached(
 
     # Attention-tail buffers (only allocated when full_tail=True)
     if full_tail:
-        alloc("zacc", mr * oa_dim * 4)
+        alloc("zacc", mr * layout_oa * 4)
         alloc("z_fp8_ptx", mr * oa_k128 * 32 * 4)
         alloc("z_sf_u32", mr * oa_k128 * 4)
         alloc("y_wob_acc", mr * LAYER_HIDDEN * 4)
