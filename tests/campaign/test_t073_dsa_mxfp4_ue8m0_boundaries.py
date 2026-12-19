@@ -122,6 +122,61 @@ def test_t073_dsa_mxfp4_nan_and_ue8m0_boundaries():
     assert not failures, "\n".join(failures)
 
 
+def _ocp_mxfp4_oracle(values):
+    """CPU oracle mirroring _Quantize/_QuantizeWithRope UE8M0 + E2M1 packing.
+
+    Byte 0 represents OCP MX minimum scale 2^-127 (0x00400000, not 0.0), and
+    NaN blocks emit UE8M0 0xFF.  Returns (scale_bytes, scaled_f32, packed_u8).
+    """
+    torch = pytest.importorskip("torch")
+    flat = values.float().reshape(-1, 128)
+    groups = flat.reshape(-1, 4, 32)
+    has_nan = torch.isnan(groups).any(dim=-1)
+    amax = groups.abs().nan_to_num(nan=0.0).amax(dim=-1)
+    # Kernel clamp: fmax(amax, 6 * 2^-127); raw_scale = amax / 6.
+    amax = amax.clamp_min(6.0 * 2.0**-127)
+    raw = (amax / 6.0).contiguous()
+    sf = torch.zeros(raw.shape, dtype=torch.uint8)
+    scale = torch.full_like(raw, 2.0**-127)
+    normal = raw > 2.0**-127
+    if bool(normal.any()):
+        bits = raw[normal].contiguous().view(torch.int32)
+        sf_n = (
+            (bits >> 23) + ((bits & 0x7FFFFF) != 0)
+        ).to(torch.uint8)
+        sf[normal] = sf_n
+        scale[normal] = (sf_n.int() << 23).view(torch.float32)
+    sf = torch.where(has_nan, torch.full_like(sf, 0xFF), sf)
+    scale = torch.where(has_nan, torch.full_like(scale, float("nan")), scale)
+    scaled = groups / scale[..., None]
+    # OCP E2M1 positive LUT codes: 0, 0.5, 1, 1.5, 2, 3, 4, 6.
+    lut = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0])
+    codes = (scaled.abs()[..., None] - lut).abs().argmin(dim=-1).to(torch.uint8)
+    signs = (torch.signbit(scaled).to(torch.uint8) << 3) & 0x08
+    codes = codes | signs
+    packed = codes.reshape(-1, 64)[:, ::2] | (codes.reshape(-1, 64)[:, 1::2] << 4)
+    return sf.reshape(*values.shape[:-1], 4), scaled, packed.reshape(*values.shape[:-1], 64)
+
+
+def test_t073_oracle_byte0_and_nan_contract_cpu():
+    torch = pytest.importorskip("torch")
+
+    nan_block = torch.zeros((1, 128), dtype=torch.float32)
+    nan_block[0, 7] = float("nan")
+    sf, _, _ = _ocp_mxfp4_oracle(nan_block)
+    assert int(sf[0, 0].item()) == 0xFF
+
+    tiny_block = torch.full((1, 128), 2.0**-128, dtype=torch.float32)
+    sf_tiny, scaled_tiny, packed_tiny = _ocp_mxfp4_oracle(tiny_block)
+    assert int(sf_tiny[0, 0].item()) == 0x00
+    assert torch.allclose(
+        scaled_tiny.abs().reshape(-1),
+        torch.full((128,), 0.5, dtype=torch.float32),
+    )
+    # 0.5 maps to E2M1 code 1 in every low/high nibble -> 0x11.
+    assert torch.all(packed_tiny == 0x11)
+
+
 @pytest.mark.skipif(
     os.environ.get("FLARE_RUN_CUDA_TESTS") != "1",
     reason="GPU-only DSA MXFP4 quantizer differential; set FLARE_RUN_CUDA_TESTS=1 on SM89",
@@ -133,28 +188,48 @@ def test_t073_gpu_dsa_mxfp4_nan_and_tiny_blocks():
     if tuple(torch.cuda.get_device_capability()) != (8, 9):
         pytest.skip(f"SM89 required, found {torch.cuda.get_device_capability()}")
 
-    # Reference contract for the two boundary blocks.  A hostified launch of
-    # _Quantize/_QuantizeWithRope is available through the DSA indexer fixture;
-    # this test exercises the same oracle against the compiled quantizer when
-    # run on an SM89 GPU.
-    def oracle_quant_block(values: torch.Tensor):
-        groups = values.float().reshape(-1, 32)
-        has_nan = torch.isnan(groups).any(dim=-1)
-        amax = groups.abs().nan_to_num(nan=float("inf")).amax(dim=-1)
-        amax = amax.clamp_min(6.0 * 2.0**-127)
-        bits = (amax / 6.0).contiguous().view(torch.int32)
-        sf = ((bits >> 23) + ((bits & 0x7FFFFF) != 0)).to(torch.uint8)
-        sf = torch.where(has_nan, torch.full_like(sf, 0xFF), sf)
-        scale = (sf.int() << 23).view(torch.float32)
-        scaled = groups / scale[..., None]
-        return sf, scaled
+    from b12x.attention.dsa_indexer import mxfp4
 
-    nan_block = torch.zeros(32, dtype=torch.float32)
-    nan_block[7] = float("nan")
-    sf, _ = oracle_quant_block(nan_block)
-    assert int(sf[0].item()) == 0xFF
+    device = torch.device("cuda", torch.cuda.current_device())
+    tokens, heads = 2, 1
+    query = torch.empty((tokens, heads, 128), dtype=torch.bfloat16, device=device)
+    query[0].fill_(2.0**-128)
+    query[1].zero_()
+    query[1, 0, 7] = float("nan")
 
-    tiny_block = torch.full((32,), 2.0**-128, dtype=torch.float32)
-    sf_tiny, scaled_tiny = oracle_quant_block(tiny_block)
-    assert int(sf_tiny[0].item()) == 0x00
-    assert torch.allclose(scaled_tiny.abs(), torch.full_like(scaled_tiny, 0.5))
+    q_packed = torch.empty((tokens, heads, 64), dtype=torch.uint8, device=device)
+    q_scales = torch.empty((tokens, heads, 4), dtype=torch.uint8, device=device)
+    quantize = mxfp4._compile("quantize", (False, 64, False), device.index)
+    mxfp4._quantize_q_mxfp4(
+        query,
+        q_mxfp4=q_packed,
+        q_scales=q_scales,
+        launcher=quantize,
+    )
+    torch.cuda.synchronize(device)
+    assert torch.all(q_scales[0] == 0), q_scales[0]
+    assert torch.all(q_packed[0] == 0x11), q_packed[0]
+    assert torch.all(q_scales[1] == 0xFF), q_scales[1]
+
+    # Invoke the fused Q-RoPE quantizer as well; cos=1/sin=0 leaves the
+    # already-BF16 input unchanged so its packed/scaled output must match.
+    angles = torch.cat(
+        [
+            torch.ones((tokens, 32), dtype=torch.float32, device=device),
+            torch.zeros((tokens, 32), dtype=torch.float32, device=device),
+        ],
+        dim=-1,
+    ).contiguous()
+    q_packed_rope = torch.empty_like(q_packed)
+    q_scales_rope = torch.empty_like(q_scales)
+    quantize_rope = mxfp4._compile("quantize_rope", (False,), device.index)
+    mxfp4._quantize_q_mxfp4(
+        query,
+        q_mxfp4=q_packed_rope,
+        q_scales=q_scales_rope,
+        angles=angles,
+        launcher=quantize_rope,
+    )
+    torch.cuda.synchronize(device)
+    assert torch.equal(q_scales_rope, q_scales)
+    assert torch.equal(q_packed_rope, q_packed)
