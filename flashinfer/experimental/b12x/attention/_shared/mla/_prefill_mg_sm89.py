@@ -374,62 +374,6 @@ def _gather_dsv41_mg(
 
 
 @cute.jit
-def s3_mask_and_scale_global_mg2(
-    qk0,
-    qk1,
-    index_base_ptr: Int64,
-    warp_first_cand: Int32,
-    split_cand_start: Int32,
-    split_cand_end: Int32,
-    section_len: Int32,
-    sm_scale_log2: Float32,
-    lane: Int32,
-    *,
-    n_hg: cutlass.Constexpr = 2,
-):
-    """Fused 2-head-group S3: loads each global candidate index once."""
-    tid = lane & Int32(3)
-    c0 = warp_first_cand + tid * Int32(2)
-    c1 = c0 + Int32(1)
-    abs_c0 = c0 + split_cand_start
-    abs_c1 = c1 + split_cand_start
-
-    idx0 = Int32(-1)
-    if abs_c0 < section_len:
-        idx0 = _ld_global_index_i32(index_base_ptr, c0)
-    idx1 = Int32(-1)
-    if abs_c1 < section_len:
-        idx1 = _ld_global_index_i32(index_base_ptr, c1)
-
-    mask0 = abs_c0 >= split_cand_end or idx0 < Int32(0)
-    mask1 = abs_c1 >= split_cand_end or idx1 < Int32(0)
-
-    if mask0:
-        qk0[0] = Float32(-1.0e30)
-        qk0[2] = Float32(-1.0e30)
-        if cutlass.const_expr(n_hg == 2):
-            qk1[0] = Float32(-1.0e30)
-            qk1[2] = Float32(-1.0e30)
-    if mask1:
-        qk0[1] = Float32(-1.0e30)
-        qk0[3] = Float32(-1.0e30)
-        if cutlass.const_expr(n_hg == 2):
-            qk1[1] = Float32(-1.0e30)
-            qk1[3] = Float32(-1.0e30)
-
-    qk0[0] = qk0[0] * sm_scale_log2
-    qk0[1] = qk0[1] * sm_scale_log2
-    qk0[2] = qk0[2] * sm_scale_log2
-    qk0[3] = qk0[3] * sm_scale_log2
-    if cutlass.const_expr(n_hg == 2):
-        qk1[0] = qk1[0] * sm_scale_log2
-        qk1[1] = qk1[1] * sm_scale_log2
-        qk1[2] = qk1[2] * sm_scale_log2
-        qk1[3] = qk1[3] * sm_scale_log2
-    return qk0, qk1
-
-
-@cute.jit
 def s3_mask_and_scale_smem_tag_mg2(
     qk0,
     qk1,
@@ -2034,7 +1978,10 @@ def _run_dsv41_bf16_tile(
         n_hg=n_hg,
         sm89_w13d=sm89_w13d,
     )
-    if cutlass.const_expr(target_is_pre_hopper() and sm89_w13d):
+    if cutlass.const_expr(target_is_pre_hopper()):
+        # Both W13D settings sanitize the candidate index (range + slot
+        # capacity) into the SMEM source tag in _gather_dsv41_mg. Mask from
+        # that tag so positive OOB indices cannot remain in softmax.
         qk0, qk1 = s3_mask_and_scale_smem_tag_mg2(
             qk0,
             qk1,
@@ -2044,19 +1991,6 @@ def _run_dsv41_bf16_tile(
             lane,
             kv_smem_stride=(560 if swa else 304),
             tag_off=(528 if swa else 288),
-            n_hg=n_hg,
-        )
-    elif cutlass.const_expr(target_is_pre_hopper()):
-        qk0, qk1 = s3_mask_and_scale_global_mg2(
-            qk0,
-            qk1,
-            index_base_ptr,
-            warp_first_cand,
-            split_cand_start,
-            split_cand_end,
-            sec_len_now,
-            sm_scale_log2,
-            lane,
             n_hg=n_hg,
         )
     else:
@@ -4786,31 +4720,17 @@ class Sm89PrefillMGKernel:
                                 valid_hpb=self.valid_hpb,
                             )
                     if cutlass.const_expr(sm89_dsv41_fp8_qk):
-                        if cutlass.const_expr(self.sm89_w13d):
-                            qk0, qk1 = s3_mask_and_scale_smem_tag_mg2(
-                                qk0,
-                                qk1,
-                                kv_fp8_b,
-                                warp_first_cand,
-                                sm_scale_log2,
-                                lane,
-                                kv_smem_stride=L.kv_smem_stride,
-                                tag_off=512,
-                                n_hg=n_hg,
-                            )
-                        else:
-                            qk0, qk1 = s3_mask_and_scale_global_mg2(
-                                qk0,
-                                qk1,
-                                index_base_ptr,
-                                warp_first_cand,
-                                split_cand_start,
-                                split_cand_end,
-                                sec_len_now,
-                                sm_scale_log2,
-                                lane,
-                                n_hg=n_hg,
-                            )
+                        qk0, qk1 = s3_mask_and_scale_smem_tag_mg2(
+                            qk0,
+                            qk1,
+                            kv_fp8_b,
+                            warp_first_cand,
+                            sm_scale_log2,
+                            lane,
+                            kv_smem_stride=L.kv_smem_stride,
+                            tag_off=512,
+                            n_hg=n_hg,
+                        )
                     elif cutlass.const_expr(fast_glm_arb):
                         qk0, qk1, glm_ks0, glm_ks1 = s3_mask_and_scale_global_glm_mg2(
                             qk0,
