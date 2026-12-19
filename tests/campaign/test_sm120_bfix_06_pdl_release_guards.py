@@ -1,6 +1,12 @@
 """SM120-BFIX-06: PDL release guards for mHC post-Y norm, WoA TC-GEMV, and router.
 
-Upstream local-inference-lab/flashinfer PR #582.  CPU AST/static checks.
+Upstream local-inference-lab/flashinfer PR #582.  CPU AST/static guard-scope
+checks.  The disabled-PDL mHC release guard is an independently established
+correctness defect.  For TC-GEMV/router, trailing releases outside the last-CTA
+branches are guard/ordering-contract issues, not by themselves a proven
+correctness failure (CUDA permits producer blocks to exit without explicitly
+triggering dependent launch); GPU parity and scheduling/performance effects
+remain unverified.
 """
 
 from __future__ import annotations
@@ -79,7 +85,7 @@ def test_cluster_post_y_norm_pdl_launch_dependents_guard_cpu() -> None:
 
 
 def test_fused_sigmoid_router_pdl_release_scoped_to_last_cta_cpu() -> None:
-    """FusedTensorCoreSigmoidRouterKernel must only emit PDL release from the last-arriving CTA."""
+    """FusedTensorCoreSigmoidRouterKernel must scope PDL release to the last-arriving CTA."""
     from b12x.moe import _fused_sigmoid_router as fsr
 
     tree = ast.parse(
@@ -133,7 +139,7 @@ def test_fused_sigmoid_router_pdl_release_scoped_to_last_cta_cpu() -> None:
 
 
 def test_grouped_woa_tc_gemv_splitk_pdl_release_scoped_to_last_cta_cpu() -> None:
-    """GroupedWoaTCGemvKernel must scope split-K PDL release strictly to the last-arriving CTA."""
+    """GroupedWoaTCGemvKernel must scope split-K PDL release to the last-arriving CTA."""
     from b12x.gemm.wo_projection import _tc_gemv
 
     tree = ast.parse(
