@@ -30,12 +30,15 @@ def build_compressed_token_map(tokenizer) -> tuple[list[int], int]:
     keys: dict[str, int] = {}
     lookup = []
     for token_id in range(len(tokenizer)):
+        raw = backend.id_to_token(token_id)
+        if raw is None:
+            # Capacity-counting backends can report a len larger than the reachable
+            # vocabulary. Keep the dense token-id map length without inventing a
+            # phantom empty-string key that would change compressed_vocab_size.
+            lookup.append(0)
+            continue
         text = backend.decode([token_id], skip_special_tokens=False)
-        key = (
-            backend.id_to_token(token_id)
-            if "\ufffd" in text
-            else normalizer.normalize_str(text) or text
-        )
+        key = raw if "\ufffd" in text else normalizer.normalize_str(text) or text
         if key not in keys:
             keys[key] = len(keys)
         lookup.append(keys[key])
