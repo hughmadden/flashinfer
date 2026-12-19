@@ -600,10 +600,9 @@ class FusedTensorCoreSigmoidRouterKernel:
             cute.arch.sync_threads()
             if Int32(thread) == 0:
                 _st_global_release_u32(route_flag_addr, Uint32(0))
-
-        if cutlass.const_expr(self.use_pdl):
-            cute.arch.sync_threads()
-            cute.arch.griddepcontrol_launch_dependents()
+            if cutlass.const_expr(self.use_pdl):
+                cute.arch.sync_threads()
+                cute.arch.griddepcontrol_launch_dependents()
 
 
 def fused_router_scratch_shape(
@@ -689,7 +688,7 @@ def compile_fused_sigmoid_router(
 
     spec = KernelCompileSpec.from_key(
         "moe.fused_tc_sigmoid_router",
-        5,
+        6,
         (
             hidden,
             experts,

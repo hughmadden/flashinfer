@@ -533,6 +533,9 @@ class GroupedWoaTCGemvKernel:
                                 Int64(row) * Int64(self.total_out_cols)
                                 + Int64(g_col_base + feature)
                             ] = total.to(BFloat16)
+            if cutlass.const_expr(self.use_pdl):
+                cute.arch.sync_threads()
+                cute.arch.griddepcontrol_launch_dependents()
         elif cutlass.const_expr(self.use_dsmem):
             partials_addr = shared_ptr_to_u32(storage.partials.data_ptr())
             for mt in cutlass.range_constexpr(self.max_m_tiles):
@@ -616,6 +619,9 @@ class GroupedWoaTCGemvKernel:
                                 ] = s3.to(BFloat16)
             cute.arch.cluster_arrive()
             cute.arch.cluster_wait()
+            if cutlass.const_expr(self.use_pdl):
+                cute.arch.sync_threads()
+                cute.arch.griddepcontrol_launch_dependents()
         else:
             tile_elems = self.max_m_tiles * 128
             scratch_base = Int64(scratch.toint())
@@ -709,9 +715,9 @@ class GroupedWoaTCGemvKernel:
                 cute.arch.sync_threads()
                 if Int32(tid) == 0:
                     _st_global_release_u32(flag_addr, Uint32(0))
-        if cutlass.const_expr(self.use_pdl):
-            cute.arch.sync_threads()
-            cute.arch.griddepcontrol_launch_dependents()
+                if cutlass.const_expr(self.use_pdl):
+                    cute.arch.sync_threads()
+                    cute.arch.griddepcontrol_launch_dependents()
 
 
 @program_cache
@@ -792,7 +798,7 @@ def _compile_grouped_woa_tc_gemv_cached(
             Int64(rope_dim),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "gemm.wo_projection.grouped_woa_tc_gemv", 11, key
+                "gemm.wo_projection.grouped_woa_tc_gemv", 12, key
             ),
         )
 

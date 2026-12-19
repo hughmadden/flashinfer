@@ -677,7 +677,7 @@ class ClusterMhcPostYNorm:
     ):
         if const_expr(self.use_pdl):
             cute.arch.griddepcontrol_wait()
-        if const_expr(self.emit_mxfp8_dense or (self.early_pdl and self.use_pdl)):
+        if const_expr(self.use_pdl and (self.emit_mxfp8_dense or self.early_pdl)):
             # Arm downstream PDL consumers right after waiting on the preceding
             # producer so they can prefetch weights while still synchronizing at
             # their own griddepcontrol_wait() before reading y / a_values / a_scales_mma.
@@ -2349,7 +2349,7 @@ def _compile_cluster_post_y_norm(
                 Int32(1),
                 current_cuda_stream(),
                 compile_spec=KernelCompileSpec.from_key(
-                    "norm.mhc.cluster_post_y_norm", 7, key
+                    "norm.mhc.cluster_post_y_norm", 8, key
                 ),
             )
     fixed_raw = (
