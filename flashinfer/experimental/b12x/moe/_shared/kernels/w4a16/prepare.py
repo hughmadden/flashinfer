@@ -304,13 +304,15 @@ def _make_workspace(
     max_blocks_per_sm: int = 4,
     min_elements: int = 0,
 ) -> torch.Tensor:
+    from b12x._lib.device_constants import allocate_constant
+
     props = torch.cuda.get_device_properties(device)
     sms = int(props.multi_processor_count)
-    return torch.zeros(
+    return allocate_constant(
         (max(sms * int(max_blocks_per_sm) + 2, int(min_elements)),),
         dtype=torch.int32,
         device=device,
-    )
+    ).zero_()
 
 
 def _scale_perms() -> tuple[list[int], list[int]]:

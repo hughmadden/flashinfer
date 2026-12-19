@@ -59,6 +59,7 @@ import torch
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, Uint32, dsl_user_op
 
+from b12x._lib.compile_plan import attach_programs
 from b12x._lib.compiler import KernelCompileSpec, compile as b12x_compile
 from b12x._lib.intrinsics.trellis import packed_dequant_trellis_to_half2x4
 from b12x._lib.program_cache import program_cache
@@ -619,7 +620,6 @@ def compile_smallm_programs(
     kernel resolution rejects lazily compiled programs).
     """
 
-    from b12x._lib.compile_plan import attach_programs
     from b12x.moe._shared.kernels.w4a16.host import (
         route_pack_capacity,
         select_route_block_size_m,
@@ -965,7 +965,7 @@ class TrellisMxSmallM:
             boundary_compiled=dict(programs.boundary),
             route_pack=programs.route_pack,
         )
-        return plan
+        return attach_programs(plan, programs)
 
     @staticmethod
     def run(x_bf16, topk_ids, topk_weights, out_bf16, workspace, scratch=None) -> None:
