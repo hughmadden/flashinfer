@@ -3881,6 +3881,7 @@ class MultiQueryFusedMXFP4:
         prune_dead_batch2: bool | None = None,
         sm_count: int | None = None,
         decode_port_w309: bool | None = None,
+        k_pool_evict_threshold_bytes: int | None = None,
     ):
         if heads < 1 or heads > 64 or 64 % heads:
             raise ValueError("MXFP4 heads must divide 64")
@@ -3888,6 +3889,13 @@ class MultiQueryFusedMXFP4:
             raise ValueError("MXFP4 page_size must be a positive multiple of eight")
         if not 1 <= ctas < 2**31:
             raise ValueError("invalid multiquery CTA count")
+        if k_pool_evict_threshold_bytes is None:
+            k_pool_evict_threshold_bytes = 96 << 20
+        elif (
+            isinstance(k_pool_evict_threshold_bytes, bool)
+            or int(k_pool_evict_threshold_bytes) <= 0
+        ):
+            raise ValueError("k_pool_evict_threshold_bytes must be positive")
         if q_tile not in _MULTIQUERY_VALID_Q_TILES:
             raise ValueError(
                 f"multiquery q_tile must be in {_MULTIQUERY_VALID_Q_TILES}"
@@ -4056,6 +4064,7 @@ class MultiQueryFusedMXFP4:
             )
             and self.q_tile >= 8
         )
+        self.k_pool_evict_threshold_bytes = int(k_pool_evict_threshold_bytes)
 
     def local_compile_key(self) -> tuple:
         """Return complete compile cache key including Wave 30.8/30.9 prefill toggles."""
@@ -4078,6 +4087,7 @@ class MultiQueryFusedMXFP4:
             bool(self.cut_f32),
             bool(self.exact_2wave),
             bool(self.const_evict_false),
+            ("k_evict_bytes", int(self.k_pool_evict_threshold_bytes)),
             int(self.sm_count) if (self.exact_2wave or self.exact_nwave) else 0,
             *(("fast_index",) if self.fast_index else ()),
             *(("prune_dead_b2",) if self.prune_dead_batch2 else ()),
@@ -5095,9 +5105,9 @@ class MultiQueryFusedMXFP4:
 
                 # P1 / DN29-4: Stream-evict K (.cs) when there is no cross-group
                 # L2 reuse (num_groups <= 2) OR the aggregate distinct-request K
-                # footprint exceeds ~96 MiB of SM120's 128 MiB L2 cache
-                # (e.g. C=16 128K = 16 * 8.9 MiB = 142.6 MiB > 96 MiB, while
-                # shared-page-table prefill keeps k_pool_groups=1 for L2 reuse).
+                # footprint exceeds 3/4 of this device's L2 budget (96 MiB on
+                # 128 MiB SM120; 18 MiB on 24 MiB SM121 GB10), while
+                # shared-page-table prefill keeps k_pool_groups=1 for L2 reuse.
                 shared_page_table = (page_row_stride == Int64(0)) & (
                     request_mode == Int32(0)
                 )
@@ -5113,7 +5123,7 @@ class MultiQueryFusedMXFP4:
                         (num_groups <= Int32(2)) & (max_extent > Int32(16384))
                     ) | (
                         k_pool_groups * Int64(max_extent) * Int64(68)
-                        > Int64(96 * 1024 * 1024)
+                        > Int64(self.k_pool_evict_threshold_bytes)
                     )
                 total_tiles16 = (max_extent + Int32(15)) // Int32(16)
                 begin = Int32(

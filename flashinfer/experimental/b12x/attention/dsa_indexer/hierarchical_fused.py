@@ -1329,6 +1329,7 @@ class MultiQueryHierarchicalMXFP4:
         hoist_qs_scales: bool | None = None,
         hier_port_w309: bool | None = None,
         cut_f32: bool | None = None,
+        k_pool_evict_threshold_bytes: int | None = None,
     ):
         if heads < 1 or heads > 64 or 64 % heads:
             raise ValueError("MXFP4 heads must divide 64")
@@ -1336,6 +1337,13 @@ class MultiQueryHierarchicalMXFP4:
             raise ValueError("MXFP4 page_size must be a positive multiple of eight")
         if not 1 <= ctas < 2**31:
             raise ValueError("invalid multiquery hierarchical CTA count")
+        if k_pool_evict_threshold_bytes is None:
+            k_pool_evict_threshold_bytes = 96 << 20
+        elif (
+            isinstance(k_pool_evict_threshold_bytes, bool)
+            or int(k_pool_evict_threshold_bytes) <= 0
+        ):
+            raise ValueError("k_pool_evict_threshold_bytes must be positive")
         if q_tile not in _MULTIQUERY_VALID_Q_TILES:
             raise ValueError(
                 f"multiquery q_tile must be in {_MULTIQUERY_VALID_Q_TILES}"
@@ -1430,6 +1438,7 @@ class MultiQueryHierarchicalMXFP4:
         self.count_stride = self.ctas + (
             self.p1_splits_active + 1 if self.p1_splits_active > 1 else 0
         )
+        self.k_pool_evict_threshold_bytes = int(k_pool_evict_threshold_bytes)
 
     @cute.jit
     def _load_k_token_words(
@@ -2068,14 +2077,15 @@ class MultiQueryHierarchicalMXFP4:
 
                 # P1 / DN29-4: Stream-evict K (.cs) when there is no cross-group
                 # L2 reuse (num_groups <= 2) OR the aggregate distinct-request K
-                # footprint exceeds ~96 MiB (e.g. C=16 128K = 142.6 MiB > 96 MiB).
+                # footprint exceeds 3/4 of this device's L2 budget (96 MiB on
+                # 128 MiB SM120; 18 MiB on 24 MiB SM121 GB10).
                 shared_page_table = (page_row_stride == Int64(0)) & (
                     request_mode == Int32(0)
                 )
                 k_pool_groups = Int64(1) if shared_page_table else Int64(num_groups)
                 evict_k = ((num_groups <= Int32(2)) & (max_extent > Int32(16384))) | (
                     k_pool_groups * Int64(max_extent) * Int64(68)
-                    > Int64(96 * 1024 * 1024)
+                    > Int64(self.k_pool_evict_threshold_bytes)
                 )
                 # Align K-split boundaries to 64 keys (8 blocks = 128-bit store)
                 # whenever each partition covers >= 64 keys so all dynamic splits

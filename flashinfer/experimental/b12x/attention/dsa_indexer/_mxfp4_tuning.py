@@ -166,6 +166,80 @@ def is_sm121_device(device) -> bool:
     return device_compute_capability(device) == (12, 1)
 
 
+# Known L2 capacities for DSA streaming-eviction planning when a probe is
+# unavailable (for example inside an offline compile worker whose synthetic
+# device properties omit L2_cache_size).
+_KNOWN_L2_CACHE_BYTES = {
+    (12, 1): 24 << 20,  # NVIDIA GB10 / SM121
+    (12, 0): 128 << 20,  # SM120 reference (96 MiB = 3/4 L2)
+}
+_DEFAULT_K_POOL_THRESHOLD_BYTES = 96 << 20
+
+
+def _probe_l2_cache_bytes(device) -> int | None:
+    """Probe a positive L2 cache size from torch device properties when available."""
+    if device is None:
+        ordinal = None
+    elif isinstance(device, int) and not isinstance(device, bool):
+        ordinal = int(device)
+    else:
+        identity = getattr(device, "identity", device)
+        ordinal = getattr(device, "ordinal", None)
+        if ordinal is None:
+            resolved = getattr(identity, "device", None)
+            if resolved is not None:
+                try:
+                    import torch
+
+                    d = torch.device(resolved)
+                    ordinal = d.index if d.type == "cuda" else None
+                except Exception:
+                    ordinal = None
+    try:
+        import torch
+
+        if not torch.cuda.is_available():
+            return None
+        props = torch.cuda.get_device_properties(ordinal)
+    except Exception:
+        return None
+    for name in ("L2_cache_size", "l2_cache_size"):
+        value = getattr(props, name, None)
+        if value is not None and int(value) > 0:
+            return int(value)
+    return None
+
+
+def mxfp4_k_pool_evict_threshold_bytes(
+    device=None,
+    *,
+    compute_capability: tuple[int, int] | None = None,
+    l2_cache_bytes: int | None = None,
+) -> int:
+    """Return the DSA K-pool (.cs) streaming threshold for a device's L2 budget.
+
+    The historical SM120 threshold was 96 MiB on a 128 MiB L2 (3/4 of L2).
+    Derive the same fraction for other architectures so 24 MiB SM121 GB10
+    uses 18 MiB instead of thrashing its L2 with a 96 MiB resident K pool.
+    Unknown devices retain the legacy 96 MiB bound.
+    """
+    if l2_cache_bytes is None or int(l2_cache_bytes) <= 0:
+        l2_cache_bytes = _probe_l2_cache_bytes(device)
+    if compute_capability is None:
+        identity = getattr(device, "identity", device)
+        compute_capability = getattr(identity, "compute_capability", None)
+        if compute_capability is None:
+            compute_capability = getattr(device, "compute_capability", None)
+    if l2_cache_bytes is None and compute_capability is not None:
+        l2_cache_bytes = _KNOWN_L2_CACHE_BYTES.get(
+            (int(compute_capability[0]), int(compute_capability[1]))
+        )
+    if l2_cache_bytes is None or int(l2_cache_bytes) <= 0:
+        return _DEFAULT_K_POOL_THRESHOLD_BYTES
+    threshold = max(1, int(l2_cache_bytes) * 3 // 4)
+    return min(_DEFAULT_K_POOL_THRESHOLD_BYTES, threshold)
+
+
 def _sm121_multiwave_prefill_q_tile(rows: int, sms: int, width: int) -> int:
     """Select the wave-cost-minimal multi-wave dense MXFP4 prefill q_tile on SM121 (H <= 32).
 
