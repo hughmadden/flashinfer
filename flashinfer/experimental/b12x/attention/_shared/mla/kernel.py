@@ -558,15 +558,27 @@ def plan_unified_decode_splits(
             # the 3-wave resource ceiling: batches already exceeding it stay
             # unsplit direct-output to avoid expanding the launch further.
             sm = int(sm_count)
-            per_token_heads = max(1, int(num_tokens)) * max(1, int(h_blocks))
+            heads = max(1, int(h_blocks))
+            per_token_heads = max(1, int(num_tokens)) * heads
             if (per_token_heads + sm - 1) // sm > _CEIL_WAVES_MAX:
                 num_splits = 1
             else:
-                num_splits = _wave_balanced_num_splits(
+                base_splits = _wave_balanced_num_splits(
                     num_chunks=num_chunks,
-                    per_token_head=max(1, int(h_blocks)),
+                    per_token_head=heads,
                     sm_count=sm,
                 )
+                # Pin the split count across the common 1..8-row decode batch
+                # regime (matching the T075 invariance contract), then shrink
+                # it smoothly with the remaining 3-wave CTA budget for larger
+                # batches.  This removes the old hard 10->1 cliff at 42->43 /
+                # 48->49 rows and prevents 10x split multiplicity blowing a
+                # 42-row launch up to ~30 waves.
+                pinned_batch = max(max(1, int(num_tokens)), 8)
+                max_splits_by_budget = max(
+                    1, (_CEIL_WAVES_MAX * sm) // (pinned_batch * heads)
+                )
+                num_splits = min(base_splits, max_splits_by_budget)
         else:
             num_splits = 1
 
