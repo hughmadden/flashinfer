@@ -15248,7 +15248,9 @@ def _get_dynamic_kernel(
     if reuse_compiled:
         cached = _DYNAMIC_KERNEL_CACHE.get(cache_key)
         if cached is not None:
-            attach_dynamic_cooperative_meta(cached, kernel)
+            # Compiled handles enter the cache with cooperative metadata already
+            # attached (see the attach call below); the kernel that produced
+            # them does not exist on the hit path.
             return cached, mac
 
     if is_byte_container:
@@ -16191,10 +16193,15 @@ def _launch_dynamic_flat(
         else int(k) // 32
     )
     launch_stream = current_cuda_stream()
+    # ``mac`` already folds the explicit reserve_sms clamp applied above via
+    # _apply_dynamic_reserve_sms, and the compiled launch below passes zero
+    # reserve for that reason. Pass the same zero to the residency guard so it
+    # cannot subtract the reserve a second time and under-report required SMs.
+    launch_reserve_sms = 0
     require_dynamic_min_compute_sms(
         compiled,
         max_active_clusters=mac,
-        reserve_sms=reserve_sms,
+        reserve_sms=launch_reserve_sms,
         device=a.device,
         stream=launch_stream,
         uses_cooperative_frontend=(
@@ -16266,7 +16273,7 @@ def _launch_dynamic_flat(
         task_capacity,
         physical_tiles_capacity,
         mac,
-        0,
+        launch_reserve_sms,
         int(bool(skip_zero_scatter)),
         a_row_stride_bytes,
         sfa_row_stride_bytes,
