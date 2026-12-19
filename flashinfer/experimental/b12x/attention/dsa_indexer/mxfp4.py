@@ -60,6 +60,12 @@ from ._mxfp4_tuning import SM89_DSA_F16_MMA_ENV, sm89_dsa_f16_mma_enabled
 MXFP4_INDEX_PAGE_SIZE = 64
 MXFP4_INDEX_PAGE_BYTES = 64 * 68
 
+# Streaming-cache (.cs) K-pool eviction threshold, chosen per architecture from
+# the device L2 capacity minus headroom for resident MoE/MLA working sets.
+# SM120 has 128 MiB L2 (96 MiB threshold); Ada AD102 has 72 MiB L2 (54 MiB).
+DSA_K_POOL_L2_EVICT_THRESHOLD_SM89_BYTES = 54 << 20
+DSA_K_POOL_L2_EVICT_THRESHOLD_SM120_BYTES = 96 << 20
+
 
 def index_mxfp4_page_bytes(page_size: int = MXFP4_INDEX_PAGE_SIZE) -> int:
     """Page storage: ``[page_size,64]`` data, then ``[page_size,4]`` UE8M0.
@@ -6104,9 +6110,10 @@ class MultiQueryFusedMXFP4:
 
                 # P1 / DN29-4: Stream-evict K (.cs) when there is no cross-group
                 # L2 reuse (num_groups <= 2) OR the aggregate distinct-request K
-                # footprint exceeds ~96 MiB of SM120's 128 MiB L2 cache
-                # (e.g. C=16 128K = 16 * 8.9 MiB = 142.6 MiB > 96 MiB, while
-                # shared-page-table prefill keeps k_pool_groups=1 for L2 reuse).
+                # footprint exceeds the architecture's L2 budget (96 MiB on
+                # SM120's 128 MiB L2, 54 MiB on Ada AD102's 72 MiB L2), e.g.
+                # C=16 128K = 16 * 8.9 MiB = 142.6 MiB > threshold, while
+                # shared-page-table prefill keeps k_pool_groups=1 for L2 reuse.
                 shared_page_table = (page_row_stride == Int64(0)) & (
                     request_mode == Int32(0)
                 )
@@ -6122,7 +6129,11 @@ class MultiQueryFusedMXFP4:
                         (num_groups <= Int32(2)) & (max_extent > Int32(16384))
                     ) | (
                         k_pool_groups * Int64(max_extent) * Int64(68)
-                        > Int64(96 * 1024 * 1024)
+                        > (
+                            Int64(DSA_K_POOL_L2_EVICT_THRESHOLD_SM89_BYTES)
+                            if cutlass.const_expr(target_is_pre_hopper())
+                            else Int64(DSA_K_POOL_L2_EVICT_THRESHOLD_SM120_BYTES)
+                        )
                     )
                 total_tiles16 = (max_extent + Int32(15)) // Int32(16)
                 begin = Int32(
