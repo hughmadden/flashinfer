@@ -1,4 +1,4 @@
-"""SM120 cluster-parallel split-lagged mHC kernels for decode, verify, and draft (M <= 256).
+"""SM120 cluster-parallel split-lagged mHC kernels for decode, verify, draft, and prefill (M <= 4096).
 
 In lagged hyperconnections, the branch input ``y = RMSNorm(contract(pre_mix, residual_out))``
 depends only on ``residual_out`` and ``pre_mix`` — not on ``fn @ residual_out`` or the
@@ -9,7 +9,7 @@ Splitting mHC into two stages separates the critical path from the coefficient p
 1. ``ClusterMhcPostYNorm`` (main stream): SM120 cluster-parallel (or single-CTA for wide
    batches) post-update, lagged contraction, and RMSNorm, with optional bit-exact MXFP8
    quantization matching ``quantize_mxfp8_rows_cute``.
-2. ``ReadOnlyFnPartialM8`` (M <= 8) or ``ReadOnlyFnPartial`` (9 <= M <= 128) followed by
+2. ``ReadOnlyFnPartialM8`` (M <= 8) or ``ReadOnlyFnPartial`` (9 <= M <= 4096) followed by
    ``_SplitFinalize`` (auxiliary stream): reads the finalized residual stream and computes
    ``fn @ residual_out`` plus Sinkhorn normalization concurrently with the sublayer's
    tensor-parallel AllReduce.
@@ -130,11 +130,11 @@ HIER4X2_AR_MHC_MAX_TOKENS = 64
 _HIER4X2_FUSED_REGCACHE_MAX_ITERS = 5
 
 
-SPLIT_LAGGED_MAX_TOKENS = 256
+SPLIT_LAGGED_MAX_TOKENS = 4096
 SPLIT_LAGGED_FUSED_MAX_TOKENS = 8
 MHC_SPLIT_LAGGED_SUPPORTS_FUSED_M18 = True
 SPLIT_LAGGED_HIDDEN_SIZES = (4096, 5120, 7168)
-CLUSTER_AR_MHC_MAX_TOKENS = 256
+CLUSTER_AR_MHC_MAX_TOKENS = 4096
 _CLUSTER_AR_MHC_MAX_ROW_BLOCKS = 128
 CLUSTER_AR_MHC_ONESHOT_MAX_TOKENS = 1
 _MAX_CLUSTER_ALLREDUCE_SIZE = 4
@@ -303,7 +303,7 @@ def cluster_allreduce_transport(tokens: int, world_size: int) -> str:
 
     For TP2 (where 1-hop and 2-hop move identical byte volume) or single-token
     batches (``tokens <= 1``), 1-hop ``"oneshot"`` minimizes round-trip latency.
-    For multi-token batches (``2 <= tokens <= 256``) with ``world_size >= 3``,
+    For multi-token batches (``2 <= tokens <= 4096``) with ``world_size >= 3``,
     2-hop Lamport reduce-scatter + all-gather (``"rsag"``) halves per-rank PCIe
     TX traffic on TP4 (1.5x vs 3.0x payload) while keeping the entire AllReduce +
     mHC + RMSNorm + MXFP8 sequence fused in a single kernel launch.
@@ -1457,7 +1457,7 @@ class ReadOnlyFnPartialM8:
 
 
 class ReadOnlyFnPartial:
-    """Read-only ``residual_out @ fn.T`` partial projection for M <= 128 (tile_m=32, 6 TF32 warps).
+    """Read-only ``residual_out @ fn.T`` partial projection for M <= 4096 (tile_m=32, 6 TF32 warps).
 
     Uses a 2D ``(ceil(tokens / 32), num_partials, 1)`` grid with 20.6 KiB SMEM per CTA
     (``a[32, 128]`` BF16 + ``b[24, 128]`` FP32, stride 132) and compensated TF32
@@ -3430,11 +3430,19 @@ def supports_cluster_allreduce_post_y_norm(
     compiled_kernel=None,
     available_sms: int | None = None,
     stream=None,
+    eager_buffer_bytes: int | None = None,
+    shard_packs: int | None = None,
 ) -> bool:
     """Check static eligibility, not whether a channel is safe to use.
 
     A single compiled kernel cannot establish group residency. Only collective
     preparation of the full variant set can authorize channel use.
+
+    Callers using ``PCIeOneshotAllReduce``'s default 8 MiB eager buffer fail closed
+    automatically when ``eager_buffer_bytes`` and ``shard_packs`` are omitted
+    (admitting up to ``max_tokens <= 585`` at ``H=7168``, ``<= 819`` at ``H=5120``,
+    ``<= 1024`` at ``H=4096``). Callers that explicitly size a larger channel pass
+    ``eager_buffer_bytes`` or ``shard_packs`` to unlock up to ``4096`` tokens.
     """
     if compiled_kernel is not None:
         return False
@@ -3448,6 +3456,15 @@ def supports_cluster_allreduce_post_y_norm(
         and max_tokens_i <= CLUSTER_AR_MHC_MAX_TOKENS
         and world_i in CLUSTER_AR_MHC_WORLD_SIZES
     ):
+        return False
+    required_packs = max_tokens_i * (hidden_i // 8)
+    if eager_buffer_bytes is None and shard_packs is None:
+        from b12x.comm.pcie.pcie_oneshot import DEFAULT_MAX_SIZE
+
+        eager_buffer_bytes = DEFAULT_MAX_SIZE
+    if eager_buffer_bytes is not None and int(eager_buffer_bytes) < required_packs * 16:
+        return False
+    if shard_packs is not None and int(shard_packs) < required_packs:
         return False
     regimes = _cluster_allreduce_required_regimes(max_tokens_i, cluster_size)
     if any(_cluster_allreduce_threads(hidden_i, cs) is None for cs, _ in regimes):
@@ -4405,8 +4422,8 @@ def compile_cluster_allreduce_post_y_norm(
             )
     specs: list[tuple[int, str]] = []
     # Compile exactly the reachable (cluster_size, transport) pairs across
-    # all token regimes: M=1 (oneshot), M=2..4 (rsag/oneshot), and M=5..256 (cs=1,
-    # looping up to two rows per CTA across 128 row blocks when M > 128).
+    # all token regimes: M=1 (oneshot), M=2..4 (rsag/oneshot), and M=5..4096 (cs=1,
+    # looping up to 32 rows per CTA across 128 row blocks when M > 128).
     # Runtime dispatch clamps requested_cs <= cluster_allreduce_cluster_size(tokens) <= 4,
     # so any cluster_size > _MAX_CLUSTER_ALLREDUCE_SIZE (e.g. legacy cluster_size=8)
     # never compiles unreachable cs=8 cubins.

@@ -177,12 +177,16 @@ def compressed_sparse_mla_decode_forward(
     split_arrive: torch.Tensor | None = None,
     h24_mid_out: torch.Tensor | None = None,
     h24_mid_lse: torch.Tensor | None = None,
+    sm_count: int | None = None,
 ) -> torch.Tensor | object | tuple[torch.Tensor | object, ...]:
     """Run compressed sparse MLA decode directly from compressed KV pages.
 
     ``out``, when given, is the final O destination: the kernel/merge writes it
     directly (no workspace-to-caller copy). Must be a contiguous BF16
     [rows, heads, 512] tensor on q's device; anything else raises.
+
+    ``sm_count`` is only consulted on the prefill route; decode bakes its SM
+    budget into ``prepared`` during ``prepare_unified_decode_launch``.
     """
 
     if lse_scale not in ("base2", "natural"):
@@ -476,6 +480,7 @@ def compressed_sparse_mla_decode_forward(
             h24_mid_out=h24_mid_out,
             h24_mid_lse=h24_mid_lse,
             h24_split_arrive=split_arrive,
+            sm_count=sm_count,
         )
 
     if mxfp8_wo_out is not None:
@@ -571,6 +576,7 @@ def _run_sm120_compressed_prefill(
     h24_mid_out: torch.Tensor | None = None,
     h24_mid_lse: torch.Tensor | None = None,
     h24_split_arrive: torch.Tensor | None = None,
+    sm_count: int | None = None,
 ) -> torch.Tensor | object | tuple[torch.Tensor | object, ...]:
     """Route a DSV4 prefill-like (extend/verify/draft_extend) compressed call to the
     active SM120 single-pass prefill.
@@ -663,6 +669,11 @@ def _run_sm120_compressed_prefill(
     if h24_mid_lse is None and getattr(workspace, "h24_mid_lse", None) is not None:
         h24_mid_lse = workspace.h24_mid_lse[: int(q3.shape[0])]
 
+    planned_q_rows = getattr(workspace, "max_total_q", None)
+    if prepared is not None and planned_q_rows is None:
+        raise ValueError(
+            "prepared compressed sparse MLA prefill requires workspace.max_total_q"
+        )
     result = run_unified_prefill(
         q=q3,
         kv_cache=swa_k_cache,
@@ -687,6 +698,8 @@ def _run_sm120_compressed_prefill(
         positions=positions,
         cos_sin_cache=cos_sin_cache,
         mxfp8_heads_per_group=mxfp8_heads_per_group,
+        planned_q_rows=planned_q_rows,
+        sm_count=sm_count,
         **extra_kwargs,
     )
     if isinstance(result, tuple) and result and not isinstance(result[0], torch.Tensor):
