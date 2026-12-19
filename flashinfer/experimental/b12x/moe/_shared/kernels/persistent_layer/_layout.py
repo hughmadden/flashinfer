@@ -319,8 +319,10 @@ def aligned_workspace_layout_oa(inter: int, oa_dim: int) -> int:
     ``oa=2048`` and ``oa=3072`` layers share one Inductor memory pool (pool0) /
     shared forward workspace without inter-layer memsets. Aligning the oa-sized
     slots to ``max(oa_dim, 3072)`` keeps every self-clearing accumulator and
-    atomic counter at identical byte offsets across rotated layers at 0 bytes
-    extra workspace VRAM.
+    atomic counter at identical byte offsets across rotated layers, at 0 extra
+    workspace VRAM only when the layers already share a pool sized for
+    ``OA=3072``. Standalone ``OA=2048`` allocations grow by 41,344 / 82,560 /
+    494,848 bytes at 8 / 16 / 96 rows (persistent and TrellisMX layouts).
     """
     return 3072 if (inter == 768 and oa_dim < 3072) else oa_dim
 
