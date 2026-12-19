@@ -1284,6 +1284,8 @@ class PCIeDmaAllReduce:
         self._ipc = ipc
         self._kernels = _load_kernels(self._ipc)
         self._closed = False
+        self._ring_done_pending = False
+        self._four_by_four_done_pending = False
         self._capture_context_depth = 0
         self._eager_replays: dict[
             torch.dtype,
@@ -1584,6 +1586,30 @@ class PCIeDmaAllReduce:
             self._wait_done_ptr(slot),
         )
 
+    def _begin_done_barrier(
+        self,
+        *,
+        use_memop: bool = False,
+        use_1hop: bool = False,
+        all_to_all: bool = False,
+    ) -> None:
+        """Drain the previous ring collective's deferred done-flag wait.
+
+        Trailing ring done handshakes are deferred only on plain ring paths; the
+        use_memop, 1hop, and all_to_all paths keep immediate end barriers.  Any
+        pending deferred wait is still drained here so every path that reuses
+        scratch observes the peer's prior-collective completion first.
+        """
+        del use_memop, use_1hop, all_to_all
+        if not getattr(self, "_ring_done_pending", False):
+            return
+        done = FLAG_SLOTS - 2
+        self._kernels.dma_wait_prev_flag(
+            self._flag_ptr(self.rank, done),
+            self._wait_counter_ptr(done),
+        )
+        self._ring_done_pending = False
+
     def _ring_done_handshake(self, prv: int, fused_wait: bool) -> None:
         """Neighbor end handshake so the next call/replay cannot clobber scratch."""
         if fused_wait:
@@ -1670,6 +1696,8 @@ class PCIeDmaAllReduce:
         use_memop: bool,
         extra_streams: Sequence[torch.cuda.Stream] = (),
         fused_wait: bool = False,
+        use_1hop: bool = False,
+        all_to_all: bool = False,
     ) -> None:
         """Drain auxiliary streams and complete the end-of-collective credit handshake."""
         main.wait_stream(self._copy_stream)
@@ -1702,7 +1730,14 @@ class PCIeDmaAllReduce:
             return
         main.wait_stream(self._flag_stream)
         prv = getattr(self, "_ring_prev", (self.rank - 1) % self.world_size)
-        self._ring_done_handshake(prv, fused_wait)
+        if fused_wait or use_1hop or all_to_all:
+            self._ring_done_handshake(prv, fused_wait)
+            return
+        done = FLAG_SLOTS - 2
+        self._kernels.dma_set_flag(
+            self._flag_ptr(prv, done), self._send_counter_ptr(done)
+        )
+        self._ring_done_pending = True
 
     def _pick_pieces(
         self,
@@ -2483,6 +2518,7 @@ class PCIeDmaAllReduce:
         # touch (out = inp + scratch), so the accumulation base folds into
         # the add instead of a full-size copy on the critical path.
         in_base = inp.data_ptr()
+        self._begin_done_barrier(use_memop=bool(getattr(self, "_use_memop_sync", False)))
         self._input_ready.record(main)
         copy_stream.wait_event(self._input_ready)
 
@@ -3009,6 +3045,7 @@ class PCIeDmaAllReduce:
         sent = self._sent_events
         fused_wait = bool(getattr(self, "_fused_wait", False))
 
+        self._begin_done_barrier()
         self._input_ready.record(main)
         copy_stream.wait_event(self._input_ready)
         flag_stream.wait_event(self._input_ready)
@@ -3418,6 +3455,7 @@ class PCIeDmaAllReduce:
         copied = self._copied_events
         sent = self._sent_events
 
+        self._begin_done_barrier()
         self._input_ready.record(main)
         copy_stream.wait_event(self._input_ready)
         flag_stream.wait_event(self._input_ready)
@@ -3725,6 +3763,7 @@ class PCIeDmaAllReduce:
         c0a, c0b, c1a, c1b, c2 = self._copied_events[:5]
         s0a, s0b, s1a, s1b, s2 = self._sent_events[:5]
 
+        self._begin_done_barrier()
         self._input_ready.record(main)
         copy_stream.wait_event(self._input_ready)
         flag_stream.wait_event(self._input_ready)
@@ -4205,6 +4244,7 @@ class PCIeDmaAllReduce:
         c0, c1, c2 = self._copied_events[:3]
         s0, s1, s2 = self._sent_events[:3]
 
+        self._begin_done_barrier()
         self._input_ready.record(main)
         copy_stream.wait_event(self._input_ready)
         flag_stream.wait_event(self._input_ready)
@@ -4386,6 +4426,7 @@ class PCIeDmaAllReduce:
             ev_h1, ev_h2, ev_ag1, ev_ag2 = self._piece_events[:4]
             c0a, c0b, c1, c2, c3, c4 = self._copied_events[:6]
 
+            self._begin_done_barrier()
             self._input_ready.record(main)
             copy_stream.wait_event(self._input_ready)
             flag_stream.wait_event(self._input_ready)
@@ -4560,6 +4601,7 @@ class PCIeDmaAllReduce:
         def slot(step_q: int, p: int) -> int:
             return step_q * pieces + p
 
+        self._begin_done_barrier()
         self._input_ready.record(main)
         copy_stream.wait_event(self._input_ready)
         flag_stream.wait_event(self._input_ready)
@@ -4899,6 +4941,7 @@ class PCIeDmaAllReduce:
         sym_ce_copy = is_sym_tp3 and sym_ag_mode in (2, 3)
         eff_zero_sm_copy = bool(zero_sm_copy or sym_ce_copy)
         local_copy = kernels.dma_copy if eff_zero_sm_copy else kernels.dma_sm_copy
+        self._begin_done_barrier(use_memop=use_memop, use_1hop=use_1hop)
         self._input_ready.record(main)
         local_stream.wait_event(self._input_ready)
         # Copy local shard into output[rank] on local_stream via SM copy by default
@@ -5230,6 +5273,7 @@ class PCIeDmaAllReduce:
             use_memop=use_memop,
             extra_streams=(local_stream,),
             fused_wait=ag_fused_wait,
+            use_1hop=use_1hop,
         )
         return out
 
@@ -5333,6 +5377,7 @@ class PCIeDmaAllReduce:
         const_one = self._const_one.data_ptr() if use_memop else 0
         use_1hop = self._resolve_ag_1hop(active_bytes)
         self._last_ag_scratch_1hop = use_1hop
+        self._begin_done_barrier(use_memop=use_memop, use_1hop=use_1hop)
         self._input_ready.record(main)
 
         if use_1hop:
@@ -5602,7 +5647,9 @@ class PCIeDmaAllReduce:
                         self._wait_counter_ptr(dslot),
                     )
             return
-        self._finish_done_barrier(main, use_memop=use_memop)
+        self._finish_done_barrier(
+            main, use_memop=use_memop, use_1hop=use_1hop
+        )
 
     def _run_prepared_reduce_scatter(
         self,
@@ -5756,6 +5803,7 @@ class PCIeDmaAllReduce:
         use_memop = getattr(self, "_use_memop_sync", False)
         const_one = self._const_one.data_ptr() if use_memop else 0
         use_1hop = self._resolve_rs_1hop(p2p_done_event=p2p_done_event)
+        self._begin_done_barrier(use_memop=use_memop, use_1hop=use_1hop)
         self._input_ready.record(main)
 
         if use_1hop:
@@ -6166,6 +6214,7 @@ class PCIeDmaAllReduce:
             main,
             use_memop=use_memop,
             fused_wait=bool(getattr(self, "_fused_wait", False)) and not use_memop,
+            use_1hop=use_1hop,
         )
         return out
 
@@ -6219,6 +6268,7 @@ class PCIeDmaAllReduce:
 
         use_memop = getattr(self, "_use_memop_sync", False)
         const_one = self._const_one.data_ptr() if use_memop else 0
+        self._begin_done_barrier(use_memop=use_memop, all_to_all=True)
 
         # Disjoint ready/done barrier slots in zero-SM stream-memop mode:
         # - For world <= 3 (steps <= 2), mirror 1-hop all_gather / reduce_scatter
@@ -6359,6 +6409,32 @@ class PCIeDmaAllReduce:
                 )
         return out
 
+    def _begin_4x4_handshake(
+        self,
+        *,
+        use_memop: bool = False,
+        use_1hop: bool = False,
+        all_to_all: bool = False,
+    ) -> None:
+        """Drain the previous 4x4 collective's deferred intra/cross done waits.
+
+        The 4x4 TP=16 path uses CE/SM DMA only and never use_memop, 1hop, or
+        all_to_all transports, but accepts those flags to mirror the ring hook.
+        """
+        del use_memop, use_1hop, all_to_all
+        if not getattr(self, "_four_by_four_done_pending", False):
+            return
+        kernels = self._kernels
+        kernels.dma_wait_prev_flag(
+            self._flag_ptr(self.rank, _DONE_INTRA_SLOT),
+            self._wait_counter_ptr(_DONE_INTRA_SLOT),
+        )
+        kernels.dma_wait_prev_flag(
+            self._flag_ptr(self.rank, _DONE_CROSS_SLOT),
+            self._wait_counter_ptr(_DONE_CROSS_SLOT),
+        )
+        self._four_by_four_done_pending = False
+
     def _finish_4x4_handshake(self, main: torch.cuda.Stream) -> None:
         kernels = self._kernels
         main.wait_stream(self._copy_stream)
@@ -6371,14 +6447,7 @@ class PCIeDmaAllReduce:
             self._flag_ptr(self._cross_prv, _DONE_CROSS_SLOT),
             self._send_counter_ptr(_DONE_CROSS_SLOT),
         )
-        kernels.dma_wait_flag(
-            self._flag_ptr(self.rank, _DONE_INTRA_SLOT),
-            self._wait_counter_ptr(_DONE_INTRA_SLOT),
-        )
-        kernels.dma_wait_flag(
-            self._flag_ptr(self.rank, _DONE_CROSS_SLOT),
-            self._wait_counter_ptr(_DONE_CROSS_SLOT),
-        )
+        self._four_by_four_done_pending = True
 
     def _run_prepared_reduce_scatter_4x4(
         self,
@@ -6421,6 +6490,7 @@ class PCIeDmaAllReduce:
         def p2_recv(owner: int, step: int) -> int:
             return self._scratch_base[owner] + (12 + step) * self.shard_capacity
 
+        self._begin_4x4_handshake()
         self._input_ready.record(main)
         copy_stream.wait_event(self._input_ready)
         flag_stream.wait_event(self._input_ready)
@@ -6610,6 +6680,7 @@ class PCIeDmaAllReduce:
         p1_elems = shard_elems // p1
         p1_bytes = p1_elems * elem
 
+        self._begin_4x4_handshake()
         self._input_ready.record(main)
         copy_stream.wait_event(self._input_ready)
         flag_stream.wait_event(self._input_ready)
