@@ -75,9 +75,10 @@ _INV_INT8_MAX = 1.0 / _INT8_MAX
 _INV_INT6_MAX = 1.0 / _INT6_MAX
 _INV_INT4_MAX = 1.0 / _INT4_MAX
 _WHT32_INV = 1.0 / 32.0
-_MIN_SAFE_SCALE = 3.5e-39
-_MIN_SAFE_BF16_SCALE = 1.0e-35
-_MAX_SAFE_BF16_SCALE = 1.0e35
+_MIN_SAFE_SCALE = 2.0**-126  # FP32 FLT_MIN: rcp.approx.f32 maps subnormals to Inf
+_MIN_SAFE_BF16_SCALE = 2.0**-126
+_MAX_SAFE_SCALE = 1.0e38
+_MAX_SAFE_BF16_SCALE = 1.0e38
 _CODECS = ("e4m3", "i8", "mx", "i6", "i4")
 _DTYPES = ("bf16", "fp16", "fp32")
 _KERNEL_SPEC_VERSIONS = {
@@ -1684,12 +1685,14 @@ def _quantize_and_store_x8(
         amax = _warp_amax_4_x8(v0, v1, v2, v3, v4, v5, v6, v7)
         inv_max = _INV_INT6_MAX if codec == "i6" else _INV_INT4_MAX
         raw_scale = amax * Float32(inv_max)
-        if not (raw_scale >= Float32(_MIN_SAFE_BF16_SCALE)):
-            raw_scale = Float32(1.0)
-        elif raw_scale > Float32(_MAX_SAFE_BF16_SCALE):
+        if raw_scale > Float32(_MAX_SAFE_BF16_SCALE):
             # Clamp +Inf inputs to max finite BF16 so _rcp_approx_f32 stays > 0
             # and Inf * inv_scale saturates to +-max_int instead of Inf * 0 = NaN.
             raw_scale = Float32(_MAX_SAFE_BF16_SCALE)
+        if not (raw_scale >= Float32(_MIN_SAFE_BF16_SCALE)):
+            # Clamp subnormal/zero scales to FLT_MIN rather than resetting to 1.0,
+            # which would wipe small non-zero blocks to zero.
+            raw_scale = Float32(_MIN_SAFE_BF16_SCALE)
         scale_u16, scale_f32 = _f32_to_bf16_scale_and_f32(raw_scale)
         s01, s23 = _bf16_pack_4scales_halfwarp(scale_u16)
         inv_scale = _rcp_approx_f32(scale_f32)
@@ -1756,8 +1759,13 @@ def _quantize_and_store_x8(
             amax = _warp_amax_16_x8(v0, v1, v2, v3, v4, v5, v6, v7)
             inv_max = _INV_INT8_MAX if codec == "i8" else _INV_FP8_MAX
             scale = amax * Float32(inv_max)
+            if scale > Float32(_MAX_SAFE_SCALE):
+                # Clamp +Inf inputs so Inf * inv_scale saturates instead of NaN.
+                scale = Float32(_MAX_SAFE_SCALE)
             if not (scale >= Float32(_MIN_SAFE_SCALE)):
-                scale = Float32(1.0)
+                # Clamp subnormal/zero scale to FLT_MIN before rcp.approx.f32,
+                # which maps subnormal inputs to +/-Inf (0*Inf -> NaN).
+                scale = Float32(_MIN_SAFE_SCALE)
             scale_u32 = _f32_as_u32(scale)
             inv_scale = _rcp_approx_f32(scale)
             if cutlass.const_expr(codec == "i8"):
