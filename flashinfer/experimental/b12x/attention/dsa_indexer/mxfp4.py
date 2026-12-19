@@ -76,6 +76,24 @@ def _ptr(tensor, dtype):
     return make_ptr(dtype, tensor.data_ptr(), cute.AddressSpace.gmem, assumed_align=1)
 
 
+@dsl_user_op
+def _isnan_f32_u32(value: Float32, *, loc=None, ip=None) -> Uint32:
+    """Return 1 when ``value`` is NaN, else 0 (PTX setp.nan.f32)."""
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [Float32(value).ir_value(loc=loc, ip=ip)],
+            "{ .reg .pred p; setp.nan.f32 p, $1, $1; selp.u32 $0, 1, 0, p; }",
+            "=r,f",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
 @cute.jit
 def _flat(ptr: cute.Pointer):
     # All actual accesses are bounded by runtime extents. The large logical
@@ -190,9 +208,26 @@ class _Quantize:
         )
         amax = fmax_f32(amax, cute.arch.shuffle_sync_bfly(amax, offset=1))
         amax = fmax_f32(amax, cute.arch.shuffle_sync_bfly(amax, offset=2))
-        amax = fmax_f32(amax, Float32(6.0 * 2.0**-126))
-        _, sf = pow2_ceil_ue8m0(amax * Float32(1.0 / 6.0))
-        inv_sf = ue8m0_to_output_scale(sf)
+        nan_flag = (
+            _isnan_f32_u32(v0) | _isnan_f32_u32(v1)
+            | _isnan_f32_u32(v2) | _isnan_f32_u32(v3)
+            | _isnan_f32_u32(v4) | _isnan_f32_u32(v5)
+            | _isnan_f32_u32(v6) | _isnan_f32_u32(v7)
+        )
+        nan_flag = nan_flag | cute.arch.shuffle_sync_bfly(nan_flag, offset=1)
+        nan_flag = nan_flag | cute.arch.shuffle_sync_bfly(nan_flag, offset=2)
+        amax = fmax_f32(amax, Float32(6.0 * 2.0**-127))
+        raw_scale = amax * Float32(1.0 / 6.0)
+        if nan_flag != Uint32(0):
+            sf = Uint32(0xFF)
+            inv_sf = Float32(1.0)
+        elif raw_scale <= Float32(2.0**-127):
+            # OCP MX minimum UE8M0 scale: byte 0 == 2^-127.
+            sf = Uint32(0)
+            inv_sf = Float32(2.0**127)
+        else:
+            _, sf = pow2_ceil_ue8m0(raw_scale)
+            inv_sf = ue8m0_to_output_scale(sf)
         packed = _pack_e2m1x8(
             v0 * inv_sf,
             v1 * inv_sf,
@@ -371,9 +406,26 @@ class _QuantizeWithRope:
         )
         amax = fmax_f32(amax, cute.arch.shuffle_sync_bfly(amax, offset=1))
         amax = fmax_f32(amax, cute.arch.shuffle_sync_bfly(amax, offset=2))
-        amax = fmax_f32(amax, Float32(6.0 * 2.0**-126))
-        _, sf = pow2_ceil_ue8m0(amax * Float32(1.0 / 6.0))
-        inv_sf = ue8m0_to_output_scale(sf)
+        nan_flag = (
+            _isnan_f32_u32(v0) | _isnan_f32_u32(v1)
+            | _isnan_f32_u32(v2) | _isnan_f32_u32(v3)
+            | _isnan_f32_u32(v4) | _isnan_f32_u32(v5)
+            | _isnan_f32_u32(v6) | _isnan_f32_u32(v7)
+        )
+        nan_flag = nan_flag | cute.arch.shuffle_sync_bfly(nan_flag, offset=1)
+        nan_flag = nan_flag | cute.arch.shuffle_sync_bfly(nan_flag, offset=2)
+        amax = fmax_f32(amax, Float32(6.0 * 2.0**-127))
+        raw_scale = amax * Float32(1.0 / 6.0)
+        if nan_flag != Uint32(0):
+            sf = Uint32(0xFF)
+            inv_sf = Float32(1.0)
+        elif raw_scale <= Float32(2.0**-127):
+            # OCP MX minimum UE8M0 scale: byte 0 == 2^-127.
+            sf = Uint32(0)
+            inv_sf = Float32(2.0**127)
+        else:
+            _, sf = pow2_ceil_ue8m0(raw_scale)
+            inv_sf = ue8m0_to_output_scale(sf)
         packed = _pack_e2m1x8(
             v0 * inv_sf,
             v1 * inv_sf,
