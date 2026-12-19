@@ -255,6 +255,7 @@ def test_public_capability_flags_replace_source_sniffing():
     assert blockscaled.SUPPORTS_DENSE_ROPE_EPILOGUE is True
     assert blockscaled.SUPPORTS_K_ALIGNMENT_64 is True
     assert blockscaled.SUPPORTS_SWIGLU_QUANTIZE_ROWS is True
+    assert blockscaled.SUPPORTS_SWIGLU_QUANT_MTAIL_127 is True
     assert isinstance(roce.PROXY_ABI_VERSION, int) and roce.PROXY_ABI_VERSION >= 1
     assert callable(gdn_decode.plan_kda_fused_verify)
 
