@@ -26,7 +26,7 @@ from b12x._lib.quant.mxfp8_rows import (
     swiglu_mxfp8_rows_quant_launch_options,
 )
 from b12x._lib.scratch import scratch_buffer_spec
-from b12x._lib.utils.device import get_num_sm
+from b12x._lib.utils.device import get_active_sm_count
 from b12x._lib.utils.dtypes import get_cutlass_dtype
 from b12x.preparation import (
     BackendConfig,
@@ -741,7 +741,7 @@ def supports_swiglu_down_policy(
     """Return True when SM12x MXFP8 SwiGLU+down selects a single-split-K dense plan."""
     if sm_count is None:
         if device is not None and device.type == "cuda":
-            sm_count = int(get_num_sm(device))
+            sm_count = int(get_active_sm_count(device))
         else:
             sm_count = 170
     try:
@@ -1195,7 +1195,9 @@ def plan_swiglu_down(
         if identity is not None and getattr(identity, "sm_count", None) is not None:
             sm_count = int(identity.sm_count)
         elif torch.cuda.is_available():
-            sm_count = int(get_num_sm(torch.device("cuda", detected_device.ordinal)))
+            sm_count = int(
+                get_active_sm_count(torch.device("cuda", detected_device.ordinal))
+            )
         else:
             sm_count = 170
         extra = swiglu_down_streamk_bytes(

@@ -26,7 +26,148 @@ from b12x._lib.utils.dtypes import _hardware_info_cache, _num_sm_cache
 
 
 _CAPTURE_MIN_COMPUTE_SMS_LOCAL = threading.local()
+_ACTIVE_SM_LIMIT_LOCK = threading.RLock()
+_ACTIVE_SM_LIMIT_STACKS: dict[int | None, list[int]] = {}
+_ACTIVE_SM_LIMIT_SNAPSHOT: dict[int | None, int] = {}
 _TORCH_CURRENT_STREAM = torch.cuda.current_stream
+_TORCH_GET_DEVICE_PROPERTIES = torch.cuda.get_device_properties
+
+
+def _refresh_active_sm_limit_snapshot_locked() -> None:
+    global _ACTIVE_SM_LIMIT_SNAPSHOT
+    _ACTIVE_SM_LIMIT_SNAPSHOT = {
+        key: min(stack) for key, stack in _ACTIVE_SM_LIMIT_STACKS.items() if stack
+    }
+
+
+def _pin_offline_active_sm_limit(ordinal: int, max_sms: int) -> None:
+    """Install a permanent process-scoped active SM cap inside an offline compile worker."""
+    with _ACTIVE_SM_LIMIT_LOCK:
+        _ACTIVE_SM_LIMIT_STACKS.setdefault(int(ordinal), []).append(int(max_sms))
+        _refresh_active_sm_limit_snapshot_locked()
+
+
+def _active_sm_limit_for_ordinal(ordinal: int | None) -> int | None:
+    """Return the tightest active SM cap for ``ordinal`` (or process-wide cap), if any."""
+    snapshot = _ACTIVE_SM_LIMIT_SNAPSHOT
+    if not snapshot:
+        return None
+    global_limit = snapshot.get(None)
+    dev_limit = None if ordinal is None else snapshot.get(int(ordinal))
+    if global_limit is None:
+        return dev_limit
+    if dev_limit is None:
+        return global_limit
+    return min(global_limit, dev_limit)
+
+
+def _default_cuda_ordinal() -> int | None:
+    if torch.cuda.is_initialized():
+        return int(torch.cuda.current_device())
+    compiler = sys.modules.get("b12x._lib.compiler") or sys.modules.get(
+        "flashinfer.experimental.b12x._lib.compiler"
+    )
+    if compiler is not None:
+        offline = getattr(compiler, "_OFFLINE_COMPILE_DEVICE_ORDINAL", None)
+        if offline is not None:
+            return int(offline)
+    return None
+
+
+def active_sm_count_limit(
+    device: torch.device | int | str | None = None,
+) -> int | None:
+    """Return the active process-scoped SM cap for ``device``, or ``None`` if uncapped."""
+    if device is None:
+        return _active_sm_limit_for_ordinal(_default_cuda_ordinal())
+    dev, ordinal = _normalize_cuda_device(device)
+    if dev is None or ordinal is None:
+        return None
+    return _active_sm_limit_for_ordinal(ordinal)
+
+
+def clamp_sm_count(
+    device: torch.device | int | str | None,
+    physical_sms: int,
+    *,
+    stream: object | None = None,
+    green_sms: int | None = None,
+    query_green_ctx: bool = True,
+) -> int:
+    """Clamp ``physical_sms`` by any active CUDA Green Context and process SM budget."""
+    effective = int(physical_sms)
+    if device is None:
+        ordinal = _default_cuda_ordinal()
+    elif isinstance(device, int) and not isinstance(device, bool):
+        ordinal = int(device) if device >= 0 else None
+    else:
+        _, ordinal = _normalize_cuda_device(device)
+    if ordinal is None:
+        limit = _active_sm_limit_for_ordinal(None)
+        return min(effective, limit) if limit is not None else effective
+    resolved_green = (
+        _active_green_ctx_sm_count(ordinal, stream=stream)
+        if (green_sms is None and query_green_ctx)
+        else green_sms
+    )
+    if resolved_green is not None:
+        effective = min(effective, int(resolved_green))
+    limit = _active_sm_limit_for_ordinal(ordinal)
+    if limit is not None:
+        effective = min(effective, limit)
+    return effective
+
+
+@contextmanager
+def limit_active_sm_count(
+    max_sms: int | None,
+    *,
+    device: torch.device | int | str | None = None,
+):
+    """Cap active and visible SM counts across this process within the ``with`` scope.
+
+    Used during offline model preparation and CUDA graph capture to reserve SMs
+    for serve-time CUDA Green Context partitions (such as the GPU KV codec)
+    without switching the primary CUDA context. Because the budget is
+    process-wide across threads (unlike thread-local
+    :func:`track_capture_min_compute_sms`), it is intended for preparation and
+    capture rather than concurrent multi-partition live serving. Nested scopes
+    compose monotonically via ``min``. Passing ``max_sms=None`` is a no-op.
+    """
+    if max_sms is None:
+        yield active_sm_count_limit(device)
+        return
+    if isinstance(max_sms, bool) or not isinstance(max_sms, int) or max_sms <= 0:
+        raise ValueError(f"max_sms must be a positive integer or None, got {max_sms!r}")
+    if device is None:
+        key: int | None = None
+    else:
+        dev, ordinal = _normalize_cuda_device(device)
+        if dev is None or ordinal is None:
+            raise ValueError(
+                f"limit_active_sm_count requires a CUDA device or None, got {device!r}"
+            )
+        key = int(ordinal)
+    limit = int(max_sms)
+    with _ACTIVE_SM_LIMIT_LOCK:
+        stack = _ACTIVE_SM_LIMIT_STACKS.setdefault(key, [])
+        stack.append(limit)
+        _refresh_active_sm_limit_snapshot_locked()
+    effective = active_sm_count_limit(device)
+    try:
+        yield effective
+    finally:
+        with _ACTIVE_SM_LIMIT_LOCK:
+            stack = _ACTIVE_SM_LIMIT_STACKS.get(key)
+            if stack:
+                # Remove the matching frame from the top even under out-of-order exits.
+                for idx in range(len(stack) - 1, -1, -1):
+                    if stack[idx] == limit:
+                        stack.pop(idx)
+                        break
+                if not stack:
+                    _ACTIVE_SM_LIMIT_STACKS.pop(key, None)
+            _refresh_active_sm_limit_snapshot_locked()
 
 
 @contextmanager
@@ -69,15 +210,12 @@ def get_visible_sm_count(
     *,
     stream: object | None = None,
 ) -> int:
-    """Return usable SM count for ``device``, clamped by any active CUDA Green Context."""
+    """Return usable SM count for ``device``, clamped by any active Green Context or SM budget."""
     physical_sms = int(torch.cuda.get_device_properties(device).multi_processor_count)
     dev, ordinal = _normalize_cuda_device(device)
     if dev is None or ordinal is None:
         return physical_sms
-    green_sms = _active_green_ctx_sm_count(ordinal, stream=stream)
-    if green_sms is not None:
-        return min(physical_sms, int(green_sms))
-    return physical_sms
+    return clamp_sm_count(ordinal, physical_sms, stream=stream)
 
 
 @torch._dynamo.disable
@@ -244,7 +382,7 @@ def get_active_sm_count(
     stream: object | None = None,
     available_sms: int | None = None,
 ) -> int:
-    """Return active SM count, respecting CUDA Green Context SM partitions when present."""
+    """Return active SM count, respecting CUDA Green Contexts and active SM budgets."""
     if available_sms is not None:
         if (
             isinstance(available_sms, bool)
@@ -259,9 +397,8 @@ def get_active_sm_count(
     if dev is None or ordinal is None:
         return 1
     green_sms = _active_green_ctx_sm_count(ordinal, stream=stream)
-    if green_sms is not None:
-        return int(green_sms)
-    return int(get_num_sm(dev))
+    active = int(green_sms) if green_sms is not None else int(get_num_sm(dev))
+    return clamp_sm_count(ordinal, active, query_green_ctx=False)
 
 
 def validate_reserve_sms(reserve_sms: int, *, name: str = "reserve_sms") -> int:

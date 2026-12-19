@@ -446,7 +446,10 @@ class DeferredCuTeKernel:
             from .runtime_control import raise_if_kernel_resolution_frozen
 
             value = compiler._memory_cache_get(self._memory_key)
-            if value is None:
+            if value is None or (
+                getattr(value, "__b12x_programs__", ())
+                and program not in value.__b12x_programs__
+            ):
                 raise_if_kernel_resolution_frozen(
                     "planned CuTe object load", cache_key=program.key
                 )

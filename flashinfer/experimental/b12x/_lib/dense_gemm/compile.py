@@ -46,7 +46,7 @@ from b12x._lib.utils.device import current_cuda_stream
 import cutlass.cute as cute
 import cutlass
 from b12x._lib.utils.dtypes import cutlass_to_torch_dtype
-from b12x._lib.utils.device import get_num_sm
+from b12x._lib.utils.device import get_active_sm_count
 from b12x._lib.utils.pointers import make_ptr
 from b12x._lib.program_cache import program_cache
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
@@ -2428,7 +2428,7 @@ def dense_gemm_fused_quant_a_grouped(
         cos_sin_cache = source
         positions_dtype = cutlass.Int64
         cos_sin_dtype = cutlass.BFloat16
-    sm_count = get_num_sm(source.device)
+    sm_count = get_active_sm_count(source.device)
     if mma_tiler_mn is None:
         plan = _select_default_dense_gemm_plan(
             m, n, k, sm_count, is_mxfp8=True, expected_m=expected_m

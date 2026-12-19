@@ -1195,6 +1195,7 @@ class PreparationSession:
                     self.device.max_shared_memory_per_multiprocessor
                 ),
                 workers=self.compile_workers,
+                physical_sm_count=self.device.physical_sm_count,
             )
         return self._pool
 
@@ -3986,8 +3987,23 @@ def prepare_default(request):
         else getattr(first.query, "device", None)
     )
     detected = detect_device(device)
-    session = _LAZY_SESSIONS.get(detected.ordinal)
-    if session is None or session.state == "CLOSED" or session._job is not None:
+    lazy_key: object = (
+        (detected.ordinal, detected.identity.sm_count)
+        if (
+            detected.ordinal is not None
+            and detected.identity is not None
+            and detected.physical_sm_count is not None
+            and detected.identity.sm_count < detected.physical_sm_count
+        )
+        else detected.ordinal
+    )
+    session = _LAZY_SESSIONS.get(lazy_key)
+    if (
+        session is None
+        or session.state == "CLOSED"
+        or session._job is not None
+        or session.device != detected
+    ):
         # Compiles in this process: a first-use default is a JIT kernel, not a
         # startup pass with compiler workers. Keep compiled programs so lazy
         # preparation after CUDA graph capture cannot unload captured kernels.
@@ -3997,7 +4013,7 @@ def prepare_default(request):
             compile_workers=0,
             reclaim_programs=False,
         )
-        _LAZY_SESSIONS[detected.ordinal] = session
+        _LAZY_SESSIONS[lazy_key] = session
     session.prepare((request,), autotune=False)
     return plan._prepared
 

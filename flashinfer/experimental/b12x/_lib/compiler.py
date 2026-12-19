@@ -647,13 +647,17 @@ def _compile_memory_cache_key(
 ) -> object:
     if compile_spec is not None:
         kwargs_json_key, kwargs_hash_key = _compile_kwargs_json_key(kwargs)
+        ordinal = _current_device_ordinal()
         key: tuple[object, ...] = (
             "b12x_cute_memory_cache_v3_explicit_spec",
-            _current_device_ordinal(),
+            ordinal,
             compile_spec.hash_key,
         )
         if kwargs_hash_key:
             key += (kwargs_hash_key, kwargs_json_key)
+        sm_cap = _effective_sm_cap(ordinal)
+        if sm_cap is not None:
+            key += (("sm_cap", sm_cap),)
         return key
 
     disk_key = hashlib.sha256(
@@ -1347,7 +1351,10 @@ def _distribution_version(name: str) -> str:
 
 
 _DEVICE_ARCH_KEYS: dict[int, tuple[object, ...]] = {}
-_DEVICE_COMPILE_CACHE_CONTEXTS: dict[tuple[Any, int], tuple[object, ...]] = {}
+_DEVICE_COMPILE_CACHE_CONTEXTS: dict[
+    tuple[Any, int], dict[int | None, tuple[object, ...]]
+] = {}
+_SM_CAP_LOCAL = threading.local()
 
 
 def _current_device_ordinal() -> int | None:
@@ -1401,28 +1408,106 @@ def _configure_offline_compile_target(
     _DEVICE_ARCH_KEYS[device_ordinal] = target
 
 
-def _device_arch_key(device_ordinal: int | None = None) -> tuple[object, ...] | None:
-    """Memoize compatible CUDA hardware, excluding physical identity and labels."""
-    index = None if device_ordinal is None else int(device_ordinal)
-    if index is not None and index in _DEVICE_ARCH_KEYS:
-        return _DEVICE_ARCH_KEYS[index]
+def _physical_sm_count_for_ordinal(
+    device_ordinal: int,
+    dev_mod: Any,
+) -> int | None:
+    arch_key = _DEVICE_ARCH_KEYS.get(device_ordinal)
+    if arch_key is not None:
+        return int(arch_key[2])
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is None:
+        return None
     try:
-        import torch
-
-        if not torch.cuda.is_available():
+        if (
+            dev_mod is not None
+            and torch_mod.cuda.get_device_properties
+            is dev_mod._TORCH_GET_DEVICE_PROPERTIES
+        ):
+            cached = dev_mod._num_sm_cache.get(device_ordinal)
+            if cached is not None:
+                return int(cached)
+            if not torch_mod.cuda.is_available():
+                return None
+            return int(dev_mod.get_num_sm(torch_mod.device("cuda", device_ordinal)))
+        if not torch_mod.cuda.is_available():
             return None
-        if index is None:
-            index = int(torch.cuda.current_device())
-        if index in _DEVICE_ARCH_KEYS:
-            return _DEVICE_ARCH_KEYS[index]
-        properties = torch.cuda.get_device_properties(index)
-        key = _compile_arch_key(
-            (int(properties.major), int(properties.minor)),
-            int(properties.multi_processor_count),
+        return int(
+            torch_mod.cuda.get_device_properties(device_ordinal).multi_processor_count
         )
     except Exception:  # noqa: BLE001 - cache identity probing must fail closed
         return None
-    _DEVICE_ARCH_KEYS[index] = key
+
+
+def _effective_sm_cap(device_ordinal: int | None) -> int | None:
+    """Return normalized active Green Context or process SM budget cap for ``device_ordinal``, or ``None``.
+
+    Returns ``None`` when uncapped (including offline compile workers, or when
+    the active cap is greater than or equal to the device's physical SM count).
+    """
+    if device_ordinal is None or _OFFLINE_COMPILE_DEVICE_ORDINAL is not None:
+        return None
+    ordinal = int(device_ordinal)
+    cached = getattr(_SM_CAP_LOCAL, "resolved", None)
+    if cached is not None and cached[0] == ordinal:
+        return cached[1]
+    dev_mod = sys.modules.get("b12x._lib.utils.device") or sys.modules.get(
+        "flashinfer.experimental.b12x._lib.utils.device"
+    )
+    sm_limit = (
+        dev_mod._active_sm_limit_for_ordinal(ordinal)
+        if (dev_mod is not None and dev_mod._ACTIVE_SM_LIMIT_SNAPSHOT)
+        else None
+    )
+    green_sms = None
+    torch_mod = sys.modules.get("torch")
+    if dev_mod is not None or (
+        torch_mod is not None and torch_mod.cuda.is_initialized()
+    ):
+        if dev_mod is None:
+            from .utils import device as dev_mod
+        green_sms = dev_mod._active_green_ctx_sm_count(ordinal)
+    if green_sms is None:
+        cap = sm_limit
+    elif sm_limit is None:
+        cap = int(green_sms)
+    else:
+        cap = min(int(green_sms), sm_limit)
+    if cap is not None:
+        physical_sms = _physical_sm_count_for_ordinal(ordinal, dev_mod)
+        if physical_sms is not None and cap >= physical_sms:
+            cap = None
+    if getattr(_SM_CAP_LOCAL, "active", False):
+        _SM_CAP_LOCAL.resolved = (ordinal, cap)
+    return cap
+
+
+def _device_arch_key(device_ordinal: int | None = None) -> tuple[object, ...] | None:
+    """Memoize compatible CUDA hardware, excluding physical identity and labels."""
+    index = None if device_ordinal is None else int(device_ordinal)
+    key = None if index is None else _DEVICE_ARCH_KEYS.get(index)
+    if key is None:
+        try:
+            import torch
+
+            if not torch.cuda.is_available():
+                return None
+            if index is None:
+                index = int(torch.cuda.current_device())
+            key = _DEVICE_ARCH_KEYS.get(index)
+            if key is None:
+                properties = torch.cuda.get_device_properties(index)
+                key = _compile_arch_key(
+                    (int(properties.major), int(properties.minor)),
+                    int(properties.multi_processor_count),
+                )
+                _DEVICE_ARCH_KEYS[index] = key
+        except Exception:  # noqa: BLE001 - cache identity probing must fail closed
+            return None
+    assert index is not None
+    sm_cap = _effective_sm_cap(index)
+    if sm_cap is not None and sm_cap < int(key[2]):
+        return _compile_arch_key(key[1], sm_cap)
     return key
 
 
@@ -1488,20 +1573,38 @@ def _static_compile_cache_context(compile_callable: Any) -> tuple[object, ...]:
 def _device_compile_cache_context(compile_callable: Any) -> tuple[object, ...]:
     """Return the full static context, caching only successful hardware probes."""
     device_ordinal = _current_device_ordinal()
-    context_key = (
-        None if device_ordinal is None else (compile_callable, int(device_ordinal))
-    )
-    if context_key is not None:
-        cached = _DEVICE_COMPILE_CACHE_CONTEXTS.get(context_key)
-        if cached is not None:
-            return cached
+    if device_ordinal is None:
+        runtime_toolchain, compile_options = _static_compile_cache_context(
+            compile_callable
+        )
+        return (runtime_toolchain, _device_arch_key(None), compile_options)
 
-    runtime_toolchain, compile_options = _static_compile_cache_context(compile_callable)
-    device_arch = _device_arch_key(device_ordinal)
-    context = (runtime_toolchain, device_arch, compile_options)
-    if context_key is not None and device_arch is not None:
-        _DEVICE_COMPILE_CACHE_CONTEXTS[context_key] = context
-    return context
+    ordinal = int(device_ordinal)
+    outer_sm_cap_scope = not getattr(_SM_CAP_LOCAL, "active", False)
+    if outer_sm_cap_scope:
+        _SM_CAP_LOCAL.active = True
+        _SM_CAP_LOCAL.resolved = None
+    try:
+        by_cap = _DEVICE_COMPILE_CACHE_CONTEXTS.get((compile_callable, ordinal))
+        if by_cap is not None:
+            cached = by_cap.get(_effective_sm_cap(ordinal))
+            if cached is not None:
+                return cached
+
+        runtime_toolchain, compile_options = _static_compile_cache_context(
+            compile_callable
+        )
+        device_arch = _device_arch_key(ordinal)
+        context = (runtime_toolchain, device_arch, compile_options)
+        if device_arch is not None:
+            _DEVICE_COMPILE_CACHE_CONTEXTS.setdefault((compile_callable, ordinal), {})[
+                _effective_sm_cap(ordinal)
+            ] = context
+        return context
+    finally:
+        if outer_sm_cap_scope:
+            _SM_CAP_LOCAL.active = False
+            _SM_CAP_LOCAL.resolved = None
 
 
 def _target_source_fingerprint(func: Any) -> str:
@@ -2404,49 +2507,58 @@ def compile(
         kwargs = dict(kwargs)
         kwargs.pop("options", None)
         kwargs["__dsl_compile_options_key"] = compile_callable._b12x_options_key
-    memory_cache_key = _compile_memory_cache_key(
-        compile_callable, func, args, kwargs, compile_spec
-    )
-    if planning():
-        from .runtime_control import raise_if_kernel_resolution_frozen
+    outer_sm_cap_scope = not getattr(_SM_CAP_LOCAL, "active", False)
+    if outer_sm_cap_scope:
+        _SM_CAP_LOCAL.active = True
+        _SM_CAP_LOCAL.resolved = None
+    try:
+        memory_cache_key = _compile_memory_cache_key(
+            compile_callable, func, args, kwargs, compile_spec
+        )
+        if planning():
+            from .runtime_control import raise_if_kernel_resolution_frozen
 
-        raise_if_kernel_resolution_frozen("CuTe compilation planning", target=func)
+            raise_if_kernel_resolution_frozen("CuTe compilation planning", target=func)
+            payload = _compile_disk_cache_payload(
+                compile_callable, func, args, kwargs, compile_spec
+            )
+            if not _cute_compile_disk_cache_enabled_for_payload(payload):
+                raise RuntimeError(
+                    "compilation planning requires the normal device-bound object cache"
+                )
+            cache_key = hashlib.sha256(repr(payload).encode("utf-8")).hexdigest()
+            program = ProgramKey(
+                "cute",
+                cache_key,
+                compile_spec.kernel_id
+                if compile_spec is not None
+                else _compile_target_name(func),
+            )
+            record_program(program)
+            return DeferredCuTeKernel(program, memory_cache_key)
+        compiled = _memory_cache_get(memory_cache_key)
+        if compiled is not None:
+            for program in getattr(compiled, "__b12x_programs__", ()):
+                record_program(program, compiled)
+            return compiled
+        from b12x._lib.runtime_control import (
+            raise_if_kernel_resolution_frozen,
+        )
+
+        raise_if_kernel_resolution_frozen(
+            "cute.compile",
+            target=func,
+            cache_key=compile_spec if compile_spec is not None else memory_cache_key,
+        )
+
+        post_engine_start_log = _cute_compile_post_engine_start_log_enabled()
         payload = _compile_disk_cache_payload(
             compile_callable, func, args, kwargs, compile_spec
         )
-        if not _cute_compile_disk_cache_enabled_for_payload(payload):
-            raise RuntimeError(
-                "compilation planning requires the normal device-bound object cache"
-            )
-        cache_key = hashlib.sha256(repr(payload).encode("utf-8")).hexdigest()
-        program = ProgramKey(
-            "cute",
-            cache_key,
-            compile_spec.kernel_id
-            if compile_spec is not None
-            else _compile_target_name(func),
-        )
-        record_program(program)
-        return DeferredCuTeKernel(program, memory_cache_key)
-    compiled = _memory_cache_get(memory_cache_key)
-    if compiled is not None:
-        for program in getattr(compiled, "__b12x_programs__", ()):
-            record_program(program, compiled)
-        return compiled
-    from b12x._lib.runtime_control import (
-        raise_if_kernel_resolution_frozen,
-    )
-
-    raise_if_kernel_resolution_frozen(
-        "cute.compile",
-        target=func,
-        cache_key=compile_spec if compile_spec is not None else memory_cache_key,
-    )
-
-    post_engine_start_log = _cute_compile_post_engine_start_log_enabled()
-    payload = _compile_disk_cache_payload(
-        compile_callable, func, args, kwargs, compile_spec
-    )
+    finally:
+        if outer_sm_cap_scope:
+            _SM_CAP_LOCAL.active = False
+            _SM_CAP_LOCAL.resolved = None
     cache_key = hashlib.sha256(repr(payload).encode("utf-8")).hexdigest()
     program = ProgramKey(
         "cute",

@@ -164,17 +164,23 @@ def get_active_sm_count(
     *,
     stream: object | None = None,
 ) -> int:
-    """Return active SM count, respecting green-context SM partitioning when present."""
+    """Return active SM count, respecting green-context SM partitioning and SM budgets."""
     ordinal = _cuda_device_ordinal(device)
     if ordinal is None:
         return 0
     green_sms = _stream_green_ctx_sm_count(ordinal, stream=stream)
     if green_sms is not None:
-        return int(green_sms)
-    try:
-        return int(torch.cuda.get_device_properties(ordinal).multi_processor_count)
-    except Exception:
-        return 0
+        active = int(green_sms)
+    else:
+        try:
+            active = int(
+                torch.cuda.get_device_properties(ordinal).multi_processor_count
+            )
+        except Exception:
+            return 0
+    from b12x._lib.utils.device import clamp_sm_count
+
+    return clamp_sm_count(ordinal, active, query_green_ctx=False)
 
 
 def device_sm_limits(

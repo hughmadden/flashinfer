@@ -14,6 +14,7 @@ class DetectedDevice:
     uuid: str | None = None
     max_shared_memory_per_block: int | None = None
     max_shared_memory_per_multiprocessor: int | None = None
+    physical_sm_count: int | None = None
 
 
 _DEVICE_CACHE: dict[int, DeviceIdentity] = {}
@@ -31,7 +32,12 @@ def detect_device(device: object | None = None) -> DetectedDevice:
         return DetectedDevice(ordinal=None, identity=None)
     if not torch.cuda.is_available():
         return DetectedDevice(ordinal=None, identity=None)
-    resolved = torch.device("cuda" if device is None else device)
+    if isinstance(device, int) and not isinstance(device, bool):
+        if device < 0:
+            return DetectedDevice(ordinal=None, identity=None)
+        resolved = torch.device("cuda", int(device))
+    else:
+        resolved = torch.device("cuda" if device is None else device)
     if resolved.type != "cuda":
         return DetectedDevice(ordinal=None, identity=None)
     ordinal = resolved.index
@@ -82,12 +88,24 @@ def detect_device(device: object | None = None) -> DetectedDevice:
             _DEVICE_MULTIPROCESSOR_SHARED_MEMORY_CACHE[ordinal] = (
                 max_multiprocessor_shared_memory
             )
+    from .._lib.utils.device import clamp_sm_count
+
+    physical_sms = int(identity.sm_count)
+    effective_sms = clamp_sm_count(ordinal, physical_sms)
+    if effective_sms != physical_sms:
+        identity = DeviceIdentity(
+            vendor=identity.vendor,
+            compute_capability=identity.compute_capability,
+            sm_count=effective_sms,
+            product_name=identity.product_name,
+        )
     return DetectedDevice(
         ordinal=ordinal,
         identity=identity,
         uuid=uuid,
         max_shared_memory_per_block=max_shared_memory,
         max_shared_memory_per_multiprocessor=max_multiprocessor_shared_memory,
+        physical_sm_count=physical_sms,
     )
 
 

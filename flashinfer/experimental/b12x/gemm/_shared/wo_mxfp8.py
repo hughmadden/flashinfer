@@ -20,7 +20,7 @@ from b12x._lib.scratch import (
     scratch_buffer_spec,
     scratch_tensor,
 )
-from b12x._lib.utils.device import cuda_stream_to_int, get_num_sm
+from b12x._lib.utils.device import cuda_stream_to_int, get_active_sm_count
 from b12x.gemm.wo_projection._tuning import WoProjectionConfig
 from b12x._lib.compile_plan import attach_programs
 from b12x._lib.program_cache import register_program_cache
@@ -3382,7 +3382,7 @@ def _wo_b_fused_tiled_plan(
         rows, cols = override.split("x")
         return (int(rows), int(cols))
     plan = _select_default_dense_gemm_plan(
-        m, n, k, get_num_sm(device), is_mxfp8=True, expected_m=expected_m
+        m, n, k, get_active_sm_count(device), is_mxfp8=True, expected_m=expected_m
     )
     if plan.mma_tiler_mn in _WO_B_FUSED_TILED_PLANS:
         return plan.mma_tiler_mn

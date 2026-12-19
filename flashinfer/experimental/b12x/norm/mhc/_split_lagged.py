@@ -54,6 +54,7 @@ from b12x._lib.intrinsics.packed import f32_to_raw_bits, f32_to_tf32_bits
 from b12x._lib.program_cache import program_cache
 from b12x._lib.utils.device import (
     _active_green_ctx_sm_count,
+    clamp_sm_count,
     cuda_stream_from_int_or_current,
     cuda_stream_to_int,
     current_cuda_stream,
@@ -187,9 +188,12 @@ def _available_sm_count(
     ):
         return None
     green_sms = _stream_green_ctx_sm_count(device_or_ordinal, stream=stream)
-    if green_sms is not None:
-        return green_sms
-    return _device_sm_count(device_or_ordinal)
+    resolved = (
+        green_sms if green_sms is not None else _device_sm_count(device_or_ordinal)
+    )
+    if resolved is None:
+        return None
+    return clamp_sm_count(device_or_ordinal, resolved, query_green_ctx=False)
 
 
 def _safe_cluster_allreduce_size(

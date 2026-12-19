@@ -4320,7 +4320,12 @@ def _heuristic_w4a16_route_mode(
     if query.num_tokens <= _MAX_DIRECT_TOPK_ROUTE_M:
         return "direct"
     assert query.num_tokens <= _TC_DECODE_MAX_M
-    sms = device.sm_count if device is not None else get_num_sm(torch.device("cuda"))
+    if device is not None and device.sm_count > 0:
+        sms = device.sm_count
+    elif torch.cuda.is_available():
+        sms = get_active_sm_count(torch.device("cuda"))
+    else:
+        sms = 48
     return (
         "direct"
         if _w4a16_tc_decode_preferred(

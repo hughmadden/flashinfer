@@ -39,7 +39,7 @@ import cutlass
 from b12x._lib.utils.dtypes import cutlass_to_torch_dtype
 from b12x._lib.fp6 import expand_mxfp6_packed_to_bytes
 from b12x._lib.utils.dtypes import get_cutlass_dtype
-from b12x._lib.utils.device import get_num_sm
+from b12x._lib.utils.device import get_active_sm_count
 from b12x._lib.utils.fp6_geometry import mxfp6_logical_k_from_packed_bytes
 from b12x._lib.utils.fp6_geometry import mxfp6_tile_k
 import time
@@ -135,7 +135,7 @@ def dense_gemm_fused_quant_a(
     if b.ndim != 3 or int(b.shape[1]) != k or int(b.shape[2]) != 1:
         raise ValueError(f"B must have shape [N,{k},1], got {tuple(b.shape)}")
     n = int(b.shape[0])
-    sm_count = get_num_sm(source.device)
+    sm_count = get_active_sm_count(source.device)
     if mma_tiler_mn is None:
         plan = _select_default_dense_gemm_plan(
             m, n, k, sm_count, is_mxfp8=True, expected_m=expected_m
@@ -374,7 +374,7 @@ def dense_gemm(
     m, k, l = a_torch.shape
     n, _, _ = b_torch.shape
     if sm_count is None:
-        sm_count = get_num_sm(a_torch.device)
+        sm_count = get_active_sm_count(a_torch.device)
     mxfp6_fmt_a: Optional[str] = None
     mxfp6_fmt_b: Optional[str] = None
     if ab_dtype == "float4_e2m1fn":

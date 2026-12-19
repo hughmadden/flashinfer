@@ -53,6 +53,9 @@ def cache_identity(
         # memory is excluded for the same reason: those two labels report it
         # several MiB apart. The name is still read above so an unusable device
         # fails closed.
+        from .._lib.utils.device import clamp_sm_count
+
+        sm_count = clamp_sm_count(device_ordinal, int(properties.multi_processor_count))
         return {
             "schema_version": 23,
             "tuning_cache_version": version,
@@ -61,7 +64,7 @@ def cache_identity(
             else "stream_gated_events_v3_warm",
             "namespace": dict(namespace),
             "compute_capability": [int(properties.major), int(properties.minor)],
-            "sm_count": int(properties.multi_processor_count),
+            "sm_count": sm_count,
         }
 
 

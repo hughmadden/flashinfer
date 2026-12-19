@@ -36,7 +36,7 @@ from b12x._lib.utils.device import cuda_stream_to_int
 import cutlass
 from dataclasses import dataclass
 from b12x._lib.utils.dtypes import get_cutlass_dtype
-from b12x._lib.utils.device import get_num_sm
+from b12x._lib.utils.device import get_active_sm_count
 from b12x._lib.utils.fp6_geometry import mxfp6_logical_k_from_packed_bytes
 from b12x._lib.utils.fp6_geometry import mxfp6_tile_k
 from b12x._lib.program_cache import program_cache
@@ -207,7 +207,7 @@ def _lower_dense_gemm(
     m, k, l = a_torch.shape
     n, _, _ = b_torch.shape
     if sm_count is None:
-        sm_count = get_num_sm(a_torch.device)
+        sm_count = get_active_sm_count(a_torch.device)
     mxfp6_fmt_a: Optional[str] = None
     mxfp6_fmt_b: Optional[str] = None
     if ab_dtype == "float4_e2m1fn":

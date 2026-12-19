@@ -212,6 +212,7 @@ def _initialize_worker(
     max_shared_memory_per_multiprocessor: int,
     activity: Any,
     extra_initializers: tuple[str, ...] = (),
+    physical_sm_count: int | None = None,
 ):
     # Compiler children receive a complete target description from the parent.
     # Hiding devices before importing CUDA-aware libraries prevents an
@@ -228,6 +229,14 @@ def _initialize_worker(
     torch.set_num_threads(1)
     if torch.cuda.is_initialized():
         raise RuntimeError("compiler worker inherited an initialized CUDA runtime")
+    resolved_physical_sm_count = (
+        sm_count if physical_sm_count is None else int(physical_sm_count)
+    )
+    if resolved_physical_sm_count < sm_count:
+        raise ValueError(
+            f"offline compile target physical_sm_count ({resolved_physical_sm_count}) "
+            f"must be >= sm_count ({sm_count})"
+        )
     compiler._configure_offline_compile_target(
         device_ordinal,
         compute_capability,
@@ -268,7 +277,7 @@ def _initialize_worker(
         {
             "major": compute_capability[0],
             "minor": compute_capability[1],
-            "multi_processor_count": sm_count,
+            "multi_processor_count": resolved_physical_sm_count,
             "shared_memory_per_block": max_shared_memory_per_block,
             "shared_memory_per_block_optin": max_shared_memory_per_block,
             "shared_memory_per_multiprocessor": max_shared_memory_per_multiprocessor,
@@ -309,6 +318,10 @@ def _initialize_worker(
     torch.cuda.synchronize = reject_cuda_initialization
     torch.cuda.init = reject_cuda_initialization
     torch.cuda._lazy_init = reject_cuda_initialization
+    if sm_count < resolved_physical_sm_count:
+        from .utils.device import _pin_offline_active_sm_limit
+
+        _pin_offline_active_sm_limit(device_ordinal, sm_count)
 
     from torch._subclasses.fake_tensor import FakeTensor
     from torch.utils._mode_utils import no_dispatch
@@ -548,6 +561,7 @@ class CompilePool:
         max_shared_memory_per_block: int,
         max_shared_memory_per_multiprocessor: int,
         workers: int,
+        physical_sm_count: int | None = None,
     ):
         if type(device_ordinal) is not int or device_ordinal < 0:
             raise ValueError("compiler pool needs a nonnegative visible device ordinal")
@@ -566,6 +580,12 @@ class CompilePool:
             raise ValueError("compiler pool needs a device product name")
         if type(sm_count) is not int or sm_count <= 0:
             raise ValueError("compiler pool needs a positive SM count")
+        if physical_sm_count is None:
+            physical_sm_count = sm_count
+        elif type(physical_sm_count) is not int or physical_sm_count < sm_count:
+            raise ValueError(
+                "compiler pool physical_sm_count must be an integer >= sm_count"
+            )
         if (
             type(max_shared_memory_per_block) is not int
             or max_shared_memory_per_block <= 0
@@ -621,6 +641,7 @@ class CompilePool:
                         max_shared_memory_per_multiprocessor,
                         self._activity,
                         initializers,
+                        physical_sm_count,
                     ),
                 )
             self._workers = tuple(self._pool._pool)
