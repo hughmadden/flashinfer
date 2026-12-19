@@ -71,10 +71,23 @@ def query():
 
 @pytest.mark.parametrize(
     "effort,warps",
-    [("off", {2}), ("default", {1, 2, 4}), ("audit", {1, 2, 4})],
+    [("off", {4}), ("default", {4}), ("audit", {4})],
 )
 def test_legal_warps_and_natural_heuristic_membership(effort, warps):
     candidate_query = replace(query(), autotune_effort=effort)
+    configs = {config for _, config in TUNING.choices(candidate_query, DEVICE)}
+    assert {config.sparse_gqa_direct_kv_warps for config in configs} == warps
+    assert TUNING.default_config(candidate_query, DEVICE) in configs
+    for config in configs:
+        TUNING.validate_config(candidate_query, config, DEVICE)
+
+
+@pytest.mark.parametrize(
+    "effort,warps",
+    [("off", {2}), ("default", {1, 2, 4}), ("audit", {1, 2, 4})],
+)
+def test_split_only_warps_remain_unrestricted(effort, warps):
+    candidate_query = replace(query(), max_q_rows=64, autotune_effort=effort)
     configs = {config for _, config in TUNING.choices(candidate_query, DEVICE)}
     assert {config.sparse_gqa_direct_kv_warps for config in configs} == warps
     assert TUNING.default_config(candidate_query, DEVICE) in configs
@@ -150,20 +163,33 @@ def test_sm121_default_split_cta_cap_and_sm120_preservation():
     )
     TUNING.validate_config(base_q, sm121_cfg, gb10)
 
-    sm120_cfg = QsaConfig(
+    sm120_direct_cfg = QsaConfig(
+        backend="cutedsl",
+        sparse_gqa_direct_kv_warps=4,
+        sparse_gqa_split_cta_cap=0,
+    )
+    other_cfg = QsaConfig(
         backend="cutedsl",
         sparse_gqa_direct_kv_warps=2,
         sparse_gqa_split_cta_cap=0,
     )
-    for other in (rtx_5090, rtx_5080, None):
-        assert TUNING.default_config(base_q, other) == sm120_cfg
-        TUNING.validate_config(base_q, sm120_cfg, other)
+    for sm120_dev in (rtx_5090, rtx_5080):
+        assert TUNING.default_config(base_q, sm120_dev) == sm120_direct_cfg
+        TUNING.validate_config(base_q, sm120_direct_cfg, sm120_dev)
+    assert TUNING.default_config(base_q, None) == other_cfg
+    TUNING.validate_config(base_q, other_cfg, None)
 
     for effort in ("off", "default", "audit"):
-        for q_variant in (
-            replace(base_q, autotune_effort=effort),
-            replace(base_q, autotune_effort=effort, max_q_rows=4),
-            replace(base_q, autotune_effort=effort, attention_splits=16),
+        for q_variant, expected_sm120_count in (
+            (replace(base_q, autotune_effort=effort), 1),
+            (
+                replace(base_q, autotune_effort=effort, max_q_rows=4),
+                1 if effort == "off" else 3,
+            ),
+            (
+                replace(base_q, autotune_effort=effort, attention_splits=16),
+                1 if effort == "off" else 3,
+            ),
         ):
             for dev in (gb10, rtx_5090):
                 choices = {cfg for _, cfg in TUNING.choices(q_variant, dev)}
@@ -172,7 +198,7 @@ def test_sm121_default_split_cta_cap_and_sm120_preservation():
                     TUNING.validate_config(q_variant, cfg, dev)
                 if dev == rtx_5090:
                     assert {cfg.sparse_gqa_split_cta_cap for cfg in choices} == {0}
-                    assert len(choices) == (1 if effort == "off" else 3)
+                    assert len(choices) == expected_sm120_count
 
     # Small-row SM121 decode/verify plans (max_q_rows <= 4) default to the 96-CTA cap.
     small_q = replace(base_q, max_q_rows=4)
@@ -181,8 +207,8 @@ def test_sm121_default_split_cta_cap_and_sm120_preservation():
         sparse_gqa_direct_kv_warps=2,
         sparse_gqa_split_cta_cap=96,
     )
-    assert TUNING.default_config(small_q, rtx_5090) == sm120_cfg
-    assert TUNING.candidate_contract_version == 7
+    assert TUNING.default_config(small_q, rtx_5090) == other_cfg
+    assert TUNING.candidate_contract_version == 8
 
     # Distinct cap deduplication prevents duplicate-schedule compiles on SM121.
     for kv_heads, max_q_rows, expected_caps in (

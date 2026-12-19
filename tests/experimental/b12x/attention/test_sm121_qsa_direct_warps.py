@@ -186,14 +186,23 @@ def test_non_sm121_defaults_and_choices_unchanged(
     max_q_rows: int,
 ) -> None:
     q = _make_query(kv_dtype=kv_dtype, max_q_rows=max_q_rows)
+    forces_4warps = (
+        getattr(device, "compute_capability", None) == (12, 0)
+        and kv_dtype in ("bfloat16", "float8_e4m3fn")
+        and max_q_rows > 64
+    )
+    expected_warps = 4 if forces_4warps else 2
     expected = QsaConfig(
         backend="cutedsl",
-        sparse_gqa_direct_kv_warps=2,
+        sparse_gqa_direct_kv_warps=expected_warps,
         sparse_gqa_split_cta_cap=0,
     )
     assert TUNING.default_config(q, device) == expected
     default_choices = {cfg for _, cfg in TUNING.choices(q, device)}
-    assert {cfg.sparse_gqa_direct_kv_warps for cfg in default_choices} == {1, 2, 4}
+    expected_choice_warps = {4} if forces_4warps else {1, 2, 4}
+    assert {cfg.sparse_gqa_direct_kv_warps for cfg in default_choices} == (
+        expected_choice_warps
+    )
     assert {cfg.sparse_gqa_split_cta_cap for cfg in default_choices} == {0}
     off_choices = {
         cfg for _, cfg in TUNING.choices(replace(q, autotune_effort="off"), device)
@@ -201,32 +210,37 @@ def test_non_sm121_defaults_and_choices_unchanged(
     assert off_choices == {expected}
 
 
+@pytest.mark.parametrize("device", [SM121, SM120_5090])
 @pytest.mark.parametrize("kv_dtype", ["bfloat16", "float8_e4m3fn", "nvfp4_4o6kv"])
 @pytest.mark.parametrize("effort", ["off", "default", "audit"])
 def test_sm121_autotuner_reachability_and_override(
+    device: DeviceIdentity,
     kv_dtype: str,
     effort: str,
 ) -> None:
     q = _make_query(kv_dtype=kv_dtype, max_q_rows=256, autotune_effort=effort)
-    expected_default_warps = 4 if kv_dtype in ("bfloat16", "float8_e4m3fn") else 2
-    default_cfg = TUNING.default_config(q, SM121)
+    forces_4warps = kv_dtype in ("bfloat16", "float8_e4m3fn")
+    expected_default_warps = 4 if forces_4warps else 2
+    expected_cap = 256 if device.compute_capability == (12, 1) else 0
+    default_cfg = TUNING.default_config(q, device)
     assert default_cfg.sparse_gqa_direct_kv_warps == expected_default_warps
 
-    choices = {cfg for _, cfg in TUNING.choices(q, SM121)}
+    choices = {cfg for _, cfg in TUNING.choices(q, device)}
     assert default_cfg in choices
     warps_seen = {cfg.sparse_gqa_direct_kv_warps for cfg in choices}
-    if effort == "off":
+    if effort == "off" or forces_4warps:
         assert warps_seen == {expected_default_warps}
     else:
         assert warps_seen == {1, 2, 4}
 
+    # Explicit pins remain accepted for selection-only plans and diagnostic overrides.
     for warps in (1, 2, 4):
         override = QsaConfig(
             backend="cutedsl",
             sparse_gqa_direct_kv_warps=warps,
-            sparse_gqa_split_cta_cap=256,
+            sparse_gqa_split_cta_cap=expected_cap,
         )
-        configured = TUNING.configure(q, device=SM121, override=override)
+        configured = TUNING.configure(q, device=device, override=override)
         assert configured.pinned == override
 
 
@@ -289,7 +303,7 @@ def test_real_qsa_plan_wiring_selects_sm121_default() -> None:
     )
     assert decl.contract.default_config(decl.query, SM120_5090) == QsaConfig(
         backend="cutedsl",
-        sparse_gqa_direct_kv_warps=2,
+        sparse_gqa_direct_kv_warps=4,
         sparse_gqa_split_cta_cap=0,
     )
 
