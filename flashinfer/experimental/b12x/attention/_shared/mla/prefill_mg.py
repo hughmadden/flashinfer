@@ -16224,6 +16224,9 @@ def _sparse_mla_prefill_mg_flat_launch(
         )
 
     if ada:
+        # Ada/SM89 dispatches to the separate Sm89PrefillMGKernel. Changes to
+        # UnifiedPrefillMGKernel (including the B088 IO mbarrier guards) target
+        # SM120/SM121 only and do not alter the Ada kernel.
         from ._prefill_mg_sm89 import Sm89PrefillMGKernel
 
         use_pdl = False
@@ -16512,8 +16515,11 @@ def _sparse_mla_prefill_mg_flat_launch(
         # Version 21: guard coalesced 128-bit output stores on output_stride_row % 8 == 0.
         # Version 22: guard empty-row 128-bit zero stores on output_stride_row % 8 == 0
         # and drop redundant alias key fields already determined by model_type/fp8_internal/contig_pv/swa32_pipe.
-        # Version 23: guard prefill_mg IO empty-mbarrier waits to active producer warps only
-        # (prevents idle-IO-warp mbarrier phase-wrap deadlocks on swa32_pipe / 2-stage / 3-stage IO).
+        # Version 23: guard UnifiedPrefillMGKernel (SM120/SM121) IO empty-mbarrier waits
+        # to active producer warps only (prevents idle-IO-warp mbarrier phase-wrap deadlocks
+        # on swa32_pipe / 2-stage / 3-stage IO). Ada/SM89 uses the separate
+        # Sm89PrefillMGKernel selected above; bumping this shared spec-key version only
+        # invalidates cached kernels and does not establish an SM89 synchronization fix.
         23,
         key_field(
             "latent_scale_identity",

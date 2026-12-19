@@ -6,8 +6,14 @@ mbarrier still wait on the paired empty mbarrier; with ``use_swa32_pipe``
 (single producer warp) or ``blk320=False`` idle IO warps can poll a parity that
 has already wrapped 0 -> 1 -> 0 and wedge forever in SYNCS.PHASECHK.  This file
 ports the upstream stdlib AST lint standalone and also requires the compile
-spec version to be bumped for the guarded kernels.  The multi-wave GPU
-phase-wrap stress test is not runnable on the CPU-only baseline.
+spec version to be bumped for the guarded kernels.
+
+Attribution: the guarded kernel is ``UnifiedPrefillMGKernel``, which targets
+SM120/SM121.  On Ada/SM89 ``run_unified_prefill_mg`` selects the separate
+``Sm89PrefillMGKernel`` (``prefill_mg.py`` ada dispatch); the shared compile
+version bump only invalidates cached kernels and is not an SM89
+synchronization fix.  The multi-wave GPU phase-wrap stress test is not runnable
+on the CPU-only baseline.
 """
 
 from __future__ import annotations
@@ -409,6 +415,14 @@ def test_t088_prefill_mg_io_mbarrier_guards_and_spec_version():
         failures.append(
             f"prefill_mg compile spec version is {version}; guarding IO waits must bump "
             "the version to invalidate cached unguarded kernels"
+        )
+    if (
+        "from ._prefill_mg_sm89 import Sm89PrefillMGKernel" not in source
+        or "kernel_cls = Sm89PrefillMGKernel" not in source
+    ):
+        failures.append(
+            "Ada/SM89 must still dispatch to the separate Sm89PrefillMGKernel; "
+            "UnifiedPrefillMGKernel guards target SM120/SM121 only"
         )
 
     assert not failures, (
