@@ -67,6 +67,21 @@ def _mxfp8_scale_mma_nbytes(tokens: int, hidden_size: int) -> int:
     return ((int(tokens) + 127) // 128) * ((int(hidden_size) + 127) // 128) * 512
 
 
+def _validate_fallback_mxfp8_alignment(
+    *,
+    source: torch.Tensor | None,
+    fp8_values: torch.Tensor,
+    fp8_scale_mma: torch.Tensor,
+) -> None:
+    """The fallback CuTe row quantizer constructs 16-byte-assumed pointers."""
+    if source is not None and source.data_ptr() % 16 != 0:
+        raise ValueError("y must be 16-byte aligned for fallback MXFP8 quantization")
+    if fp8_values.data_ptr() % 16 != 0:
+        raise ValueError("fp8_values must be 16-byte aligned")
+    if fp8_scale_mma.data_ptr() % 16 != 0:
+        raise ValueError("fp8_scale_mma must be 16-byte aligned")
+
+
 def _validate_mxfp8_outputs(
     fp8_values: torch.Tensor | None,
     fp8_scale_mma: torch.Tensor | None,
@@ -77,6 +92,8 @@ def _validate_mxfp8_outputs(
     min_amax: float,
     forbidden_tensors: tuple[torch.Tensor | None, ...],
     lagged_mix: bool = True,
+    source: torch.Tensor | None = None,
+    fallback: bool = True,
 ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
     if (fp8_values is None) != (fp8_scale_mma is None):
         raise ValueError("fp8_values and fp8_scale_mma must be supplied together")
@@ -102,7 +119,10 @@ def _validate_mxfp8_outputs(
             f"dtype={fp8_values.dtype}, device={fp8_values.device}"
         )
     _require_contiguous(fp8_values, name="fp8_values")
-    if fp8_values.data_ptr() % 8 != 0:
+    if fallback:
+        if fp8_values.data_ptr() % 16 != 0:
+            raise ValueError("fp8_values must be 16-byte aligned")
+    elif fp8_values.data_ptr() % 8 != 0:
         raise ValueError("fp8_values must be 8-byte aligned")
     expected_scale_bytes = _mxfp8_scale_mma_nbytes(tokens, hidden_size)
     if (
@@ -116,7 +136,14 @@ def _validate_mxfp8_outputs(
             f"dtype={fp8_scale_mma.dtype}, device={fp8_scale_mma.device}"
         )
     _require_contiguous(fp8_scale_mma, name="fp8_scale_mma")
-    if fp8_scale_mma.data_ptr() % 4 != 0:
+    if fallback:
+        if fp8_scale_mma.data_ptr() % 16 != 0:
+            raise ValueError("fp8_scale_mma must be 16-byte aligned")
+        if source is not None and source.data_ptr() % 16 != 0:
+            raise ValueError(
+                "y must be 16-byte aligned for fallback MXFP8 quantization"
+            )
+    elif fp8_scale_mma.data_ptr() % 4 != 0:
         raise ValueError("fp8_scale_mma must be 4-byte aligned")
     if overlaps(fp8_values, fp8_scale_mma):
         raise ValueError("fp8_values and fp8_scale_mma must not alias")
@@ -148,7 +175,17 @@ def _run_finalize_or_mxfp8(
     write_bf16: bool = True,
     min_amax: float = 0.0,
 ) -> None:
-    if fp8_values is not None and supports_fused_finalize_mxfp8(_state):
+    use_fused_mxfp8 = fp8_values is not None and supports_fused_finalize_mxfp8(
+        _state
+    )
+    if fp8_values is not None and not use_fused_mxfp8:
+        assert fp8_scale_mma is not None
+        _validate_fallback_mxfp8_alignment(
+            source=y,
+            fp8_values=fp8_values,
+            fp8_scale_mma=fp8_scale_mma,
+        )
+    if use_fused_mxfp8:
         from . import _fused_tf32
 
         assert norm_weight is not None and fp8_scale_mma is not None
@@ -1186,6 +1223,9 @@ def _b12x_mhc_pre_impl(
         device=residual.device,
         min_amax=min_amax,
         lagged_mix=bool(_state.query.lagged_mix),
+        source=y_out,
+        fallback=fp8_values is not None
+        and not supports_fused_finalize_mxfp8(_state),
         forbidden_tensors=(
             residual,
             fn,
@@ -1609,6 +1649,9 @@ def _b12x_mhc_post_pre_impl(
         device=residual.device,
         min_amax=min_amax,
         lagged_mix=bool(_state.query.lagged_mix),
+        source=y_out,
+        fallback=fp8_values is not None
+        and not supports_fused_finalize_mxfp8(_state),
         forbidden_tensors=(
             x,
             residual,

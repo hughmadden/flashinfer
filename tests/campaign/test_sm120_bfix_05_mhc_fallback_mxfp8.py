@@ -184,10 +184,81 @@ def test_compile_mhc_declares_and_wires_fallback_mxfp8_quant(monkeypatch):
     _preparation._compile_mhc.cache_clear()
 
 
-def test_run_finalize_or_mxfp8_uses_prepared_fallback_and_rejects_non_lagged(
-    monkeypatch,
-):
-    """_run_finalize_or_mxfp8 dispatches directly to prepared fallback quantizers and rejects non-lagged MXFP8."""
+def _sliced_view(
+    numel: int, dtype: torch.dtype, *, align_mod16: int
+) -> torch.Tensor:
+    """Return a contiguous storage-offset view whose base has ``align_mod16`` mod 16."""
+    elem_size = torch.empty((), dtype=dtype).element_size()
+    storage = torch.empty(numel * elem_size + 64, dtype=torch.uint8)
+    offset = (align_mod16 - storage.data_ptr()) % 16
+    if offset == 0:
+        offset = 16
+    raw = storage[offset : offset + numel * elem_size]
+    view = raw.view(dtype)
+    assert view.is_contiguous()
+    assert view.data_ptr() % 16 == align_mod16
+    return view
+
+
+def test_fallback_mxfp8_validation_requires_16_byte_sliced_buffers():
+    """Fallback MXFP8 validation rejects slices the real 16-byte launcher rejects."""
+    tokens, hidden_size = 16, 128
+    scale_bytes = _impl._mxfp8_scale_mma_nbytes(tokens, hidden_size)
+
+    y_aligned = _sliced_view(tokens * hidden_size, torch.bfloat16, align_mod16=0).view(
+        tokens, hidden_size
+    )
+    y_misaligned = _sliced_view(
+        tokens * hidden_size, torch.bfloat16, align_mod16=2
+    ).view(tokens, hidden_size)
+    values_aligned = _sliced_view(
+        tokens * hidden_size, torch.float8_e4m3fn, align_mod16=0
+    ).view(tokens, hidden_size)
+    values_misaligned = _sliced_view(
+        tokens * hidden_size, torch.float8_e4m3fn, align_mod16=8
+    ).view(tokens, hidden_size)
+    scales_aligned = _sliced_view(scale_bytes, torch.uint8, align_mod16=0)
+    scales_misaligned = _sliced_view(scale_bytes, torch.uint8, align_mod16=4)
+    assert values_misaligned.data_ptr() % 16 == 8
+    assert scales_misaligned.data_ptr() % 16 == 4
+
+    kwargs = dict(
+        tokens=tokens,
+        hidden_size=hidden_size,
+        device=torch.device("cpu"),
+        min_amax=0.0,
+        forbidden_tensors=(),
+        lagged_mix=True,
+    )
+    with pytest.raises(ValueError, match="fp8_values must be 16-byte aligned"):
+        _impl._validate_mxfp8_outputs(
+            values_misaligned, scales_aligned, source=y_aligned, **kwargs
+        )
+    with pytest.raises(ValueError, match="fp8_scale_mma must be 16-byte aligned"):
+        _impl._validate_mxfp8_outputs(
+            values_aligned, scales_misaligned, source=y_aligned, **kwargs
+        )
+    with pytest.raises(ValueError, match="y must be 16-byte aligned"):
+        _impl._validate_mxfp8_outputs(
+            values_aligned, scales_aligned, source=y_misaligned, **kwargs
+        )
+
+    # The fused finalize path only constructs 8-byte value / 4-byte scale pointers.
+    assert _impl._validate_mxfp8_outputs(
+        values_misaligned,
+        scales_misaligned,
+        source=y_misaligned,
+        fallback=False,
+        **kwargs,
+    ) == (values_misaligned, scales_misaligned)
+    # 16-byte-aligned storage-offset slices remain valid on the fallback path.
+    assert _impl._validate_mxfp8_outputs(
+        values_aligned, scales_aligned, source=y_aligned, **kwargs
+    ) == (values_aligned, scales_aligned)
+
+
+def test_run_finalize_or_mxfp8_real_fallback_launcher_sliced_buffers(monkeypatch):
+    """Exercise the real fallback launcher closure (compile stubbed) with sliced buffers."""
     monkeypatch.setattr(
         mxfp8_rows,
         "quantize_mxfp8_rows_cute",
@@ -196,37 +267,70 @@ def test_run_finalize_or_mxfp8_uses_prepared_fallback_and_rejects_non_lagged(
         ),
     )
 
-    events: list[tuple] = []
-    y = torch.empty((16, 128), dtype=torch.bfloat16)
-    fp8_vals = torch.empty((16, 128), dtype=torch.uint8)
-    fp8_smma = torch.empty((512,), dtype=torch.uint8)
-    dummy = torch.empty((1,))
+    tokens, hidden_size = 16, 128
+    scale_bytes = _impl._mxfp8_scale_mma_nbytes(tokens, hidden_size)
+    y = _sliced_view(tokens * hidden_size, torch.bfloat16, align_mod16=0).view(
+        tokens, hidden_size
+    )
+    fp8_vals = _sliced_view(
+        tokens * hidden_size, torch.float8_e4m3fn, align_mod16=0
+    ).view(tokens, hidden_size)
+    fp8_smma = _sliced_view(scale_bytes, torch.uint8, align_mod16=0)
+    bad_vals = _sliced_view(
+        tokens * hidden_size, torch.float8_e4m3fn, align_mod16=8
+    ).view(tokens, hidden_size)
+    bad_smma = _sliced_view(scale_bytes, torch.uint8, align_mod16=4)
 
-    for min_amax, expected_key in (
-        (0.0, "fallback_mxfp8_quant_m0"),
-        (1e-4, "fallback_mxfp8_quant_m1"),
-    ):
-        events.clear()
+    raw_calls: list[tuple] = []
+
+    def _raw(*args):
+        raw_calls.append(args)
+
+    monkeypatch.setattr(mxfp8_rows, "b12x_compile", lambda *a, **kw: _raw)
+    monkeypatch.setattr(mxfp8_rows, "current_cuda_stream", lambda: 7)
+    monkeypatch.setattr(
+        mxfp8_rows.torch.cuda, "device", lambda *_a, **_kw: nullcontext()
+    )
+    monkeypatch.setattr(
+        mxfp8_rows, "raise_if_kernel_resolution_frozen", lambda *a, **kw: None
+    )
+
+    mxfp8_rows._get_compiled_mxfp8_rows_quant.cache_clear()
+    try:
+        subgroup_width, threads = mxfp8_rows.mxfp8_rows_quant_launch_options(
+            tokens, "linear"
+        )
+
+        def _real_launcher(min_amax: float):
+            return mxfp8_rows._get_compiled_mxfp8_rows_quant(
+                hidden_size,
+                torch.bfloat16,
+                subgroup_width,
+                threads,
+                "linear",
+                min_amax,
+                write_scale_rows=False,
+                device_ordinal=0,
+                sm_count=128,
+            )
+
+        events: list[tuple] = []
+        dummy = torch.empty((1,))
         state = SimpleNamespace(
             query=SimpleNamespace(
-                lagged_mix=True, has_norm_weight=True, hidden_size=128, max_tokens=16
+                lagged_mix=True,
+                has_norm_weight=True,
+                hidden_size=hidden_size,
+                max_tokens=tokens,
             ),
             config=SimpleNamespace(backend="tf32_gram_proj", projection_k_splits=2),
             launchers={
                 "finalize": lambda **kw: events.append(("finalize", kw["y"] is y)),
-                expected_key: lambda src, vals, sr, smma: events.append(
-                    (
-                        expected_key,
-                        src is y,
-                        vals is fp8_vals,
-                        sr is None,
-                        smma is fp8_smma,
-                    )
-                ),
+                "fallback_mxfp8_quant_m0": _real_launcher(0.0),
+                "fallback_mxfp8_quant_m1": _real_launcher(1e-4),
             },
         )
-        _impl._run_finalize_or_mxfp8(
-            state,
+        common = dict(
             residual=dummy,
             partials=dummy,
             scale=dummy,
@@ -237,22 +341,54 @@ def test_run_finalize_or_mxfp8_uses_prepared_fallback_and_rejects_non_lagged(
             norm_weight=dummy,
             pre_mix=dummy,
             pre_out=dummy,
-            fp8_values=fp8_vals,
-            fp8_scale_mma=fp8_smma,
             write_bf16=True,
-            min_amax=min_amax,
         )
-        assert events == [
-            ("finalize", True),
-            (expected_key, True, True, True, True),
-        ]
+
+        for bad_values, bad_scales, match in (
+            (bad_vals, fp8_smma, "fp8_values must be 16-byte aligned"),
+            (fp8_vals, bad_smma, "fp8_scale_mma must be 16-byte aligned"),
+        ):
+            events.clear()
+            raw_calls.clear()
+            with pytest.raises(ValueError, match=match):
+                _impl._run_finalize_or_mxfp8(
+                    state,
+                    **common,
+                    fp8_values=bad_values,
+                    fp8_scale_mma=bad_scales,
+                    min_amax=0.0,
+                )
+            assert events == [] and raw_calls == []
+
+        for min_amax in (0.0, 1e-4):
+            events.clear()
+            raw_calls.clear()
+            _impl._run_finalize_or_mxfp8(
+                state,
+                **common,
+                fp8_values=fp8_vals,
+                fp8_scale_mma=fp8_smma,
+                min_amax=min_amax,
+            )
+            assert events == [("finalize", True)]
+            assert len(raw_calls) == 1
+            raw = raw_calls[0]
+            assert [int(arg._pointer) for arg in raw[:4]] == [
+                y.data_ptr(),
+                fp8_vals.data_ptr(),
+                fp8_smma.data_ptr(),
+                fp8_smma.data_ptr(),
+            ]
+            assert raw[4:] == (tokens, hidden_size, 2, 7)
+    finally:
+        mxfp8_rows._get_compiled_mxfp8_rows_quant.cache_clear()
 
     with pytest.raises(ValueError, match="lagged_mix=True"):
         _impl._validate_mxfp8_outputs(
             fp8_vals,
             fp8_smma,
-            tokens=16,
-            hidden_size=128,
+            tokens=tokens,
+            hidden_size=hidden_size,
             device=fp8_vals.device,
             min_amax=1e-4,
             forbidden_tensors=(),
