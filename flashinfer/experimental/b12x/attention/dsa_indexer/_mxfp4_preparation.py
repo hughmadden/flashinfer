@@ -19,7 +19,7 @@ from b12x._lib.compiler import KernelCompileSpec, compile as b12x_compile, run_c
 from b12x._lib.program_cache import program_cache
 from b12x._lib.scratch import scratch_buffer_spec, scratch_tensor
 from b12x._lib.scratch_layout import align_up
-from b12x._lib.utils.device import current_cuda_stream
+from b12x._lib.utils.device import current_cuda_stream, require_min_compute_sms
 from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 from b12x._lib.utils.pointers import make_ptr
 from b12x.preparation import FrozenMapping
@@ -1543,6 +1543,8 @@ class MXFP4PreparedState:
             multiquery_merge_splits=compiled_merge_splits,
             kernel=compiled_kernel,
         )
+        self._fused_coop_ctas_per_group = 0
+        self._fused_coop_resident_blocks = 1
         with torch.cuda.device(caps.device):
             load_programs(programs)
             if not caps.candidate_topk_blocks and self.multiquery_dense is None:
@@ -1551,12 +1553,19 @@ class MXFP4PreparedState:
                 launcher = programs.fused
                 if isinstance(launcher, DeferredCuTeKernel):
                     launcher = launcher._load()
-                _check_mxfp4_cooperative_residency(
+                capacity = _check_mxfp4_cooperative_residency(
                     compiled_kernel,
                     launcher,
                     num_rows=caps.max_q_rows,
                     num_sms=eff_sms,
                 )
+                if compiled_kernel is not None and compiled_kernel.coop_merge_possible:
+                    self._fused_coop_ctas_per_group = int(
+                        compiled_kernel.ctas_per_group
+                    )
+                    self._fused_coop_resident_blocks = max(
+                        1, min(int(capacity), int(compiled_kernel.coop_resident_blocks))
+                    )
 
     @property
     def inner(self):
@@ -1798,6 +1807,18 @@ class MXFP4PreparedState:
                 if self.programs.merge is not None:
                     run_compiled(self.programs.merge, (*binding.merge_args, stream))
             else:
+                if self._fused_coop_ctas_per_group > 0 and rows > 0:
+                    required_sms = (
+                        int(rows) * self._fused_coop_ctas_per_group
+                        + self._fused_coop_resident_blocks
+                        - 1
+                    ) // self._fused_coop_resident_blocks
+                    require_min_compute_sms(
+                        required_sms,
+                        device=self.caps.device,
+                        stream=stream,
+                        owner="DSAFusedIndexerKernel (MXFP4)",
+                    )
                 if self.programs.reset is not None:
                     run_compiled(
                         self.programs.reset, (binding.args[12], Int32(rows), stream)

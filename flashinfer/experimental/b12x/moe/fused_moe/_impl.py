@@ -82,7 +82,14 @@ from b12x.moe._shared.kernels.micro.config import (
     _direct_k_segments_for_k,
     _direct_k_segments_supported,
 )
-from b12x.moe._shared.kernels.micro.kernel import MoEMicroKernelBackend
+from b12x.moe._shared.kernels.dynamic.kernel import (
+    attach_dynamic_cooperative_meta,
+    require_dynamic_min_compute_sms,
+)
+from b12x.moe._shared.kernels.micro.kernel import (
+    MoEMicroKernelBackend,
+    attach_micro_cooperative_meta,
+)
 from b12x.moe._shared.execution import (
     MoEExecutionPlan,
     MoERegime,
@@ -14175,6 +14182,7 @@ def _get_micro_kernel(
     if reuse_compiled:
         cached = _MICRO_KERNEL_CACHE.get(cache_key)
         if cached is not None:
+            attach_micro_cooperative_meta(cached, kernel)
             return cached, kernel.grid_x
 
     def dummy(dt):
@@ -14237,6 +14245,7 @@ def _get_micro_kernel(
             _DIRECT_MICRO_SHAPE_ATTR,
             cache_key,
         )
+    attach_micro_cooperative_meta(compiled, kernel)
 
     if reuse_compiled:
         _MICRO_KERNEL_CACHE[cache_key] = compiled
@@ -15239,6 +15248,7 @@ def _get_dynamic_kernel(
     if reuse_compiled:
         cached = _DYNAMIC_KERNEL_CACHE.get(cache_key)
         if cached is not None:
+            attach_dynamic_cooperative_meta(cached, kernel)
             return cached, mac
 
     if is_byte_container:
@@ -15607,6 +15617,7 @@ def _get_dynamic_kernel(
         dsl_compile_options=dsl_compile_options,
     )
 
+    attach_dynamic_cooperative_meta(compiled, kernel)
     if reuse_compiled:
         _DYNAMIC_KERNEL_CACHE[cache_key] = compiled
     return compiled, mac
@@ -16179,6 +16190,19 @@ def _launch_dynamic_flat(
         if prequantized_input and scale_flat.ndim >= 2
         else int(k) // 32
     )
+    launch_stream = current_cuda_stream()
+    require_dynamic_min_compute_sms(
+        compiled,
+        max_active_clusters=mac,
+        reserve_sms=reserve_sms,
+        device=a.device,
+        stream=launch_stream,
+        uses_cooperative_frontend=(
+            not external_route_plan and split_phase_launch != 2
+        ),
+        ctas_per_sm=blocks_per_sm,
+        external_materialized_fc1=bool(materialize_intermediate),
+    )
     compiled(
         _gptr(cutlass.Float8E4M3FN if prequantized_input else cutlass.BFloat16, a),
         _gptr(ids_cutlass_dtype, flat_ids, ids_align),
@@ -16246,7 +16270,7 @@ def _launch_dynamic_flat(
         int(bool(skip_zero_scatter)),
         a_row_stride_bytes,
         sfa_row_stride_bytes,
-        current_cuda_stream(),
+        launch_stream,
         *(
             (
                 _gptr(cutlass.Uint8, trellis_lut_tensor),
@@ -17165,6 +17189,7 @@ def _launch_compact_micro_flat(
                 barrier_epoch=barrier_epoch,
                 m=m,
                 grid_x=grid_x,
+                cooperative=False,
             )
         return
     compiled, grid_x = _get_micro_kernel(
@@ -17218,6 +17243,7 @@ def _launch_compact_micro_flat(
         grid_x=grid_x,
         trellis_lut=trellis_lut,
         trellis_rotations=trellis_rotations,
+        cooperative=True,
     )
 
 

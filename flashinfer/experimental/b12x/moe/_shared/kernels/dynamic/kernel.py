@@ -73,6 +73,7 @@ from b12x._lib.intrinsics.quantization import quantize_block_fp8_mx
 from b12x._lib.intrinsics.atomics import scatter_add_bf16x2
 from b12x._lib.intrinsics.atomics import scatter_add_v4_bf16x2
 from b12x._lib.intrinsics.memory import shared_ptr_to_u32
+from b12x._lib.utils.device import require_min_compute_sms
 from b12x._lib.utils.scale_layout import sm120_make_smem_layout_sfa
 from b12x._lib.utils.scale_layout import sm120_make_smem_layout_sfb
 from b12x._lib.intrinsics.memory import st_global_f32
@@ -192,6 +193,99 @@ def _compute_dynamic_frontend_clusters(
     if external_materialized_fc1 and int(max_active_clusters) > 8:
         return int(max_active_clusters) - 8
     return int(max_active_clusters)
+
+
+_DYNAMIC_COOP_META_ATTR = "_b12x_dynamic_coop_meta"
+
+
+def attach_dynamic_cooperative_meta(
+    compiled,
+    kernel: "MoEDynamicKernelBackend",
+    *,
+    uses_cooperative_frontend: bool | None = None,
+):
+    """Attach cooperative-frontend SM-residency metadata to a compiled dynamic handle."""
+    ctas_per_sm = _dynamic_reserve_ctas_per_sm(
+        w4a8_repacked=kernel.w4a8_repacked,
+        w4a8_n64_repacked=kernel.w4a8_n64_repacked,
+        tile_m=kernel.tile_shape_mnk[0],
+    )
+    uses_coop = (
+        bool(not kernel.external_full_route_plan and kernel.split_phase_launch != 2)
+        if uses_cooperative_frontend is None
+        else bool(uses_cooperative_frontend)
+    )
+    cluster_size = int(kernel.cluster_shape_mn[0]) * int(kernel.cluster_shape_mn[1])
+    meta = (
+        uses_coop,
+        int(ctas_per_sm),
+        bool(kernel.external_materialized_fc1),
+        max(1, cluster_size),
+    )
+    try:
+        setattr(compiled, _DYNAMIC_COOP_META_ATTR, meta)
+    except (AttributeError, TypeError):
+        pass
+    return compiled
+
+
+def require_dynamic_min_compute_sms(
+    compiled,
+    *,
+    max_active_clusters: int,
+    reserve_sms: int | None = None,
+    device=None,
+    stream=None,
+    owner: str = "MoEDynamicKernelBackend",
+    uses_cooperative_frontend: bool | None = None,
+    ctas_per_sm: int | None = None,
+    external_materialized_fc1: bool | None = None,
+) -> int:
+    """Enforce active SM co-residency and record ``min_compute_sms`` for dynamic MoE."""
+    meta = (
+        compiled.__dict__.get(_DYNAMIC_COOP_META_ATTR)
+        if hasattr(compiled, "__dict__")
+        else getattr(compiled, _DYNAMIC_COOP_META_ATTR, None)
+    )
+    if meta is not None:
+        uses_coop, resolved_ctas_per_sm, resolved_ext_fc1, cluster_size = meta
+    else:
+        uses_coop = (
+            True
+            if uses_cooperative_frontend is None
+            else bool(uses_cooperative_frontend)
+        )
+        resolved_ctas_per_sm = max(1, int(1 if ctas_per_sm is None else ctas_per_sm))
+        resolved_ext_fc1 = bool(
+            False if external_materialized_fc1 is None else external_materialized_fc1
+        )
+        cluster_size = 1
+    if not uses_coop:
+        return 0
+    scaled_reserve = (
+        0
+        if reserve_sms is None
+        else (
+            int(reserve_sms) * resolved_ctas_per_sm
+            if resolved_ctas_per_sm > 1
+            else int(reserve_sms)
+        )
+    )
+    if scaled_reserve > 0:
+        frontend_clusters = max(1, int(max_active_clusters) - scaled_reserve)
+    elif scaled_reserve == 0 and resolved_ext_fc1 and int(max_active_clusters) > 8:
+        frontend_clusters = int(max_active_clusters) - 8
+    else:
+        frontend_clusters = int(max_active_clusters)
+    total_ctas = frontend_clusters * cluster_size
+    required_sms = (total_ctas + resolved_ctas_per_sm - 1) // resolved_ctas_per_sm
+    require_min_compute_sms(
+        required_sms,
+        device=device,
+        stream=stream,
+        owner=owner,
+    )
+    return required_sms
 
 
 class MoEDynamicKernelBackend:

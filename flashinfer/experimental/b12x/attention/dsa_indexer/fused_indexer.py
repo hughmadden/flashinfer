@@ -33,7 +33,11 @@ from b12x._lib.scratch import (
     scratch_buffer_spec,
     scratch_tensor,
 )
-from b12x._lib.utils.device import current_cuda_stream, effective_cooperative_sms
+from b12x._lib.utils.device import (
+    current_cuda_stream,
+    effective_cooperative_sms,
+    require_min_compute_sms,
+)
 
 # Kept in lock-step with the source kernels we fuse.
 from b12x.attention.dsa_indexer._tuning import (
@@ -6311,6 +6315,28 @@ def _can_vectorize_q_load(q_bytes: torch.Tensor) -> bool:
     )
 
 
+def require_fused_indexer_min_compute_sms(
+    *,
+    rows: int,
+    ctas_per_group: int,
+    coop_resident_blocks: int = 1,
+    device: torch.device | int | str | None = None,
+    stream: object | None = None,
+    owner: str = "DSAFusedIndexerKernel",
+) -> int:
+    """Enforce active SM co-residency and record ``min_compute_sms`` for cooperative fused indexer."""
+    blocks_per_sm = max(1, int(coop_resident_blocks))
+    total_ctas = int(rows) * int(ctas_per_group)
+    required_sms = (total_ctas + blocks_per_sm - 1) // blocks_per_sm
+    require_min_compute_sms(
+        required_sms,
+        device=device,
+        stream=stream,
+        owner=owner,
+    )
+    return required_sms
+
+
 def run_fused_paged_indexer(
     *,
     q_bytes: torch.Tensor,  # uint8 view of fp8 q, [rows, heads, 128]
@@ -6429,6 +6455,7 @@ def run_fused_paged_indexer(
     # k_start/k_end are constexpr-dead in the PAGED kernel. Reuse the existing
     # int32 row metadata instead of capturing a pointless zero-fill kernel.
     unused_k_bounds = seqlens
+    launch_stream = current_cuda_stream()
     args = (
         _to_kernel_tensor(q_bytes, cutlass.Uint8, assumed_align=4),
         _to_kernel_tensor(weights, cutlass.Float32, assumed_align=4),
@@ -6443,9 +6470,17 @@ def run_fused_paged_indexer(
         _to_kernel_tensor(pack_v, cutlass.Float32, assumed_align=4),
         _to_kernel_tensor(pack_i, cutlass.Int32, assumed_align=4),
         _to_kernel_tensor(state, cutlass.Int32, assumed_align=4),
-        current_cuda_stream(),
+        launch_stream,
     )
     if launcher is not None:
+        if rows > 0 and ctas_per_group > 1 and int(merge_threshold) < _FORCE_LAST_CTA:
+            require_fused_indexer_min_compute_sms(
+                rows=rows,
+                ctas_per_group=ctas_per_group,
+                device=dev,
+                stream=launch_stream,
+                owner="DSAFusedIndexerKernel",
+            )
         _launch_fused(None, args, (), (), launcher=launcher)
         return out_i, out_v
     # Real dim-0 byte stride of the K-quant tensor: the packed paged cache interleaves
@@ -6469,6 +6504,15 @@ def run_fused_paged_indexer(
         vectorized_q_load=vectorized_q_load,
         q_row_stride_bytes=q_row_stride_bytes,
     )
+    if rows > 0 and kernel.coop_merge_possible:
+        require_fused_indexer_min_compute_sms(
+            rows=rows,
+            ctas_per_group=ctas_per_group,
+            coop_resident_blocks=kernel.coop_resident_blocks,
+            device=dev,
+            stream=launch_stream,
+            owner="DSAFusedIndexerKernel",
+        )
     key_tensors = [
         ("q", q_bytes),
         ("w", weights),

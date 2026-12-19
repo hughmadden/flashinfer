@@ -100,6 +100,8 @@ def require_min_compute_sms(
     required = int(required_sms)
     if required <= 0:
         raise ValueError(f"{owner} requires a positive CTA count, got {required}")
+    if _compile_only_launches_active():
+        return
     if available_sms is not None:
         active_sms: int | None = get_active_sm_count(
             device, stream=stream, available_sms=available_sms
@@ -130,6 +132,16 @@ def _offline_compile_active() -> bool:
         compiler is not None
         and getattr(compiler, "_OFFLINE_COMPILE_DEVICE_ORDINAL", None) is not None
     )
+
+
+def _compile_only_launches_active() -> bool:
+    compile_plan = sys.modules.get("b12x._lib.compile_plan") or sys.modules.get(
+        "flashinfer.experimental.b12x._lib.compile_plan"
+    )
+    if compile_plan is None:
+        return False
+    checker = getattr(compile_plan, "compile_only_launches_enabled", None)
+    return bool(checker is not None and checker())
 
 
 def _normalize_cuda_device(

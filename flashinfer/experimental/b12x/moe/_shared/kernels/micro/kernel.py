@@ -59,6 +59,7 @@ from b12x._lib.intrinsics.conversion import quant_dequant_2
 from b12x._lib.intrinsics.quantization import quant_dequant_e4m3_2
 from b12x._lib.intrinsics.atomics import red_add_global_f32
 from b12x._lib.intrinsics.sync import spin_wait_global_eq_i32
+from b12x._lib.utils.device import require_min_compute_sms
 from b12x._lib.intrinsics.memory import st_global_f32
 from b12x._lib.intrinsics.atomics import st_global_i32
 from b12x._lib.intrinsics.sync import st_global_release_i32
@@ -93,6 +94,18 @@ from b12x.moe._shared.kernels.micro.sync import (
     _token_publish_fc1_ready,
     _token_wait_fc1_ready,
 )
+
+
+_MICRO_COOP_META_ATTR = "_b12x_micro_compile_time_phase"
+
+
+def attach_micro_cooperative_meta(compiled, kernel: "MoEMicroKernelBackend"):
+    """Attach compile-time phase metadata to a compiled micro MoE handle."""
+    try:
+        setattr(compiled, _MICRO_COOP_META_ATTR, int(kernel.compile_time_phase))
+    except (AttributeError, TypeError):
+        pass
+    return compiled
 
 
 class MoEMicroKernelBackend:
@@ -6083,12 +6096,29 @@ class MoEMicroKernelBackend:
         grid_x: int,
         trellis_lut: torch.Tensor | None = None,
         trellis_rotations: torch.Tensor | None = None,
+        cooperative: bool | None = None,
     ):
         def ptr(dt, t):
             return make_ptr(dt, t.data_ptr(), cute.AddressSpace.gmem, assumed_align=16)
 
         ids_dtype = cutlass.Int64 if topk_ids.dtype == torch.int64 else cutlass.Int32
         stream = current_cuda_stream()
+        if cooperative is None:
+            phase = (
+                compiled_fn.__dict__.get(_MICRO_COOP_META_ATTR)
+                if hasattr(compiled_fn, "__dict__")
+                else getattr(compiled_fn, _MICRO_COOP_META_ATTR, None)
+            )
+            is_cooperative = True if phase is None else int(phase) == 0
+        else:
+            is_cooperative = bool(cooperative)
+        if is_cooperative:
+            require_min_compute_sms(
+                int(grid_x),
+                device=x.device,
+                stream=stream,
+                owner="MoEMicroKernelBackend",
+            )
 
         compiled_fn(
             ptr(cutlass.BFloat16, x),

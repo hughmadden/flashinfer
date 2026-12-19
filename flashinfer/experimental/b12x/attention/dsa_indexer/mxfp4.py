@@ -53,7 +53,11 @@ from b12x._lib.intrinsics.atomics import (
 from b12x._lib.intrinsics.sync import threadfence
 from ..._lib.runtime_control import raise_if_kernel_resolution_frozen
 from b12x._lib.sm80_pipeline import target_is_pre_hopper
-from b12x._lib.utils.device import current_cuda_stream, effective_cooperative_sms
+from b12x._lib.utils.device import (
+    current_cuda_stream,
+    effective_cooperative_sms,
+    require_min_compute_sms,
+)
 from b12x._lib.utils.pointers import make_ptr
 from ._mxfp4_tuning import SM89_DSA_F16_MMA_ENV, sm89_dsa_f16_mma_enabled
 
@@ -2193,6 +2197,7 @@ class _PreparedFusedMXFP4:
     rows: int
     reset_launcher: object
     reset_args: tuple
+    coop_required_sms: int = 0
 
     @property
     def __b12x_dependencies__(self):
@@ -2213,6 +2218,13 @@ class _PreparedFusedMXFP4:
 
         with torch.cuda.device(self.scratch[-1].device):
             stream = current_cuda_stream()
+            if self.coop_required_sms > 0:
+                require_min_compute_sms(
+                    self.coop_required_sms,
+                    device=self.scratch[-1].device,
+                    stream=stream,
+                    owner="DSAFusedIndexerKernel (MXFP4)",
+                )
             if self.reset_launcher is not None:
                 run_compiled(
                     self.reset_launcher, (self.reset_args[0], Int32(self.rows), stream)
@@ -2505,7 +2517,15 @@ def prepare_fused_mxfp4(
                 "attention.indexer.fused_indexer", 19, key
             ),
         )
-        _check_mxfp4_cooperative_residency(kernel, launcher, num_rows=rows, num_sms=sms)
+        capacity = _check_mxfp4_cooperative_residency(
+            kernel, launcher, num_rows=rows, num_sms=sms
+        )
+        coop_required_sms = 0
+        if kernel.coop_merge_possible:
+            budget = max(1, min(int(capacity), int(kernel.coop_resident_blocks)))
+            coop_required_sms = (
+                rows * int(kernel.ctas_per_group) + budget - 1
+            ) // budget
         reset_launcher = None
         reset_args = ()
         if kernel.merge_in_kernel and not kernel.self_reset:
@@ -2545,6 +2565,7 @@ def prepare_fused_mxfp4(
         rows,
         reset_launcher,
         reset_args,
+        coop_required_sms=coop_required_sms,
     )
     prepared()
     return prepared

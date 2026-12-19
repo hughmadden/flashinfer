@@ -81,6 +81,10 @@ from b12x._lib.compiler import (
 from b12x._lib.compile_plan import attach_programs, program_keys
 from b12x._lib.program_cache import program_cache
 from b12x._lib.scratch import scratch_buffer_spec, scratch_tensor
+from b12x.moe._shared.kernels.dynamic.kernel import (
+    attach_dynamic_cooperative_meta,
+    require_dynamic_min_compute_sms,
+)
 from b12x.moe._shared.p8.kernels.route_hoist_dynamic import P8DynamicKernelBackend
 from b12x.moe._shared.p8.kernels.w4a8_launch import P8DynamicMoEW4A8Launch
 from b12x.moe.fused_moe._impl import (
@@ -130,6 +134,8 @@ class _CompiledArm:
     materialized: bool
     mac: int
     fp16_route_output: bool = False
+    uses_cooperative_frontend: bool = True
+    external_materialized_fc1: bool = False
 
 
 @dataclass(frozen=True)
@@ -483,6 +489,20 @@ def _build_arm(spec: P8ProgramSpec, key: tuple) -> _CompiledArm:
         ),
         # Every arm is a pure function of this key.
     )
+    uses_coop = (
+        not (
+            kernel._use_grouped_rp2_decode()
+            or kernel._use_grouped_m16_1plane()
+            or kernel._use_grouped_m64_prefill()
+        )
+        and not getattr(kernel, "external_full_route_plan", False)
+        and getattr(kernel, "split_phase_launch", 0) != 2
+    )
+    attach_dynamic_cooperative_meta(
+        compiled,
+        kernel,
+        uses_cooperative_frontend=uses_coop,
+    )
     return attach_programs(
         _CompiledArm(
             compiled=compiled,
@@ -490,6 +510,10 @@ def _build_arm(spec: P8ProgramSpec, key: tuple) -> _CompiledArm:
             materialized=materialized,
             mac=mac,
             fp16_route_output=fp16_route,
+            uses_cooperative_frontend=uses_coop,
+            external_materialized_fc1=bool(
+                getattr(kernel, "external_materialized_fc1", False)
+            ),
         ),
         compiled,
     )
@@ -1660,6 +1684,18 @@ class P8NativeTPMoE:
         x_in = packed_a if x is None else x
         flat_ids = topk_ids.reshape(-1)
         flat_weights = topk_weights.reshape(-1)
+        launch_stream = current_cuda_stream()
+        require_dynamic_min_compute_sms(
+            arm.compiled,
+            max_active_clusters=launch_mac,
+            reserve_sms=0,
+            device=self.device,
+            stream=launch_stream,
+            owner="P8DynamicKernelBackend",
+            uses_cooperative_frontend=arm.uses_cooperative_frontend,
+            ctas_per_sm=1,
+            external_materialized_fc1=arm.external_materialized_fc1,
+        )
         arm.compiled(
             _gptr(cutlass.BFloat16, x_in),
             _gptr(cutlass.Int32, flat_ids, 4),
@@ -1716,7 +1752,7 @@ class P8NativeTPMoE:
             mode_flags,
             0,
             0,
-            current_cuda_stream(),
+            launch_stream,
             _gptr(cutlass.Uint8, self.zero_lut),
             _gptr(cutlass.Float16, self.scale_component_packed),
             expert_rate_ptr=_gptr(cutlass.Int32, self.expert_rate, 4),
@@ -2067,6 +2103,18 @@ class P8NativeTPMoE:
                     f"P8 native launch requires contiguous {_expected_dtype} {_tbl_name} on "
                     f"{self.device}; got {_tbl.dtype} on {_tbl.device}"
                 )
+        launch_stream = current_cuda_stream()
+        require_dynamic_min_compute_sms(
+            arm.compiled,
+            max_active_clusters=launch_mac,
+            reserve_sms=0,
+            device=self.device,
+            stream=launch_stream,
+            owner="P8DynamicKernelBackend",
+            uses_cooperative_frontend=arm.uses_cooperative_frontend,
+            ctas_per_sm=1,
+            external_materialized_fc1=arm.external_materialized_fc1,
+        )
         arm.compiled(
             _gptr(cutlass.BFloat16, x),
             _gptr(cutlass.Int32, flat_ids, 4),
@@ -2128,7 +2176,7 @@ class P8NativeTPMoE:
             int(bool(skip_zero_scatter)),
             0,
             0,
-            current_cuda_stream(),
+            launch_stream,
             _gptr(cutlass.Uint8, self.zero_lut),
             _gptr(cutlass.Float16, self.scale_component_packed),
             expert_rate_ptr=_gptr(cutlass.Int32, self.expert_rate, 4),
