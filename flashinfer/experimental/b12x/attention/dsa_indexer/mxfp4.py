@@ -3353,13 +3353,19 @@ def _radix_select_u16_to_slots(
     """Select exact top-k valid (> -inf) slots from BF16 raw uint16 values.
 
     Uses a 4-bank replicated 256-bin histogram (``hist`` needs 1025 int32s or
-    uint16s when ``n_total < 65536``) and warp-aggregated emits to eliminate
-    SMEM atomic serialization. Returns ``(selected_count, cutoff_ordered_u16)``.
+    uint16s when ``n_total < 65536``) to find the exact 16-bit cutoff and tie
+    quota, then sweeps ``0..n_total-1`` in ascending index order with
+    warp-ballot prefix sums.  Equal-score cutoff ties are therefore resolved
+    canonically in favour of the lowest index (never CTA/warp arrival order)
+    and the emitted slot order is deterministic.  Returns ``(selected_count,
+    cutoff_ordered_u16)``.
     """
     hist_addr = shared_ptr_to_u32(hist.iterator)
     scalars_addr = shared_ptr_to_u32(scalars.iterator)
+    warp = tx >> Int32(5)
     lane = tx % Int32(32)
-    bank = (tx // Int32(32)) & Int32(3)
+    num_warps = threads // 32
+    bank = warp & Int32(3)
     bank_addr = hist_addr + bank * Int32(512 if hist_u16 else 1024)
     lt_mask = (Uint32(1) << Uint32(lane)) - Uint32(1)
 
@@ -3426,11 +3432,14 @@ def _radix_select_u16_to_slots(
     valid_total = _smem_ld_i32(scalars_addr, Int32(3))
     out_count = Int32(topk)
     cutoff_key = Uint32(0x007F)
+
     if valid_total <= Int32(topk):
+        # Ascending deterministic emit of every valid slot.
+        buf = Int32(0)
         base = Int32(0)
         while base < n_total:
             i = base + tx
-            acc = False
+            sel = False
             if i < n_total:
                 raw_v = Uint32(vals_u16[base_offset + Int64(i)])
                 if cutlass.const_expr(packed_u32):
@@ -3445,20 +3454,36 @@ def _radix_select_u16_to_slots(
                             key = Uint32(0xFFFF)
                     elif i == priority_index:
                         key = Uint32(0xFFFF)
-                acc = key > Uint32(0x007F)
-            mask = cute.arch.vote_ballot_sync(acc)
-            wn = Int32(cute.arch.popc(mask))
-            wbase = Int32(0)
-            if (lane == Int32(0)) & (wn > Int32(0)):
-                wbase = _smem_xadd_i32(scalars_addr, Int32(0), wn)
-            wbase = cute.arch.shuffle_sync(wbase, Int32(0))
-            if acc:
-                pos = wbase + Int32(cute.arch.popc(mask & lt_mask))
+                sel = key > Uint32(0x007F)
+            m = cute.arch.vote_ballot_sync(sel)
+            w_cnt = Int32(cute.arch.popc(m))
+            h_base = buf * Int32(num_warps)
+            if lane == Int32(0):
+                if cutlass.const_expr(hist_u16):
+                    hist[h_base + warp] = Uint16(w_cnt)
+                else:
+                    hist[h_base + warp] = w_cnt
+            cute.arch.sync_threads()
+            if tx == Int32(0):
+                acc = _smem_ld_i32(scalars_addr, Int32(0))
+                for w in cutlass.range_constexpr(num_warps):
+                    wc = Int32(hist[h_base + Int32(w)])
+                    if cutlass.const_expr(hist_u16):
+                        hist[h_base + Int32(w)] = Uint16(acc)
+                    else:
+                        hist[h_base + Int32(w)] = acc
+                    acc += wc
+                _smem_st_i32(scalars_addr, Int32(0), acc)
+            cute.arch.sync_threads()
+            w_base = Int32(hist[h_base + warp])
+            if sel:
+                pos = w_base + Int32(cute.arch.popc(m & lt_mask))
                 if pos < Int32(topk):
                     if cutlass.const_expr(slots_u16):
                         out_slots[pos] = Uint16(i)
                     else:
                         out_slots[pos] = i
+            buf = Int32(1) - buf
             base += Int32(threads)
         cute.arch.sync_threads()
         out_count = valid_total
@@ -3472,11 +3497,10 @@ def _radix_select_u16_to_slots(
                 hist[tx + Int32(z * threads)] = Int32(0)
         cute.arch.sync_threads()
 
-        # Fused Round 1 warp-aggregated emit (hi > pivot_hi) + Round 2 4-bank hist.
+        # Round 2 histogram: low byte bins for keys with hi == pivot_hi.
         base = Int32(0)
         while base < n_total:
             i = base + tx
-            acc_gt = False
             if i < n_total:
                 raw_v = Uint32(vals_u16[base_offset + Int64(i)])
                 if cutlass.const_expr(packed_u32):
@@ -3493,28 +3517,13 @@ def _radix_select_u16_to_slots(
                         key = Uint32(0xFFFF)
                 if key > Uint32(0x007F):
                     hi = Int32(key >> Uint32(8))
-                    if hi > pivot_hi:
-                        acc_gt = True
-                    elif hi == pivot_hi:
+                    if hi == pivot_hi:
                         if cutlass.const_expr(hist_u16):
                             _smem_red_u16(bank_addr, Int32(key & Uint32(0xFF)))
                         else:
                             _smem_red_i32(
                                 bank_addr, Int32(key & Uint32(0xFF)), Int32(1)
                             )
-            mask = cute.arch.vote_ballot_sync(acc_gt)
-            wn = Int32(cute.arch.popc(mask))
-            wbase = Int32(0)
-            if (lane == Int32(0)) & (wn > Int32(0)):
-                wbase = _smem_xadd_i32(scalars_addr, Int32(0), wn)
-            wbase = cute.arch.shuffle_sync(wbase, Int32(0))
-            if acc_gt:
-                pos = wbase + Int32(cute.arch.popc(mask & lt_mask))
-                if pos < Int32(topk):
-                    if cutlass.const_expr(slots_u16):
-                        out_slots[pos] = Uint16(i)
-                    else:
-                        out_slots[pos] = i
             base += Int32(threads)
         cute.arch.sync_threads()
 
@@ -3543,12 +3552,16 @@ def _radix_select_u16_to_slots(
 
         pivot_lo = _smem_ld_i32(scalars_addr, Int32(1))
         cutoff_key = (Uint32(pivot_hi) << Uint32(8)) | Uint32(pivot_lo)
-        # Round 2 warp-aggregated emit (lo > pivot_lo and exact tie count).
+        # Single ascending pass emits all > cutoff keys plus the first
+        # `scalars[2]` cutoff ties in index order. Prefix sums are computed by
+        # tx==0 into a double-buffered warp-count region of ``hist`` so no
+        # arrival-order atomics are involved.
+        buf = Int32(0)
         base = Int32(0)
         while base < n_total:
             i = base + tx
-            acc_gt = False
-            acc_eq = False
+            is_gt = False
+            is_eq = False
             if i < n_total:
                 raw_v = Uint32(vals_u16[base_offset + Int64(i)])
                 if cutlass.const_expr(packed_u32):
@@ -3563,37 +3576,58 @@ def _radix_select_u16_to_slots(
                             key = Uint32(0xFFFF)
                     elif i == priority_index:
                         key = Uint32(0xFFFF)
-                if (key > Uint32(0x007F)) & (Int32(key >> Uint32(8)) == pivot_hi):
-                    lo = Int32(key & Uint32(0xFF))
-                    acc_gt = lo > pivot_lo
-                    acc_eq = lo == pivot_lo
-            m_gt = cute.arch.vote_ballot_sync(acc_gt)
-            n_gt = Int32(cute.arch.popc(m_gt))
-            b_gt = Int32(0)
-            if (lane == Int32(0)) & (n_gt > Int32(0)):
-                b_gt = _smem_xadd_i32(scalars_addr, Int32(0), n_gt)
-            b_gt = cute.arch.shuffle_sync(b_gt, Int32(0))
-            if acc_gt:
-                pos = b_gt + Int32(cute.arch.popc(m_gt & lt_mask))
+                if key > cutoff_key:
+                    is_gt = True
+                elif key == cutoff_key:
+                    is_eq = True
+            m_gt = cute.arch.vote_ballot_sync(is_gt)
+            m_eq = cute.arch.vote_ballot_sync(is_eq)
+            w_gt = Int32(cute.arch.popc(m_gt))
+            w_eq = Int32(cute.arch.popc(m_eq))
+            h_base = buf * Int32(2 * num_warps)
+            if lane == Int32(0):
+                if cutlass.const_expr(hist_u16):
+                    hist[h_base + warp] = Uint16(w_gt)
+                    hist[h_base + Int32(num_warps) + warp] = Uint16(w_eq)
+                else:
+                    hist[h_base + warp] = w_gt
+                    hist[h_base + Int32(num_warps) + warp] = w_eq
+            cute.arch.sync_threads()
+            if tx == Int32(0):
+                acc = _smem_ld_i32(scalars_addr, Int32(0))
+                eq_rem = _smem_ld_i32(scalars_addr, Int32(2))
+                for w in cutlass.range_constexpr(num_warps):
+                    wg = Int32(hist[h_base + Int32(w)])
+                    we = Int32(hist[h_base + Int32(num_warps) + Int32(w)])
+                    we_take = cutlass.min(we, eq_rem)
+                    if cutlass.const_expr(hist_u16):
+                        hist[h_base + Int32(w)] = Uint16(acc)
+                        hist[h_base + Int32(num_warps) + Int32(w)] = Uint16(we_take)
+                    else:
+                        hist[h_base + Int32(w)] = acc
+                        hist[h_base + Int32(num_warps) + Int32(w)] = we_take
+                    acc += wg + we_take
+                    eq_rem -= we_take
+                _smem_st_i32(scalars_addr, Int32(0), acc)
+                _smem_st_i32(scalars_addr, Int32(2), eq_rem)
+            cute.arch.sync_threads()
+            w_base = Int32(hist[h_base + warp])
+            w_eq_take = Int32(hist[h_base + Int32(num_warps) + warp])
+            take_eq = is_eq & (Int32(cute.arch.popc(m_eq & lt_mask)) < w_eq_take)
+            sel = is_gt | take_eq
+            m_sel = cute.arch.vote_ballot_sync(sel)
+            if sel:
+                pos = w_base + Int32(cute.arch.popc(m_sel & lt_mask))
                 if pos < Int32(topk):
                     if cutlass.const_expr(slots_u16):
                         out_slots[pos] = Uint16(i)
                     else:
                         out_slots[pos] = i
-            m_eq = cute.arch.vote_ballot_sync(acc_eq)
-            n_eq = Int32(cute.arch.popc(m_eq))
-            old_rem = Int32(0)
-            if (lane == Int32(0)) & (n_eq > Int32(0)):
-                old_rem = _smem_xadd_i32(scalars_addr, Int32(2), -n_eq)
-            old_rem = cute.arch.shuffle_sync(old_rem, Int32(0))
-            if acc_eq:
-                rem_slot = old_rem - Int32(cute.arch.popc(m_eq & lt_mask))
-                if rem_slot > Int32(0):
-                    if cutlass.const_expr(slots_u16):
-                        out_slots[Int32(topk) - rem_slot] = Uint16(i)
-                    else:
-                        out_slots[Int32(topk) - rem_slot] = i
-            base += Int32(threads)
+            if _smem_ld_i32(scalars_addr, Int32(0)) >= Int32(topk):
+                base = n_total
+            else:
+                buf = Int32(1) - buf
+                base += Int32(threads)
         cute.arch.sync_threads()
     return out_count, cutoff_key
 
