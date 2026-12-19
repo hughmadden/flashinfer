@@ -8,7 +8,7 @@ scales and CSF-expanded scales) with zero row/column padding so TP8
 Two regimes share the exact same weight/scale representation and contract:
 
 * **Decode / verify** (``num_tokens <= B12X_SM89_MOE_PREFILL_THRESHOLD``,
-  default 96): adapted from the proven 95.5%-BW swap-AB SM89 kernel.
+  default 256): adapted from the proven 95.5%-BW swap-AB SM89 kernel.
   - FC1: one CTA per ``(32 intermediate cols, 16-route group, k_split)`` with
     4 warps/CTA, 2-stage K32 register software pipelining, and inter-CTA
     ``k_split=2`` (for ``M <= 8``, lock-free L2 partial handoff, 95% SM fill
@@ -19,9 +19,10 @@ Two regimes share the exact same weight/scale representation and contract:
     K-split for larger K, writing ordered FP32 route partials.
   - Top-K reduction: deterministic ascending-slot FP32 weighted sum to BF16/FP16
     (or raw unweighted route outputs when ``output_layout == "routes"``).
-  - Controlled by ``B12X_SM89_MOE_MMA=f16|fp8`` (default ``f16``: exact
-    ``cvt.rn.f16x2.e4m3x2`` + 2x ``mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32``
-    + FP32 UE8M0 scale promotion).
+  - Controlled by ``B12X_SM89_MOE_MMA=f16|fp8`` (default ``fp8``: E2M1→E4M3
+    fragment relabeling + ``mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32``
+    (``_mma_m16n8k32_f32_e4m3``) + FP32 UE8M0 scale promotion; ``f16`` uses exact
+    ``cvt.rn.f16x2.e4m3x2`` + 2x ``mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32``).
 
 * **Prefill** (``num_tokens > B12X_SM89_MOE_PREFILL_THRESHOLD``): tiled 2D
   grouped GEMM (``BM=64, BN=64, BK=32``, 3-stage ``Sm80CpAsyncPipeline`` into
