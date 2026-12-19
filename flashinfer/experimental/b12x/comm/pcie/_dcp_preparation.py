@@ -129,13 +129,21 @@ def query_from_runtime(runtime, *, surface, call) -> PcieQuery:
         )
         else 16
     )
-    requested_blocks = int(call.get("block_limit", default_blocks))
+    has_explicit_block_limit = "block_limit" in call and call["block_limit"] is not None
+    requested_blocks = int(
+        call["block_limit"] if has_explicit_block_limit else default_blocks
+    )
+    uses_block_limit = surface.endswith(("lse_reduce_scatter", "all_gather_heads"))
     effective_threads, effective_blocks = runtime._resolve_launch_config(
         threads=requested_threads,
         block_limit=requested_blocks,
-        max_threads=1024
-        if surface.endswith("all_gather_heads") and runtime.world_size == 2
-        else 512,
+        max_threads=(
+            1024
+            if surface.endswith("all_gather_heads") and runtime.world_size == 2
+            else 512
+        ),
+        explicit_block_limit=has_explicit_block_limit,
+        check_block_limit=uses_block_limit,
     )
     metadata = {"threads": effective_threads, "block_limit": effective_blocks}
     if surface.endswith("lse_reduce_scatter"):
@@ -227,7 +235,11 @@ def query_from_runtime(runtime, *, surface, call) -> PcieQuery:
                 call.get("topk_weights"),
                 call.get("topk_ids"),
             )
-            threads, _ = runtime._resolve_launch_config(threads=512, block_limit=1)
+            threads, _ = runtime._resolve_launch_config(
+                threads=512,
+                block_limit=1,
+                check_block_limit=False,
+            )
             metadata.update(
                 rows=int(down.shape[0]), route_transport="separate", threads=threads
             )

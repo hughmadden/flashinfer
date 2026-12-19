@@ -63,6 +63,21 @@ def record_min_compute_sms(min_sms: int) -> None:
         stack[-1]["min_compute_sms"] = value
 
 
+@contextmanager
+def scale_min_compute_sms(multiplier: int):
+    """Scale ``require_min_compute_sms`` checks for concurrent multi-channel launches."""
+    scale = int(multiplier)
+    if scale <= 1:
+        yield
+        return
+    previous = int(getattr(_CAPTURE_MIN_COMPUTE_SMS_LOCAL, "min_compute_sms_scale", 1))
+    _CAPTURE_MIN_COMPUTE_SMS_LOCAL.min_compute_sms_scale = previous * scale
+    try:
+        yield
+    finally:
+        _CAPTURE_MIN_COMPUTE_SMS_LOCAL.min_compute_sms_scale = previous
+
+
 @torch._dynamo.disable
 def get_visible_sm_count(
     device: torch.device | int | str,
@@ -97,9 +112,11 @@ def require_min_compute_sms(
     ``required_sms`` exceeds the active SM count, and records ``required_sms`` on
     any active :func:`track_capture_min_compute_sms` scope.
     """
-    required = int(required_sms)
-    if required <= 0:
-        raise ValueError(f"{owner} requires a positive CTA count, got {required}")
+    per_channel = int(required_sms)
+    if per_channel <= 0:
+        raise ValueError(f"{owner} requires a positive CTA count, got {per_channel}")
+    scale = int(getattr(_CAPTURE_MIN_COMPUTE_SMS_LOCAL, "min_compute_sms_scale", 1))
+    required = per_channel * scale if scale > 1 else per_channel
     if available_sms is not None:
         active_sms: int | None = get_active_sm_count(
             device, stream=stream, available_sms=available_sms
@@ -115,8 +132,13 @@ def require_min_compute_sms(
         else:
             active_sms = get_active_sm_count(dev, stream=stream)
     if active_sms is not None and required > active_sms:
+        scale_detail = (
+            f" ({per_channel} per channel x {scale} concurrent channels)"
+            if scale > 1
+            else ""
+        )
         raise ValueError(
-            f"{owner} requires {required} co-resident SMs, but active SM "
+            f"{owner} requires {required} co-resident SMs{scale_detail}, but active SM "
             f"partition exposes {active_sms}"
         )
     record_min_compute_sms(required)
