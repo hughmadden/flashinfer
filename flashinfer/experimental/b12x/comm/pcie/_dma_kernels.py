@@ -74,11 +74,24 @@ _INV_FP8_MAX = 1.0 / _FP8_MAX
 _INV_INT8_MAX = 1.0 / _INT8_MAX
 _INV_INT6_MAX = 1.0 / _INT6_MAX
 _INV_INT4_MAX = 1.0 / _INT4_MAX
-_WHT32_INV = 1.0 / 32.0
+# Safe forward/inverse WHT32 scales: the forward transform pre-scales by 1/32
+# so every butterfly intermediate is bounded by max|input| (H is unnormalised
+# and would otherwise grow by 32x and overflow before quantization). The
+# inverse runs the same bounded transform and compensates by 32.
+_WHT32_FWD_SCALE = 1.0 / 32.0
+_WHT32_INV_SCALE = 32.0
+# Maximum finite BF16 output value. Scale ceilings leave 1% headroom so the
+# largest saturated code multiplied by the scale stays finite in FP32 and BF16.
+_BF16_MAX = (2.0 - 2.0**-7) * (2.0**127)
+_SCALE_HEADROOM = 0.99
 _MIN_SAFE_SCALE = 2.0**-126  # FP32 FLT_MIN: rcp.approx.f32 maps subnormals to Inf
 _MIN_SAFE_BF16_SCALE = 2.0**-126
-_MAX_SAFE_SCALE = 1.0e38
-_MAX_SAFE_BF16_SCALE = 1.0e38
+# i8/e4m3 FP32 scales: |q_max| * scale must not overflow dequantization.
+_MAX_SAFE_SCALE = (_BF16_MAX * _SCALE_HEADROOM) / _INT8_MAX
+_MAX_SAFE_FP8_SCALE = (_BF16_MAX * _SCALE_HEADROOM) / _FP8_MAX
+# i6/i4 BF16 scales: same bound per codec (i6 needs the tighter ceiling).
+_MAX_SAFE_BF16_SCALE = (_BF16_MAX * _SCALE_HEADROOM) / _INT6_MAX
+_MAX_SAFE_I4_BF16_SCALE = (_BF16_MAX * _SCALE_HEADROOM) / _INT4_MAX
 _CODECS = ("e4m3", "i8", "mx", "i6", "i4")
 _DTYPES = ("bf16", "fp16", "fp32")
 _KERNEL_SPEC_VERSIONS = {
@@ -1366,7 +1379,7 @@ def _wht_bfly_step_f32(
 
 
 @cute.jit
-def _wht32_unnorm_x8(
+def _wht32_fwd_x8(
     v0: Float32,
     v1: Float32,
     v2: Float32,
@@ -1379,7 +1392,21 @@ def _wht32_unnorm_x8(
 ) -> tuple[
     Float32, Float32, Float32, Float32, Float32, Float32, Float32, Float32
 ]:
-    """Unnormalized 32-point Walsh-Hadamard transform (H^2 = 32*I) across 4 lanes x 8 elems."""
+    """Bounded 32-point WHT (H/32) across 4 lanes x 8 elems.
+
+    Pre-scaling by 1/32 keeps every butterfly intermediate bounded by
+    max|input|. The exact inverse is 32 * (H/32) applied to the transformed
+    vector.
+    """
+    fwd = Float32(_WHT32_FWD_SCALE)
+    v0 = v0 * fwd
+    v1 = v1 * fwd
+    v2 = v2 * fwd
+    v3 = v3 * fwd
+    v4 = v4 * fwd
+    v5 = v5 * fwd
+    v6 = v6 * fwd
+    v7 = v7 * fwd
     a0, a1 = v0 + v1, v0 - v1
     a2, a3 = v2 + v3, v2 - v3
     a4, a5 = v4 + v5, v4 - v5
@@ -1427,11 +1454,11 @@ def _wht32_inv_x8(
 ) -> tuple[
     Float32, Float32, Float32, Float32, Float32, Float32, Float32, Float32
 ]:
-    """Inverse 32-point WHT (H_inv = (1/32) * H) across 4 lanes x 8 elems."""
-    e0, e1, e2, e3, e4, e5, e6, e7 = _wht32_unnorm_x8(
+    """Exact inverse of ``_wht32_fwd_x8``: returns H * x without overflow."""
+    e0, e1, e2, e3, e4, e5, e6, e7 = _wht32_fwd_x8(
         v0, v1, v2, v3, v4, v5, v6, v7, h_lane
     )
-    inv = Float32(_WHT32_INV)
+    inv = Float32(_WHT32_INV_SCALE)
     return (
         e0 * inv,
         e1 * inv,
@@ -1685,10 +1712,16 @@ def _quantize_and_store_x8(
         amax = _warp_amax_4_x8(v0, v1, v2, v3, v4, v5, v6, v7)
         inv_max = _INV_INT6_MAX if codec == "i6" else _INV_INT4_MAX
         raw_scale = amax * Float32(inv_max)
-        if raw_scale > Float32(_MAX_SAFE_BF16_SCALE):
-            # Clamp +Inf inputs to max finite BF16 so _rcp_approx_f32 stays > 0
-            # and Inf * inv_scale saturates to +-max_int instead of Inf * 0 = NaN.
-            raw_scale = Float32(_MAX_SAFE_BF16_SCALE)
+        max_safe_scale = (
+            Float32(_MAX_SAFE_BF16_SCALE)
+            if codec == "i6"
+            else Float32(_MAX_SAFE_I4_BF16_SCALE)
+        )
+        if raw_scale > max_safe_scale:
+            # Clamp +Inf/overflowing inputs to a codec-specific ceiling so
+            # _rcp_approx_f32 stays > 0 and q_max * scale remains finite on
+            # dequantization (BF16 max), instead of overflowing to Inf.
+            raw_scale = max_safe_scale
         if not (raw_scale >= Float32(_MIN_SAFE_BF16_SCALE)):
             # Clamp subnormal/zero scales to FLT_MIN rather than resetting to 1.0,
             # which would wipe small non-zero blocks to zero.
@@ -1759,9 +1792,15 @@ def _quantize_and_store_x8(
             amax = _warp_amax_16_x8(v0, v1, v2, v3, v4, v5, v6, v7)
             inv_max = _INV_INT8_MAX if codec == "i8" else _INV_FP8_MAX
             scale = amax * Float32(inv_max)
-            if scale > Float32(_MAX_SAFE_SCALE):
-                # Clamp +Inf inputs so Inf * inv_scale saturates instead of NaN.
-                scale = Float32(_MAX_SAFE_SCALE)
+            max_safe_scale = (
+                Float32(_MAX_SAFE_SCALE)
+                if codec == "i8"
+                else Float32(_MAX_SAFE_FP8_SCALE)
+            )
+            if scale > max_safe_scale:
+                # Clamp +Inf inputs so Inf * inv_scale saturates instead of NaN,
+                # and keep |q_max| * scale finite during dequantization.
+                scale = max_safe_scale
             if not (scale >= Float32(_MIN_SAFE_SCALE)):
                 # Clamp subnormal/zero scale to FLT_MIN before rcp.approx.f32,
                 # which maps subnormal inputs to +/-Inf (0*Inf -> NaN).
@@ -2364,7 +2403,7 @@ class _QuantLaunch:
                         src, elem0, src_aligned16
                     )
                 if cutlass.const_expr(self._codec in ("i6", "i4")):
-                    v0, v1, v2, v3, v4, v5, v6, v7 = _wht32_unnorm_x8(
+                    v0, v1, v2, v3, v4, v5, v6, v7 = _wht32_fwd_x8(
                         v0, v1, v2, v3, v4, v5, v6, v7, h_lane
                     )
                 _quantize_and_store_x8(
@@ -3301,7 +3340,7 @@ class _DequantAddQuantLaunch:
                 a4, a5 = _unpack_bf16x2(lw2)
                 a6, a7 = _unpack_bf16x2(lw3)
                 if cutlass.const_expr(self._codec == "i6"):
-                    a0, a1, a2, a3, a4, a5, a6, a7 = _wht32_unnorm_x8(
+                    a0, a1, a2, a3, a4, a5, a6, a7 = _wht32_fwd_x8(
                         a0, a1, a2, a3, a4, a5, a6, a7, h_lane
                     )
                     scale_group = h_lane >> Int32(2)
@@ -3310,7 +3349,7 @@ class _DequantAddQuantLaunch:
                     )
                     q0, q1, q2, q3, q4, q5, q6, q7 = _unpack_i6x8(pin0, pin1)
                 elif cutlass.const_expr(self._codec == "i4"):
-                    a0, a1, a2, a3, a4, a5, a6, a7 = _wht32_unnorm_x8(
+                    a0, a1, a2, a3, a4, a5, a6, a7 = _wht32_fwd_x8(
                         a0, a1, a2, a3, a4, a5, a6, a7, h_lane
                     )
                     scale_group = h_lane >> Int32(2)
