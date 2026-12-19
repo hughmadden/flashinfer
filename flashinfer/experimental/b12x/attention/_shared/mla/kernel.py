@@ -510,7 +510,9 @@ def plan_unified_decode_splits(
     chunks_per_block heuristic to an ACTIVE block count
     ``num_splits_eff = ceil(num_chunks / cpb*)``. Our CTA owns a chunk-RANGE, so
     OUR ``num_splits`` directly IS that active count -- we port the same
-    CEIL_WAVES_MAX=3 tail-gap search (see ``_wave_balanced_num_splits``).
+    CEIL_WAVES_MAX=3 tail-gap search (see ``_wave_balanced_num_splits``).  The
+    wave-balanced choice is evaluated from the per-token head-block count (not
+    ``num_tokens``) so the split count and merge arithmetic are batch-invariant.
 
     Override precedence (highest first):
       1. ``forced_num_splits`` (explicit caller arg -- multi-split numeric checks).
@@ -549,11 +551,22 @@ def plan_unified_decode_splits(
         elif preferred_num_splits is not None:
             num_splits = max(1, int(preferred_num_splits))
         elif sm_count and sm_count > 0:
-            num_splits = _wave_balanced_num_splits(
-                num_chunks=num_chunks,
-                per_token_head=max(1, int(num_tokens)) * max(1, int(h_blocks)),
-                sm_count=int(sm_count),
-            )
+            # Keep per-token split arithmetic batch-invariant: the split count
+            # depends on the per-token head-block shape and SM count only, not
+            # on num_tokens (which previously made the same token decode with
+            # different chunk ranges/merge orders solo vs batched).  Preserve
+            # the 3-wave resource ceiling: batches already exceeding it stay
+            # unsplit direct-output to avoid expanding the launch further.
+            sm = int(sm_count)
+            per_token_heads = max(1, int(num_tokens)) * max(1, int(h_blocks))
+            if (per_token_heads + sm - 1) // sm > _CEIL_WAVES_MAX:
+                num_splits = 1
+            else:
+                num_splits = _wave_balanced_num_splits(
+                    num_chunks=num_chunks,
+                    per_token_head=max(1, int(h_blocks)),
+                    sm_count=sm,
+                )
         else:
             num_splits = 1
 
