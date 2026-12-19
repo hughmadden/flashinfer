@@ -158,6 +158,13 @@ def _gather_dsv41_mg(
         if (dsv41_fp8 and kv_smem_stride == 528)
         else (528 if (dsv41_swa or kv_smem_stride >= 544) else 288)
     )
+    # Upper bound on logical KV slots: ceil(cache_bytes / block_stride) pages.
+    slot_capacity = Int64(0)
+    if stride_kv_block > Int64(0):
+        cache_pages = (
+            Int64(kv_cache_u8.shape[0]) + stride_kv_block - Int64(1)
+        ) // stride_kv_block
+        slot_capacity = cache_pages * Int64(pbs_const)
     if cutlass.const_expr(
         not dsv41_fp8 and not (sm89_w13d and io_threads == 64 and bi == 64)
     ):
@@ -170,7 +177,8 @@ def _gather_dsv41_mg(
                     idx_raw = Int32(topk_indices[g_start + entry])
                 source_tag = Uint32(2)
                 if idx_raw >= Int32(0):
-                    source_tag = Uint32(1 if dsv41_swa else 0)
+                    if Int64(idx_raw) < slot_capacity:
+                        source_tag = Uint32(1 if dsv41_swa else 0)
                 st_shared_u32(
                     kv_fp8_dst_addr + entry * Int32(kv_smem_stride) + _tag_off,
                     source_tag,
@@ -204,6 +212,8 @@ def _gather_dsv41_mg(
         my_idx = Int32(-1)
         if io_lane < tile_valid:
             my_idx = Int32(topk_indices[g_start + io_lane])
+            if Int64(my_idx) >= slot_capacity:
+                my_idx = Int32(-1)
         io_warp_base = io_lane & Int32(-32)
         sub_row = (io_lane & Int32(31)) >> Int32(3)
         for _p in cutlass.range_constexpr(8):
@@ -211,25 +221,27 @@ def _gather_dsv41_mg(
             entry = io_warp_base + src_lane
             idx_raw = Int32(cute.arch.shuffle_sync(my_idx, src_lane))
             if idx_raw >= Int32(0):
-                if cutlass.const_expr(_pbs_pow2):
-                    block_idx = idx_raw >> Int32(_pbs_shift)
-                    local_idx = idx_raw & Int32(_pbs_mask)
-                else:
-                    block_idx = idx_raw // page_block_size
-                    local_idx = idx_raw - block_idx * page_block_size
-                data_base_off = (
-                    Int64(block_idx) * stride_kv_block + Int64(local_idx) * _ios
-                )
-                cp_async_copy_row_bytes_sm89(
-                    kv_fp8_dst_addr + entry * Int32(kv_smem_stride),
-                    get_ptr_as_int64(kv_cache_u8, data_base_off),
-                    _sub,
-                    copy_bytes=_nope_const,
-                    threads_per_row=_tpr,
-                )
+                if Int64(idx_raw) < slot_capacity:
+                    if cutlass.const_expr(_pbs_pow2):
+                        block_idx = idx_raw >> Int32(_pbs_shift)
+                        local_idx = idx_raw & Int32(_pbs_mask)
+                    else:
+                        block_idx = idx_raw // page_block_size
+                        local_idx = idx_raw - block_idx * page_block_size
+                    data_base_off = (
+                        Int64(block_idx) * stride_kv_block + Int64(local_idx) * _ios
+                    )
+                    cp_async_copy_row_bytes_sm89(
+                        kv_fp8_dst_addr + entry * Int32(kv_smem_stride),
+                        get_ptr_as_int64(kv_cache_u8, data_base_off),
+                        _sub,
+                        copy_bytes=_nope_const,
+                        threads_per_row=_tpr,
+                    )
         source_tag = Uint32(2)
         if my_idx >= Int32(0):
-            source_tag = Uint32(1 if dsv41_swa else 0)
+            if Int64(my_idx) < slot_capacity:
+                source_tag = Uint32(1 if dsv41_swa else 0)
         st_shared_u32(
             kv_fp8_dst_addr + io_lane * Int32(kv_smem_stride) + _tag_off,
             source_tag,
@@ -270,25 +282,29 @@ def _gather_dsv41_mg(
                 idx_raw = Int32(topk_indices[cand_pos])
             if cutlass.const_expr(dsv41):
                 if idx_raw >= Int32(0):
-                    if cutlass.const_expr(_pbs_pow2):
-                        block_idx = idx_raw >> Int32(_pbs_shift)
-                        local_idx = idx_raw & Int32(_pbs_mask)
-                    else:
-                        block_idx = idx_raw // page_block_size
-                        local_idx = idx_raw - block_idx * page_block_size
-                    data_base_off = (
-                        Int64(block_idx) * stride_kv_block + Int64(local_idx) * _ios
-                    )
-                    cp_async_copy_row_bytes_sm89(
-                        kv_fp8_dst_addr + entry * Int32(kv_smem_stride),
-                        get_ptr_as_int64(kv_cache_u8, data_base_off),
-                        _sub,
-                        copy_bytes=_nope_const,
-                        threads_per_row=_tpr,
-                    )
+                    if Int64(idx_raw) < slot_capacity:
+                        if cutlass.const_expr(_pbs_pow2):
+                            block_idx = idx_raw >> Int32(_pbs_shift)
+                            local_idx = idx_raw & Int32(_pbs_mask)
+                        else:
+                            block_idx = idx_raw // page_block_size
+                            local_idx = idx_raw - block_idx * page_block_size
+                        data_base_off = (
+                            Int64(block_idx) * stride_kv_block
+                            + Int64(local_idx) * _ios
+                        )
+                        cp_async_copy_row_bytes_sm89(
+                            kv_fp8_dst_addr + entry * Int32(kv_smem_stride),
+                            get_ptr_as_int64(kv_cache_u8, data_base_off),
+                            _sub,
+                            copy_bytes=_nope_const,
+                            threads_per_row=_tpr,
+                        )
             else:
                 idx = idx_raw
                 if idx < Int32(0):
+                    idx = Int32(0)
+                if Int64(idx_raw) >= slot_capacity:
                     idx = Int32(0)
                 if cutlass.const_expr(_pbs_pow2):
                     block_idx = idx >> Int32(_pbs_shift)
@@ -325,13 +341,16 @@ def _gather_dsv41_mg(
                     tag_idx_raw = Int32(topk_indices[g_start + entry])
                 source_tag = Uint32(2)
                 if tag_idx_raw >= Int32(0):
-                    source_tag = Uint32(1 if dsv41_swa else 0)
+                    if Int64(tag_idx_raw) < slot_capacity:
+                        source_tag = Uint32(1 if dsv41_swa else 0)
                 st_shared_u32(
                     kv_fp8_dst_addr + entry * Int32(kv_smem_stride) + _tag_off,
                     source_tag,
                 )
                 metadata_idx = tag_idx_raw
                 if metadata_idx < Int32(0):
+                    metadata_idx = Int32(0)
+                if Int64(metadata_idx) >= slot_capacity:
                     metadata_idx = Int32(0)
                 if cutlass.const_expr(_pbs_pow2):
                     metadata_block = metadata_idx >> Int32(_pbs_shift)
@@ -345,7 +364,8 @@ def _gather_dsv41_mg(
                     + Int64(metadata_local) * _ios,
                     ratio_dst_addr + entry * Int32(ratio_stride),
                     kv_sc_dst_addr + entry * Int32(8),
-                    tag_idx_raw >= Int32(0),
+                    (tag_idx_raw >= Int32(0))
+                    & (Int64(tag_idx_raw) < slot_capacity),
                     swa=dsv41_swa,
                 )
             eo_sm89 += Int32(io_threads)

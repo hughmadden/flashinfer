@@ -215,6 +215,13 @@ def _io_issue_gather_dsv41_sm89(
     )
     _MAP_SHIFT = mapping_page_size.bit_length() - 1
     _MAP_MASK = mapping_page_size - 1
+    # Upper bound on logical KV slots: ceil(cache_bytes / block_stride) pages.
+    slot_capacity = Int64(0)
+    if stride_kv_block > Int64(0):
+        cache_pages = (
+            Int64(kv_cache_u8.shape[0]) + stride_kv_block - Int64(1)
+        ) // stride_kv_block
+        slot_capacity = cache_pages * Int64(pbs_const)
 
     iters_1 = (bi + io_threads - 1) // io_threads
     staged_idxs = []
@@ -247,6 +254,9 @@ def _io_issue_gather_dsv41_sm89(
                                     slot = pid * Int64(mapping_page_size) + page_off
                                 if slot <= Int64(2147483647):
                                     idx_raw = Int32(slot)
+            if idx_raw >= Int32(0):
+                if Int64(idx_raw) >= slot_capacity:
+                    idx_raw = Int32(-1)
             token_idx_view[entry] = idx_raw
         staged_idxs.append(idx_raw)
 
@@ -263,22 +273,23 @@ def _io_issue_gather_dsv41_sm89(
         if entry2 < Int32(bi):
             idx_copy = Int32(token_idx_view[entry2])
             if idx_copy >= Int32(0):
-                if cutlass.const_expr(_PBS_POW2):
-                    blk2 = idx_copy >> Int32(_PBS_SHIFT)
-                    loc2 = idx_copy & Int32(_PBS_MASK)
-                else:
-                    blk2 = idx_copy // Int32(pbs_const)
-                    loc2 = idx_copy - blk2 * Int32(pbs_const)
-                data_off = Int64(blk2) * stride_kv_block + Int64(loc2) * Int64(
-                    _RECORD_BYTES
-                )
-                cp_async_copy_row_bytes_sm89(
-                    kv_fp8_dst_addr + entry2 * Int32(kv_smem_stride),
-                    get_ptr_as_int64(kv_cache_u8, data_off),
-                    _sub,
-                    copy_bytes=_COPY_BYTES,
-                    threads_per_row=_tpr,
-                )
+                if Int64(idx_copy) < slot_capacity:
+                    if cutlass.const_expr(_PBS_POW2):
+                        blk2 = idx_copy >> Int32(_PBS_SHIFT)
+                        loc2 = idx_copy & Int32(_PBS_MASK)
+                    else:
+                        blk2 = idx_copy // Int32(pbs_const)
+                        loc2 = idx_copy - blk2 * Int32(pbs_const)
+                    data_off = Int64(blk2) * stride_kv_block + Int64(loc2) * Int64(
+                        _RECORD_BYTES
+                    )
+                    cp_async_copy_row_bytes_sm89(
+                        kv_fp8_dst_addr + entry2 * Int32(kv_smem_stride),
+                        get_ptr_as_int64(kv_cache_u8, data_off),
+                        _sub,
+                        copy_bytes=_COPY_BYTES,
+                        threads_per_row=_tpr,
+                    )
 
     for p3 in cutlass.range_constexpr(iters_1):
         entry3 = Int32(p3 * io_threads) + io_lane
