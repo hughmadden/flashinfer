@@ -87,7 +87,7 @@ _MAX_SAFE_BF16_SCALE = 1.0e35
 _CODECS = ("e4m3", "i8", "mx", "i6", "i4")
 _DTYPES = ("bf16", "fp16", "fp32")
 _KERNEL_SPEC_VERSIONS = {
-    "comm.pcie_dma.flag": 5,
+    "comm.pcie_dma.flag": 4,
     "comm.pcie_dma.add": 5,
     "comm.pcie_dma.add3": 3,
     "comm.pcie_dma.sm_copy": 3,
@@ -431,43 +431,6 @@ def _wait_flag_sys(flag_addr: Int64, counter_addr: Int64, *, loc=None, ip=None) 
             setp.lt.s32 pending, delta, 0;
             @pending nanosleep.u32 64;
             @pending bra dma_wait_again;
-        }
-        """,
-        "l,l,~{memory}",
-        has_side_effects=True,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
-
-
-@dsl_user_op
-def _wait_prev_flag_sys(
-    flag_addr: Int64, counter_addr: Int64, *, loc=None, ip=None
-) -> None:
-    """Wait for a prior collective's deferred done flag with acquire-system loads."""
-
-    llvm.inline_asm(
-        None,
-        [
-            Int64(flag_addr).ir_value(loc=loc, ip=ip),
-            Int64(counter_addr).ir_value(loc=loc, ip=ip),
-        ],
-        """
-        {
-            .reg .pred pending;
-            .reg .u32 expected, observed;
-            .reg .s32 delta;
-            ld.acquire.gpu.global.u32 expected, [$1];
-            add.u32 expected, expected, 1;
-            st.release.gpu.global.u32 [$1], expected;
-        dma_wait_prev_again:
-            ld.acquire.sys.global.u32 observed, [$0];
-            sub.s32 delta, observed, expected;
-            setp.lt.s32 pending, delta, 0;
-            @pending nanosleep.u32 64;
-            @pending bra dma_wait_prev_again;
         }
         """,
         "l,l,~{memory}",
@@ -1899,9 +1862,8 @@ def _warp_amax_8(v0: Float32, v1: Float32, v2: Float32, v3: Float32) -> Float32:
 
 
 class _FlagLaunch:
-    def __init__(self, wait: bool, wait_prev: bool = False) -> None:
-        self._wait = bool(wait or wait_prev)
-        self._wait_prev = bool(wait_prev)
+    def __init__(self, wait: bool) -> None:
+        self._wait = bool(wait)
 
     @cute.jit
     def __call__(
@@ -1921,9 +1883,7 @@ class _FlagLaunch:
     def kernel(self, flag: cute.Tensor, counter: cute.Tensor) -> None:
         flag_addr = get_ptr_as_int64(flag, Int64(0))
         counter_addr = get_ptr_as_int64(counter, Int64(0))
-        if cutlass.const_expr(self._wait_prev):
-            _wait_prev_flag_sys(flag_addr, counter_addr)
-        elif cutlass.const_expr(self._wait):
+        if cutlass.const_expr(self._wait):
             _wait_flag_sys(flag_addr, counter_addr)
         else:
             _publish_flag_sys(flag_addr, counter_addr)
@@ -3569,12 +3529,11 @@ def _compile(
 
 
 @program_cache
-def _compiled_flag(wait: bool, wait_prev: bool = False) -> Callable:
-    launch = _FlagLaunch(wait, wait_prev)
-    mode = "wait_prev" if wait_prev else ("wait" if wait else "set")
+def _compiled_flag(wait: bool) -> Callable:
+    launch = _FlagLaunch(wait)
     return _compile(
         "comm.pcie_dma.flag",
-        (mode,),
+        ("wait" if wait else "set",),
         launch,
         _fake_ptr(Uint32, 4),
         _fake_ptr(Uint32, 4),
@@ -3870,7 +3829,6 @@ class DmaLaunchers:
     wait_dequant_add_store: Callable | None = None
     wait_dequant_add_quant_false: Callable | None = None
     wait_dequant_add_quant_true: Callable | None = None
-    wait_prev_flag: Callable | None = None
 
     @property
     def __b12x_dependencies__(self):
@@ -3894,7 +3852,6 @@ class DmaLaunchers:
             self.wait_dequant_add_store,
             self.wait_dequant_add_quant_false,
             self.wait_dequant_add_quant_true,
-            self.wait_prev_flag,
         )
 
     @property
@@ -3976,7 +3933,6 @@ def compile_launchers(
         wait_dequant_add_quant_true=_compiled_dequant_add_quant(codec, True, True)
         if compressed
         else None,
-        wait_prev_flag=_compiled_flag(True, wait_prev=True),
     )
 
 
@@ -4157,22 +4113,6 @@ class DmaKernels:
             1,
             stream=launch_stream,
             owner="PCIe DMA wait_flag",
-        )
-        raw(
-            _ptr(Uint32, flag_ptr, 4),
-            _ptr(Uint32, counter_ptr, 4),
-            launch_stream,
-        )
-
-    def dma_wait_prev_flag(self, flag_ptr: int, counter_ptr: int) -> None:
-        raw = self._require_launchers().wait_prev_flag
-        if raw is None:
-            raise RuntimeError("DMA wait_prev_flag launcher was not prepared")
-        launch_stream = current_cuda_stream()
-        require_min_compute_sms(
-            1,
-            stream=launch_stream,
-            owner="PCIe DMA wait_prev_flag",
         )
         raw(
             _ptr(Uint32, flag_ptr, 4),
