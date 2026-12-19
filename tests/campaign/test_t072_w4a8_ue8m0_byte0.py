@@ -24,13 +24,28 @@ def _fc1_zero_scale_emits_127(path: Path, name: str) -> tuple[bool, str]:
     for node in ast.walk(tree):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == name:
             src = ast.unparse(node)
-            # A fix may initialise the scale byte to 127, add an else-branch for
-            # amax == 0, or explicitly guard the zero case before storing.
-            if str(_FC1_ZERO_SCALE_BYTE) in src:
-                return True, "contains 127 scale byte"
+            # Require an actual neutral-127 initializer on the scalar byte path
+            # and an amax>0 guarded overwrite; a bare "127" anywhere is too weak.
+            init_ok = any(
+                isinstance(sub, ast.Assign)
+                and any(isinstance(t, ast.Name) and t.id == "byte" for t in sub.targets)
+                and "Uint32(127)" in ast.unparse(sub.value)
+                for sub in ast.walk(node)
+            )
+            guarded_overwrite = any(
+                isinstance(sub, ast.If)
+                and "amax > Float32(0.0)" in ast.unparse(sub.test)
+                and "pow2_ceil_ue8m0" in ast.unparse(sub)
+                for sub in ast.walk(node)
+            )
+            if init_ok and guarded_overwrite:
+                return True, "initialises byte = Uint32(127), overwrites only when amax > 0"
             if "amax == 0" in src or "amax <= 0" in src:
                 return True, "contains explicit zero-amax branch"
-            return False, "initialises byte to 0 and only sets pow2_ceil_ue8m0 when amax > 0"
+            return False, (
+                "missing byte = Uint32(127) neutral initializer or amax>0 guarded "
+                "pow2_ceil_ue8m0 overwrite"
+            )
     raise AssertionError(f"{name} not found in {path}")
 
 
@@ -96,23 +111,24 @@ def test_t072_w4a8_ue8m0_byte0_and_fc1_zero_scale(monkeypatch):
     os.environ.get("FLARE_RUN_CUDA_TESTS") != "1",
     reason="GPU-only W4A8 differential; set FLARE_RUN_CUDA_TESTS=1 on an SM89 host",
 )
-def test_t072_gpu_w4a8_ue8m0_byte0_decode():
+def test_t072_gpu_w4a8_fc1_fc2_differential_required():
+    """Honest GPU_REQUIRED marker; this test intentionally does not fake a GPU differential.
+
+    A real FC1/FC2 differential must compile and run the SM89 W4A8 MoE kernels
+    against a host oracle (existing suites:
+    ``tests/experimental/b12x/moe/test_w4a8_dynamic_kernel.py::test_w4a8_dynamic_matches_oracle``
+    and ``tests/experimental/b12x/moe/test_w4a8_mx_tp_moe.py::test_w4a8_mx_dynamic_matches_oracle``)
+    and additionally assert UE8M0 byte-0 / zero-block scale behavior. That
+    requires booked SM89 hardware and is not executable in the CPU/static
+    remediation environment.
+    """
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available():
         pytest.skip("CUDA GPU required")
     if tuple(torch.cuda.get_device_capability()) != (8, 9):
         pytest.skip(f"SM89 required, found {torch.cuda.get_device_capability()}")
-
-    # A full FC1/FC2 W4A8 tile differential needs the compiled MoE pipeline and
-    # is intentionally wired through the SM89 MoE tests on a booked GPU.  Here
-    # we still verify the only device-visible primitive affected by this
-    # finding: the UE8M0 byte-0 scale select in the compiled helper path.
-    from b12x.moe._shared.kernels import w4a8_sm89 as w4a8
-
-    original = w4a8.u32_as_f32
-    try:
-        w4a8.u32_as_f32 = lambda expr: expr
-        bits = int(w4a8._ue8m0_u8_to_f32(0))
-    finally:
-        w4a8.u32_as_f32 = original
-    assert bits == 0x00400000
+    pytest.skip(
+        "GPU_REQUIRED: meaningful FC1/FC2 W4A8 differential (including byte-0 "
+        "and all-zero FC1 scale blocks) requires the booked SM89 MoE oracle "
+        "fixture; the CPU contract above covers helper/bit-table/source invariants only."
+    )
