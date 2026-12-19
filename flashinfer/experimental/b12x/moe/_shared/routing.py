@@ -1107,8 +1107,12 @@ def _route_topk_values(
     )
     logits = logits.to(tl.float32)
     if SCORE_FUNC == "sqrtsoftplus":
-        scores = tl.sqrt(
-            tl.maximum(logits, 0.0) + libdevice.log1p(tl.exp(-tl.abs(logits)))
+        # Match the precise libdevice/CuTe path (math.exp/log1p/sqrt with
+        # fastmath=False) so Triton decode and native SM89/CuTe prefill agree
+        # bitwise across the row-count dispatch threshold.
+        scores = libdevice.sqrt_rn(
+            tl.maximum(logits, 0.0)
+            + libdevice.log1p(libdevice.exp(-tl.abs(logits)))
         )
     elif SCORE_FUNC == "sigmoid":
         scores = tl.sigmoid(logits)

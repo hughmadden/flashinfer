@@ -220,25 +220,6 @@ def _fadd_rn(a: Float32, b: Float32, *, loc=None, ip=None) -> Float32:
 
 
 @dsl_user_op
-def _ffma(a: Float32, b: Float32, c: Float32, *, loc=None, ip=None) -> Float32:
-    return Float32(
-        _asm(
-            T.f32(),
-            [
-                Float32(a).ir_value(loc=loc, ip=ip),
-                Float32(b).ir_value(loc=loc, ip=ip),
-                Float32(c).ir_value(loc=loc, ip=ip),
-            ],
-            "fma.rn.f32 $0, $1, $2, $3;",
-            "=f,f,f,f",
-            side_effects=False,
-            loc=loc,
-            ip=ip,
-        )
-    )
-
-
-@dsl_user_op
 def _sqrt_rn_f32(a: Float32, *, loc=None, ip=None) -> Float32:
     return Float32(
         _asm(
@@ -638,20 +619,6 @@ def _f32_order_key(val: Float32, *, loc=None, ip=None) -> Uint32:
     )
 
 
-def _log1p_unit_f32(t: Float32) -> Float32:
-    """Accurate `log1p(t)` for `0 <= t <= 1` (<= 2 ULP, zero SFU stalls)."""
-    z = div_rn_f32(t, _fadd_rn(Float32(2.0), t))
-    z2 = z * z
-    p = Float32(1.0 / 13.0)
-    p = _ffma(p, z2, Float32(1.0 / 11.0))
-    p = _ffma(p, z2, Float32(1.0 / 9.0))
-    p = _ffma(p, z2, Float32(1.0 / 7.0))
-    p = _ffma(p, z2, Float32(1.0 / 5.0))
-    p = _ffma(p, z2, Float32(1.0 / 3.0))
-    p = _ffma(p, z2, Float32(1.0))
-    return (Float32(2.0) * z) * p
-
-
 # ---------------------------------------------------------------------------
 # Native SM89 Top-K Routing Kernel
 # ---------------------------------------------------------------------------
@@ -874,8 +841,10 @@ class _Sm89RouteTopkKernel:
                     if ei < num_experts:
                         x = logits[i]
                         t = cute.math.exp(-fabs_f32(x), fastmath=False)
-                        lp = _log1p_unit_f32(t)
-                        scores[i] = _sqrt_rn_f32(_fadd_rn(fmax_f32(x, Float32(0.0)), lp))
+                        lp = cute.math.log1p(t, fastmath=False)
+                        scores[i] = _sqrt_rn_f32(
+                            _fadd_rn(fmax_f32(x, Float32(0.0)), lp)
+                        )
                     else:
                         scores[i] = neg_inf
             elif cutlass.const_expr(self.score_func == "sigmoid"):
