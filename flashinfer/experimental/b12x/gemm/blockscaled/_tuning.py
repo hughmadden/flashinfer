@@ -608,6 +608,20 @@ def _default_config(query, device):
         )
         if mxfp8_sm89_a16_dequant(query, sm89_dequant_cfg, device):
             return sm89_dequant_cfg
+        if sm89 and query.recipe == "mxfp8" and mxfp8_a16_simt_gemv_eligible(
+            query, device
+        ):
+            # 65..127 rows on SM89: stay below the 128-row full-weight dequant
+            # threshold and run the compact SIMT weight-streaming kernel.
+            return BlockscaledConfig(
+                mode="a16",
+                tile_m=16,
+                tile_n=2,
+                tile_k=64,
+                split_k=1,
+                mma_warps=4,
+                a16_backend="simt_gemv",
+            )
         return _a16_default_config(query, device)
     return BlockscaledConfig(mode="quantized")
 
@@ -848,7 +862,7 @@ def mxfp8_a16_tc_gemv_eligible(query, device):
 
     sm89 = device is not None and device.compute_capability == (8, 9)
     k_align = 32 if sm89 else 64
-    max_rows = 32 if sm89 else MXFP8_TC_GEMV_MAX_ROWS
+    max_rows = MXFP8_TC_GEMV_MAX_ROWS
     return (
         device is not None
         and device.compute_capability in ((8, 9), (12, 0), (12, 1))
@@ -866,11 +880,15 @@ def mxfp8_a16_tc_gemv_eligible(query, device):
 def mxfp8_a16_simt_gemv_eligible(query, device):
     from ._mxfp8_simt_gemv import MXFP8_SIMT_GEMV_MAX_ROWS
 
+    # The SIMT kernel already tiles arbitrary runtime row counts; extend it to
+    # the sub-dequant range so SM89 65..127-row A16 calls do not expand the
+    # whole weight into scratch.
+    max_rows = max(MXFP8_SIMT_GEMV_MAX_ROWS, MXFP8_A16_DEQUANT_MIN_ROWS - 1)
     return (
         device is not None
         and device.compute_capability == (8, 9)
         and query.recipe == "mxfp8"
-        and query.num_tokens <= MXFP8_SIMT_GEMV_MAX_ROWS
+        and query.num_tokens <= max_rows
         and query.in_features % 16 == 0
         and query.padded_in_features % 32 == 0
         and query.out_features > 0
@@ -1264,7 +1282,16 @@ def _validate_config(query, config, device):
         if query.padded_in_features % 32 or query.out_features % 8:
             raise ValueError("A16 requires stored K32 and N8")
         if device is None or device.compute_capability not in ((12, 0), (12, 1)):
-            if not mxfp8_sm89_a16_dequant(query, config, device):
+            sm89_small_auto_fallback = (
+                query.recipe == "mxfp8"
+                and config.mode == "a16"
+                and config.a16_backend == "auto"
+                and mxfp8_a16_simt_gemv_eligible(query, device)
+            )
+            if not (
+                mxfp8_sm89_a16_dequant(query, config, device)
+                or sm89_small_auto_fallback
+            ):
                 raise ValueError("A16 requires SM120/SM121")
             if (
                 config.tile_m,

@@ -300,18 +300,35 @@ def compile_packed(
                 tuple(capability) == (8, 9)
                 and query.recipe == "mxfp8"
                 and config.a16_backend == "auto"
-                and query.num_tokens >= MXFP8_A16_DEQUANT_MIN_ROWS
             ):
-                from ._dequant import (
-                    DEQUANT_BLOCK_K,
-                    DEQUANT_BLOCK_R,
-                    _dequantize_mxfp8,
-                )
+                from ._mxfp8_simt_gemv import compile_mxfp8_simt_gemv
 
-                k = query.in_features
-                return {
+                # Variable-row replay can shrink a large auto plan below the
+                # 128-row dequant gate. Prepare a compact SIMT fallback along-
+                # side the expanded-weight path so small live M never reaches
+                # the absent generic ``gemm`` program (and never expands the
+                # full weight).
+                programs = {
                     **activation_program,
-                    "dequant": _dequantize_mxfp8.warmup(
+                    "fallback_simt": compile_mxfp8_simt_gemv(
+                        ordinal,
+                        query.out_features,
+                        query.in_features,
+                        query.padded_in_features,
+                        rows_per_tile=16,
+                        cols_per_cta=2,
+                        block_threads=128,
+                    ),
+                }
+                if query.num_tokens >= MXFP8_A16_DEQUANT_MIN_ROWS:
+                    from ._dequant import (
+                        DEQUANT_BLOCK_K,
+                        DEQUANT_BLOCK_R,
+                        _dequantize_mxfp8,
+                    )
+
+                    k = query.in_features
+                    programs["dequant"] = _dequantize_mxfp8.warmup(
                         torch.float8_e4m3fn,
                         torch.uint8,
                         torch.bfloat16,
@@ -329,8 +346,8 @@ def compile_packed(
                         num_warps=4,
                         num_stages=1,
                         enable_fp_fusion=False,
-                    ),
-                }
+                    )
+                return programs
             bn, bk, slices = effective_a16_config(query, config)
             gemm = _module__lib_dense_gemm_compile._get_compiled_dense_gemm(
                 query.out_features,
@@ -894,6 +911,27 @@ class _PackedExecutionState:
                 )
                 source = activated
                 workspace = workspace[activation_bytes:]
+            if (
+                config.mode == "a16"
+                and config.a16_backend == "auto"
+                and "fallback_simt" in self.programs
+                and (
+                    m < MXFP8_A16_DEQUANT_MIN_ROWS
+                    or "dequant" not in self.programs
+                )
+            ):
+                src_2d = (
+                    source if source.ndim == 2 else source.view(m, q.in_features)
+                )
+                self.programs["fallback_simt"](
+                    src_2d,
+                    values,
+                    scale_bytes,
+                    out.view(m, q.out_features),
+                    cuda_stream_to_int(stream),
+                    linear_scales=(scales.ndim == 3),
+                )
+                return out
             if (
                 config.mode == "a16"
                 and "dequant" in self.programs
