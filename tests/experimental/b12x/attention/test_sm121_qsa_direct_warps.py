@@ -413,7 +413,9 @@ def test_gpu_sm121_default_direct_warps_graph_replay_parity(
     from b12x.attention.qsa.reference import sparse_paged_gqa_reference
 
     device = require_b12x()
-    is_sm121 = torch.cuda.get_device_capability(device) == (12, 1)
+    capability = torch.cuda.get_device_capability(device)
+    is_sm121 = capability == (12, 1)
+    is_sm120_or_sm121 = capability in ((12, 0), (12, 1))
     page_size = 64
     context = 4096
     pages = context // page_size
@@ -444,10 +446,11 @@ def test_gpu_sm121_default_direct_warps_graph_replay_parity(
     caps = qsa.Caps(**kwargs)
     inv = _make_invocation(caps, kv_format)
 
-    # Default path stays unmocked on SM121; on SM120/SM103 explicitly exercise the target config.
+    # Keep the default path unpinned on SM120 and SM121 so the target default
+    # config is exercised; other architectures pin the expected target config.
     default_override = (
         None
-        if is_sm121
+        if is_sm120_or_sm121
         else QsaConfig(
             backend="cutedsl",
             sparse_gqa_direct_kv_warps=expected_sm121_warps,
