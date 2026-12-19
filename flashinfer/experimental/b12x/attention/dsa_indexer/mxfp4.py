@@ -798,10 +798,10 @@ def _mxfp4_mma_sm89(
 
     Each E2M1 value is an exact multiple of 0.5 in [-6, 6], so every product is
     an integer multiple of 0.25 in [-36, 36] and any 32-term sum lies in
-    [-1152, 1152] (never overflowing FP16's 65,504 max and bit-exact in FP16 for
-    |sum| <= 256). When ``use_f16_mma`` is enabled (default ON via
-    ``B12X_SM89_DSA_F16_MMA=1``), runs full-rate FP16-accum ``mma.m16n8k32.f16.e4m3``
-    (2x Tensor Core throughput); ``=0`` reverts to exact FP32 accumulation.
+    [-1152, 1152] (never overflowing FP16's 65,504 max but bit-exact in FP16 only
+    for |sum| <= 256). By default exact FP32-accum ``mma.m16n8k32.f32.e4m3`` is
+    used; set ``B12X_SM89_DSA_F16_MMA=1`` to opt into the faster approximate
+    FP16-accum ``mma.m16n8k32.f16.e4m3`` path (2x Tensor Core throughput).
     """
     eff_f16 = (
         sm89_dsa_f16_mma_enabled() if use_f16_mma is None else bool(use_f16_mma)

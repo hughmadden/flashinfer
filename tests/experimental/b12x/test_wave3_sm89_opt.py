@@ -29,8 +29,9 @@ Covers:
    - Sm89Block32Gemm narrow-N (N < 2048 -> 64x64, M=512 N=512 -> 32x64, Split-K cap_m=1024)
      CPU contract + GPU-0 parity/speed.
    - DSAFusedIndexer SM89 2-CTA/SM compact-shared residency + SM89 MXFP4 hoisted
-     K/Q/QS fast path + FP16-accum MMA (B12X_SM89_DSA_F16_MMA=1 default) CPU contracts
-     and GPU-0 0-ULP parity / top-512 recall / extreme-input finite checks.
+     K/Q/QS fast path + exact FP32-accum MMA default (FP16-accum opt-in via
+     B12X_SM89_DSA_F16_MMA=1) CPU contracts and GPU-0 0-ULP parity / top-512 recall /
+     extreme-input finite checks.
 """
 
 from __future__ import annotations
@@ -662,8 +663,8 @@ def test_w3b_dsa_sm89_f16_mma_env_smem_budget_and_tuning(monkeypatch):
 
     # 1. B12X_SM89_DSA_F16_MMA env toggle + fail-closed validation + cache key separation.
     monkeypatch.delenv(mt.SM89_DSA_F16_MMA_ENV, raising=False)
-    assert mt.sm89_dsa_f16_mma_enabled() is True
-    assert mxfp4.sm89_dsa_f16_mma_enabled() is True
+    assert mt.sm89_dsa_f16_mma_enabled() is False
+    assert mxfp4.sm89_dsa_f16_mma_enabled() is False
 
     monkeypatch.setenv(mt.SM89_DSA_F16_MMA_ENV, "0")
     assert mt.sm89_dsa_f16_mma_enabled() is False

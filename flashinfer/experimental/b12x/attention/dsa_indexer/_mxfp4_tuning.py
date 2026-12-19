@@ -24,13 +24,16 @@ def sm89_dsa_fused_residency2_enabled() -> bool:
 
 
 def sm89_dsa_f16_mma_enabled() -> bool:
-    """Enable full-rate FP16-accum FP8 MMA (`mma.m16n8k32.f16.e4m3`) on SM89 (default ON).
+    """Enable full-rate FP16-accum FP8 MMA (`mma.m16n8k32.f16.e4m3`) on SM89 (default OFF).
 
-    Set ``B12X_SM89_DSA_F16_MMA=0`` to revert to exact FP32-accum ``mma.m16n8k32.f32.e4m3``.
+    FP16 accumulation is bit-exact only for |K32 sum| <= 256 while E2M1 x E2M1
+    products can reach 1152, so the default path keeps exact FP32-accum
+    ``mma.m16n8k32.f32.e4m3`` parity. Set ``B12X_SM89_DSA_F16_MMA=1`` to opt into
+    the faster approximate FP16-accum path.
     """
     raw = os.environ.get(SM89_DSA_F16_MMA_ENV)
     if raw is None:
-        return True
+        return False
     norm = raw.strip().lower()
     if norm in ("", "1", "true", "on", "yes"):
         return True
