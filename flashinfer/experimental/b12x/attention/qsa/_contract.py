@@ -1408,6 +1408,7 @@ def _materialize(
                 "qsa.scratch",
                 nbytes=layout.total_nbytes,
                 device=caps.device,
+                alignment=16,
             ),
         ),
     )
@@ -2781,6 +2782,23 @@ def _qsa_decode_impl(
     )
     stable_topk_blocks = math.ceil(int(score_workspace_width) / _STABLE_TOPK_BLOCK)
     stable_offset = int(topk_offset_bytes)
+    # The prepared top-k copy can issue 16-byte loads. Put its buffers
+    # first so an odd number of 8-byte count pairs cannot shift them.
+    # Both supported group budgets (512 and 2048) keep each row aligned.
+    stable_values = _scratch_view(
+        scratch,
+        offset_bytes=stable_offset,
+        shape=(work_rows, group_budget),
+        dtype=torch.float32,
+    )
+    stable_offset += work_rows * group_budget * torch.float32.itemsize
+    stable_ids = _scratch_view(
+        scratch,
+        offset_bytes=stable_offset,
+        shape=(work_rows, group_budget),
+        dtype=torch.int32,
+    )
+    stable_offset += work_rows * group_budget * torch.int32.itemsize
     stable_count_nbytes = work_rows * stable_topk_blocks * torch.int32.itemsize
     tie_counts = _scratch_view(
         scratch,
@@ -2796,20 +2814,6 @@ def _qsa_decode_impl(
         dtype=torch.int32,
     )
     stable_offset += stable_count_nbytes
-    stable_values = _scratch_view(
-        scratch,
-        offset_bytes=stable_offset,
-        shape=(work_rows, group_budget),
-        dtype=torch.float32,
-    )
-    stable_offset += work_rows * group_budget * torch.float32.itemsize
-    stable_ids = _scratch_view(
-        scratch,
-        offset_bytes=stable_offset,
-        shape=(work_rows, group_budget),
-        dtype=torch.int32,
-    )
-    stable_offset += work_rows * group_budget * torch.int32.itemsize
     thresholds = _scratch_view(
         scratch,
         offset_bytes=stable_offset,
