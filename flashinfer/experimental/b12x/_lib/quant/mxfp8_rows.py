@@ -45,6 +45,45 @@ _THREADS = 256
 _SWIGLU_DEFAULT_THREADS = 128
 _GRID_CTAS_PER_SM = 4
 _WARP_SUBGROUP_WIDTH = 4
+SUPPORTS_SWIGLU_QUANT_MTAIL_127 = True
+
+
+@cute.jit
+def _fill_scale_mma_mtail_127(
+    scale_mma: cute.Tensor,
+    m: Int32,
+    k_tiles: Int32,
+    bidx: Int32,
+    gdim: Int32,
+    tidx: Int32,
+    threads: Int32,
+) -> None:
+    """Fill M-tail rows ``[m, ceil(m/128)*128)`` of ``scale_mma`` with UE8M0 127.
+
+    Active rows occupy ``local_row < (m & 127)`` inside the final 128-row MMA
+    scale tile; tail words occupy ``local_row >= (m & 127)`` across all
+    ``k_tiles`` 512-byte blocks. Coalesced 32-bit ``st_global_u32`` stores of
+    ``0x7F7F7F7F`` cover four ``k4`` scale bytes per word and are disjoint from
+    active-row writes, so no inter-CTA synchronization is required.
+    """
+    tail_start = m & Int32(127)
+    if tail_start != Int32(0):
+        last_tile_m = m >> Int32(7)
+        mma_base = get_ptr_as_int64(scale_mma, Int64(0)) + Int64(last_tile_m) * Int64(
+            k_tiles
+        ) * Int64(512)
+        total_words = k_tiles * Int32(128)
+        word_idx = bidx * threads + tidx
+        stride = gdim * threads
+        while word_idx < total_words:
+            w = word_idx & Int32(127)
+            local_row = ((w & Int32(3)) << Int32(5)) | (w >> Int32(2))
+            if local_row >= tail_start:
+                st_global_u32(
+                    mma_base + Int64(word_idx) * Int64(4),
+                    Uint32(0x7F7F7F7F),
+                )
+            word_idx += stride
 
 
 def swiglu_mxfp8_rows_quant_launch_options(planned_rows: int) -> tuple[int, int]:
@@ -72,6 +111,7 @@ class _MXFP8RowsQuantLaunch:
     ) -> None:
         self._k = int(k)
         self._groups_k = self._k // 32
+        self._k_tiles = (self._groups_k + 3) // 4
         self._source_type = source_type
         self._subgroup_width = int(subgroup_width)
         self._threads = int(threads)
@@ -382,6 +422,15 @@ class _MXFP8RowsQuantLaunch:
                     values_u32[row, word0 + Int32(word)] = payload[word]
                 self._store_scale(scale_rows, scale_mma, row, group, scale_byte)
                 block += Int32(gdim) * Int32(self._threads)
+        _fill_scale_mma_mtail_127(
+            scale_mma,
+            m,
+            Int32(self._k_tiles),
+            Int32(bidx),
+            Int32(gdim),
+            Int32(tidx),
+            Int32(self._threads),
+        )
 
     @cute.jit
     def _store_scale(
@@ -403,11 +452,22 @@ class _MXFP8RowsQuantLaunch:
         scale_mma_offset = (
             row32 * Int32(16)
             + row4 * Int32(4)
-            + tile_m * Int32(((self._groups_k + 3) // 4) * 512)
+            + tile_m * Int32(self._k_tiles * 512)
             + k4
             + tile_k * Int32(512)
         )
         scale_mma[scale_mma_offset] = scale_u8
+        if cutlass.const_expr(self._groups_k % 4 != 0):
+            if group == Int32(self._groups_k - 1):
+                for pad_k4 in cutlass.range_constexpr(self._groups_k % 4, 4):
+                    pad_offset = (
+                        row32 * Int32(16)
+                        + row4 * Int32(4)
+                        + tile_m * Int32(self._k_tiles * 512)
+                        + Int32(pad_k4)
+                        + tile_k * Int32(512)
+                    )
+                    scale_mma[pad_offset] = Uint8(127)
 
     @cute.jit
     def _store_scale_u32(
@@ -538,7 +598,7 @@ def _get_compiled_mxfp8_rows_quant(
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
                 "gemm.mxfp8_quant_cute",
-                5,
+                6,
                 cache_key,
             ),
         )
@@ -1019,6 +1079,15 @@ class _SwiGLUMXFP8RowsQuantLaunch:
                 elif in_bounds and lane4 == Int32(0):
                     self._store_scale(scale_rows, scale_mma, row, group, scale_byte)
                 task += Int32(gdim) * Int32(self._warps_per_cta)
+        _fill_scale_mma_mtail_127(
+            scale_mma,
+            m,
+            Int32(self._k_tiles),
+            Int32(bidx),
+            Int32(gdim),
+            Int32(tidx),
+            Int32(self._threads),
+        )
 
 
 @program_cache
@@ -1105,7 +1174,7 @@ def _get_compiled_swiglu_mxfp8_rows_quant(
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
                 "gemm.swiglu_mxfp8_quant_cute",
-                4,
+                5,
                 cache_key,
             ),
         )
