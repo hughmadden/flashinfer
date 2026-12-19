@@ -83,6 +83,7 @@ def _sm89_env_cache_key(
         os.environ.get("B12X_SM89_MOE_PREFILL_V2", ""),
         os.environ.get("B12X_SM89_MOE_PREFILL_V3", ""),
         os.environ.get("B12X_SM89_MOE_PREFILL_V4", ""),
+        os.environ.get("B12X_SM89_MOE_PREFILL_BN96", ""),
         os.environ.get("B12X_SM89_MOE_PREFILL_STAGES", ""),
         os.environ.get("B12X_SM89_MOE_PREFILL_FUSED_CAST", ""),
         os.environ.get("B12X_SM89_MOE_PREFILL_RESERVE_SMS", ""),

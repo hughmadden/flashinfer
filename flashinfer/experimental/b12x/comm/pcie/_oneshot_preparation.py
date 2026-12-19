@@ -37,6 +37,7 @@ from .pcie_oneshot import (
     _is_weak_contiguous,
     _validate_plain_io,
     sm89_pcie_oneshot_w11b_enabled,
+    sm89_w12d_hier4x2_quant_min_bytes,
     sm89_w13c_oneshot_enabled,
 )
 from ._allreduce_policy import (
@@ -45,6 +46,7 @@ from ._allreduce_policy import (
     tp8_hier4x2_2stage_max_bytes,
     tp8_hier4x2_quant_min_bytes,
 )
+from ._oneshot_cute import _HIER4X2_PARTNER, resolve_hier4x2_twin_topology
 from ._tuning import PcieConfig, PcieQuery, TUNING
 
 _PLAIN_SURFACES = frozenset(
@@ -455,16 +457,16 @@ def query_from_metadata(
         two_stage_max_bytes = tp8_hier4x2_2stage_max_bytes()
         if two_stage_max_bytes != TP8_HIER4X2_2STAGE_MAX_BYTES:
             setup["hier4x2_2stage_max_packs"] = two_stage_max_bytes // 16
-        quant_min_bytes = tp8_hier4x2_quant_min_bytes()
-        if quant_min_bytes != TP8_HIER4X2_QUANT_MIN_BYTES:
-            setup["hier4x2_quant_min_packs"] = (
-                max(1, quant_min_bytes // 16) if quant_min_bytes > 0 else 0
-            )
-        if (
+        use_sm89_w11b = (
             _is_sm89_cuda_device(runtime.device)
             and sm89_pcie_oneshot_w11b_enabled()
             and two_stage_max_bytes == 0
-        ):
+        )
+        if use_sm89_w11b:
+            quant_min_bytes = sm89_w12d_hier4x2_quant_min_bytes()
+            setup["hier4x2_quant_min_packs"] = (
+                max(1, quant_min_bytes // 16) if quant_min_bytes > 0 else 0
+            )
             setup["sm89_w11b"] = True
             sync_min_packs = _hier4x2_sync_min_packs()
             if sync_min_packs != 10240:
@@ -474,6 +476,15 @@ def query_from_metadata(
             i7_sync_min_packs = _hier4x2_i7_sync_min_packs()
             if i7_sync_min_packs != sync_min_packs:
                 setup["hier4x2_i7_sync_min_packs"] = i7_sync_min_packs
+        else:
+            quant_min_bytes = tp8_hier4x2_quant_min_bytes()
+            if quant_min_bytes != TP8_HIER4X2_QUANT_MIN_BYTES:
+                setup["hier4x2_quant_min_packs"] = (
+                    max(1, quant_min_bytes // 16) if quant_min_bytes > 0 else 0
+                )
+        partner = resolve_hier4x2_twin_topology()[2]
+        if partner != _HIER4X2_PARTNER:
+            setup["hier4x2_partner"] = partner
     return PcieQuery(
         surface=surface,
         world_size=int(runtime.world_size),
@@ -627,16 +638,16 @@ def query_from_runtime(runtime, *, surface, call) -> PcieQuery:
         two_stage_max_bytes = tp8_hier4x2_2stage_max_bytes()
         if two_stage_max_bytes != TP8_HIER4X2_2STAGE_MAX_BYTES:
             setup["hier4x2_2stage_max_packs"] = two_stage_max_bytes // 16
-        quant_min_bytes = tp8_hier4x2_quant_min_bytes()
-        if quant_min_bytes != TP8_HIER4X2_QUANT_MIN_BYTES:
-            setup["hier4x2_quant_min_packs"] = (
-                max(1, quant_min_bytes // 16) if quant_min_bytes > 0 else 0
-            )
-        if (
+        use_sm89_w11b = (
             _is_sm89_cuda_device(runtime.device)
             and sm89_pcie_oneshot_w11b_enabled()
             and two_stage_max_bytes == 0
-        ):
+        )
+        if use_sm89_w11b:
+            quant_min_bytes = sm89_w12d_hier4x2_quant_min_bytes()
+            setup["hier4x2_quant_min_packs"] = (
+                max(1, quant_min_bytes // 16) if quant_min_bytes > 0 else 0
+            )
             setup["sm89_w11b"] = True
             sync_min_packs = _hier4x2_sync_min_packs()
             if sync_min_packs != 10240:
@@ -646,6 +657,15 @@ def query_from_runtime(runtime, *, surface, call) -> PcieQuery:
             i7_sync_min_packs = _hier4x2_i7_sync_min_packs()
             if i7_sync_min_packs != sync_min_packs:
                 setup["hier4x2_i7_sync_min_packs"] = i7_sync_min_packs
+        else:
+            quant_min_bytes = tp8_hier4x2_quant_min_bytes()
+            if quant_min_bytes != TP8_HIER4X2_QUANT_MIN_BYTES:
+                setup["hier4x2_quant_min_packs"] = (
+                    max(1, quant_min_bytes // 16) if quant_min_bytes > 0 else 0
+                )
+        partner = resolve_hier4x2_twin_topology()[2]
+        if partner != _HIER4X2_PARTNER:
+            setup["hier4x2_partner"] = partner
     return PcieQuery(
         surface=surface,
         world_size=int(runtime.world_size),
@@ -691,6 +711,13 @@ def compile_oneshot_surface(query_payload, ordinal):
                 hier4x2_kwargs["hier4x2_quant_min_packs"] = int(
                     setup["hier4x2_quant_min_packs"]
                 )
+            hier4x2_partner = (
+                tuple(int(r) for r in setup["hier4x2_partner"])
+                if "hier4x2_partner" in setup
+                else None
+            )
+            if hier4x2_partner is not None:
+                hier4x2_kwargs["hier4x2_partner"] = hier4x2_partner
             use_sm89_w11b = (
                 bool(setup.get("sm89_w11b", False))
                 and query.world_size == 8
@@ -730,7 +757,9 @@ def compile_oneshot_surface(query_payload, ordinal):
                         sync_min_packs=sync_min_packs,
                         i7_sync_min_packs=i7_sync_min_packs,
                         w13c=use_sm89_w13c,
+                        hier4x2_partner=hier4x2_partner,
                     )
+
                 else:
                     compiled[variant] = get_oneshot_launcher(
                         call["dtype"],

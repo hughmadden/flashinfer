@@ -299,15 +299,59 @@ def sm89_w13c_oneshot_enabled() -> bool:
 
 
 def sm89_w12d_hier4x2_quant_min_bytes() -> int:
-    """Opt-in INT7 wire-quantization threshold in bytes for Hier-4+4 BF16 (0 = lossless BF16 default).
+    """INT7 wire-quantization threshold in bytes for SM89 W11B Hier-4+4 BF16.
 
-    Controlled by ``B12X_PCIE_HIER4X2_W12D_QUANT_MIN_BYTES`` when explicitly set,
-    otherwise falls through to ``B12X_ONESHOT_HIER4X2_QUANT`` (default 0 = lossless BF16).
+    Defaults to ``65536`` (64 KiB = 4096 packs) on SM89 W11B. Explicit opt-out
+    (``0`` / ``off`` / ``false`` / ``bf16``) or custom thresholds are accepted
+    via ``B12X_PCIE_HIER4X2_W12D_QUANT_MIN_BYTES`` (highest precedence) or
+    ``B12X_ONESHOT_HIER4X2_QUANT``. Raises ``ValueError`` if the common typo
+    ``B12X_PCIE_ONESHOT_HIER4X2_QUANT`` is set.
     """
-    raw = os.getenv("B12X_PCIE_HIER4X2_W12D_QUANT_MIN_BYTES", "").strip()
+    from ._allreduce_policy import (
+        SM89_W12D_HIER4X2_QUANT_DEFAULT_MIN_BYTES,
+        _reject_hier4x2_quant_typo,
+        tp8_hier4x2_quant_min_bytes,
+    )
+
+    _reject_hier4x2_quant_typo()
+    raw = os.getenv("B12X_PCIE_HIER4X2_W12D_QUANT_MIN_BYTES", "").strip().lower()
     if raw:
-        return max(0, int(raw))
-    return 0
+        if raw in ("0", "off", "false", "no", "bf16"):
+            return 0
+        if raw == "auto":
+            return SM89_W12D_HIER4X2_QUANT_DEFAULT_MIN_BYTES
+        if raw in ("1", "on", "true", "yes", "i7", "int7", "i8", "int8"):
+            return 16
+        value = int(raw)
+        if value < 0:
+            raise ValueError(
+                "B12X_PCIE_HIER4X2_W12D_QUANT_MIN_BYTES must be non-negative, "
+                f"got {raw!r}"
+            )
+        return value
+    if os.getenv("B12X_ONESHOT_HIER4X2_QUANT", "").strip():
+        return tp8_hier4x2_quant_min_bytes()
+    return SM89_W12D_HIER4X2_QUANT_DEFAULT_MIN_BYTES
+
+
+def _hier4x2_collective_contract(
+    *,
+    world_size: int,
+    device: object,
+) -> Optional[tuple[tuple[int, ...], int]]:
+    """Return cross-rank Hier-4+4 topology & quant threshold contract for TP8."""
+    if int(world_size) != 8:
+        return None
+    from ._oneshot_cute import resolve_hier4x2_twin_topology
+
+    partner = resolve_hier4x2_twin_topology()[2]
+    if _is_sm89_cuda_device(device) and sm89_pcie_oneshot_w11b_enabled():
+        quant_min_bytes = sm89_w12d_hier4x2_quant_min_bytes()
+    else:
+        from ._allreduce_policy import tp8_hier4x2_quant_min_bytes
+
+        quant_min_bytes = tp8_hier4x2_quant_min_bytes()
+    return (partner, int(quant_min_bytes))
 
 
 def sm89_w12d_hier4x2_fp32_quant_min_bytes() -> int:
@@ -2865,6 +2909,9 @@ class PCIeOneshotAllReduce:
                     self.eager_buffer_bytes,
                     self._pending_eager_ptrs is not None,
                     self._transport_policy,
+                    _hier4x2_collective_contract(
+                        world_size=self.world_size, device=self.device
+                    ),
                 ),
             )
 
@@ -3141,6 +3188,9 @@ class PCIeOneshotAllReduce:
                 max_size,
                 rank_data_bytes,
                 transport_policy,
+                _hier4x2_collective_contract(
+                    world_size=world_size, device=device_obj
+                ),
             ),
         )
 
@@ -4402,6 +4452,9 @@ class PCIeOneshotAllReducePool:
                     self.single_channel,
                     self.max_concurrent_channels,
                     self._transport_policy,
+                    _hier4x2_collective_contract(
+                        world_size=self.world_size, device=self.device
+                    ),
                 ),
             )
             # A genuine single-channel pool has no independent eager/graph
@@ -5101,10 +5154,8 @@ try:
     from ._oneshot_cute import (
         _HIER4X2_BAR_ARRIVED_OFFSET,
         _HIER4X2_BAR_GEN_OFFSET,
-        _HIER4X2_LANE,
-        _HIER4X2_PARTNER,
-        _HIER4X2_SOCKET_RANKS,
         _LAMPORT_GRAPH_ARRIVED_OFFSET,
+        resolve_hier4x2_twin_topology,
         _LAMPORT_GRAPH_EPOCH_OFFSET,
         _i7_encode_scale_u32,
         _pack_i7x4_with_sc3,
@@ -5496,6 +5547,7 @@ if _HAS_SM89_W11B_CUTE:
             i7_sync_min_packs: Optional[int] = None,
             w13c: bool = False,
             dtype_name: str = "bfloat16",
+            hier4x2_partner: Optional[tuple[int, ...]] = None,
         ) -> None:
             self._rank = int(rank)
             self._world_size = 8
@@ -5513,6 +5565,11 @@ if _HAS_SM89_W11B_CUTE:
             self._w13c = bool(w13c)
             self._dtype_name = str(dtype_name)
             self._is_fp32 = self._dtype_name == "float32"
+            (
+                self._socket_ranks,
+                self._lane,
+                self._partner,
+            ) = resolve_hier4x2_twin_topology(hier4x2_partner)
 
         @cute.jit
         def _encode_word(self, val: Uint32) -> Uint32:
@@ -5871,7 +5928,7 @@ if _HAS_SM89_W11B_CUTE:
             accumulator: cute.Tensor,
         ) -> None:
             """Poll intra-socket shards in arrival order (2 -> 1 -> 0) and reduce canonically (0..3)."""
-            local_lane = _HIER4X2_LANE[self._rank]
+            local_lane = self._lane[self._rank]
             # Arrival order: d=1 peer wrote slot 2 first, d=2 wrote slot 1, d=3 wrote slot 0 last.
             inc2 = self._spin_recv_pack(local_base + Int64(2) * cap_bytes + p_bytes)
             inc1 = self._spin_recv_pack(local_base + Int64(1) * cap_bytes + p_bytes)
@@ -5907,7 +5964,7 @@ if _HAS_SM89_W11B_CUTE:
             self_vals: cute.Tensor,
             accumulator: cute.Tensor,
         ) -> None:
-            local_lane = _HIER4X2_LANE[self._rank]
+            local_lane = self._lane[self._rank]
             inc2 = _w11b_spin_recv_i7_pack(local_base + Int64(2) * cap_bytes + p_bytes)
             inc1 = _w11b_spin_recv_i7_pack(local_base + Int64(1) * cap_bytes + p_bytes)
             inc0 = _w11b_spin_recv_i7_pack(local_base + p_bytes)
@@ -5986,7 +6043,7 @@ if _HAS_SM89_W11B_CUTE:
             tidx, _, _ = cute.arch.thread_idx()
             bidx, _, _ = cute.arch.block_idx()
             gdim, _, _ = cute.arch.grid_dim()
-            local_lane = _HIER4X2_LANE[self._rank]
+            local_lane = self._lane[self._rank]
             q_part = size_packs // Int32(4)
             max_q_len = size_packs - Int32(3) * q_part
             max_q_chunk = (max_q_len + Int32(gdim) - Int32(1)) // Int32(gdim)
@@ -6499,7 +6556,7 @@ if _HAS_SM89_W11B_CUTE:
             tidx, _, _ = cute.arch.thread_idx()
             bidx, _, _ = cute.arch.block_idx()
             gdim, _, _ = cute.arch.grid_dim()
-            local_lane = _HIER4X2_LANE[self._rank]
+            local_lane = self._lane[self._rank]
             q_i7 = (
                 size_packs // Int32(16)
                 if cutlass.const_expr(self._is_fp32)
@@ -7090,9 +7147,9 @@ if _HAS_SM89_W11B_CUTE:
                 slot_table_base = peer_table_base
 
             sock_id = 0 if self._rank < 4 else 1
-            sock_ranks = _HIER4X2_SOCKET_RANKS[sock_id]
-            local_lane = _HIER4X2_LANE[self._rank]
-            partner_rank = _HIER4X2_PARTNER[self._rank]
+            sock_ranks = self._socket_ranks[sock_id]
+            local_lane = self._lane[self._rank]
+            partner_rank = self._partner[self._rank]
             rank_d1 = sock_ranks[(local_lane + 1) & 3]
             rank_d2 = sock_ranks[(local_lane + 2) & 3]
             rank_d3 = sock_ranks[(local_lane + 3) & 3]
@@ -7191,10 +7248,7 @@ if _HAS_SM89_W11B_CUTE:
             w12d_fp32_bytes = sm89_w12d_hier4x2_fp32_quant_min_bytes()
             return max(1, w12d_fp32_bytes // 16) if w12d_fp32_bytes > 0 else 0
         w12d_bytes = sm89_w12d_hier4x2_quant_min_bytes()
-        if w12d_bytes > 0:
-            return max(1, w12d_bytes // 16)
-        nbytes = tp8_hier4x2_quant_min_bytes()
-        return max(1, nbytes // 16) if nbytes > 0 else 0
+        return max(1, w12d_bytes // 16) if w12d_bytes > 0 else 0
 
     def _resolve_sm89_w11b_sync_min_packs(sync_min_packs: Optional[int]) -> int:
         if sync_min_packs is not None:
@@ -7213,6 +7267,11 @@ if _HAS_SM89_W11B_CUTE:
             return bool(w13c)
         return sm89_w13c_oneshot_enabled()
 
+    def _resolve_sm89_w11b_partner(
+        hier4x2_partner: Optional[tuple[int, ...]] = None,
+    ) -> tuple[int, ...]:
+        return resolve_hier4x2_twin_topology(hier4x2_partner)[2]
+
     def _sm89_w11b_process_key(
         rank: int,
         device_slot_selection: bool,
@@ -7226,6 +7285,7 @@ if _HAS_SM89_W11B_CUTE:
         i7_sync_min_packs: int,
         w13c: bool,
         dtype_name: str = "bfloat16",
+        hier4x2_partner: Optional[tuple[int, ...]] = None,
     ) -> tuple[object, ...]:
         return (
             int(rank),
@@ -7239,6 +7299,7 @@ if _HAS_SM89_W11B_CUTE:
             int(i7_sync_min_packs),
             bool(w13c),
             str(dtype_name),
+            _resolve_sm89_w11b_partner(hier4x2_partner),
         )
 
     def is_sm89_w11b_hier4x2_launcher_prepared(
@@ -7254,6 +7315,7 @@ if _HAS_SM89_W11B_CUTE:
         i7_sync_min_packs: Optional[int] = None,
         w13c: Optional[bool] = None,
         dtype_name: str = "bfloat16",
+        hier4x2_partner: Optional[tuple[int, ...]] = None,
     ) -> bool:
         return (
             _sm89_w11b_process_key(
@@ -7272,6 +7334,7 @@ if _HAS_SM89_W11B_CUTE:
                 ),
                 w13c=_resolve_sm89_w11b_w13c(w13c),
                 dtype_name=dtype_name,
+                hier4x2_partner=_resolve_sm89_w11b_partner(hier4x2_partner),
             )
             in _PREPARED_SM89_W11B_LAUNCHERS
         )
@@ -7289,8 +7352,10 @@ if _HAS_SM89_W11B_CUTE:
         i7_sync_min_packs: int,
         w13c: bool,
         dtype_name: str = "bfloat16",
+        hier4x2_partner: Optional[tuple[int, ...]] = None,
     ) -> Callable[..., None]:
         slot_bias = int(slot_bias) & 1 if device_slot_selection else 0
+        resolved_partner = _resolve_sm89_w11b_partner(hier4x2_partner)
         process_key = _sm89_w11b_process_key(
             rank,
             device_slot_selection,
@@ -7303,6 +7368,7 @@ if _HAS_SM89_W11B_CUTE:
             i7_sync_min_packs=i7_sync_min_packs,
             w13c=w13c,
             dtype_name=dtype_name,
+            hier4x2_partner=resolved_partner,
         )
         del device_index
         launch = _Sm89Hier4x2OneshotLaunch(
@@ -7316,6 +7382,7 @@ if _HAS_SM89_W11B_CUTE:
             i7_sync_min_packs=i7_sync_min_packs,
             w13c=w13c,
             dtype_name=dtype_name,
+            hier4x2_partner=resolved_partner,
         )
         cache_key = (
             int(rank),
@@ -7328,6 +7395,7 @@ if _HAS_SM89_W11B_CUTE:
             ("i7_sync_min_packs", int(i7_sync_min_packs)),
             ("w13c", bool(w13c)),
             ("dtype_name", str(dtype_name)),
+            ("hier4x2_partner", launch._partner),
         )
         raise_if_kernel_resolution_frozen(
             "cute.compile", target=launch, cache_key=cache_key
@@ -7433,6 +7501,7 @@ if _HAS_SM89_W11B_CUTE:
         i7_sync_min_packs: Optional[int] = None,
         w13c: Optional[bool] = None,
         dtype_name: str = "bfloat16",
+        hier4x2_partner: Optional[tuple[int, ...]] = None,
     ) -> Callable[..., None]:
         return _get_sm89_w11b_hier4x2_launcher_cached(
             int(rank),
@@ -7448,7 +7517,9 @@ if _HAS_SM89_W11B_CUTE:
             _resolve_sm89_w11b_i7_sync_min_packs(i7_sync_min_packs),
             _resolve_sm89_w11b_w13c(w13c),
             str(dtype_name),
+            _resolve_sm89_w11b_partner(hier4x2_partner),
         )
+
 
     def _clear_sm89_w11b_caches() -> None:
         _get_sm89_w11b_hier4x2_launcher_cached.cache_clear()
@@ -7461,8 +7532,14 @@ else:
     def _resolve_sm89_w11b_quant_min_packs(
         hier4x2_quant_min_packs: Optional[int], *, dtype_name: str = "bfloat16"
     ) -> int:
-        del dtype_name
-        return 0 if hier4x2_quant_min_packs is None else max(0, int(hier4x2_quant_min_packs))
+        if hier4x2_quant_min_packs is not None:
+            return max(0, int(hier4x2_quant_min_packs))
+        if dtype_name == "float32":
+            w12d_fp32_bytes = sm89_w12d_hier4x2_fp32_quant_min_bytes()
+            return max(1, w12d_fp32_bytes // 16) if w12d_fp32_bytes > 0 else 0
+        w12d_bytes = sm89_w12d_hier4x2_quant_min_bytes()
+        return max(1, w12d_bytes // 16) if w12d_bytes > 0 else 0
+
 
     def is_sm89_w11b_hier4x2_launcher_prepared(*_args, **_kwargs) -> bool:
         return False

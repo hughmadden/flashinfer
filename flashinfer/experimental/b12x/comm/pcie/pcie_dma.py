@@ -97,6 +97,12 @@ DEFAULT_SM89_W12B_HIER4X2_RS_MAX_BYTES = 1536 << 10
 DEFAULT_HIER4X2_2PHASE_RS_MAX_WIRE_BYTES = 0
 DEFAULT_HIER4X2_2PHASE_AR_MAX_WIRE_BYTES = 0
 DEFAULT_HIER4X2_2PHASE_AG_MAX_WIRE_BYTES = 0
+# Measured on 8x RTX 4090 D dual-socket PCIe Gen4 (Wave 3C):
+# - <= 1 MiB wire/shard (e.g. 512 KiB kv_ag): 2-phase Hier4x2 (204.1 us) beats Ring1D (246.2 us).
+# - > 1 MiB wire/shard (e.g. 2.66 MiB ffn_ag, 2.56 MiB kv5_ag): single-piece Ring1D (1,003.1 us)
+#   beats 2-phase Hier4x2 (1,248.9 us) and 2-piece Ring1D (1,272.8 us) by 20-27%.
+# - Compressed i4_ring mlp_rs stays on 2-piece Ring1D (538.1 us vs 2-phase 767 us).
+DEFAULT_SM89_HIER4X2_2PHASE_AG_MAX_WIRE_BYTES = 1 << 20
 DEFAULT_SM89_TP8_MIN_WIRE_PIECE_BYTES = 256 << 10
 _LEGACY_W10A_SM89_TP8_MIN_WIRE_PIECE_BYTES = 2 << 20
 PCIE_DMA_AG_SUPPORTS_1HOP = True
@@ -162,10 +168,13 @@ def _pcie_dma_w12b_enabled(
 
 
 def _pcie_dma_fused_wait_enabled(
-    fused_wait: Optional[bool] = None, *, device: object = None
+    fused_wait: Optional[bool] = None,
+    *,
+    device: object = None,
+    world_size: Optional[int] = None,
 ) -> bool:
-    """Resolve ``B12X_PCIE_DMA_FUSED_WAIT`` (opt-in; default False until RS hang is fixed)."""
-    del device
+    """Resolve ``B12X_PCIE_DMA_FUSED_WAIT`` (default False; 1/on opts in)."""
+    del device, world_size
     if fused_wait is not None:
         return bool(fused_wait)
     raw = os.getenv("B12X_PCIE_DMA_FUSED_WAIT", "").strip().lower()
@@ -789,6 +798,8 @@ def _hier4x2_twin_mode(staged: Optional[bool | str]) -> str:
 
 def _parse_twin_pairs(
     twin_pairs: Optional[Sequence[tuple[int, int]] | str] = None,
+    *,
+    require_cross_socket: bool = True,
 ) -> tuple[tuple[tuple[int, int], ...], bool]:
     """Parse and validate 4 cross-socket twin pairs covering ranks ``0..7``.
 
@@ -847,6 +858,13 @@ def _parse_twin_pairs(
             "PCIe DMA twin_pairs must contain 4 disjoint pairs covering 0..7, "
             f"got {parsed!r}"
         )
+    if require_cross_socket:
+        for a, b in parsed:
+            if (a < 4) == (b < 4):
+                raise ValueError(
+                    "PCIe DMA twin_pairs must form a cross-socket involution "
+                    f"(each pair must link 0..3 with 4..7), got {parsed!r}"
+                )
     return parsed, explicit
 
 
@@ -1113,7 +1131,7 @@ class PCIeDmaAllReduce:
             w12b, w11c_enabled=self._w11c_enabled
         )
         self._fused_wait = _pcie_dma_fused_wait_enabled(
-            fused_wait, device=self.device
+            fused_wait, device=self.device, world_size=self.world_size
         )
         self._ring_order = _parse_ring_order(
             ring_order, self.world_size, device=self.device
@@ -1171,7 +1189,9 @@ class PCIeDmaAllReduce:
         )
         self._hier4x2_2phase_ag_max_wire_bytes = _hier4x2_threshold_bytes(
             "B12X_PCIE_DMA_HIER4X2_2PHASE_AG_MAX_WIRE_BYTES",
-            DEFAULT_HIER4X2_2PHASE_AG_MAX_WIRE_BYTES,
+            DEFAULT_SM89_HIER4X2_2PHASE_AG_MAX_WIRE_BYTES
+            if self._is_sm89_tp8
+            else DEFAULT_HIER4X2_2PHASE_AG_MAX_WIRE_BYTES,
         )
         self._hier4x2_staged = _hier4x2_staged(
             hier4x2_staged, world_size=self.world_size, device=self.device
@@ -1245,6 +1265,13 @@ class PCIeDmaAllReduce:
                     self._schedule,
                     self._rs_ag_schedule,
                     self._hier4x2_mode,
+                    self._hier4x2_s0_ring,
+                    self._hier4x2_s1_ring,
+                    self._hier4x2_twin_map,
+                    self._fused_wait,
+                    self._hier4x2_2phase_rs_max_wire_bytes,
+                    self._hier4x2_2phase_ar_max_wire_bytes,
+                    self._hier4x2_2phase_ag_max_wire_bytes,
                 ),
             )
         else:
@@ -1716,16 +1743,15 @@ class PCIeDmaAllReduce:
     def _pick_ag_pieces(self, shard_elems: int, shard_bytes: int) -> int:
         """Select piece count for all-gather.
 
-        SM89 TP8 (or explicit min-wire-piece override) delegates directly to
-        ``_pick_pieces`` so 256 KiB wire-piece pipelining applies on dual-socket
-        Gen4 links; SM120 keeps ``pieces=1`` for ``<= 3 MiB`` (5 -> 3 CopyLaunches).
+        Keep ``pieces=1`` for ``<= 3 MiB`` shards on both SM89 TP8 and SM120 unless
+        an explicit ``B12X_PCIE_DMA_PIECES`` or ``B12X_PCIE_DMA_MIN_WIRE_PIECE_BYTES``
+        override is set (Wave 3C 8-GPU SM89 proof: 2.66 MiB ffn_ag drops from
+        1,272.8 us at pieces=2 to 1,003.1 us at pieces=1 while RS keeps pieces=2).
         """
         override = getattr(self, "_pieces_override", 0)
         if 1 <= override <= MAX_PIECES:
             return self._pick_pieces(shard_elems, shard_bytes)
-        if getattr(self, "_is_sm89_tp8", False) or getattr(
-            self, "_min_wire_piece_bytes_explicit", False
-        ):
+        if getattr(self, "_min_wire_piece_bytes_explicit", False):
             return self._pick_pieces(
                 shard_elems,
                 shard_bytes,
@@ -2760,15 +2786,23 @@ class PCIeDmaAllReduce:
             wire_shard = wire_shard_bytes if wire_shard_bytes > 0 else (nbytes // 8)
             if op == "rs":
                 max_wire = getattr(
-                    self, "_hier4x2_2phase_rs_max_wire_bytes", 1536 << 10
+                    self,
+                    "_hier4x2_2phase_rs_max_wire_bytes",
+                    DEFAULT_HIER4X2_2PHASE_RS_MAX_WIRE_BYTES,
                 )
             elif op == "ag":
                 max_wire = getattr(
-                    self, "_hier4x2_2phase_ag_max_wire_bytes", 1280 << 10
+                    self,
+                    "_hier4x2_2phase_ag_max_wire_bytes",
+                    DEFAULT_SM89_HIER4X2_2PHASE_AG_MAX_WIRE_BYTES
+                    if getattr(self, "_is_sm89_tp8", False)
+                    else DEFAULT_HIER4X2_2PHASE_AG_MAX_WIRE_BYTES,
                 )
             else:
                 max_wire = getattr(
-                    self, "_hier4x2_2phase_ar_max_wire_bytes", 1280 << 10
+                    self,
+                    "_hier4x2_2phase_ar_max_wire_bytes",
+                    DEFAULT_HIER4X2_2PHASE_AR_MAX_WIRE_BYTES,
                 )
             if wire_shard <= max_wire:
                 return "2phase"
@@ -2972,6 +3006,8 @@ class PCIeDmaAllReduce:
         add_done = (self._piece_events[0], self._piece_events[1])
         ev_twin_ready = self._piece_events[2]
         copied = self._copied_events
+        sent = self._sent_events
+        fused_wait = bool(getattr(self, "_fused_wait", False))
 
         self._input_ready.record(main)
         copy_stream.wait_event(self._input_ready)
@@ -3015,11 +3051,16 @@ class PCIeDmaAllReduce:
                         self._flag_ptr(intra_nxt, f_s1(k, p)),
                         self._send_counter_ptr(f_s1(k, p)),
                     )
+                    sent[ev_idx].record(flag_stream)
             for p in (0, 1):
-                kernels.dma_wait_flag(
-                    self._flag_ptr(rank, f_s1(k, p)),
-                    self._wait_counter_ptr(f_s1(k, p)),
-                )
+                ev_idx = k * 2 + p
+                main.wait_event(sent[ev_idx])
+                w_s1 = self._wait_tuple(f_s1(k, p)) if fused_wait else None
+                if not fused_wait:
+                    kernels.dma_wait_flag(
+                        self._flag_ptr(rank, f_s1(k, p)),
+                        self._wait_counter_ptr(f_s1(k, p)),
+                    )
                 rs = recv_shards[p]
                 if compressed_ring:
                     payload = recv_s1(rank, k, p)
@@ -3027,35 +3068,71 @@ class PCIeDmaAllReduce:
                     if k == 2 and p == 1:
                         # Retain full BF16 precision for own 4-GPU socket sum
                         # before the final Stage 2 cross-socket add.
-                        dequantize_add_quant(
-                            accum_s1(2, 1),
+                        if fused_wait:
+                            dequantize_add_quant(
+                                accum_s1(2, 1),
+                                in_shard(rs),
+                                payload,
+                                payload + payload_bytes,
+                                st,
+                                st + payload_bytes,
+                                shard_elems,
+                                True,
+                                wait=w_s1,
+                            )
+                        else:
+                            dequantize_add_quant(
+                                accum_s1(2, 1),
+                                in_shard(rs),
+                                payload,
+                                payload + payload_bytes,
+                                st,
+                                st + payload_bytes,
+                                shard_elems,
+                                True,
+                            )
+                    else:
+                        if fused_wait:
+                            dequantize_add_quant(
+                                dummy_out,
+                                in_shard(rs),
+                                payload,
+                                payload + payload_bytes,
+                                st,
+                                st + payload_bytes,
+                                shard_elems,
+                                False,
+                                wait=w_s1,
+                            )
+                        else:
+                            dequantize_add_quant(
+                                dummy_out,
+                                in_shard(rs),
+                                payload,
+                                payload + payload_bytes,
+                                st,
+                                st + payload_bytes,
+                                shard_elems,
+                                False,
+                            )
+                else:
+                    if fused_wait:
+                        kernels.dma_add(
+                            accum_s1(k, p),
                             in_shard(rs),
-                            payload,
-                            payload + payload_bytes,
-                            st,
-                            st + payload_bytes,
+                            recv_s1(rank, k, p),
                             shard_elems,
-                            True,
+                            dtype_code,
+                            wait=w_s1,
                         )
                     else:
-                        dequantize_add_quant(
-                            dummy_out,
+                        kernels.dma_add(
+                            accum_s1(k, p),
                             in_shard(rs),
-                            payload,
-                            payload + payload_bytes,
-                            st,
-                            st + payload_bytes,
+                            recv_s1(rank, k, p),
                             shard_elems,
-                            False,
+                            dtype_code,
                         )
-                else:
-                    kernels.dma_add(
-                        accum_s1(k, p),
-                        in_shard(rs),
-                        recv_s1(rank, k, p),
-                        shard_elems,
-                        dtype_code,
-                    )
                 if k < 2:
                     add_done[p].record(main)
                 elif p == 0:
@@ -3077,8 +3154,10 @@ class PCIeDmaAllReduce:
                                 self._flag_ptr(partner, f_s2),
                                 self._send_counter_ptr(f_s2),
                             )
+                            sent[6].record(flag_stream)
 
         # Stage 2: 1-hop parallel 4-twin cross-socket exchange (S/8 bytes/link).
+        s2_fused_wait = False
         if staged:
             src_s2 = stage_slot(partner) if compressed_ring else accum_s1(2, 0)
             if send_first:
@@ -3092,6 +3171,8 @@ class PCIeDmaAllReduce:
                         self._flag_ptr(partner, f_s2),
                         self._send_counter_ptr(f_s2),
                     )
+                    sent[6].record(flag_stream)
+                main.wait_event(sent[6])
                 kernels.dma_wait_flag(
                     self._flag_ptr(rank, f_s2),
                     self._wait_counter_ptr(f_s2),
@@ -3113,47 +3194,87 @@ class PCIeDmaAllReduce:
                         self._send_counter_ptr(f_s2),
                     )
         else:
-            kernels.dma_wait_flag(
-                self._flag_ptr(rank, f_s2),
-                self._wait_counter_ptr(f_s2),
-            )
+            main.wait_event(sent[6])
+            s2_fused_wait = fused_wait
+            if not s2_fused_wait:
+                kernels.dma_wait_flag(
+                    self._flag_ptr(rank, f_s2),
+                    self._wait_counter_ptr(f_s2),
+                )
 
         # Final add: own 4-GPU socket sum (slot 12) + partner's 4-GPU sum (slot 6) -> out.
+        w_s2 = self._wait_tuple(f_s2) if s2_fused_wait else None
         if compressed_ring:
             payload = recv_s2(rank)
             st = stage_slot(rank)
             if canonical_stage:
-                dequantize_add_quant(
-                    out_base,
-                    accum_s1(2, 1),
-                    payload,
-                    payload + payload_bytes,
-                    st,
-                    st + payload_bytes,
-                    shard_elems,
-                    False,
-                )
+                if s2_fused_wait:
+                    dequantize_add_quant(
+                        out_base,
+                        accum_s1(2, 1),
+                        payload,
+                        payload + payload_bytes,
+                        st,
+                        st + payload_bytes,
+                        shard_elems,
+                        False,
+                        wait=w_s2,
+                    )
+                else:
+                    dequantize_add_quant(
+                        out_base,
+                        accum_s1(2, 1),
+                        payload,
+                        payload + payload_bytes,
+                        st,
+                        st + payload_bytes,
+                        shard_elems,
+                        False,
+                    )
                 if not defer_owner_dequant:
                     dequantize_store(out_base, st, st + payload_bytes, shard_elems)
             else:
-                dequantize_add_quant(
+                if s2_fused_wait:
+                    dequantize_add_quant(
+                        out_base,
+                        accum_s1(2, 1),
+                        payload,
+                        payload + payload_bytes,
+                        st,
+                        st + payload_bytes,
+                        shard_elems,
+                        True,
+                        wait=w_s2,
+                    )
+                else:
+                    dequantize_add_quant(
+                        out_base,
+                        accum_s1(2, 1),
+                        payload,
+                        payload + payload_bytes,
+                        st,
+                        st + payload_bytes,
+                        shard_elems,
+                        True,
+                    )
+        else:
+            if s2_fused_wait:
+                kernels.dma_add(
                     out_base,
                     accum_s1(2, 1),
-                    payload,
-                    payload + payload_bytes,
-                    st,
-                    st + payload_bytes,
+                    recv_s2(rank),
                     shard_elems,
-                    True,
+                    dtype_code,
+                    wait=w_s2,
                 )
-        else:
-            kernels.dma_add(
-                out_base,
-                accum_s1(2, 1),
-                recv_s2(rank),
-                shard_elems,
-                dtype_code,
-            )
+            else:
+                kernels.dma_add(
+                    out_base,
+                    accum_s1(2, 1),
+                    recv_s2(rank),
+                    shard_elems,
+                    dtype_code,
+                )
 
         main.wait_stream(copy_stream)
         main.wait_stream(flag_stream)
@@ -3255,14 +3376,34 @@ class PCIeDmaAllReduce:
         def recv_s2(owner: int, hop: int, piece: int) -> int:
             return self._scratch_ptr(owner, 1 + hop * 2 + piece)
 
-        def place_shard(dst_shard: int, slot_idx: int) -> None:
+        fused_wait = bool(getattr(self, "_fused_wait", False))
+
+        def place_shard(dst_shard: int, slot_idx: int, *, wait=None) -> None:
             src_ptr = self._scratch_ptr(rank, slot_idx)
+            dst_ptr = out_shard(dst_shard)
             if compressed:
-                dequantize_store(
-                    out_shard(dst_shard), src_ptr, src_ptr + payload_bytes, shard_elems
-                )
+                if wait is not None:
+                    dequantize_store(
+                        dst_ptr,
+                        src_ptr,
+                        src_ptr + payload_bytes,
+                        shard_elems,
+                        wait=wait,
+                    )
+                else:
+                    dequantize_store(
+                        dst_ptr, src_ptr, src_ptr + payload_bytes, shard_elems
+                    )
+            elif (
+                wait is not None
+                and shard_bytes % 16 == 0
+                and ((dst_ptr | src_ptr) & 15) == 0
+            ):
+                kernels.dma_wait_copy(dst_ptr, src_ptr, shard_bytes, wait=wait)
             else:
-                kernels.dma_copy(out_shard(dst_shard), src_ptr, shard_bytes)
+                if wait is not None:
+                    kernels.dma_wait_flag(*wait[:2])
+                kernels.dma_copy(dst_ptr, src_ptr, shard_bytes)
 
         f_twin = _HIER4X2_RING_AG_FLAG_BASE + 0
 
@@ -3275,6 +3416,7 @@ class PCIeDmaAllReduce:
         ev_twin_recv = self._piece_events[0]
         add_done = (self._piece_events[1], self._piece_events[2])
         copied = self._copied_events
+        sent = self._sent_events
 
         self._input_ready.record(main)
         copy_stream.wait_event(self._input_ready)
@@ -3284,6 +3426,7 @@ class PCIeDmaAllReduce:
             kernels.dma_copy(out_shard(rank), in_base, shard_bytes)
 
         # Stage 1: 1-hop parallel 4-twin cross-socket exchange (S/8 bytes/link).
+        s1_fused = False
         if staged:
             if send_first:
                 with torch.cuda.stream(copy_stream):
@@ -3295,10 +3438,12 @@ class PCIeDmaAllReduce:
                         self._flag_ptr(partner, f_twin),
                         self._send_counter_ptr(f_twin),
                     )
+                    sent[0].record(flag_stream)
                 if compressed and dequant_self_from_in:
                     dequantize_store(
                         out_shard(rank), in_base, in_base + payload_bytes, shard_elems
                     )
+                main.wait_event(sent[0])
                 kernels.dma_wait_flag(
                     self._flag_ptr(rank, f_twin),
                     self._wait_counter_ptr(f_twin),
@@ -3333,18 +3478,26 @@ class PCIeDmaAllReduce:
                     self._flag_ptr(partner, f_twin),
                     self._send_counter_ptr(f_twin),
                 )
+                sent[0].record(flag_stream)
             # Overlap owner shard BF16 materialization behind Stage 1 xGMI DMA.
             if compressed and dequant_self_from_in:
                 dequantize_store(
                     out_shard(rank), in_base, in_base + payload_bytes, shard_elems
                 )
-            kernels.dma_wait_flag(
-                self._flag_ptr(rank, f_twin),
-                self._wait_counter_ptr(f_twin),
-            )
+            main.wait_event(sent[0])
+            s1_fused = fused_wait
+            if not s1_fused:
+                kernels.dma_wait_flag(
+                    self._flag_ptr(rank, f_twin),
+                    self._wait_counter_ptr(f_twin),
+                )
 
-        ev_twin_recv.record(main)
-        place_shard(partner, 0)
+        if s1_fused:
+            place_shard(partner, 0, wait=self._wait_tuple(f_twin))
+            ev_twin_recv.record(main)
+        else:
+            ev_twin_recv.record(main)
+            place_shard(partner, 0)
 
         # Stage 2: 3-hop pipelined intra-socket 4-GPU ring all-gather.
         for k in range(3):
@@ -3370,14 +3523,27 @@ class PCIeDmaAllReduce:
                         self._flag_ptr(intra_nxt, f_s2(k, p)),
                         self._send_counter_ptr(f_s2(k, p)),
                     )
+                    sent[ev_idx].record(flag_stream)
             for p in (0, 1):
-                kernels.dma_wait_flag(
-                    self._flag_ptr(rank, f_s2(k, p)),
-                    self._wait_counter_ptr(f_s2(k, p)),
-                )
-                if k < 2:
-                    add_done[p].record(main)
-                place_shard(recv_shards[p], 1 + k * 2 + p)
+                ev_idx = 1 + k * 2 + p
+                main.wait_event(sent[ev_idx])
+                if fused_wait:
+                    place_shard(
+                        recv_shards[p],
+                        1 + k * 2 + p,
+                        wait=self._wait_tuple(f_s2(k, p)),
+                    )
+                    if k < 2:
+                        add_done[p].record(main)
+                else:
+                    kernels.dma_wait_flag(
+                        self._flag_ptr(rank, f_s2(k, p)),
+                        self._wait_counter_ptr(f_s2(k, p)),
+                    )
+                    if k < 2:
+                        add_done[p].record(main)
+                    place_shard(recv_shards[p], 1 + k * 2 + p)
+
 
         main.wait_stream(copy_stream)
         main.wait_stream(flag_stream)
@@ -3557,6 +3723,7 @@ class PCIeDmaAllReduce:
         ev_q0a, ev_q0b = self._a2a_qdone[0], self._a2a_qdone[1]
         ev_hop1_ready, ev_hop2_ready = self._piece_events[0], self._piece_events[1]
         c0a, c0b, c1a, c1b, c2 = self._copied_events[:5]
+        s0a, s0b, s1a, s1b, s2 = self._sent_events[:5]
 
         self._input_ready.record(main)
         copy_stream.wait_event(self._input_ready)
@@ -3596,13 +3763,18 @@ class PCIeDmaAllReduce:
                 self._flag_ptr(p1, f_0a),
                 self._send_counter_ptr(f_0a),
             )
+            s0a.record(flag_stream)
             flag_stream.wait_event(c0b)
             kernels.dma_set_flag(
                 self._flag_ptr(p1, f_0b),
                 self._send_counter_ptr(f_0b),
             )
+            s0b.record(flag_stream)
 
         fused_wait = bool(getattr(self, "_fused_wait", False))
+        # Ensure our own Hop 0A flag publish has completed before any spinning
+        # wait kernel occupies SMs (prevents circular SM starvation with flag_stream).
+        main.wait_event(s0a)
         # Wait 0A and reduce shards (tp2, p2) needed for Hop 1 while 0B copies.
         w_0a = self._wait_tuple(f_0a)
         if not fused_wait:
@@ -3678,13 +3850,16 @@ class PCIeDmaAllReduce:
                 self._flag_ptr(p2, f_1a),
                 self._send_counter_ptr(f_1a),
             )
+            s1a.record(flag_stream)
             flag_stream.wait_event(c1b)
             kernels.dma_set_flag(
                 self._flag_ptr(p2, f_1b),
                 self._send_counter_ptr(f_1b),
             )
+            s1b.record(flag_stream)
 
         # Wait 0B and reduce local lane shards (partner, rank) into local slots 7, 8.
+        main.wait_event(s0b)
         w_0b = self._wait_tuple(f_0b)
         if not fused_wait:
             kernels.dma_wait_flag(*w_0b[:2])
@@ -3742,6 +3917,7 @@ class PCIeDmaAllReduce:
             )
 
         # Wait 1A (shard partner from p2) and produce 4-GPU socket sum for Hop 2.
+        main.wait_event(s1a)
         w_1a = self._wait_tuple(f_1a)
         if not fused_wait:
             kernels.dma_wait_flag(*w_1a[:2])
@@ -3803,8 +3979,10 @@ class PCIeDmaAllReduce:
                 self._flag_ptr(partner, f_2),
                 self._send_counter_ptr(f_2),
             )
+            s2.record(flag_stream)
 
         # Overlap own 4-GPU socket sum (1B) behind Hop 2 cross-socket DMA.
+        main.wait_event(s1b)
         w_1b = self._wait_tuple(f_1b)
         if not fused_wait:
             kernels.dma_wait_flag(*w_1b[:2])
@@ -3854,6 +4032,7 @@ class PCIeDmaAllReduce:
                 )
 
         # Wait Hop 2 from cross-socket twin and write final 8-rank sum into out.
+        main.wait_event(s2)
         w_2 = self._wait_tuple(f_2)
         if not fused_wait:
             kernels.dma_wait_flag(*w_2[:2])
@@ -4024,6 +4203,7 @@ class PCIeDmaAllReduce:
         f_2 = HIER4X2_FLAG_BASE + 7
         ev_h0_recv, ev_h1_recv = self._piece_events[0], self._piece_events[1]
         c0, c1, c2 = self._copied_events[:3]
+        s0, s1, s2 = self._sent_events[:3]
 
         self._input_ready.record(main)
         copy_stream.wait_event(self._input_ready)
@@ -4047,8 +4227,10 @@ class PCIeDmaAllReduce:
                 self._flag_ptr(partner, f_0),
                 self._send_counter_ptr(f_0),
             )
+            s0.record(flag_stream)
 
         # Receive Hop 0 (partner shard) -> unlock Hop 1, then place out[partner].
+        main.wait_event(s0)
         if fused_wait:
             place_shard(partner, 0, wait=self._wait_tuple(f_0))
             ev_h0_recv.record(main)
@@ -4072,8 +4254,10 @@ class PCIeDmaAllReduce:
                 self._flag_ptr(p1, f_1),
                 self._send_counter_ptr(f_1),
             )
+            s1.record(flag_stream)
 
         # Receive Hop 1 (p1, tp1 shards) -> unlock Hop 2, then place out[p1, tp1].
+        main.wait_event(s1)
         if fused_wait:
             place_shard(p1, 1, wait=self._wait_tuple(f_1))
             ev_h1_recv.record(main)
@@ -4101,10 +4285,13 @@ class PCIeDmaAllReduce:
                 self._flag_ptr(p2, f_2),
                 self._send_counter_ptr(f_2),
             )
+            s2.record(flag_stream)
 
         # Receive Hop 2 (p2, tp2, p3, tp3 shards) and place into out.
+        main.wait_event(s2)
         if fused_wait:
             place_shard(p2, 3, wait=self._wait_tuple(f_2))
+
         else:
             kernels.dma_wait_flag(
                 self._flag_ptr(rank, f_2),

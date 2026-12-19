@@ -1,5 +1,6 @@
 """Logical PCIe operations with native transport and launch candidates."""
 
+import os
 from dataclasses import asdict, dataclass, replace
 from functools import lru_cache
 
@@ -893,45 +894,62 @@ def oneshot_alternatives(query, runtime):
             and graph_slots
             and 0 < packs <= min(capacity, 0x7FFFFFFF)
         )
-        if (
-            valid_graph
-            and query.call["remote_push_region_packs"] > 0
-            and query.call["remote_push_region_packs"]
-            + 2 * (query.world_size - 1) * capacity
-            <= int(query.setup["eager_storage_shards"]) * capacity
-        ):
-            from .pcie_oneshot import _MAX_BLOCKS
-
-            modes.append("remote_push_ll")
-            if query.world_size == 2:
-                modes.append("tp2_remote_push")
-            if (
-                capacity >= _MAX_BLOCKS
-                and packs * 16 <= capacity * 32 - _MAX_BLOCKS * 16
-            ):
-                modes.append("remote_push_simple")
-                if query.world_size == 2:
-                    modes.append("tp2_remote_push_simple")
-        if (
+        payload_ready_valid = (
             valid_graph
             and query.call["dtype"] == "bfloat16"
             and query.call.get("payload_ready_region_packs", 0) > 0
             and query.call["payload_ready_region_packs"] + query.world_size * capacity
             <= int(query.setup["eager_storage_shards"]) * capacity
-        ):
-            modes += ["remote_push_full", "remote_push_rsag"]
-            if query.world_size == 8 and not query.call.get("has_live_rows", False):
+        )
+        sm89_lock_hier4x2 = (
+            payload_ready_valid
+            and query.world_size == 8
+            and not query.call.get("has_live_rows", False)
+            and bool(query.setup.get("sm89_w11b"))
+            and packs >= 64
+            and os.getenv("B12X_PCIE_TP8_TRANSPORT", "").strip().lower() != "pull"
+        )
+        if sm89_lock_hier4x2:
+            # Lock SM89 TP8 untrimmed BF16 >= 1 KiB payloads (up to 2.5+ MiB) to
+            # hier4x2_sentinel_rsag so autotuning never selects BAR1-pull / legacy
+            # remote_push_* transports, while leaving < 64 packs untouched.
+            if selected != "hier4x2_sentinel_rsag":
+                alternatives.pop(selected, None)
+            modes = ["hier4x2_sentinel_rsag"]
+        else:
+            if (
+                valid_graph
+                and query.call["remote_push_region_packs"] > 0
+                and query.call["remote_push_region_packs"]
+                + 2 * (query.world_size - 1) * capacity
+                <= int(query.setup["eager_storage_shards"]) * capacity
+            ):
+                from .pcie_oneshot import _MAX_BLOCKS
+
+                modes.append("remote_push_ll")
+                if query.world_size == 2:
+                    modes.append("tp2_remote_push")
                 if (
-                    query.setup.get("sm89_w11b")
-                    or selected == "hier4x2_sentinel_rsag"
+                    capacity >= _MAX_BLOCKS
+                    and packs * 16 <= capacity * 32 - _MAX_BLOCKS * 16
                 ):
-                    modes.append("hier4x2_sentinel_rsag")
-                else:
-                    modes += [
-                        "tp8_island2_oneshot",
-                        "tp8_island2_rsag",
-                        "tp8_topo224_rsag",
-                    ]
+                    modes.append("remote_push_simple")
+                    if query.world_size == 2:
+                        modes.append("tp2_remote_push_simple")
+            if payload_ready_valid:
+                modes += ["remote_push_full", "remote_push_rsag"]
+                if query.world_size == 8 and not query.call.get("has_live_rows", False):
+                    if (
+                        query.setup.get("sm89_w11b")
+                        or selected == "hier4x2_sentinel_rsag"
+                    ):
+                        modes.append("hier4x2_sentinel_rsag")
+                    else:
+                        modes += [
+                            "tp8_island2_oneshot",
+                            "tp8_island2_rsag",
+                            "tp8_topo224_rsag",
+                        ]
     elif query.world_size == 4:
         modes += ["stage_remote_push"]
         # The payload-ready fused specialization uses an isolated incoming region.

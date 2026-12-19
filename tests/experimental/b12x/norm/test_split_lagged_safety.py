@@ -66,9 +66,7 @@ def test_sm89_prepared_capacity_matches_both_launches(
 ):
     monkeypatch.setenv("B12X_MHC_SPLIT_W11B", str(int(adaptive)))
     shape = mhc.split_lagged_partials_shape(rows, hidden, device=torch.device("cuda:0"))
-    divisor = 32
-    if adaptive and rows > 16:
-        divisor = 64 if rows <= 32 else 128 if rows <= 64 else 256
+    divisor = 64 if adaptive else 32
     splits = hidden // divisor
     assert shape == (rows, splits, 32)
     runner = mhc.compile_readonly_fn_sinkhorn(
@@ -81,7 +79,7 @@ def test_sm89_prepared_capacity_matches_both_launches(
         runner(*_sinkhorn_args(rows, hidden, torch.empty(shape)), stream=stream)
         (producer, p_args), (finalizer, f_args) = launches[-2:]
         assert p_args[-1] == f_args[-1] == stream
-        if adaptive and rows > 16:
+        if adaptive:
             assert isinstance(producer, mhc.Sm89ReadOnlyFnPartial)
             assert isinstance(finalizer, mhc.Sm89SplitFinalize)
             assert int(p_args[-2]) == int(f_args[-2]) == splits
@@ -93,6 +91,7 @@ def test_sm89_prepared_capacity_matches_both_launches(
             assert isinstance(finalizer, mhc._SplitFinalize)
             assert producer.num_partials == finalizer.splits == splits
             assert not producer.use_pdl and not finalizer.use_pdl
+
     assert len(launches) == 4
 
 

@@ -60,9 +60,12 @@ def test_tp8_bf16_transport_and_dma_hier4x2_defaults(monkeypatch):
     assert tp8_bf16_transport(TP8_HIER4X2_MAX_BYTES + 1024, payload_ready=True, dma_available=False) == "pull"
     monkeypatch.delenv("B12X_PCIE_TP8_TRANSPORT", raising=False)
 
-    # DMA Hier4x2 mode defaults to "auto" and DMA FUSED_WAIT defaults to False.
+    # DMA Hier4x2 mode defaults to "auto" and DMA FUSED_WAIT defaults to False (incl. SM89 TP8).
     assert tp8_dma_hier4x2_mode() == "auto"
     assert dma._pcie_dma_fused_wait_enabled() is False
+    monkeypatch.setattr(dma, "_is_sm89_cuda_device", lambda d: d == "sm89")
+    assert dma._pcie_dma_fused_wait_enabled(device="sm89", world_size=8) is False
+    assert dma.DEFAULT_SM89_HIER4X2_2PHASE_AG_MAX_WIRE_BYTES == 1 << 20
     assert dma.SM89_TP8_DEFAULT_RING_ORDER == (0, 1, 2, 3, 5, 7, 6, 4)
 
     # i6_ring (default production codec) and i4_ring (opt-in overdrive) wire codecs.
@@ -100,12 +103,15 @@ def test_validate_oneshot_policy_and_ring_gather_w13b_resolvers(monkeypatch):
     with pytest.raises(ValueError, match="hier4x2_sentinel_rsag"):
         validate_oneshot_policy(trimmed_q)
 
-    # Lossless BF16 default on SM89 W11B unless B12X_ONESHOT_HIER4X2_QUANT opts in.
+    # Wave 3: SM89 W11B defaults to INT7 at >= 64 KiB (4096 packs) with explicit 0 opt-out.
     monkeypatch.delenv("B12X_ONESHOT_HIER4X2_QUANT", raising=False)
     monkeypatch.delenv("B12X_PCIE_HIER4X2_W12D_QUANT_MIN_BYTES", raising=False)
+    monkeypatch.delenv("B12X_PCIE_ONESHOT_HIER4X2_QUANT", raising=False)
+    assert oneshot._resolve_sm89_w11b_quant_min_packs(None) == 4096
+    monkeypatch.setenv("B12X_ONESHOT_HIER4X2_QUANT", "0")
     assert oneshot._resolve_sm89_w11b_quant_min_packs(None) == 0
     monkeypatch.setenv("B12X_ONESHOT_HIER4X2_QUANT", "1")
-    assert oneshot._resolve_sm89_w11b_quant_min_packs(None) > 0
+    assert oneshot._resolve_sm89_w11b_quant_min_packs(None) == 1
     monkeypatch.delenv("B12X_ONESHOT_HIER4X2_QUANT", raising=False)
 
     # 4-band bidirectional RingGather resolvers activate on SM89 TP8.
@@ -411,6 +417,7 @@ def test_p1_2_ring_gather_and_dcp_compile_facts_cache_sensitivity(monkeypatch):
         "B12X_RING_GATHER_W13B",
         "B12X_PCIE_DMA_HIER4X2",
         "B12X_PCIE_DMA_TWIN_PAIRS",
+        "B12X_PCIE_DMA_RING_ORDER",
         "B12X_PCIE_DMA_SOCKET_RINGS",
         "B12X_RING_GATHER_HIER4X2_MAX_SHARD_BYTES",
         "B12X_RING_GATHER_W13B_HIER_MAX_SHARD_BYTES",
@@ -419,7 +426,7 @@ def test_p1_2_ring_gather_and_dcp_compile_facts_cache_sensitivity(monkeypatch):
 
     monkeypatch.setattr(ring_gather, "target_is_pre_hopper", lambda: True)
     base8 = ring_gather._ring_gather_compile_facts(8)
-    assert len(base8) == 9
+    assert len(base8) == 10
     assert base8[0] is True
     assert ring_gather._ring_gather_compile_facts(4) == (True,)
 
@@ -444,6 +451,10 @@ def test_p1_2_ring_gather_and_dcp_compile_facts_cache_sensitivity(monkeypatch):
     monkeypatch.setenv("B12X_PCIE_DMA_TWIN_PAIRS", "0:4,1:5,2:6,3:7")
     assert ring_gather._ring_gather_compile_facts(8) != base8
     monkeypatch.delenv("B12X_PCIE_DMA_TWIN_PAIRS", raising=False)
+
+    monkeypatch.setenv("B12X_PCIE_DMA_RING_ORDER", "0,3,1,2,7,4,6,5")
+    assert ring_gather._ring_gather_compile_facts(8) != base8
+    monkeypatch.delenv("B12X_PCIE_DMA_RING_ORDER", raising=False)
 
     # Verify @program_cache context keys react to topology/arch changes.
     assert runtime_gather._selected_gather_context_key(8, 0, 128, 128, 8, 1, "ring") == base8
@@ -568,7 +579,7 @@ def test_w2c_sm89_pcie_dma_piece_sizing_handshake_and_recursive_barriers(monkeyp
     assert dma._parse_ring_order(None, 8) == (0, 2, 1, 3, 5, 7, 6, 4)
     monkeypatch.delenv("B12X_PCIE_DMA_RING_ORDER", raising=False)
 
-    # _pick_a2a_pieces & _pick_ag_pieces: SM89 TP8 uses 256 KiB floor; SM120 retains 512 KiB / 3 MiB.
+    # _pick_a2a_pieces keeps 256 KiB floor on SM89 TP8; _pick_ag_pieces keeps pieces=1 <= 3 MiB (Wave 3C).
     sm89_rt = dma.PCIeDmaAllReduce.__new__(dma.PCIeDmaAllReduce)
     sm89_rt._pieces_override = 0
     sm89_rt._is_sm89_tp8 = True
@@ -577,8 +588,10 @@ def test_w2c_sm89_pcie_dma_piece_sizing_handshake_and_recursive_barriers(monkeyp
     sm89_rt._min_wire_piece_bytes_explicit = False
     assert sm89_rt._pick_a2a_pieces(512 << 10) == 2
     assert sm89_rt._pick_a2a_pieces(256 << 10) == 1
-    assert sm89_rt._pick_ag_pieces(256 << 10, 512 << 10) == 2
-    assert sm89_rt._pick_ag_pieces(128 << 10, 256 << 10) == 1
+    assert sm89_rt._pick_ag_pieces(256 << 10, 512 << 10) == 1
+    assert sm89_rt._pick_ag_pieces(1332 << 10, 2664 << 10) == 1
+    assert sm89_rt._pick_ag_pieces(2048 << 10, 4096 << 10) == 2
+    assert sm89_rt._pick_pieces(1440 << 10, 1440 << 10) == 2
     sm89_rt._pieces_override = 2
     assert sm89_rt._pick_a2a_pieces(64) == 2
 

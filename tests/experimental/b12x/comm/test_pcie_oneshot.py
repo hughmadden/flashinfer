@@ -612,12 +612,13 @@ def test_sm89_tp8_eager_and_capture_use_pull_even_with_payload_storage(
         tp8_bf16_transport(inp.nbytes, payload_ready=True, dma_available=False)
         == "hier4x2_sentinel_rsag"
     )
-    # Default wire is lossless BF16 (quant_min_packs == 0) unless B12X_ONESHOT_HIER4X2_QUANT is set.
+    # Wave 2/3 default wire enables INT7 for BF16 payloads >= 4096 packs (64 KiB) unless overridden.
+    expected_min_packs = 4096 if dtype == torch.bfloat16 else 0
     assert (
         native._resolve_sm89_w11b_quant_min_packs(
             None, dtype_name=str(dtype).split(".")[-1]
         )
-        == 0
+        == expected_min_packs
     )
     # Explicit B12X_PCIE_TP8_TRANSPORT=pull opts back into pull across all sizes.
     monkeypatch.setenv("B12X_PCIE_TP8_TRANSPORT", "pull")

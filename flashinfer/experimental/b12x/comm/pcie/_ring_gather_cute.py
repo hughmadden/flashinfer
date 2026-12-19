@@ -42,6 +42,28 @@ from ._runtime_gather_cute import SelectedGather
 from ._recursive_gather_cute import _lr4_flag, _run_lane_ring4_sw4_tp16
 
 _SM89_TP8_RING_ORDER = (0, 1, 2, 3, 5, 7, 6, 4)
+
+
+def _resolve_sm89_tp8_ring_order() -> tuple[int, ...]:
+    """Resolve ``B12X_PCIE_DMA_RING_ORDER`` for SM89 TP8 1D rings.
+
+    Falls back to ``_SM89_TP8_RING_ORDER`` ``(0, 1, 2, 3, 5, 7, 6, 4)`` when unset
+    and validates that explicit overrides form a permutation of ``0..7``.
+    """
+    raw = os.getenv("B12X_PCIE_DMA_RING_ORDER", "").strip()
+    if not raw:
+        return _SM89_TP8_RING_ORDER
+    try:
+        parsed = tuple(int(tok.strip()) for tok in raw.split(",") if tok.strip())
+    except ValueError as exc:
+        raise ValueError(
+            f"B12X_PCIE_DMA_RING_ORDER must be comma-separated ints, got {raw!r}"
+        ) from exc
+    if len(parsed) != 8 or set(parsed) != set(range(8)):
+        raise ValueError(
+            f"B12X_PCIE_DMA_RING_ORDER must be a permutation of 0..7, got {parsed!r}"
+        )
+    return parsed
 _SM89_TP8_SOCKETS = ((0, 1, 2, 3), (4, 6, 5, 7))
 _SM89_TP8_DEFAULT_SOCKET_RINGS = ((0, 1, 2, 3), (4, 5, 6, 7))
 _SM89_TP8_DEFAULT_TWIN_MAP = (4, 6, 5, 7, 0, 2, 1, 3)
@@ -240,6 +262,7 @@ def _ring_gather_compile_facts(world: int) -> tuple[object, ...]:
     """Return resolved compile-time arch/topology/mode facts baked into RingGather."""
     pre_hopper = bool(target_is_pre_hopper())
     if int(world) == 8:
+        ring_order = _resolve_sm89_tp8_ring_order()
         hier4x2, s0_ring, s1_ring, twin_map = _resolve_hier4x2_ring_config()
         w11c_mode, hier_max_bytes = _resolve_ring_gather_w11c_config()
         w13b_mode, w13b_thresh = _resolve_ring_gather_w13b_config(w11c_mode=w11c_mode)
@@ -253,6 +276,7 @@ def _ring_gather_compile_facts(world: int) -> tuple[object, ...]:
             hier_max_bytes,
             w13b_mode,
             w13b_thresh,
+            ring_order,
         )
     return (pre_hopper,)
 
@@ -281,8 +305,9 @@ class RingGather(SelectedGather):
                 "ring gather requires DCP2/4/8/16 with 8 (or 16 on DCP16) 128- or 512-thread CTAs"
             )
         if world == 8 and target_is_pre_hopper():
-            self._ring_order = _SM89_TP8_RING_ORDER
+            self._ring_order = _resolve_sm89_tp8_ring_order()
             self._ring_pos = self._ring_order.index(rank)
+
             (
                 self._hier4x2_enabled,
                 self._hier4x2_s0_ring,

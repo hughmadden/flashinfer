@@ -24,7 +24,10 @@ from .pcie_dma import (
     DEFAULT_HIER4X2_AR_COMPRESSED_MAX_BYTES,
     DEFAULT_HIER4X2_MAX_BYTES,
     DEFAULT_HIER4X2_RS_MAX_BYTES,
+    SM89_TP8_DEFAULT_SOCKET_RINGS,
 )
+
+_DEFAULT_HIER4X2_TWIN_MAP = (4, 6, 5, 7, 0, 2, 1, 3)
 
 _SURFACE = "DmaAllReduce.all_reduce"
 
@@ -131,6 +134,28 @@ def query_from_runtime(runtime, *, surface: str, call) -> PcieQuery:
             setup_dict["hier4x2_rs_max_bytes"] = rs_max
         if ag_max != DEFAULT_HIER4X2_AG_MAX_BYTES:
             setup_dict["hier4x2_ag_max_bytes"] = ag_max
+    s0_ring = getattr(runtime, "_hier4x2_s0_ring", None)
+    s1_ring = getattr(runtime, "_hier4x2_s1_ring", None)
+    twin_map = getattr(runtime, "_hier4x2_twin_map", None)
+    if s0_ring is not None and s1_ring is not None and twin_map is not None:
+        s0_t = tuple(int(r) for r in s0_ring)
+        s1_t = tuple(int(r) for r in s1_ring)
+        tm_t = tuple(int(r) for r in twin_map)
+        non_default_topo = (
+            s0_t != SM89_TP8_DEFAULT_SOCKET_RINGS[0]
+            or s1_t != SM89_TP8_DEFAULT_SOCKET_RINGS[1]
+            or tm_t != _DEFAULT_HIER4X2_TWIN_MAP
+        )
+        if (
+            schedule in ("auto", "hier4x2")
+            or rs_ag_schedule in ("auto", "hier4x2")
+            or non_default_topo
+        ):
+            setup_dict["hier4x2_s0_ring"] = s0_t
+            setup_dict["hier4x2_s1_ring"] = s1_t
+            setup_dict["hier4x2_twin_map"] = tm_t
+    if bool(getattr(runtime, "_fused_wait", False)):
+        setup_dict["fused_wait"] = True
     if getattr(runtime, "_min_wire_piece_bytes_explicit", False):
         min_wire = getattr(runtime, "_min_wire_piece_bytes", None)
         if min_wire is not None:

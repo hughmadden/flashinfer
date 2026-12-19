@@ -77,21 +77,22 @@ _INV_INT4_MAX = 1.0 / _INT4_MAX
 _WHT32_INV = 1.0 / 32.0
 _MIN_SAFE_SCALE = 3.5e-39
 _MIN_SAFE_BF16_SCALE = 1.0e-35
+_MAX_SAFE_BF16_SCALE = 1.0e35
 _CODECS = ("e4m3", "i8", "mx", "i6", "i4")
 _DTYPES = ("bf16", "fp16", "fp32")
 _KERNEL_SPEC_VERSIONS = {
-    "comm.pcie_dma.flag": 3,
-    "comm.pcie_dma.add": 4,
+    "comm.pcie_dma.flag": 4,
+    "comm.pcie_dma.add": 5,
     "comm.pcie_dma.add3": 3,
     "comm.pcie_dma.sm_copy": 3,
-    "comm.pcie_dma.quant": 4,
-    "comm.pcie_dma.dequant_store": 6,
-    "comm.pcie_dma.dequant_add_store": 4,
+    "comm.pcie_dma.quant": 6,
+    "comm.pcie_dma.dequant_store": 7,
+    "comm.pcie_dma.dequant_add_store": 5,
     "comm.pcie_dma.dequant_accum": 4,
-    "comm.pcie_dma.dequant_add_quant": 6,
-    "comm.pcie_dma.wait_copy": 3,
-    "comm.pcie_dma.sync_peers3": 2,
-    "comm.pcie_dma.sync_peer1": 2,
+    "comm.pcie_dma.dequant_add_quant": 8,
+    "comm.pcie_dma.wait_copy": 4,
+    "comm.pcie_dma.sync_peers3": 3,
+    "comm.pcie_dma.sync_peer1": 3,
 }
 
 
@@ -99,7 +100,10 @@ _KERNEL_SPEC_VERSIONS = {
 def _device_ordinal_is_pre_hopper(ordinal: int) -> bool:
     if not torch.cuda.is_available():
         return False
-    major, _ = torch.cuda.get_device_capability(int(ordinal))
+    try:
+        major, _ = torch.cuda.get_device_capability(int(ordinal))
+    except (AssertionError, RuntimeError):
+        return False
     return int(major) < 9
 
 
@@ -114,6 +118,16 @@ def _device_ordinal_sm_count(ordinal: int, *, stream=None) -> int:
     return get_active_sm_count(ordinal, stream=stream)
 
 
+def _sm89_wait_max_grid() -> int:
+    raw = os.getenv("B12X_PCIE_DMA_WAIT_MAX_GRID", "").strip()
+    if not raw or raw == "0":
+        return _SM89_WAIT_MAX_GRID
+    val = int(raw)
+    if val <= 0:
+        raise ValueError(f"B12X_PCIE_DMA_WAIT_MAX_GRID must be positive, got {raw!r}")
+    return min(val, _SM89_WAIT_MAX_GRID)
+
+
 def _wait_max_grid_cap(*, pre_hopper: bool, active_sms: int | None = None) -> int:
     if not pre_hopper:
         return _MAX_GRID
@@ -123,7 +137,7 @@ def _wait_max_grid_cap(*, pre_hopper: bool, active_sms: int | None = None) -> in
         raise ValueError(
             f"PCIe DMA wait_add requires positive co-resident SMs, got {active_sms}"
         )
-    return max(1, min(_SM89_WAIT_MAX_GRID, (active_sms // 2) - 1))
+    return max(1, min(_sm89_wait_max_grid(), (active_sms // 2) - 1))
 
 
 def _wait_add_grid(grid: int, stream: cuda.CUstream, *, owner: str = "PCIe DMA wait_add") -> int:
@@ -371,14 +385,14 @@ def _publish_flag_sys(
         """
         {
             .reg .u32 value;
-            ld.global.u32 value, [$1];
+            ld.acquire.gpu.global.u32 value, [$1];
             add.u32 value, value, 1;
-            st.global.u32 [$1], value;
+            st.release.gpu.global.u32 [$1], value;
             fence.sc.sys;
             st.relaxed.sys.global.u32 [$0], value;
         }
         """,
-        "l,l",
+        "l,l,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -402,17 +416,18 @@ def _wait_flag_sys(flag_addr: Int64, counter_addr: Int64, *, loc=None, ip=None) 
             .reg .pred pending;
             .reg .u32 expected, observed;
             .reg .s32 delta;
-            ld.global.u32 expected, [$1];
+            ld.acquire.gpu.global.u32 expected, [$1];
             add.u32 expected, expected, 1;
-            st.global.u32 [$1], expected;
+            st.release.gpu.global.u32 [$1], expected;
         dma_wait_again:
             ld.acquire.sys.global.u32 observed, [$0];
             sub.s32 delta, observed, expected;
             setp.lt.s32 pending, delta, 0;
+            @pending nanosleep.u32 64;
             @pending bra dma_wait_again;
         }
         """,
-        "l,l",
+        "l,l,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -452,9 +467,9 @@ def _sync_peers3_sys(
             .reg .pred pending;
             .reg .u32 expected, observed;
             .reg .s32 delta;
-            ld.global.u32 expected, [$6];
+            ld.acquire.gpu.global.u32 expected, [$6];
             add.u32 expected, expected, 1;
-            st.global.u32 [$6], expected;
+            st.release.gpu.global.u32 [$6], expected;
             fence.sc.sys;
             st.relaxed.sys.global.u32 [$0], expected;
             st.relaxed.sys.global.u32 [$1], expected;
@@ -463,20 +478,23 @@ def _sync_peers3_sys(
             ld.acquire.sys.global.u32 observed, [$3];
             sub.s32 delta, observed, expected;
             setp.lt.s32 pending, delta, 0;
+            @pending nanosleep.u32 64;
             @pending bra dma_sync3_w0;
         dma_sync3_w1:
             ld.acquire.sys.global.u32 observed, [$4];
             sub.s32 delta, observed, expected;
             setp.lt.s32 pending, delta, 0;
+            @pending nanosleep.u32 64;
             @pending bra dma_sync3_w1;
         dma_sync3_w2:
             ld.acquire.sys.global.u32 observed, [$5];
             sub.s32 delta, observed, expected;
             setp.lt.s32 pending, delta, 0;
+            @pending nanosleep.u32 64;
             @pending bra dma_sync3_w2;
         }
         """,
-        "l,l,l,l,l,l,l",
+        "l,l,l,l,l,l,l,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -521,7 +539,7 @@ def _sync_peer1_sys(
             @pending bra dma_sync1_w0;
         }
         """,
-        "l,l,l",
+        "l,l,l,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -554,7 +572,7 @@ def _wait_flag_read_sys(
             @pending nanosleep.u32 64;
             @pending bra wait_reduce_again;
         }""",
-            "=r,l,l",
+            "=r,l,l,~{memory}",
             has_side_effects=True,
             is_align_stack=False,
             asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -585,7 +603,7 @@ def _finish_wait_reduce(
             @last st.release.gpu.global.u32 [$0], 0;
             @last st.release.gpu.global.u32 [$1], $2;
         }""",
-        "l,l,r,r",
+        "l,l,r,r,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -1668,6 +1686,10 @@ def _quantize_and_store_x8(
         raw_scale = amax * Float32(inv_max)
         if not (raw_scale >= Float32(_MIN_SAFE_BF16_SCALE)):
             raw_scale = Float32(1.0)
+        elif raw_scale > Float32(_MAX_SAFE_BF16_SCALE):
+            # Clamp +Inf inputs to max finite BF16 so _rcp_approx_f32 stays > 0
+            # and Inf * inv_scale saturates to +-max_int instead of Inf * 0 = NaN.
+            raw_scale = Float32(_MAX_SAFE_BF16_SCALE)
         scale_u16, scale_f32 = _f32_to_bf16_scale_and_f32(raw_scale)
         s01, s23 = _bf16_pack_4scales_halfwarp(scale_u16)
         inv_scale = _rcp_approx_f32(scale_f32)
@@ -3683,7 +3705,7 @@ def _grid_for_packs(
         else bool(pre_hopper)
     )
     if wait:
-        cap = min(_max_grid_cap(pre_hopper=use_pre), _SM89_WAIT_MAX_GRID if use_pre else _MAX_GRID)
+        cap = min(_max_grid_cap(pre_hopper=use_pre), _sm89_wait_max_grid() if use_pre else _MAX_GRID)
     else:
         cap = _max_grid_cap(pre_hopper=use_pre)
     return max(1, min(cap, (int(packs) + _THREADS - 1) // _THREADS))
@@ -3703,7 +3725,7 @@ def _grid_for_quant_blocks(
     )
     cap = _max_grid_cap(pre_hopper=use_pre)
     if wait:
-        cap = min(cap, _SM89_WAIT_MAX_GRID if use_pre else _MAX_GRID)
+        cap = min(cap, _sm89_wait_max_grid() if use_pre else _MAX_GRID)
     blocks_per_cta = (
         _SM89_BLOCKS_PER_CTA
         if (use_pre or codec in ("i6", "i4"))
@@ -4026,11 +4048,17 @@ class DmaKernels:
         raw = self._require_launchers().sync_peer1
         if raw is None:
             raise RuntimeError("DMA 1-peer sync launcher was not prepared")
+        launch_stream = current_cuda_stream()
+        require_min_compute_sms(
+            1,
+            stream=launch_stream,
+            owner="PCIe DMA sync_peer1",
+        )
         raw(
             _ptr(Uint32, peer_flag_ptr, 4),
             _ptr(Uint32, own_flag_ptr, 4),
             _ptr(Uint32, counter_ptr, 4),
-            current_cuda_stream(),
+            launch_stream,
         )
 
     def dma_sync_peers3(
@@ -4046,6 +4074,12 @@ class DmaKernels:
         raw = self._require_launchers().sync_peers3
         if raw is None:
             raise RuntimeError("DMA 3-peer sync launcher was not prepared")
+        launch_stream = current_cuda_stream()
+        require_min_compute_sms(
+            1,
+            stream=launch_stream,
+            owner="PCIe DMA sync_peers3",
+        )
         raw(
             _ptr(Uint32, peer0_flag_ptr, 4),
             _ptr(Uint32, peer1_flag_ptr, 4),
@@ -4054,7 +4088,7 @@ class DmaKernels:
             _ptr(Uint32, own1_flag_ptr, 4),
             _ptr(Uint32, own2_flag_ptr, 4),
             _ptr(Uint32, counter_ptr, 4),
-            current_cuda_stream(),
+            launch_stream,
         )
 
     def dma_add(

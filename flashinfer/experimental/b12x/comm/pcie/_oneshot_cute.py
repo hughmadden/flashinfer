@@ -9,7 +9,7 @@ atomic operation.
 from __future__ import annotations
 
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 
 import cuda.bindings.driver as cuda
 import cutlass
@@ -131,6 +131,98 @@ _HIER4X2_3STAGE_REGCACHE_MAX_ITERS = 4
 _HIER4X2_SOCKET_RANKS = ((0, 1, 2, 3), (4, 6, 5, 7))
 _HIER4X2_LANE = (0, 1, 2, 3, 0, 2, 1, 3)
 _HIER4X2_PARTNER = (4, 6, 5, 7, 0, 2, 1, 3)
+
+
+def resolve_hier4x2_twin_topology(
+    twin_pairs: str | Sequence[int] | None = None,
+) -> tuple[
+    tuple[tuple[int, int, int, int], tuple[int, int, int, int]],
+    tuple[int, ...],
+    tuple[int, ...],
+]:
+    """Resolve dual-socket TP8 cross-socket twin topology from ``B12X_PCIE_DMA_TWIN_PAIRS``.
+
+    Returns ``(socket_ranks, lane, partner)`` where:
+    - ``socket_ranks == ((0, 1, 2, 3), (partner[0], partner[1], partner[2], partner[3]))``
+    - ``lane[r] == lane[partner[r]]`` in ``0..3`` for every rank ``r in 0..7``
+    - ``partner`` is a strict cross-socket involution between ``{0,1,2,3}`` and ``{4,5,6,7}``.
+
+    Defaults to ``0:4,1:6,2:5,3:7`` when unset so existing contracts remain unchanged.
+    """
+    if twin_pairs is None:
+        raw = os.getenv("B12X_PCIE_DMA_TWIN_PAIRS", "").strip()
+        if not raw:
+            return _HIER4X2_SOCKET_RANKS, _HIER4X2_LANE, _HIER4X2_PARTNER
+        twin_pairs = raw
+
+    if isinstance(twin_pairs, str):
+        raw_str = twin_pairs.strip()
+        if not raw_str:
+            return _HIER4X2_SOCKET_RANKS, _HIER4X2_LANE, _HIER4X2_PARTNER
+        parsed_pairs: list[tuple[int, int]] = []
+        for token in raw_str.split(","):
+            tok = token.strip()
+            if not tok:
+                continue
+            sep = ":" if ":" in tok else "-" if "-" in tok else None
+            if sep is None:
+                raise ValueError(
+                    f"B12X_PCIE_DMA_TWIN_PAIRS entry {tok!r} must use 'a:b' format"
+                )
+            parts = [p.strip() for p in tok.split(sep)]
+            if len(parts) != 2:
+                raise ValueError(
+                    f"B12X_PCIE_DMA_TWIN_PAIRS entry {tok!r} must have two rank ints"
+                )
+            try:
+                a, b = int(parts[0]), int(parts[1])
+            except ValueError as exc:
+                raise ValueError(
+                    f"B12X_PCIE_DMA_TWIN_PAIRS must contain integer ranks, got {raw_str!r}"
+                ) from exc
+            parsed_pairs.append((a, b))
+        flat = [r for pair in parsed_pairs for r in pair]
+        if len(parsed_pairs) != 4 or len(flat) != 8 or set(flat) != set(range(8)):
+            raise ValueError(
+                "B12X_PCIE_DMA_TWIN_PAIRS must contain 4 disjoint pairs covering 0..7, "
+                f"got {parsed_pairs!r}"
+            )
+        partner_list = [-1] * 8
+        for a, b in parsed_pairs:
+            if (a < 4) == (b < 4):
+                raise ValueError(
+                    f"B12X_PCIE_DMA_TWIN_PAIRS pair ({a}, {b}) must form a strict "
+                    "cross-socket bijection between {0,1,2,3} and {4,5,6,7}"
+                )
+            partner_list[a] = b
+            partner_list[b] = a
+        partner = tuple(partner_list)
+    else:
+        partner = tuple(int(r) for r in twin_pairs)
+        if len(partner) != 8 or set(partner) != set(range(8)):
+            raise ValueError(
+                f"hier4x2_partner must be a permutation of 0..7, got {partner!r}"
+            )
+        for r in range(8):
+            p = partner[r]
+            if partner[p] != r or (r < 4) == (p < 4):
+                raise ValueError(
+                    "hier4x2_partner must be a strict cross-socket involution "
+                    f"between {{0,1,2,3}} and {{4,5,6,7}}, got {partner!r}"
+                )
+
+    s0: tuple[int, int, int, int] = (0, 1, 2, 3)
+    s1: tuple[int, int, int, int] = (
+        partner[0],
+        partner[1],
+        partner[2],
+        partner[3],
+    )
+    lane_list = [-1] * 8
+    for idx in range(4):
+        lane_list[s0[idx]] = idx
+        lane_list[s1[idx]] = idx
+    return (s0, s1), tuple(lane_list), partner
 
 
 @dsl_user_op
@@ -430,7 +522,7 @@ class _PackedMath:
         already_encoded: cutlass.Constexpr[bool] = False,
     ) -> None:
         """Wait for 3 intra-socket BF16 sentinel packs, reduce in canonical 0..3 order, and clear."""
-        local_lane = _HIER4X2_LANE[self._rank]
+        local_lane = self._hier4x2_lane[self._rank]
         incoming = cute.make_rmem_tensor((3, 4), Uint32)
         waiting = cutlass.Boolean(True)
         while waiting:
@@ -605,7 +697,7 @@ class _PackedMath:
         accumulator: cute.Tensor,
     ) -> None:
         """Wait for 3 intra-socket INT7 sentinel packets, reduce in canonical 0..3 order, and clear."""
-        local_lane = _HIER4X2_LANE[self._rank]
+        local_lane = self._hier4x2_lane[self._rank]
         incoming = cute.make_rmem_tensor((3, 4), Uint32)
         waiting = cutlass.Boolean(True)
         while waiting:
@@ -770,6 +862,7 @@ class _OneshotLaunch(_PackedMath):
         use_pdl: bool = True,
         hier4x2_2stage_max_packs: int | None = None,
         hier4x2_quant_min_packs: int | None = None,
+        hier4x2_partner: tuple[int, ...] | None = None,
     ) -> None:
         super().__init__(dtype_name, wait_nanosleep_ns=wait_nanosleep_ns)
         if transport not in (
@@ -854,6 +947,16 @@ class _OneshotLaunch(_PackedMath):
         self._hier4x2_quant_min_packs = _resolve_hier4x2_quant_min_packs(
             transport, hier4x2_quant_min_packs
         )
+        if transport == "hier4x2_sentinel_rsag":
+            (
+                self._hier4x2_socket_ranks,
+                self._hier4x2_lane,
+                self._hier4x2_partner,
+            ) = resolve_hier4x2_twin_topology(hier4x2_partner)
+        else:
+            self._hier4x2_socket_ranks = _HIER4X2_SOCKET_RANKS
+            self._hier4x2_lane = _HIER4X2_LANE
+            self._hier4x2_partner = _HIER4X2_PARTNER
         self._pdl = (
             bool(use_pdl)
             and not target_is_pre_hopper()
@@ -1145,8 +1248,8 @@ class _OneshotLaunch(_PackedMath):
         bidx, _, _ = cute.arch.block_idx()
         gdim, _, _ = cute.arch.grid_dim()
         sock_id = 0 if self._rank < 4 else 1
-        sock_ranks = _HIER4X2_SOCKET_RANKS[sock_id]
-        local_lane = _HIER4X2_LANE[self._rank]
+        sock_ranks = self._hier4x2_socket_ranks[sock_id]
+        local_lane = self._hier4x2_lane[self._rank]
         q_part = size_packs // Int32(4)
 
         # Phase 1: Intra-socket quarter scatter, strictly 1 peer at a time across the grid.
@@ -1458,8 +1561,8 @@ class _OneshotLaunch(_PackedMath):
         bidx, _, _ = cute.arch.block_idx()
         gdim, _, _ = cute.arch.grid_dim()
         sock_id = 0 if self._rank < 4 else 1
-        sock_ranks = _HIER4X2_SOCKET_RANKS[sock_id]
-        local_lane = _HIER4X2_LANE[self._rank]
+        sock_ranks = self._hier4x2_socket_ranks[sock_id]
+        local_lane = self._hier4x2_lane[self._rank]
         q_i7 = size_packs // Int32(8)
 
         # Phase 1: Intra-socket quarter scatter (2x smaller wire packets), 1 peer at a time.
@@ -1964,9 +2067,9 @@ class _OneshotLaunch(_PackedMath):
             self_signal = Int64(signal_ptrs[self._rank])
             local_base = Int64(slot_table[self._rank]) + plain_region_packs * Int64(16)
             sock_id = 0 if self._rank < 4 else 1
-            sock_ranks = _HIER4X2_SOCKET_RANKS[sock_id]
-            local_lane = _HIER4X2_LANE[self._rank]
-            partner = _HIER4X2_PARTNER[self._rank]
+            sock_ranks = self._hier4x2_socket_ranks[sock_id]
+            local_lane = self._hier4x2_lane[self._rank]
+            partner = self._hier4x2_partner[self._rank]
             partner_shard3_base = (
                 Int64(slot_table[partner])
                 + plain_region_packs * Int64(16)
@@ -5698,6 +5801,14 @@ def _plain_oneshot_launch_options(
     )
 
 
+def _resolve_hier4x2_partner(
+    transport: str, hier4x2_partner: tuple[int, ...] | None
+) -> tuple[int, ...] | None:
+    if transport != "hier4x2_sentinel_rsag":
+        return None
+    return resolve_hier4x2_twin_topology(hier4x2_partner)[2]
+
+
 def _oneshot_process_key(
     dtype_name: str,
     world_size: int,
@@ -5714,6 +5825,7 @@ def _oneshot_process_key(
     has_live_rows: bool = False,
     hier4x2_2stage_max_packs: int | None = None,
     hier4x2_quant_min_packs: int | None = None,
+    hier4x2_partner: tuple[int, ...] | None = None,
 ) -> tuple[object, ...]:
     resolved_nanosleep_ns, resolved_pdl = _plain_oneshot_launch_options(
         transport,
@@ -5741,6 +5853,7 @@ def _oneshot_process_key(
         base += (
             _resolve_hier4x2_2stage_max_packs(transport, hier4x2_2stage_max_packs),
             _resolve_hier4x2_quant_min_packs(transport, hier4x2_quant_min_packs),
+            _resolve_hier4x2_partner(transport, hier4x2_partner),
         )
     return base
 
@@ -5761,6 +5874,7 @@ def is_oneshot_launcher_prepared(
     has_live_rows: bool = False,
     hier4x2_2stage_max_packs: int | None = None,
     hier4x2_quant_min_packs: int | None = None,
+    hier4x2_partner: tuple[int, ...] | None = None,
 ) -> bool:
     """Return whether this exact process-local launcher is already loaded."""
 
@@ -5780,6 +5894,7 @@ def is_oneshot_launcher_prepared(
         has_live_rows=has_live_rows,
         hier4x2_2stage_max_packs=hier4x2_2stage_max_packs,
         hier4x2_quant_min_packs=hier4x2_quant_min_packs,
+        hier4x2_partner=hier4x2_partner,
     )
     if has_live_rows:
         return key in _PREPARED_TRIMMED_ONESHOT_LAUNCHERS
@@ -5802,6 +5917,7 @@ def _get_oneshot_launcher_cached(
     use_pdl: bool,
     hier4x2_2stage_max_packs: int | None = None,
     hier4x2_quant_min_packs: int | None = None,
+    hier4x2_partner: tuple[int, ...] | None = None,
 ) -> Callable[..., None]:
     has_addend = bool(has_addend)
     resolved_nanosleep_ns = _validate_wait_nanosleep_ns(wait_nanosleep_ns)
@@ -5821,6 +5937,7 @@ def _get_oneshot_launcher_cached(
         use_pdl=use_pdl,
         hier4x2_2stage_max_packs=hier4x2_2stage_max_packs,
         hier4x2_quant_min_packs=hier4x2_quant_min_packs,
+        hier4x2_partner=hier4x2_partner,
     )
     del device_index  # Retained in the launcher and preparation keys.
     slot_bias = int(slot_bias) & 1 if device_slot_selection else 0
@@ -5838,6 +5955,7 @@ def _get_oneshot_launcher_cached(
         use_pdl=use_pdl,
         hier4x2_2stage_max_packs=hier4x2_2stage_max_packs,
         hier4x2_quant_min_packs=hier4x2_quant_min_packs,
+        hier4x2_partner=hier4x2_partner,
     )
     cache_key: tuple[object, ...] = (
         dtype_name,
@@ -5856,6 +5974,7 @@ def _get_oneshot_launcher_cached(
         cache_key += (
             ("hier4x2_2stage_max_packs", launch._hier4x2_2stage_max_packs),
             ("hier4x2_quant_min_packs", launch._hier4x2_quant_min_packs),
+            ("hier4x2_partner", launch._hier4x2_partner),
         )
     raise_if_kernel_resolution_frozen(
         "cute.compile", target=launch, cache_key=cache_key
@@ -6167,6 +6286,7 @@ def get_oneshot_launcher(
     use_pdl: bool = True,
     hier4x2_2stage_max_packs: int | None = None,
     hier4x2_quant_min_packs: int | None = None,
+    hier4x2_partner: tuple[int, ...] | None = None,
 ) -> Callable[..., None]:
     resolved_nanosleep_ns, resolved_pdl = _plain_oneshot_launch_options(
         transport,
@@ -6206,6 +6326,7 @@ def get_oneshot_launcher(
         resolved_pdl,
         _resolve_hier4x2_2stage_max_packs(transport, hier4x2_2stage_max_packs),
         _resolve_hier4x2_quant_min_packs(transport, hier4x2_quant_min_packs),
+        _resolve_hier4x2_partner(transport, hier4x2_partner),
     )
 
 
@@ -6225,6 +6346,7 @@ def _get_oneshot_launcher_uncached(
     use_pdl: bool = True,
     hier4x2_2stage_max_packs: int | None = None,
     hier4x2_quant_min_packs: int | None = None,
+    hier4x2_partner: tuple[int, ...] | None = None,
 ) -> Callable[..., None]:
     resolved_nanosleep_ns, resolved_pdl = _plain_oneshot_launch_options(
         transport,
@@ -6264,7 +6386,9 @@ def _get_oneshot_launcher_uncached(
         resolved_pdl,
         _resolve_hier4x2_2stage_max_packs(transport, hier4x2_2stage_max_packs),
         _resolve_hier4x2_quant_min_packs(transport, hier4x2_quant_min_packs),
+        _resolve_hier4x2_partner(transport, hier4x2_partner),
     )
+
 
 
 def _clear_oneshot_launcher_caches() -> None:

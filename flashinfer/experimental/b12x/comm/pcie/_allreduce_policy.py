@@ -37,16 +37,27 @@ def tp3_bf16_uses_twoshot(nbytes: int, *, max_size: int | None = None) -> bool:
 #   (T=1: 10.02 vs 15.60 us; T=2: 12.61 vs 27.64 us; T=3: 15.19 vs 42.67 us)
 #   because intra-socket RS quarters cross-socket xGMI payload before Phase 2.
 # - <= 640 KiB (decode/verify/short prefill/Engram):
-#   3-stage Hier-4+4 SM-push RSAG (lossless BF16 wire default; INT7 opt-in via
-#   B12X_ONESHOT_HIER4X2_QUANT / B12X_PCIE_HIER4X2_W12D_QUANT_MIN_BYTES).
+#   3-stage Hier-4+4 SM-push RSAG (SM89 W11B defaults to INT7 at >= 64 KiB via
+#   sm89_w12d_hier4x2_quant_min_bytes(); opt-out via B12X_ONESHOT_HIER4X2_QUANT=0
+#   or B12X_PCIE_HIER4X2_W12D_QUANT_MIN_BYTES=0).
 # - > 640 KiB (prefill): CE-DMA auto (Dual-Socket Hier4x2 Butterfly <= cap,
 #   pipelined 2-Phase Hier4x2 4-Ring + Twin / 1D ring > cap, controlled by
 #   B12X_PCIE_DMA_HIER4X2).
 TP8_HIER4X2_2STAGE_MAX_BYTES = 0
 TP8_HIER4X2_QUANT_MIN_BYTES = 0
+SM89_W12D_HIER4X2_QUANT_DEFAULT_MIN_BYTES = 64 * 1024
 TP8_HIER4X2_QUANT_AUTO_MIN_BYTES = 40 * 1024
 TP8_HIER4X2_MAX_BYTES = 640 * 1024
 TP8_DMA_MIN_BYTES = TP8_HIER4X2_MAX_BYTES + 1
+
+
+def _reject_hier4x2_quant_typo() -> None:
+    """Reject the common env-var typo ``B12X_PCIE_ONESHOT_HIER4X2_QUANT`` loudly."""
+    if os.getenv("B12X_PCIE_ONESHOT_HIER4X2_QUANT", "").strip():
+        raise ValueError(
+            "B12X_PCIE_ONESHOT_HIER4X2_QUANT is not a recognized env var; "
+            "use B12X_ONESHOT_HIER4X2_QUANT or B12X_PCIE_HIER4X2_W12D_QUANT_MIN_BYTES"
+        )
 
 
 def tp8_dma_hier4x2_mode() -> str:
@@ -100,6 +111,7 @@ def tp8_hier4x2_quant_min_bytes() -> int:
       - ``auto``: 40 KiB (T >= 4 @ H=5120)
       - positive integer bytes: custom threshold
     """
+    _reject_hier4x2_quant_typo()
     raw = os.getenv("B12X_ONESHOT_HIER4X2_QUANT", "").strip().lower()
     if not raw:
         return TP8_HIER4X2_QUANT_MIN_BYTES
@@ -185,12 +197,31 @@ def validate_oneshot_policy(query, device=None) -> None:
             val = setup[key]
             if type(val) is not int or val < 0:
                 raise ValueError(f"{key} must be a non-negative integer, got {val!r}")
+    if "hier4x2_partner" in setup:
+        partner = setup["hier4x2_partner"]
+        if (
+            not isinstance(partner, tuple)
+            or len(partner) != 8
+            or any(type(r) is not int or not (0 <= r < 8) for r in partner)
+            or any(
+                partner[partner[r]] != r or (r < 4) == (partner[r] < 4)
+                for r in range(8)
+            )
+        ):
+            raise ValueError(
+                "hier4x2_partner must be an 8-rank cross-socket involution, "
+                f"got {partner!r}"
+            )
 
 
 def validate_sm89_tp8_overrides() -> None:
     """Validate SM89 TP8 collective environment overrides during pre-allocation."""
+    from .pcie_oneshot import sm89_w12d_hier4x2_quant_min_bytes
+
+    _reject_hier4x2_quant_typo()
     tp8_hier4x2_2stage_max_bytes()
     tp8_hier4x2_quant_min_bytes()
+    sm89_w12d_hier4x2_quant_min_bytes()
     tp8_dma_hier4x2_mode()
     transport = os.getenv("B12X_PCIE_TP8_TRANSPORT", "").strip().lower()
     if transport not in ("", "auto", "hier4x2", "pull"):
@@ -198,3 +229,4 @@ def validate_sm89_tp8_overrides() -> None:
             "B12X_PCIE_TP8_TRANSPORT must be auto, hier4x2, or pull; "
             f"got {transport!r}"
         )
+

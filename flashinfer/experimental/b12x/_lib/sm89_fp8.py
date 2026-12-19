@@ -138,14 +138,17 @@ def select_sm89_w13d_tile(
     if n >= 16384 and m >= 128:
         return (128, 64)
     # Large M >= 512: (64, 128) hits near-roofline (~329 TF) when K > 2048 and
-    # spanning >= 4 waves; K <= 2048 (e.g. shared_down K=1024) stays (64, 64).
+    # spanning >= 4 waves; narrow-N shapes that under-occupy SMs at (64, 64)
+    # (e.g. M=512, N=512 -> 64 < 114 CTAs) narrow to (32, 64) (>= 128 CTAs).
     if m >= 512:
         if (
             k > 2048
-            and n >= 2048
+            and n >= 1024
             and ((m + 63) // 64) * ((n + 127) // 128) * groups >= 4 * sms
         ):
             return (64, 128)
+        if ((m + 63) // 64) * ((n + 63) // 64) * groups < sms:
+            return (32, 64)
         return (64, 64)
     ctas_64_64 = ((m + 63) // 64) * ((n + 63) // 64) * groups
     ctas_32_64 = ((m + 31) // 32) * ((n + 63) // 64) * groups
@@ -3597,10 +3600,14 @@ def _select_sm89_launch(
 
     def _make_gemm(tm: int, tn: int):
         if tm >= 128 and tn >= 128:
-            if k <= 2048 or n >= 4096 or (l > 1 and n <= 1024) or n < 128:
+            # Keep narrow-N shapes (N < 1024, e.g. TP8 N=512..640) on (64, 64)
+            # (3 CTAs/SM, 2x more N-tiles; +23.8% measured at M=4096 N=640),
+            # while keeping N=1024..2048 at M>=4096 on (64, 128) (+10.2% measured).
+            if k <= 2048 or n >= 4096 or n < 1024:
                 bm, bn, wl = 64, 64, (2, 2)
             else:
                 bm, bn, wl = 64, 128, (2, 4)
+
         elif tm >= 128:
             if l > 1 and n <= 1024:
                 bm, bn, wl = 64, 64, (2, 2)
@@ -3692,6 +3699,11 @@ def _select_sm89_launch(
         fallback = _make_gemm(fb_tm, tile_n)
         return Sm89RowSplitLaunch([(16 if tile_m <= 16 else 32, gemv), (0, fallback)])
     return _make_gemm(tile_m, tile_n)
+
+
+def _sm89_splitk_cta_thresh(splitk_mode: str, sm_count: int) -> int:
+    """Return the CTA count below which internal Split-K activates on SM89."""
+    return (1 << 30) if splitk_mode in ("2", "4") else int(sm_count)
 
 
 def compile_sm89_mxfp8_dense(
@@ -3852,20 +3864,20 @@ def compile_sm89_mxfp8_dense(
         else:
             internal_sl = 2
         if internal_sl <= k_blocks:
-            cap_m = min(256, _SM89_SPLITK_SCRATCH_FLOATS // (internal_sl * int(n)))
+            # Allow under-occupied M <= 1024 narrow-N shapes (e.g. M=512, N=512
+            # -> 64 < 114 CTAs) into Split-K while staying bounded by the 8 MiB
+            # scratch ceiling and strict live ctas < sm_count gating.
+            cap_m = min(1024, _SM89_SPLITK_SCRATCH_FLOATS // (internal_sl * int(n)))
+
             min_m = (
                 int(launch.parts[0][0]) if isinstance(launch, Sm89RowSplitLaunch) else 0
             )
-            # Activate when live M in (min_m, cap_m] under-occupies or has a
-            # partial second wave (e.g. N=2112 M=256 = 132 CTAs -> 264 CTAs sk=2,
-            # measured 45.1 us vs 61.4 us = 1.36x), or when forced via env.
-            cta_thresh = (
-                (1 << 30)
-                if splitk_mode in ("2", "4")
-                else (
-                    int(1.25 * int(sm_count)) if int(n) <= 2112 else int(sm_count)
-                )
-            )
+            # Activate when live M in (min_m, cap_m] strictly under-occupies the
+            # GPU (ctas < sm_count), or when forced via env. Tightening to
+            # int(sm_count) unconditionally avoids the 0.94x regression at
+            # M=256, N=2112 where 132 CTAs < int(1.25 * 114) = 142 fired Split-K2.
+            cta_thresh = _sm89_splitk_cta_thresh(splitk_mode, sm_count)
+
             min_live_m = min_m + 1
             min_live_ctas = (
                 (min_live_m + int(base_gemm.bm) - 1) // int(base_gemm.bm)

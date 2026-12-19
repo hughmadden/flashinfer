@@ -3,8 +3,42 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+import os
 
 from b12x._lib.utils.device import effective_cooperative_sms
+
+
+SM89_DSA_F16_MMA_ENV = "B12X_SM89_DSA_F16_MMA"
+
+
+def sm89_dsa_fused_residency2_enabled() -> bool:
+    """Enable 2-CTA/SM 512-thread compact-shared fused MXFP4 defaults on SM89 (default ON)."""
+    raw = os.getenv("B12X_SM89_DSA_FUSED_RESIDENCY2", "1").strip().lower()
+    if raw in ("", "1", "true", "on", "yes", "auto"):
+        return True
+    if raw in ("0", "false", "off", "no"):
+        return False
+    raise ValueError(
+        f"B12X_SM89_DSA_FUSED_RESIDENCY2 must be boolean, got {raw!r}"
+    )
+
+
+def sm89_dsa_f16_mma_enabled() -> bool:
+    """Enable full-rate FP16-accum FP8 MMA (`mma.m16n8k32.f16.e4m3`) on SM89 (default ON).
+
+    Set ``B12X_SM89_DSA_F16_MMA=0`` to revert to exact FP32-accum ``mma.m16n8k32.f32.e4m3``.
+    """
+    raw = os.environ.get(SM89_DSA_F16_MMA_ENV)
+    if raw is None:
+        return True
+    norm = raw.strip().lower()
+    if norm in ("", "1", "true", "on", "yes"):
+        return True
+    if norm in ("0", "false", "off", "no"):
+        return False
+    raise ValueError(
+        f"{SM89_DSA_F16_MMA_ENV} must be a boolean (0/1/true/false), got {raw!r}"
+    )
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -62,7 +96,7 @@ class FusedMXFP4Config:
             ("mxfp4_merge_bits", (8, 16)),
             ("mxfp4_histogram_count_bits", (16, 32)),
             ("mxfp4_serial_state_words", (2, 8968)),
-            ("mxfp4_mq_q_tile", (0, 8, 9, 10, 11, 12, 13, 14)),
+            ("mxfp4_mq_q_tile", (0, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14)),
         ):
             if (
                 type(getattr(self, name)) is not int
@@ -164,6 +198,10 @@ def device_compute_capability(device) -> tuple[int, int] | None:
 
 def is_sm121_device(device) -> bool:
     return device_compute_capability(device) == (12, 1)
+
+
+def is_sm89_device(device) -> bool:
+    return device_compute_capability(device) == (8, 9)
 
 
 def _sm121_multiwave_prefill_q_tile(rows: int, sms: int, width: int) -> int:
@@ -295,7 +333,13 @@ def _sm121_default_fused_config(
     explicit request-indexed page tables) and hierarchical queries return
     None so their multi-query dispatch contract stays unchanged.
     """
-    if not is_sm121_device(device) or not 0 < sms <= 48:
+    sm121_ok = is_sm121_device(device) and 0 < sms <= 48
+    sm89_ok = (
+        is_sm89_device(device)
+        and sms > 0
+        and sm89_dsa_fused_residency2_enabled()
+    )
+    if not (sm121_ok or sm89_ok):
         return None
     if getattr(query, "candidate_topk_blocks", 0):
         return None
@@ -340,7 +384,7 @@ def _sm121_default_fused_config(
                 else "slice_major"
                 if ctas2 <= 65535
                 else "flat",
-                state_reset_pdl=ctas2 > 1,
+                state_reset_pdl=ctas2 > 1 and _state_reset_pdl_supported(device),
                 mxfp4_aligned_q=aligned_q,
                 mxfp4_serial_state_words=8968,
                 mxfp4_histogram_count_bits=16,
@@ -413,11 +457,16 @@ def _single_wave_prefill_q_tile(
 ) -> int:
     """Pick the best prefill q_tile balancing SM wave utilization and K-page reuse."""
     if heads <= 32:
-        # Wave 32 SM120 lock: unlock q_tile=11 ONLY for 1-wave ctas=1 shapes
-        # (rows <= 11 * sms, e.g. rows=2048 -> grid=188, +6-8% faster).
-        # Keep rows > 11 * sms (e.g. r3072, r6144) on q_tile=9, ctas=1 to avoid
-        # ctas=2 merge overhead (+6.3 ms on 128K C=1 prefill).
-        max_q = 11 if (sms > 0 and rows <= 11 * sms) else 9
+        if compute_capability == (8, 9):
+            # AD102 (SM89) 98 KiB SMEM budget with pre-expanded E4M3 Q keeps
+            # q_tile <= 9 so every prefill shape retains generous carry headroom.
+            max_q = 9
+        else:
+            # Wave 32 SM120 lock: unlock q_tile=11 ONLY for 1-wave ctas=1 shapes
+            # (rows <= 11 * sms, e.g. rows=2048 -> grid=188, +6-8% faster).
+            # Keep rows > 11 * sms (e.g. r3072, r6144) on q_tile=9, ctas=1 to avoid
+            # ctas=2 merge overhead (+6.3 ms on 128K C=1 prefill).
+            max_q = 11 if (sms > 0 and rows <= 11 * sms) else 9
     else:
         max_q = 8
     if sms > 0 and 4 * sms < rows <= max_q * sms:
@@ -517,6 +566,8 @@ def multiquery_ctas(
         if groups <= 4:
             if sms >= 128:
                 cap = min(wave, sms if width >= 98304 else 128)
+            elif sms >= 96:
+                cap = min(wave, sms)
             elif sms >= 64:
                 cap = min(wave, 96 if width >= 98304 else 64)
             else:
@@ -538,10 +589,13 @@ def multiquery_ctas(
     if groups <= 4:
         if sms >= 128:
             cap = min(wave, sms if width >= 98304 else 128)
+        elif sms >= 96:
+            cap = min(wave, sms)
         elif sms >= 64:
             cap = min(wave, 96 if width >= 98304 else 64)
         else:
             cap = 32
+
     else:
         cap = wave
     return max(1, min(tiles512, min(wave, cap)))
