@@ -78,7 +78,9 @@ def test_t074_gpu_topk_cutoff_tie_determinism():
     # requires the booked SM89 GPU fixture; the CPU contract above confirms the
     # arrival-ordered tie path in _radix_select_u16_to_slots.
     pytest.skip(
-        "GPU tie-determinism differential requires the booked SM89 DSA indexer "
-        "fixture; CPU contract confirms arrival-order tie assignment at "
-        "mxfp4.py:3284"
+        "BLOCKED/GPU_REQUIRED: no canonical token-position tie fixture yet; "
+        "arrival-order carry buffers remain in mxfp4.py _merge_partition_range "
+        "(~8608-8622) and merge fast path (~8858-8867), plus "
+        "fused_indexer.py:_mxfp4_radix_select (~2086-2089). See "
+        "test_t074_review_remediation.py strict xfail."
     )
