@@ -15,6 +15,17 @@ from b12x.quantization import mxfp8
 from ..conftest import require_b12x
 
 
+def _require_b12x_or_sm89():
+    """Focus b12x regression tests for MXFP8 row quantizers on Ada (SM89) and Blackwell."""
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required for experimental b12x tests")
+    major, minor = torch.cuda.get_device_capability(torch.device("cuda"))
+    if (major, minor) not in ((8, 9), (12, 0), (12, 1)):
+        pytest.skip(f"SM89/SM12x GPU required, found sm_{major}{minor}")
+    return torch.device("cuda", torch.cuda.current_device())
+
+
 def test_dense_rows_public_storage_and_scale_floor_contract():
     from dataclasses import replace
     from b12x.quantization.mxfp8._tuning import TUNING
@@ -179,3 +190,183 @@ def test_quantize_rows_matches_oracle_and_dequantizes(dtype, scale_storage):
             scale_rows.view(torch.uint8).float() - 127
         ).repeat_interleave(32, dim=1)
         assert (dequantized - source.float()).abs().max().item() < 0.05
+
+
+def _reference_mxfp8_rows_and_mma(
+    source: torch.Tensor,
+    *,
+    zero_scale_byte: int = 127,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    rows, k = source.shape
+    groups_k = k // 32
+    blocks = source.float().view(rows, groups_k, 32)
+    max_abs = blocks.abs().amax(-1)
+    ratio = max_abs * (1.0 / 448.0)
+    bits = ratio.view(torch.int32)
+    exponent = (bits >> 23) + ((bits & 0x7FFFFF) != 0).to(torch.int32)
+    exponent = torch.where(
+        max_abs == 0.0, torch.full_like(exponent, zero_scale_byte), exponent
+    )
+    scale = (exponent << 23).view(torch.float32)
+    values = (
+        (blocks / scale[..., None])
+        .clamp(-448.0, 448.0)
+        .to(torch.float8_e4m3fn)
+        .view(rows, k)
+    )
+    values = torch.where(
+        (max_abs == 0.0).repeat_interleave(32, dim=1),
+        torch.zeros_like(values),
+        values,
+    )
+    scale_rows = exponent.to(torch.uint8)
+    m_tiles = (rows + 127) // 128
+    k_tiles = (groups_k + 3) // 4
+    padded = torch.full(
+        (m_tiles * 128, k_tiles * 4), 127, dtype=torch.uint8, device=source.device
+    )
+    padded[:rows, :groups_k].copy_(scale_rows)
+    scale_mma = (
+        padded.view(m_tiles, 4, 32, k_tiles, 4)
+        .permute(0, 3, 2, 1, 4)
+        .contiguous()
+        .view(-1)
+    )
+    return values, scale_rows, scale_mma
+
+
+def test_supports_swiglu_quant_mtail_127_exported():
+    from b12x._lib.quant import mxfp8_rows
+    from b12x.gemm import blockscaled
+
+    assert mxfp8_rows.SUPPORTS_SWIGLU_QUANT_MTAIL_127 is True
+    assert blockscaled.SUPPORTS_SWIGLU_QUANT_MTAIL_127 is True
+
+
+@pytest.mark.parametrize("m", (1, 33, 128, 129, 513))
+@pytest.mark.parametrize("subgroup_width", (0, 4, 8))
+def test_mxfp8_rows_mtail_and_ktail_127_poison_and_parity(m: int, subgroup_width: int):
+    """Non-aligned M-tail and non-128-aligned K-tail (k=576) overwrite 0xAA poison with 127."""
+    from b12x._lib.quant.mxfp8_rows import (
+        _get_compiled_mxfp8_rows_quant,
+        quantize_mxfp8_rows_cute,
+    )
+
+    device = _require_b12x_or_sm89()
+    k = 576  # groups_k = 18 -> groups_k % 4 == 2 (partial K-tail)
+    groups_k = k // 32
+    m_tiles = (m + 127) // 128
+    k_tiles = (groups_k + 3) // 4
+    mma_bytes = m_tiles * k_tiles * 512
+
+    torch.manual_seed(20261214 + m * 17 + subgroup_width)
+    source = (
+        torch.randn((m, k), device=device, dtype=torch.bfloat16) / 4.0
+    ).contiguous()
+    source[0, :32] = 0
+    ref_values, ref_scale_rows, ref_scale_mma = _reference_mxfp8_rows_and_mma(
+        source, zero_scale_byte=0 if subgroup_width == 0 else 127
+    )
+
+    # Direct launch covering all subgroup_width specializations (0, 4, 8).
+    values = torch.empty((m, k), dtype=torch.float8_e4m3fn, device=device)
+    scale_rows = torch.full((m, groups_k), 0xAA, dtype=torch.uint8, device=device)
+    scale_mma = torch.full((mma_bytes,), 0xAA, dtype=torch.uint8, device=device)
+    threads = 128 if subgroup_width == 8 else 256
+    launcher = _get_compiled_mxfp8_rows_quant(
+        k,
+        torch.bfloat16,
+        subgroup_width,
+        threads,
+        "linear",
+        write_scale_rows=True,
+        device_ordinal=device.index,
+    )
+    launcher(source, values, scale_rows, scale_mma)
+    torch.cuda.synchronize()
+
+    assert int((scale_mma == 0xAA).sum().item()) == 0
+    assert torch.equal(values.view(torch.uint8), ref_values.view(torch.uint8))
+    assert torch.equal(scale_rows, ref_scale_rows)
+    assert torch.equal(scale_mma, ref_scale_mma)
+
+    # Public quantize_mxfp8_rows_cute entry point (subgroup_width 4 and 8 via expected_m).
+    if subgroup_width in (4, 8):
+        values_pub = torch.empty((m, k), dtype=torch.float8_e4m3fn, device=device)
+        scale_mma_pub = torch.full((mma_bytes,), 0xAA, dtype=torch.uint8, device=device)
+        quantize_mxfp8_rows_cute(
+            source,
+            values_pub,
+            None,
+            scale_mma_pub,
+            expected_m=16 if subgroup_width == 4 else 8,
+        )
+        torch.cuda.synchronize()
+        assert int((scale_mma_pub == 0xAA).sum().item()) == 0
+        assert torch.equal(values_pub.view(torch.uint8), ref_values.view(torch.uint8))
+        assert torch.equal(scale_mma_pub, ref_scale_mma)
+
+
+@pytest.mark.parametrize("m", (1, 33, 128, 129, 513))
+@pytest.mark.parametrize("subgroup_width", (4, 8))
+def test_swiglu_mxfp8_rows_mtail_and_ktail_127_poison_and_parity(
+    m: int, subgroup_width: int
+):
+    """SwiGLU MXFP8 quantizer overwrites 0xAA M-tail and K-tail poison with 127 at 0-ULP."""
+    from b12x._lib.quant.mxfp8_rows import swiglu_quantize_mxfp8_rows_cute
+    from b12x.norm import hyperconnection
+
+    device = _require_b12x_or_sm89()
+    k = 576  # groups_k = 18 -> groups_k % 4 == 2 (partial K-tail)
+    groups_k = k // 32
+    m_tiles = (m + 127) // 128
+    k_tiles = (groups_k + 3) // 4
+    mma_bytes = m_tiles * k_tiles * 512
+
+    torch.manual_seed(20261299 + m * 23 + subgroup_width)
+    gate_up = (
+        torch.randn((m, 2 * k), device=device, dtype=torch.bfloat16) * 1.5
+    ).contiguous()
+    gate_up[0, :32] = 0
+    gate_up[0, k : k + 32] = 0
+
+    # Independent BF16-rounded SwiGLU intermediate + reference MXFP8 quantization.
+    inter = torch.empty((m, k), dtype=torch.bfloat16, device=device)
+    hc_plan = hyperconnection.plan(
+        hyperconnection.Caps(device=device, max_tokens=m, hidden_size=k),
+        invocation={"operation": "swiglu", "limit": 7.0, "round_silu": False},
+    )
+    with PreparationSession(device=device, autotune=False) as session:
+        session.prepare(
+            (
+                hc_plan.request(
+                    name="ref.swiglu",
+                    prepare_call=lambda state: PreparedCall(
+                        run=lambda: state.launch(gate_up, gate_up, inter)
+                    ),
+                ),
+            )
+        )
+        hyperconnection.run_swiglu(
+            gate_up, limit=7.0, round_silu=False, out=inter, plan=hc_plan
+        )
+    ref_values, ref_scale_rows, ref_scale_mma = _reference_mxfp8_rows_and_mma(inter)
+
+    values = torch.empty((m, k), dtype=torch.float8_e4m3fn, device=device)
+    scale_rows = torch.full((m, groups_k), 0xAA, dtype=torch.uint8, device=device)
+    scale_mma = torch.full((mma_bytes,), 0xAA, dtype=torch.uint8, device=device)
+    swiglu_quantize_mxfp8_rows_cute(
+        gate_up,
+        values,
+        scale_rows,
+        scale_mma,
+        limit=7.0,
+        round_silu=False,
+        expected_m=16 if subgroup_width == 4 else 8,
+    )
+    torch.cuda.synchronize()
+
+    assert int((scale_mma == 0xAA).sum().item()) == 0
+    assert torch.equal(values.view(torch.uint8), ref_values.view(torch.uint8))
+    assert torch.equal(scale_rows, ref_scale_rows)
+    assert torch.equal(scale_mma, ref_scale_mma)

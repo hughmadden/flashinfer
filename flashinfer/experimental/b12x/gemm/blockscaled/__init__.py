@@ -85,6 +85,7 @@ META = OpMeta(
         "SUPPORTS_DENSE_ROPE_EPILOGUE",
         "SUPPORTS_K_ALIGNMENT_64",
         "SUPPORTS_SWIGLU_QUANTIZE_ROWS",
+        "SUPPORTS_SWIGLU_QUANT_MTAIL_127",
         "SWIGLU_DOWN_COMPONENT",
         "DenseResidualRunner",
         "DenseRopeRunner",
