@@ -261,7 +261,7 @@ CTRL_RS_DONE = 6
 CTRL_RS_READY = 7
 CTRL_MIX_DONE = 8
 CTRL_MIX_READY = 9
-# Word 10 reserved.
+CTRL_FC1_ALL_DONE = 10
 CTRL_XNORM_DONE = 11
 CTRL_P0_CURSOR = 12
 CTRL_PHASE0_ARRIVE = 13
@@ -296,6 +296,11 @@ def resolve_layer_max_rows(m_tokens: int) -> int:
     if m <= LAYER_MAX_ROWS:
         return 96
     raise ValueError(f"m_tokens={m} exceeds LAYER_MAX_ROWS={LAYER_MAX_ROWS}")
+
+
+def static_router_min_grid(num_experts: int) -> int:
+    """Minimum grid CTA count required for the disjoint static router/Phase-0 partition."""
+    return 160 if int(num_experts) == 384 else 120
 
 
 def default_oa_for_intermediate(intermediate: int) -> int:

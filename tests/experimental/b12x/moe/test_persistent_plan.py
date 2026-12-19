@@ -233,6 +233,12 @@ def test_unprepared_persistent_plan_raises_when_frozen():
 def test_persistent_sm_and_cta_min_grid_gating():
     from b12x.moe.persistent import _tuning
 
+    rtx2000 = DeviceIdentity(
+        vendor="nvidia",
+        compute_capability=(12, 0),
+        sm_count=34,
+        product_name="rtx pro 2000 blackwell",
+    )
     rtx5080 = DeviceIdentity(
         vendor="nvidia",
         compute_capability=(12, 0),
@@ -259,6 +265,14 @@ def test_persistent_sm_and_cta_min_grid_gating():
     q_w4a8_128 = persistent.PersistentQuery(
         kind="w4a8_ffn", num_experts=128, top_k=3, intermediate=576, max_rows=8
     )
+    q_layer_384 = persistent.PersistentQuery(
+        kind="w4a8_layer",
+        num_experts=384,
+        top_k=6,
+        intermediate=576,
+        max_rows=8,
+        mode="ffn_only",
+    )
     q_pre_384 = persistent.PersistentQuery(
         kind="trellismx_pre_ffn",
         num_experts=384,
@@ -275,36 +289,53 @@ def test_persistent_sm_and_cta_min_grid_gating():
         max_rows=8,
     )
 
-    # 84-SM RTX 5080: ctas_per_sm=2 yields 168 >= 160 (valid), ctas_per_sm=1 yields 84 < 160 (filtered & rejected).
+    # 84-SM RTX 5080: w4a8_ffn accepts ctas_per_sm in (1, 2) and tunes ctas_per_sm=(2,);
+    # w4a8_layer requires grid >= 160 so ctas_per_sm=1 (grid=84) is rejected.
     assert persistent.supports(q_w4a8_384, device=rtx5080)
+    assert persistent.supports(q_layer_384, device=rtx5080)
     assert _tuning._tuning_parameters(q_w4a8_384, rtx5080)["ctas_per_sm"] == (2,)
     assert _tuning._tuning_parameters(q_w4a8_384, rtx6000)["ctas_per_sm"] == (1, 2)
-    with pytest.raises(ValueError, match="grid_ctas=84"):
-        _tuning.validate_config(
-            q_w4a8_384,
-            persistent.PersistentConfig(backend="cutedsl", ctas_per_sm=1),
-            rtx5080,
-        )
+    _tuning.validate_config(
+        q_w4a8_384,
+        persistent.PersistentConfig(backend="cutedsl", ctas_per_sm=1),
+        rtx5080,
+    )
     _tuning.validate_config(
         q_w4a8_384,
         persistent.PersistentConfig(backend="cutedsl", ctas_per_sm=2),
         rtx5080,
     )
+    with pytest.raises(ValueError, match="grid_ctas=84"):
+        _tuning.validate_config(
+            q_layer_384,
+            persistent.PersistentConfig(backend="cutedsl", ctas_per_sm=1),
+            rtx5080,
+        )
 
-    # 48-SM GB10 (SM121): 48*2 = 96 < 120/160 -> rejected for w4a8_ffn, w4a8_layer, trellismx_pre_ffn.
-    assert not persistent.supports(q_w4a8_384, device=gb10)
-    assert not persistent.supports(q_w4a8_128, device=gb10)
-    assert not persistent.supports(q_pre_384, device=gb10)
-    with pytest.raises(ValueError, match="cannot satisfy minimum grid"):
-        _tuning.validate_query(q_w4a8_384, gb10)
+    # Low-SM SM120/SM121 GPUs (48-SM GB10, 34-SM RTX PRO 2000): w4a8_ffn and
+    # trellismx_post_ffn are supported via cooperative Phase-0/Router dispatch;
+    # w4a8_layer and trellismx_pre_ffn remain gated by their 120/160-CTA floor.
+    for low_sm_dev in (gb10, rtx2000):
+        assert persistent.supports(q_w4a8_384, device=low_sm_dev)
+        assert persistent.supports(q_w4a8_128, device=low_sm_dev)
+        assert persistent.supports(q_post_384, device=low_sm_dev)
+        assert _tuning._tuning_parameters(q_w4a8_384, low_sm_dev)["ctas_per_sm"] == (2,)
+        _tuning.validate_query(q_w4a8_384, low_sm_dev)
+        _tuning.validate_config(
+            q_w4a8_384,
+            persistent.PersistentConfig(backend="cutedsl", ctas_per_sm=2),
+            low_sm_dev,
+        )
+        assert not persistent.supports(q_layer_384, device=low_sm_dev)
+        assert not persistent.supports(q_pre_384, device=low_sm_dev)
+        with pytest.raises(ValueError, match="cannot satisfy minimum grid"):
+            _tuning.validate_query(q_layer_384, low_sm_dev)
     with pytest.raises(ValueError, match="grid_ctas=96"):
         _tuning.validate_config(
             q_pre_384,
             persistent.PersistentConfig(backend="cutedsl", ctas_per_sm=2),
             gb10,
         )
-    # trellismx_post_ffn has no min_grid floor.
-    assert persistent.supports(q_post_384, device=gb10)
     # Non-SM120/SM121 devices are rejected.
     assert not persistent.supports(q_w4a8_384, device=h100)
 
@@ -426,13 +457,13 @@ def test_persistent_tuning_constants_match_kernel_modules():
         _tuning.min_grid_ctas(
             persistent.PersistentQuery(kind="w4a8_ffn", num_experts=384, top_k=6)
         )
-        == 160
+        == 1
     )
     assert (
         _tuning.min_grid_ctas(
             persistent.PersistentQuery(kind="w4a8_ffn", num_experts=128, top_k=3)
         )
-        == 120
+        == 1
     )
     assert (
         _tuning.min_grid_ctas(
@@ -468,16 +499,50 @@ def test_persistent_tuning_constants_match_kernel_modules():
     )
 
 
-def test_is_supported_vs_supports_on_64sm(monkeypatch):
+def test_is_supported_vs_supports_on_low_sm(monkeypatch):
     from b12x.moe.persistent import api as persistent_api
 
     monkeypatch.setattr(
         persistent_api, "default_is_supported", lambda dev=None, requires=(): True
     )
-    monkeypatch.setattr(persistent_api, "get_active_sm_count", lambda dev=None: 64)
 
-    # 64 SMs * 2 CTAs/SM = 128 CTAs: meets 120-CTA floor for (128, 3), not 160-CTA floor for (384, 6).
+    # 64 SMs * 2 CTAs/SM = 128 CTAs: supports all w4a8_ffn shapes and w4a8_layer (128, 3),
+    # while rejecting w4a8_layer (384, 6) which requires 160 CTAs.
+    monkeypatch.setattr(persistent_api, "get_active_sm_count", lambda dev=None: 64)
     assert persistent.is_supported(device="cpu") is True
+    assert (
+        persistent.supports(
+            persistent.PersistentQuery(kind="w4a8_ffn", num_experts=384, top_k=6),
+            device="cpu",
+        )
+        is True
+    )
+    assert (
+        persistent.supports(
+            persistent.PersistentQuery(kind="w4a8_layer", num_experts=128, top_k=3),
+            device="cpu",
+        )
+        is True
+    )
+    assert (
+        persistent.supports(
+            persistent.PersistentQuery(kind="w4a8_layer", num_experts=384, top_k=6),
+            device="cpu",
+        )
+        is False
+    )
+
+    # 48 SMs * 2 CTAs/SM = 96 CTAs (GB10): supports w4a8_ffn for both target and draft,
+    # while rejecting w4a8_layer and trellismx_pre_ffn.
+    monkeypatch.setattr(persistent_api, "get_active_sm_count", lambda dev=None: 48)
+    assert persistent.is_supported(device="cpu") is True
+    assert (
+        persistent.supports(
+            persistent.PersistentQuery(kind="w4a8_ffn", num_experts=384, top_k=6),
+            device="cpu",
+        )
+        is True
+    )
     assert (
         persistent.supports(
             persistent.PersistentQuery(kind="w4a8_ffn", num_experts=128, top_k=3),
@@ -487,7 +552,20 @@ def test_is_supported_vs_supports_on_64sm(monkeypatch):
     )
     assert (
         persistent.supports(
-            persistent.PersistentQuery(kind="w4a8_ffn", num_experts=384, top_k=6),
+            persistent.PersistentQuery(kind="w4a8_layer", num_experts=128, top_k=3),
+            device="cpu",
+        )
+        is False
+    )
+    assert (
+        persistent.supports(
+            persistent.PersistentQuery(
+                kind="trellismx_pre_ffn",
+                num_experts=384,
+                top_k=6,
+                intermediate=1152,
+                oa=4096,
+            ),
             device="cpu",
         )
         is False
@@ -1084,9 +1162,21 @@ def test_trellismx_persistent_plans_prepare_parity_and_graph_replay_sm120(
         SWIGLU_LIMIT,
     )
 
-    device = _require_sm120()
     experts, inter, topk = 384, 1152, 6
     oa = persistent.default_trellismx_oa_for_intermediate(inter)
+    max_rows = persistent.resolve_layer_max_rows(m_tokens)
+    device = _require_sm120(
+        persistent.PersistentQuery(
+            kind="trellismx_pre_ffn",
+            mode="ffn_only",
+            num_experts=experts,
+            top_k=topk,
+            intermediate=inter,
+            oa=oa,
+            max_rows=max_rows,
+            world_size=1,
+        )
+    )
 
     tensors, metadata = _synthetic_per_expert_v2_dense_sidecar(
         experts=experts, hidden=5120, intermediate=inter, world_size=2, rank=0
@@ -1431,9 +1521,7 @@ def test_w4a8_layer_plan_ffn_only_sm120():
         _ref_ffn,
     )
 
-    device = _require_sm120()
     inter, m_tokens, experts, topk = 576, 4, 384, 6
-    layer = _make_layer(experts, device, intermediate=inter, sh_dn_k_align=64)
     query = persistent.PersistentQuery(
         kind="w4a8_layer",
         mode="ffn_only",
@@ -1444,6 +1532,8 @@ def test_w4a8_layer_plan_ffn_only_sm120():
         world_size=1,
         csf_inline=False,
     )
+    device = _require_sm120(query)
+    layer = _make_layer(experts, device, intermediate=inter, sh_dn_k_align=64)
     plan = persistent.plan(
         query,
         device=device,

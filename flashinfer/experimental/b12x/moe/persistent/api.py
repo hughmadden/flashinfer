@@ -67,7 +67,6 @@ from ._preparation import (
     workspace_nbytes_for_query,
 )
 from ._tuning import (
-    _MIN_PERSISTENT_GRID_CTAS,
     PERSISTENT_KINDS,
     PersistentConfig,
     PersistentQuery,
@@ -111,10 +110,12 @@ def run(binding: Binding):
 
 
 def is_supported(device=None) -> bool:
-    """Return True if the target CUDA device supports SM120/SM121 persistent MoE."""
-    if not default_is_supported(device, requires=META.requires):
-        return False
-    return int(get_active_sm_count(device)) * 2 >= _MIN_PERSISTENT_GRID_CTAS
+    """Return True if the target CUDA device supports SM120/SM121 persistent MoE.
+
+    Per-kind grid CTA floors (120/160 CTAs for ``w4a8_layer`` and
+    ``trellismx_pre_ffn``) are enforced by :func:`supports`.
+    """
+    return default_is_supported(device, requires=META.requires)
 
 
 def supports(query: PersistentQuery, device=None) -> bool:

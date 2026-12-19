@@ -90,6 +90,7 @@ from .persistent_layer._intrinsics import (
 from .persistent_layer._layout import (
     CTRL_CTA_DONE_COUNT,
     CTRL_EPOCH,
+    CTRL_FC1_ALL_DONE,
     CTRL_FC1_CURSOR,
     CTRL_FC1_SPLIT_K,
     CTRL_FC2_CURSOR,
@@ -141,6 +142,7 @@ from .persistent_layer._layout import (
     resolve_cuda_device_index,
     resolve_layer_max_rows,
     resolve_persistent_sm_count,
+    static_router_min_grid,
     validate_compiled_meta,
     validate_full_tail_attn_inputs,
     validate_positions_tensor,
@@ -316,6 +318,9 @@ class W4A8PersistentLayerMegakernel(W4A8PersistentFFNMegakernel):
         self._ws_off_sh_inter_fp8_ptx = ws_layout["sh_inter_fp8_ptx"][0]
         self._ws_off_sh_inter_sf = ws_layout["sh_inter_sf"][0]
         self._ws_off_fc1_partials = ws_layout["fc1_partials"][0]
+        self._max_fc1_partial_slots = ws_layout["fc1_partials"][1] // (
+            2 * self.span * 64 * 4
+        )
         self._ws_off_fc1_tile_arrive = ws_layout["fc1_tile_arrive"][0]
         self._ws_off_expert_nt_done = ws_layout["expert_nt_done"][0]
         self._ws_off_entry_fc1_ready = ws_layout["entry_fc1_ready"][0]
@@ -353,6 +358,7 @@ class W4A8PersistentLayerMegakernel(W4A8PersistentFFNMegakernel):
         self._ws_off_sh_dn_cursor = self._ws_off_ctrl + CTRL_SH_DN_CURSOR * 4
         self._ws_off_sh2_all_done = self._ws_off_ctrl + CTRL_SH2_ALL_DONE * 4
         self._ws_off_fc1_cursor = self._ws_off_ctrl + CTRL_FC1_CURSOR * 4
+        self._ws_off_fc1_all_done = self._ws_off_ctrl + CTRL_FC1_ALL_DONE * 4
         self._ws_off_fc2_cursor = self._ws_off_ctrl + CTRL_FC2_CURSOR * 4
         self._ws_off_xf_all_done = self._ws_off_ctrl + CTRL_XF_ALL_DONE * 4
         self._ws_off_pn_cursor = self._ws_off_ctrl + CTRL_PN_CURSOR * 4
@@ -366,30 +372,25 @@ class W4A8PersistentLayerMegakernel(W4A8PersistentFFNMegakernel):
         self.score_func = score_func
         self.csf_inline = bool(csf_inline)
 
-        # SMEM union: 20 KiB for full_tail (4 KiB per-stage o_attn + 2x8 KiB double-buffered wo_a,
-        # 16 KiB wo_b, 12 KiB J_OWNA fn, Push-v2 self-slot), or 4/8 KiB for ffn_only.
-        # Total dynamic+static SMEM <= 24.4 KiB -> 2 CTAs/SM fit inside 48 KiB carve-out (full 80 KiB L1!).
-        self._smem_union_bytes = (
-            20480
-            if self.full_tail
-            else (4096 if max_rows == 8 else (8192 if max_rows == 16 else 16384))
-        )
-        self._smem_flag_off = self._smem_union_bytes + 0
-        self._smem_task0_off = self._smem_union_bytes + 4
-        self._smem_epoch_off = self._smem_union_bytes + 8
-        self._smem_mlive_off = self._smem_union_bytes + 12
-        self._smem_epoch_w1_off = self._smem_union_bytes + 16
-        self._smem_tok_valid_off = self._smem_union_bytes + 32
-        self._smem_meta_end = self._smem_union_bytes + 128
-        self._smem_csf_bounds_p0_off = self._smem_meta_end
-        self._smem_csf_bounds_p1_off = self._smem_meta_end + 384
-        self._smem_csf_slots_off = self._smem_meta_end + 768
-        total_smem_bytes = (
-            self._smem_csf_slots_off + max(2048, self.inter_k128_ceil * 256)
-            if self.csf_inline
-            else self._smem_meta_end
-        )
-        self.smem_total_words = total_smem_bytes // 4
+        if self.full_tail:
+            # SMEM union: 20 KiB for full_tail (4 KiB per-stage o_attn + 2x8 KiB double-buffered
+            # wo_a, 16 KiB wo_b, 12 KiB J_OWNA fn, Push-v2 self-slot).
+            # Total dynamic+static SMEM <= 24.4 KiB -> 2 CTAs/SM fit inside 48 KiB carve-out.
+            self._smem_union_bytes = 20480
+            self._init_smem_meta_offsets(self._smem_union_bytes)
+            self._smem_csf_bounds_p0_off = self._smem_meta_end
+            self._smem_csf_bounds_p1_off = self._smem_meta_end + 384
+            self._smem_csf_slots_off = self._smem_meta_end + 768
+            self._smem_fc1_csf_slots_off = self._smem_csf_slots_off
+            self._smem_fc2_csf_slots_off = self._smem_csf_slots_off
+            total_smem_bytes = (
+                self._smem_csf_slots_off + max(2048, self.inter_k128_ceil * 256)
+                if self.csf_inline
+                else self._smem_meta_end
+            )
+            self.smem_total_words = total_smem_bytes // 4
+        else:
+            self._init_ffn_only_smem_layout()
 
         if self.csf_inline:
             self.csf_w13_reader, self.csf_down_reader = make_csf_readers(
@@ -421,12 +422,15 @@ class W4A8PersistentLayerMegakernel(W4A8PersistentFFNMegakernel):
         self.phase0_ctas_per_tok = 5
         self.vec_iters = num_experts // 128
 
-        min_grid = 160 if num_experts == 384 else 120
+        min_grid = static_router_min_grid(num_experts)
         if self.grid_ctas < min_grid:
             raise ValueError(
                 f"grid_ctas={self.grid_ctas} must be >= {min_grid} for "
                 f"num_experts={num_experts}"
             )
+        self.use_static_router_partition = (not self.full_tail) and self.max_tgs == 1
+        self.use_cooperative_phase0_router = False
+        self.use_low_sm_fc1_split_k = False
 
     @cute.jit
     def __call__(
@@ -1772,7 +1776,7 @@ def _compile_w4a8_persistent_layer_cached(
             Float32(0.0),  # pm_min_amax
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "moe.w4a8.persistent_layer", 35, key
+                "moe.w4a8.persistent_layer", 41, key
             ),
         )
         # Eagerly materialize CUDA module on this device before multi-GPU collective launch

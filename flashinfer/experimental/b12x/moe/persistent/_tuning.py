@@ -44,14 +44,20 @@ _SUPPORTED_P8_INPUT_MODES = ("1plane", "rp2")
 _W4A8_SUPPORTED_EXPERTS_TOPK = ((384, 6), (128, 3))
 _DEFAULT_TWO_SHOT_W0_MIN = 16
 _DEFAULT_TWO_SHOT_W1_MIN = 129
-_MIN_PERSISTENT_GRID_CTAS = 120
+
+
+def _static_router_min_grid(num_experts: int) -> int:
+    """Minimum grid CTA count for the disjoint static router/Phase-0 partition."""
+    return 160 if int(num_experts) == 384 else 120
 
 
 def min_grid_ctas(query: PersistentQuery) -> int:
     """Return the minimum grid CTA count required by the persistent megakernel."""
     if query.kind == "trellismx_post_ffn":
         return 0
-    base_min = 160 if query.num_experts == 384 else 120
+    if query.kind == "w4a8_ffn":
+        return 1
+    base_min = _static_router_min_grid(query.num_experts)
     if query.kind == "trellismx_pre_ffn":
         tg_size = 8 if query.max_rows == 8 else 16
         max_tgs = (query.max_rows + tg_size - 1) // tg_size
@@ -373,7 +379,8 @@ def _tuning_parameters(
 ) -> dict[str, tuple[object, ...]]:
     normalized = normalize_query(query)
     if normalized.kind == "w4a8_ffn":
-        if device is not None and device.sm_count < min_grid_ctas(normalized):
+        static_min = _static_router_min_grid(normalized.num_experts)
+        if device is not None and device.sm_count < static_min:
             return {"ctas_per_sm": (2,)}
         return {"ctas_per_sm": (1, 2)}
     return {"ctas_per_sm": (2,)}
@@ -395,7 +402,7 @@ TUNING = TuningContract(
         Knob(name="backend", values=("cutedsl",), binding=ParameterBinding.COMPILE),
         Knob(name="ctas_per_sm", values=None, binding=ParameterBinding.COMPILE),
     ),
-    candidate_contract_version=1,
+    candidate_contract_version=2,
     parameters=_tuning_parameters,
 )
 
