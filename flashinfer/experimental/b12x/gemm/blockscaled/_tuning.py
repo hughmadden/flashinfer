@@ -802,7 +802,13 @@ def mxfp8_a16_dequant(query, config):
 
 
 def mxfp8_sm89_a16_dequant(query, config, device):
-    """On SM89, TMA A16 is unavailable; MXFP8 A16 ``auto`` uses Triton dequant + BF16 GEMM."""
+    """On SM89, TMA A16 is unavailable; MXFP8 A16 ``auto`` uses Triton dequant + BF16 GEMM.
+
+    Like SM120's expanded-weight lowering, only pay the full-weight expansion
+    once the batch is large enough (``num_tokens >= MXFP8_A16_DEQUANT_MIN_ROWS``);
+    smaller-M calls stay on the TC-GEMV/SIMT paths instead of expanding the
+    entire weight into scratch per step.
+    """
     if device is None or device.compute_capability != (8, 9):
         return False
     limit = MXFP8_A16_DEQUANT_MAX_BYTES
@@ -813,6 +819,7 @@ def mxfp8_sm89_a16_dequant(query, config, device):
         and config.mode == "a16"
         and config.a16_backend == "auto"
         and query.workspace_form == "provided"
+        and query.num_tokens >= MXFP8_A16_DEQUANT_MIN_ROWS
         and query.in_features % 32 == 0
         and query.out_features * query.in_features * 2 <= limit
     )

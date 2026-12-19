@@ -300,6 +300,7 @@ def compile_packed(
                 tuple(capability) == (8, 9)
                 and query.recipe == "mxfp8"
                 and config.a16_backend == "auto"
+                and query.num_tokens >= MXFP8_A16_DEQUANT_MIN_ROWS
             ):
                 from ._dequant import (
                     DEQUANT_BLOCK_K,
@@ -896,9 +897,7 @@ class _PackedExecutionState:
             if (
                 config.mode == "a16"
                 and "dequant" in self.programs
-                and (
-                    m >= MXFP8_A16_DEQUANT_MIN_ROWS or self.device_capability == (8, 9)
-                )
+                and m >= MXFP8_A16_DEQUANT_MIN_ROWS
             ):
                 from ._dequant import DEQUANT_BLOCK_K, DEQUANT_BLOCK_R
 
