@@ -1280,6 +1280,63 @@ def _abi_from_invocation(caps: Caps, invocation: FrozenMapping) -> FrozenMapping
     return invocation_from_descriptors(caps, operands=invocation["operands"])
 
 
+def _require_operand_abi(
+    expected_operands: Mapping[str, FrozenMapping],
+    operands: Mapping[str, torch.Tensor],
+) -> None:
+    for name, tensor in operands.items():
+        descriptor = expected_operands[name]
+        strides = tensor.stride()
+        expected_strides = descriptor["strides"]
+        # A size-one axis contributes zero to every address. PyTorch may
+        # canonicalize its stride when unflattening the M=1 fused projection.
+        if (
+            tensor.dtype != getattr(torch, descriptor["dtype"])
+            or tensor.ndim != len(expected_strides)
+            or any(
+                size != 1 and stride != planned
+                for size, stride, planned in zip(
+                    tensor.shape, strides, expected_strides, strict=True
+                )
+            )
+        ):
+            raise ValueError(
+                f"QSA runtime {name} ABI ({tensor.dtype}, {strides}) differs "
+                f"from prepared {descriptor}"
+            )
+
+
+def _require_attention_abi(
+    expected: FrozenMapping,
+    caps: Caps,
+    *,
+    request_ids: torch.Tensor,
+    main_k_cache: torch.Tensor,
+    main_v_cache: torch.Tensor,
+    main_block_table: torch.Tensor,
+    main_k_scales: torch.Tensor | None = None,
+    main_v_scales: torch.Tensor | None = None,
+) -> None:
+    operands: dict[str, torch.Tensor] = dict(
+        request_ids=request_ids,
+        main_k_cache=main_k_cache,
+        main_v_cache=main_v_cache,
+        main_block_table=main_block_table,
+    )
+    if caps.kv_format in _NVFP4_KV_FORMATS:
+        if main_k_scales is None or main_v_scales is None:
+            raise ValueError(
+                "NVFP4 QSA runtime ABI requires main_k_scales and main_v_scales"
+            )
+        operands["main_k_scales"] = main_k_scales
+        operands["main_v_scales"] = main_v_scales
+    elif main_k_scales is not None or main_v_scales is not None:
+        raise ValueError(
+            "main_k_scales/main_v_scales are only valid for NVFP4 QSA plans"
+        )
+    _require_operand_abi(expected["operands"], operands)
+
+
 def _require_runtime_abi(
     expected: FrozenMapping,
     caps: Caps,
@@ -1323,26 +1380,7 @@ def _require_runtime_abi(
     expected_operands = expected["operands"]
     if len(operands) != len(expected_operands):
         raise ValueError("QSA runtime ABI is missing declared operands")
-    for name, tensor in operands.items():
-        descriptor = expected_operands[name]
-        strides = tensor.stride()
-        expected_strides = descriptor["strides"]
-        # A size-one axis contributes zero to every address. PyTorch may
-        # canonicalize its stride when unflattening the M=1 fused projection.
-        if (
-            tensor.dtype != getattr(torch, descriptor["dtype"])
-            or tensor.ndim != len(expected_strides)
-            or any(
-                size != 1 and stride != planned
-                for size, stride, planned in zip(
-                    tensor.shape, strides, expected_strides, strict=True
-                )
-            )
-        ):
-            raise ValueError(
-                f"QSA runtime {name} ABI ({tensor.dtype}, {strides}) differs "
-                f"from prepared {descriptor}"
-            )
+    _require_operand_abi(expected_operands, operands)
 
 
 def _query_from_caps(caps: Caps, invocation: FrozenMapping) -> QsaQuery:
@@ -1749,29 +1787,30 @@ def compile_qsa(
                 WIDTH=caps.selection_width,
                 BLOCK=triton.next_power_of_2(caps.selection_width),
             )
-            draft["prepare"] = launch_triton(
-                _prepare_kernel,
-                (rows,),
-                draft_state.logical_positions,
-                draft_state.selected_positions,
-                empty((caps.max_batch,), torch.int64),
-                draft_state.num_source_rows,
-                empty((rows,), torch.int32),
-                positions,
-                selected,
-                rows,
-                caps.max_q_rows,
-                caps.max_batch,
-                WIDTH=caps.selection_width,
-                TAIL=caps.max_speculative_tokens,
-                DCP_SIZE=caps.dcp_size,
-                DCP_RANK=caps.dcp_rank,
-                CP_INTERLEAVE=caps.cp_kv_cache_interleave_size,
-                BLOCK=triton.next_power_of_2(
-                    caps.selection_width + caps.max_speculative_tokens
-                ),
-                num_warps=4,
-            )
+            for source_dtype in (torch.int32, torch.int64):
+                draft[f"prepare_{_dtype_name(source_dtype)}"] = launch_triton(
+                    _prepare_kernel,
+                    (rows,),
+                    draft_state.logical_positions,
+                    draft_state.selected_positions,
+                    empty((caps.max_batch,), source_dtype),
+                    draft_state.num_source_rows,
+                    request_ids,
+                    positions,
+                    selected,
+                    rows,
+                    caps.max_q_rows,
+                    caps.max_batch,
+                    WIDTH=caps.selection_width,
+                    TAIL=caps.max_speculative_tokens,
+                    DCP_SIZE=caps.dcp_size,
+                    DCP_RANK=caps.dcp_rank,
+                    CP_INTERLEAVE=caps.cp_kv_cache_interleave_size,
+                    BLOCK=triton.next_power_of_2(
+                        caps.selection_width + caps.max_speculative_tokens
+                    ),
+                    num_warps=4,
+                )
     return QsaPrograms(
         support=support,
         sparse=sparse,
@@ -4277,6 +4316,17 @@ def run(
             dtype=(torch.int32, torch.int64),
             contiguous=True,
         )
+        if not torch.compiler.is_compiling():
+            _require_attention_abi(
+                binding.state.abi,
+                caps,
+                request_ids=request_ids,
+                main_k_cache=binding.main_k_cache,
+                main_v_cache=binding.main_v_cache,
+                main_block_table=binding.main_block_table,
+                main_k_scales=binding.main_k_scales,
+                main_v_scales=binding.main_v_scales,
+            )
         from ._draft_selection import prepare_selection, validate_buffers
 
         validate_buffers(
@@ -4516,6 +4566,17 @@ def attend_reuse(
             dtype=dtype,
             contiguous=True,
         )
+    if not torch.compiler.is_compiling():
+        _require_attention_abi(
+            binding.state.abi,
+            caps,
+            request_ids=request_ids,
+            main_k_cache=binding.main_k_cache,
+            main_v_cache=binding.main_v_cache,
+            main_block_table=binding.main_block_table,
+            main_k_scales=binding.main_k_scales,
+            main_v_scales=binding.main_v_scales,
+        )
     from ._draft_selection import prepare_selection, validate_buffers
 
     validate_buffers(
@@ -4598,6 +4659,16 @@ def _qsa_attention_op(
     from ._sparse_gqa import launch_sparse_paged_gqa
 
     # Storage addresses exist at the custom-op runtime boundary, not in tracing.
+    _require_attention_abi(
+        state.abi,
+        state.caps,
+        request_ids=request_ids,
+        main_k_cache=main_k_cache,
+        main_v_cache=main_v_cache,
+        main_block_table=main_block_table,
+        main_k_scales=main_k_scales,
+        main_v_scales=main_v_scales,
+    )
     _require_mutation_alias_contract(
         mutable=(("scratch", scratch), ("output", output)),
         read_only=(
@@ -4744,6 +4815,17 @@ def _run_attention(
             shape=shape,
             dtype=dtype,
             contiguous=True,
+        )
+    if not torch.compiler.is_compiling():
+        _require_attention_abi(
+            binding.state.abi,
+            caps,
+            request_ids=request_ids,
+            main_k_cache=binding.main_k_cache,
+            main_v_cache=binding.main_v_cache,
+            main_block_table=binding.main_block_table,
+            main_k_scales=binding.main_k_scales,
+            main_v_scales=binding.main_v_scales,
         )
     layout = binding.state._layout
     _qsa_attention_op(
