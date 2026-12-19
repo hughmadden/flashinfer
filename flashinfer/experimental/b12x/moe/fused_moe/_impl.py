@@ -5128,7 +5128,6 @@ def _build_tp_moe_fp4_binding_from_views(
             topk_sum_launch=topk_sum_launch,
             route_pack_launches=route_pack_launches,
             a4_prefill_launches=a4_prefill_launches,
-            precomputed_cta_counts=bool(precomputed_cta_counts),
         )
 
     if plan.implementation == "micro":
