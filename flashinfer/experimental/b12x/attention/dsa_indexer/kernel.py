@@ -2070,13 +2070,57 @@ def _build_dsa_schedule_multi_row_kernel(
     )
 
 
+def _validate_index_k_cache_layout(
+    index_k_cache: torch.Tensor,
+    *,
+    name: str = "index_k_cache",
+) -> None:
+    """Validate a packed FP8 index cache, including interleaved page views."""
+    if index_k_cache.ndim != 2:
+        raise ValueError(
+            f"{name} must have shape [pages, page_bytes], got {tuple(index_k_cache.shape)}"
+        )
+    expected_width = _PAGE_SIZE * (_INDEX_HEAD_DIM + _SCALE_BYTES)
+    if int(index_k_cache.shape[1]) != expected_width:
+        raise ValueError(
+            f"{name} page width must be {expected_width}, got "
+            f"{int(index_k_cache.shape[1])}"
+        )
+    if index_k_cache.dtype != torch.uint8:
+        raise ValueError(
+            f"{name} must have dtype torch.uint8, got {index_k_cache.dtype}"
+        )
+    if int(index_k_cache.stride(1)) != 1:
+        raise ValueError(
+            f"{name} must have a contiguous last dimension, got stride={index_k_cache.stride()}"
+        )
+    num_pages = int(index_k_cache.shape[0])
+    page_stride = int(index_k_cache.stride(0))
+    if num_pages > 1 and page_stride < expected_width:
+        raise ValueError(
+            f"{name} page stride {page_stride} overlaps its {expected_width}-byte "
+            "page payload; pages must be non-overlapping"
+        )
+    if page_stride % 16 != 0:
+        raise ValueError(
+            f"{name} page stride {page_stride} must be 16-byte aligned"
+        )
+    offset_bytes = int(index_k_cache.storage_offset()) * int(
+        index_k_cache.element_size()
+    )
+    if offset_bytes % 16 != 0:
+        raise ValueError(
+            f"{name} storage offset {offset_bytes} bytes must be 16-byte aligned"
+        )
+    if not hasattr(index_k_cache, "fake_mode") and not index_k_cache.is_meta:
+        if int(index_k_cache.data_ptr()) % 16 != 0:
+            raise ValueError(f"{name} base pointer must be 16-byte aligned")
+
+
 def _split_index_k_cache_runtime_views(
     index_k_cache: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    if index_k_cache.stride(-1) != 1:
-        raise ValueError(
-            f"index_k_cache must have a contiguous last dimension, got stride={index_k_cache.stride()}"
-        )
+    _validate_index_k_cache_layout(index_k_cache)
     num_pages = index_k_cache.shape[0]
     data_bytes = _PAGE_SIZE * _INDEX_HEAD_DIM
     k_quant_bytes = index_k_cache.narrow(1, 0, data_bytes).view(
@@ -2142,7 +2186,9 @@ def supports_paged_logits_kernel(
         return False
     if index_k_cache.dtype != torch.uint8:
         return False
-    if index_k_cache.stride(-1) != 1:
+    try:
+        _validate_index_k_cache_layout(index_k_cache)
+    except (TypeError, ValueError):
         return False
     if real_page_table.dtype != torch.int32 or seqlens_per_query.dtype != torch.int32:
         return False

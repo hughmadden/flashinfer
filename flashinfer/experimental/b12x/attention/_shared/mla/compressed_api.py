@@ -868,13 +868,31 @@ def _validate_compressed_cache_layout(
     cache_kind: str = "swa",
     allow_empty: bool = False,
 ) -> None:
+    if cache.ndim != 2:
+        raise ValueError(
+            f"{name} must have shape [pages, page_bytes], got {tuple(cache.shape)}"
+        )
+    if int(cache.stride(1)) != 1:
+        raise ValueError(
+            f"{name} page payload must be contiguous in the last dimension, "
+            f"got stride {tuple(cache.stride())}"
+        )
     if int(cache.shape[0]) < 1 and not allow_empty:
         raise ValueError(f"{name} must contain at least one physical page")
+    page_row_bytes = int(cache.shape[1])
+    page_stride = int(cache.stride(0))
+    if int(cache.shape[0]) > 1 and page_stride < page_row_bytes:
+        raise ValueError(
+            f"{name} page stride {page_stride} overlaps its {page_row_bytes}-byte "
+            "page payload; pages must be non-overlapping"
+        )
     if cache_format == "deepseek_v41" and (
-        cache.data_ptr() % 16 or cache.stride(0) % 16
+        cache.data_ptr() % 16
+        or cache.storage_offset() * cache.element_size() % 16
+        or page_stride % 16
     ):
         raise ValueError(
-            f"{name} V4.1 pages must have 16-byte aligned storage and strides"
+            f"{name} V4.1 pages must have 16-byte aligned storage, offsets and strides"
         )
     page_size = int(page_size)
     if page_size <= 0:

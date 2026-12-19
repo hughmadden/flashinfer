@@ -235,6 +235,9 @@ def bind(
         )
     if int(q_fp8.shape[0]) > caps.max_q_rows or q_fp8.device != caps.device:
         raise ValueError("q_fp8 exceeds prepared DSA capacity or device")
+    from .kernel import _validate_index_k_cache_layout
+
+    _validate_index_k_cache_layout(index_k_cache)
     runtime = state.bind(
         scratch=scratch,
         real_page_table=page_table,

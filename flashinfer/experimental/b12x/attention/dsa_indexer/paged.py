@@ -637,6 +637,19 @@ def _prepare_shared_paged_supertile(
         raise ValueError(
             f"index_k_cache width must be {expected_width}, got {int(index_k_cache.shape[1])}"
         )
+    if (
+        int(index_k_cache.shape[0]) > 1
+        and int(index_k_cache.stride(0)) < expected_width
+    ):
+        raise ValueError(
+            "shared paged-index supertile gather requires non-overlapping page strides, "
+            f"got stride={tuple(index_k_cache.stride())}"
+        )
+    if int(index_k_cache.stride(0)) % 16 != 0:
+        raise ValueError(
+            "shared paged-index supertile gather requires 16-byte aligned page stride, "
+            f"got stride={tuple(index_k_cache.stride())}"
+        )
 
     k_quant_bytes, k_scale_bytes = scratch.get_indexer_gather_outputs(
         row_count=supertile_tokens,
@@ -822,6 +835,9 @@ def index_topk_fp8(
         binding=binding,
         metadata=metadata,
     )
+    from .kernel import _validate_index_k_cache_layout
+
+    _validate_index_k_cache_layout(index_k_cache)
     page_size = int(page_size)
     if page_size != PAGED_INDEX_PAGE_SIZE:
         raise ValueError(
