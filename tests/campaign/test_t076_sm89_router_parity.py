@@ -96,59 +96,101 @@ def test_t076_gpu_router_cross_threshold_parity():
     from b12x.preparation import PreparationSession, PreparedCall
 
     device = torch.device("cuda", torch.cuda.current_device())
-    torch.manual_seed(1234)
-    rows_small, rows_large = 65, 2048
-    # Near-tie logits around top-6 and NaN rows; row 0 is shared across both
-    # batch heights so only the dispatch path should differ.
-    base = torch.randn(1, 384, dtype=torch.bfloat16, device=device) * 0.75
-    small = base.repeat(rows_small, 1).contiguous()
-    large = base.repeat(rows_large, 1).contiguous()
+    E, K = 384, 6
+    gen = torch.Generator().manual_seed(1234)
+    bank = torch.randn((8, E), generator=gen, dtype=torch.float32).bfloat16().to(device)
+    # Row 0: exact near-ties at the top-6 cutoff (larger expert ID wins ties).
+    bank[0].fill_(-2.0)
+    bank[0, 10:18] = 1.0
+    # Row 1: one-ULP near-ties around the cutoff.
+    bank[1, 20] = torch.tensor(1.0, dtype=torch.bfloat16, device=device)
+    bank[1, 21] = torch.nextafter(
+        bank[1, 20].float(),
+        torch.tensor(float("inf"), dtype=torch.float32, device=device),
+    ).to(torch.bfloat16)
+    bank[1, 22] = bank[1, 20]
+    # Row 2: a single NaN logit must be excluded without poisoning other slots.
+    bank[2, 5] = float("nan")
+    # Row 3: a block of NaNs leaves valid slots among the remaining experts.
+    bank[3, :32] = float("nan")
+    # Rows 4..7: near-zero / negative / large-logit tie stress around threshold.
+    bank[4] = 0.0
+    bank[4, ::2] = 1e-4
+    bank[5] = -3.0
+    bank[5, 100:112] = -2.9921875
 
-    def plan(rows: int):
-        return fused_moe.plan_route_topk(
-            fused_moe.RouteTopKInvocation(
-                num_tokens=rows,
-                num_experts=384,
-                top_k=6,
-                logits_dtype="bfloat16",
-                score_func="sqrtsoftplus",
-                renormalize=True,
-                has_correction_bias=False,
-                has_valid_tokens=False,
-                routed_scaling_factor=1.0,
+    # Correction bias deliberately flips a near-tie cutoff when enabled.
+    bias = torch.zeros(E, dtype=torch.float32, device=device)
+    bias[10:18] = torch.linspace(-0.5, 0.5, 8, device=device)
+    bias[200:206] = 4.0
+
+    def run_pair(rows_small, rows_large, has_correction_bias):
+        def make_logits(rows):
+            return bank[torch.arange(rows, device=device) % bank.shape[0]].contiguous()
+
+        def plan(rows):
+            return fused_moe.plan_route_topk(
+                fused_moe.RouteTopKInvocation(
+                    num_tokens=rows,
+                    num_experts=E,
+                    top_k=K,
+                    logits_dtype="bfloat16",
+                    score_func="sqrtsoftplus",
+                    renormalize=True,
+                    has_correction_bias=has_correction_bias,
+                    has_valid_tokens=False,
+                    routed_scaling_factor=1.0,
+                )
             )
-        )
 
-    def out_buffers(rows: int):
-        return (
-            torch.empty((rows, 6), dtype=torch.float32, device=device),
-            torch.empty((rows, 6), dtype=torch.int32, device=device),
-            torch.empty((rows, 6), dtype=torch.float32, device=device),
-        )
-
-    small_bufs = out_buffers(rows_small)
-    large_bufs = out_buffers(rows_large)
-    plan_small, plan_large = plan(rows_small), plan(rows_large)
-    with PreparationSession(device=device, autotune=False, compile_workers=0) as session:
-        session.prepare(
-            (
-                plan_small.request(
-                    name="small",
-                    prepare_call=lambda state: PreparedCall(
-                        run=lambda: state.run(small, *small_bufs)
-                    ),
-                ),
-                plan_large.request(
-                    name="large",
-                    prepare_call=lambda state: PreparedCall(
-                        run=lambda: state.run(large, *large_bufs)
-                    ),
-                ),
+        def out_buffers(rows):
+            return (
+                torch.empty((rows, K), dtype=torch.float32, device=device),
+                torch.empty((rows, K), dtype=torch.int32, device=device),
+                torch.empty((rows, K), dtype=torch.float32, device=device),
             )
-        )
-        fused_moe.route_topk(plan_small, small, *small_bufs)
-        fused_moe.route_topk(plan_large, large, *large_bufs)
-        torch.cuda.synchronize(device)
 
-    for a, b in zip(small_bufs, large_bufs):
-        torch.testing.assert_close(a[0], b[0], rtol=0, atol=0)
+        logits_small = make_logits(rows_small)
+        logits_large = make_logits(rows_large)
+        bufs_small = out_buffers(rows_small)
+        bufs_large = out_buffers(rows_large)
+        plans = (plan(rows_small), plan(rows_large))
+        options = {"correction_bias": bias} if has_correction_bias else {}
+        with PreparationSession(
+            device=device, autotune=False, compile_workers=0
+        ) as session:
+            session.prepare(
+                (
+                    plans[0].request(
+                        name=f"small-{has_correction_bias}",
+                        prepare_call=lambda state: PreparedCall(
+                            run=lambda: state.run(logits_small, *bufs_small, **options)
+                        ),
+                    ),
+                    plans[1].request(
+                        name=f"large-{has_correction_bias}",
+                        prepare_call=lambda state: PreparedCall(
+                            run=lambda: state.run(logits_large, *bufs_large, **options)
+                        ),
+                    ),
+                )
+            )
+            fused_moe.route_topk(plans[0], logits_small, *bufs_small, **options)
+            fused_moe.route_topk(plans[1], logits_large, *bufs_large, **options)
+            torch.cuda.synchronize(device)
+
+        # Compare the shared prefix rows: all output tensors must agree bitwise
+        # (with NaN positions identical) across the threshold-adjacent heights.
+        n = rows_small
+        torch.testing.assert_close(
+            bufs_small[0][:n], bufs_large[0][:n], rtol=0, atol=0, equal_nan=True
+        )
+        assert torch.equal(bufs_small[1][:n], bufs_large[1][:n])
+        torch.testing.assert_close(
+            bufs_small[2][:n], bufs_large[2][:n], rtol=0, atol=0, equal_nan=True
+        )
+
+    # Threshold-adjacent pair 1023 (Triton) vs 1024 (native CuTe), including
+    # correction bias, near-ties and NaN rows.
+    run_pair(1023, 1024, False)
+    run_pair(1023, 1024, True)
