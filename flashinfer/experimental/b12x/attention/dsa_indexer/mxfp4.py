@@ -63,6 +63,11 @@ MXFP4_INDEX_PAGE_BYTES = 64 * 68
 # Streaming-cache (.cs) K-pool eviction threshold, chosen per architecture from
 # the device L2 capacity minus headroom for resident MoE/MLA working sets.
 # SM120 has 128 MiB L2 (96 MiB threshold); Ada AD102 has 72 MiB L2 (54 MiB).
+# Scope: this threshold governs only this runtime main-kernel eviction branch.
+# The hierarchical indexer path (hierarchical_fused.py) still retains its legacy
+# 96 MiB threshold, and compile-time const_evict_false suppresses this runtime
+# threshold entirely when that flag is set. No performance improvement is
+# claimed from the threshold split alone.
 DSA_K_POOL_L2_EVICT_THRESHOLD_SM89_BYTES = 54 << 20
 DSA_K_POOL_L2_EVICT_THRESHOLD_SM120_BYTES = 96 << 20
 

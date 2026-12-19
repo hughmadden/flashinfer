@@ -2069,6 +2069,10 @@ class MultiQueryHierarchicalMXFP4:
                 # P1 / DN29-4: Stream-evict K (.cs) when there is no cross-group
                 # L2 reuse (num_groups <= 2) OR the aggregate distinct-request K
                 # footprint exceeds ~96 MiB (e.g. C=16 128K = 142.6 MiB > 96 MiB).
+                # Known limitation (DSF-B085 follow-up): unlike mxfp4.py's runtime
+                # path (54 MiB on Ada SM89 / 96 MiB on SM120), this hierarchical
+                # path still hardcodes the SM120 96 MiB threshold; keep it
+                # arch-aware only in a separate validated change.
                 shared_page_table = (page_row_stride == Int64(0)) & (
                     request_mode == Int32(0)
                 )
