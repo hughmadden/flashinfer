@@ -340,3 +340,23 @@ def hx6_moe_reference(
             acc = acc + wts[tok, k_idx] * down
         out[tok] = acc
     return out.to(torch.bfloat16)
+
+
+def hx6_linear_reference(
+    source: torch.Tensor,
+    w_u32: torch.Tensor,
+    scale_f16: torch.Tensor,
+    sign_bits: torch.Tensor,
+    *,
+    quantize_activations: bool = False,
+) -> torch.Tensor:
+    """FP32 reference for hx6_linear_out (in rotated domain)."""
+    x_rot = apply_rht128_torch(source, sign_bits)
+    if quantize_activations:
+        xq, xs = quantize_int8_g128_torch(x_rot)
+        x_eff = (xq.to(torch.float32).reshape(*x_rot.shape[:-1], -1, 128) * xs.unsqueeze(-1)).reshape_as(x_rot)
+    else:
+        x_eff = x_rot.to(torch.bfloat16).to(torch.float32)
+    w_eff = dequantize_hx6_weight_torch(w_u32, scale_f16)
+    out = x_eff.reshape(-1, x_eff.shape[-1]) @ w_eff.T
+    return out.reshape(*source.shape[:-1], w_u32.shape[0]).to(torch.bfloat16)
