@@ -164,7 +164,9 @@ def test_t073_oracle_byte0_and_nan_contract_cpu():
     nan_block = torch.zeros((1, 128), dtype=torch.float32)
     nan_block[0, 7] = float("nan")
     sf, _, _ = _ocp_mxfp4_oracle(nan_block)
-    assert int(sf[0, 0].item()) == 0xFF
+    # Only the 32-element group containing index 7 receives the NaN marker;
+    # the remaining three all-zero groups emit byte 0 (2^-127 scale).
+    assert sf[0].tolist() == [0xFF, 0x00, 0x00, 0x00]
 
     tiny_block = torch.full((1, 128), 2.0**-128, dtype=torch.float32)
     sf_tiny, scaled_tiny, packed_tiny = _ocp_mxfp4_oracle(tiny_block)
@@ -175,6 +177,48 @@ def test_t073_oracle_byte0_and_nan_contract_cpu():
     )
     # 0.5 maps to E2M1 code 1 in every low/high nibble -> 0x11.
     assert torch.all(packed_tiny == 0x11)
+
+
+def test_t073_both_quantizer_launchers_are_wired(monkeypatch):
+    torch = pytest.importorskip("torch")
+    from b12x.attention.dsa_indexer import mxfp4
+
+    calls = []
+    monkeypatch.setattr(mxfp4, "_check", lambda *args, **kwargs: None)
+
+    def fake_launch(kind, recipe, tensors, scalars, *, launcher=None):
+        calls.append(
+            (kind, recipe, tuple(tuple(t.shape) for t in tensors), scalars, launcher)
+        )
+
+    monkeypatch.setattr(mxfp4, "_launch", fake_launch)
+    query = torch.zeros((2, 1, 128), dtype=torch.bfloat16)
+    packed = torch.empty((2, 1, 64), dtype=torch.uint8)
+    scales = torch.empty((2, 1, 4), dtype=torch.uint8)
+    angles = torch.cat(
+        [
+            torch.ones((2, 32), dtype=torch.float32),
+            torch.zeros((2, 32), dtype=torch.float32),
+        ],
+        dim=-1,
+    )
+    sentinel = object()
+    mxfp4._quantize_q_mxfp4(
+        query, q_mxfp4=packed, q_scales=scales, launcher=sentinel
+    )
+    mxfp4._quantize_q_mxfp4(
+        query,
+        q_mxfp4=packed,
+        q_scales=scales,
+        angles=angles,
+        launcher=sentinel,
+    )
+    assert [call[0] for call in calls] == ["quantize", "quantize_rope"]
+    assert calls[0][2] == ((2, 1, 128), (2, 1, 64), (2, 1, 4), (2, 1, 128))
+    assert calls[1][2] == ((2, 1, 128), (2, 1, 64), (2, 1, 4), (2, 64))
+    assert calls[0][3] == (2, 0, 0)
+    assert calls[1][3] == (2, 1)
+    assert calls[0][4] is sentinel and calls[1][4] is sentinel
 
 
 @pytest.mark.skipif(
@@ -209,7 +253,10 @@ def test_t073_gpu_dsa_mxfp4_nan_and_tiny_blocks():
     torch.cuda.synchronize(device)
     assert torch.all(q_scales[0] == 0), q_scales[0]
     assert torch.all(q_packed[0] == 0x11), q_packed[0]
-    assert torch.all(q_scales[1] == 0xFF), q_scales[1]
+    # A single NaN at index 7 poisons only its own 32-element group (scale
+    # byte 0xFF); the three all-zero groups use OCP byte 0 (2^-127).
+    assert int(q_scales[1, 0].item()) == 0xFF, q_scales[1]
+    assert torch.all(q_scales[1, 1:] == 0), q_scales[1]
 
     # Invoke the fused Q-RoPE quantizer as well; cos=1/sin=0 leaves the
     # already-BF16 input unchanged so its packed/scaled output must match.
