@@ -58,6 +58,14 @@ _KERNELS = (
     "hx8_gemm_w8a8_m64n64_sm89",
     "hx8_gemm_w8a8_m128n128_sm89",
     "hx8_gemm_w8a8_m128n64_sm89",
+    "hx6_decode_tc_m1_fused_sm89",
+    "hx6_decode_tc_m8_fused_sm89",
+    "hx6_decode_tc_w6a16_sm89",
+    "hx6_gemm_w6a8_m32n64_sm89",
+    "hx6_gemm_w6a8_m64n128_sm89",
+    "hx6_gemm_w6a8_m64n64_sm89",
+    "hx6_gemm_w6a8_m128n128_sm89",
+    "hx6_gemm_w6a8_m128n64_sm89",
     "hx6_prep_and_route_small_sm89",
     "hx6_route_group_sm89",
     "hx6_route_hist_multi_sm89",
@@ -2266,3 +2274,368 @@ def hx6_moe_out(
                     ctypes.c_int32(flip_fc2),
                 ],
             )
+
+
+# ---------------------------------------------------------------------------
+# Dense HexInt6 (HX6) Weight Preparation & Execution (Unified SoA Buffers)
+# ---------------------------------------------------------------------------
+
+
+def prepare_hx6_linear_weight(
+    w_u32: torch.Tensor,
+    scale_f16: torch.Tensor,
+    sign_bits: torch.Tensor,
+    *,
+    allocate: Callable[..., torch.Tensor] | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Repack row-major HX6 linear weights [N, (K//16)*3] uint32 into unified SoA."""
+    if w_u32.device.type != "cuda":
+        raise ValueError("w_u32 must be a CUDA tensor")
+    if w_u32.dtype == torch.int32:
+        w_u32 = w_u32.view(torch.uint32)
+    if w_u32.dtype != torch.uint32 or w_u32.ndim != 2 or not w_u32.is_contiguous():
+        raise ValueError(
+            f"w_u32 must be contiguous uint32 [N, (K//16)*3], got {w_u32.dtype} {tuple(w_u32.shape)}"
+        )
+    n, w3 = map(int, w_u32.shape)
+    if n <= 0 or (n % 16) != 0 or w3 <= 0 or (w3 % 24) != 0:
+        raise ValueError(f"HX6 requires N % 16 == 0 and K % 128 == 0, got shape=({n}, {w3})")
+    k = (w3 // 3) * 16
+    if (
+        scale_f16.device != w_u32.device
+        or scale_f16.dtype != torch.float16
+        or tuple(scale_f16.shape) != (n, k // 128)
+        or not scale_f16.is_contiguous()
+    ):
+        raise ValueError(
+            f"scale_f16 must be contiguous float16 [{n}, {k // 128}] on {w_u32.device}"
+        )
+    if (
+        sign_bits.device != w_u32.device
+        or sign_bits.dtype != torch.uint32
+        or tuple(sign_bits.shape) != (k // 32,)
+        or not sign_bits.is_contiguous()
+    ):
+        raise ValueError(
+            f"sign_bits must be contiguous uint32 [{k // 32}] on {w_u32.device}"
+        )
+
+    n16 = n // 16
+    num_kb = k // 128
+    w_packed = _alloc((n16, num_kb, 4, 3, 32), torch.uint32, w_u32.device, allocate)
+    s_packed = _alloc((n16, num_kb, 16), torch.float16, w_u32.device, allocate)
+
+    fns = load_sm89_hexint_functions(w_u32.device)
+    total_warps = n16 * num_kb * 4
+    grid_x = _cdiv(total_warps, 4)
+    with torch.cuda.device(w_u32.device):
+        stream_ptr = int(torch.cuda.current_stream(w_u32.device).cuda_stream)
+        _launch(
+            fns["hx6_repack_sm89"],
+            (grid_x, 1, 1),
+            (128, 1, 1),
+            stream_ptr,
+            [
+                ctypes.c_uint64(w_u32.data_ptr()),
+                ctypes.c_uint64(scale_f16.data_ptr()),
+                ctypes.c_uint64(w_packed.data_ptr()),
+                ctypes.c_uint64(s_packed.data_ptr()),
+                ctypes.c_int32(1),
+                ctypes.c_int32(n),
+                ctypes.c_int32(k),
+            ],
+        )
+    return w_packed, s_packed, sign_bits
+
+
+def _hx6_prefill_kernel_spec(
+    m: int,
+    n: int,
+    *,
+    sm_count: int = _DEFAULT_SM_COUNT_SM89,
+    allow_bm128: bool | None = None,
+) -> tuple[str, int, int, int]:
+    m_int, n_int = int(m), int(n)
+    sm = max(1, int(sm_count))
+    use_bm128 = _hx8_prefill_bm128_enabled() if allow_bm128 is None else bool(allow_bm128)
+    if use_bm128 and m_int >= 256:
+        grid_m128 = _cdiv(m_int, 128)
+        grid_n128 = _cdiv(n_int, 128)
+        grid_n64 = _cdiv(n_int, 64)
+        if n_int >= 128 and (
+            (grid_m128 * grid_n128 >= 2 * sm)
+            or (n_int > 1024 and grid_m128 * grid_n128 >= sm)
+        ):
+            return "hx6_gemm_w6a8_m128n128_sm89", 128, 128, 512
+        if grid_m128 * grid_n64 >= sm:
+            return "hx6_gemm_w6a8_m128n64_sm89", 128, 64, 256
+        if n_int >= 128 and grid_m128 * grid_n128 >= max(1, sm // 2):
+            return "hx6_gemm_w6a8_m128n128_sm89", 128, 128, 512
+        if grid_m128 * grid_n64 >= max(1, sm // 2):
+            return "hx6_gemm_w6a8_m128n64_sm89", 128, 64, 256
+    grid_m = _cdiv(m_int, 64)
+    grid_n128 = _cdiv(n_int, 128)
+    if n_int < 128 or (grid_m * grid_n128 < 2 * sm):
+        return "hx6_gemm_w6a8_m64n64_sm89", 64, 64, 128
+    return "hx6_gemm_w6a8_m64n128_sm89", 64, 128, 256
+
+
+def hx6_linear_workspace_bytes(
+    max_tokens: int, in_features: int, out_features: int
+) -> int:
+    """Return monotonic caller-owned scratch bytes covering all 1 <= M <= max_tokens."""
+    mt = max(1, int(max_tokens))
+    k = int(in_features)
+    n = int(out_features)
+    if (k % 128) != 0 or (n % 16) != 0:
+        raise ValueError(f"HX6 requires K % 128 == 0 and N % 16 == 0, got K={k}, N={n}")
+
+    m_dec = min(mt, _DEFAULT_HX8_W8A16_MAX_M)
+    req = _hx8_decode_bytes(m_dec, k, n)
+    if mt > _DEFAULT_HX8_W8A16_MAX_M:
+        m_mid_lo = _DEFAULT_HX8_W8A16_MAX_M + 1
+        m_mid_hi = min(mt, _DEFAULT_HX8_MID_MAX_M)
+        if m_mid_lo <= m_mid_hi:
+            for gm in range(_cdiv(m_mid_lo, 32), _cdiv(m_mid_hi, 32) + 1):
+                cand_m = min(m_mid_hi, gm * 32)
+                req = max(req, _hx8_mid_bytes(cand_m, k, n))
+        req = max(req, _hx8_prefill_bytes(mt, k, n))
+    return _align_up(max(req, _ALIGN))
+
+
+def hx6_linear_out(
+    source: torch.Tensor,
+    w_packed: torch.Tensor,
+    s_packed: torch.Tensor,
+    sign_bits: torch.Tensor,
+    output: torch.Tensor,
+    workspace: torch.Tensor,
+) -> None:
+    """Execute dense SM89 HexInt6 linear projection ``output = RHT(source) @ W^T``."""
+    if source.device.type != "cuda":
+        raise ValueError("hx6_linear_out requires CUDA source")
+    if source.ndim < 2:
+        raise ValueError(f"source must have ndim >= 2, got {tuple(source.shape)}")
+    k = int(source.shape[-1])
+    m = int(source.numel() // k) if k > 0 else 0
+    if m == 0:
+        return
+    if w_packed.ndim != 5 or tuple(w_packed.shape[2:]) != (4, 3, 32) or w_packed.dtype != torch.uint32:
+        raise ValueError("w_packed must be uint32 [N//16, K//128, 4, 3, 32]")
+    n16, num_kb = int(w_packed.shape[0]), int(w_packed.shape[1])
+    n = n16 * 16
+    if k != num_kb * 128:
+        raise ValueError(f"source K={k} disagrees with w_packed K={num_kb * 128}")
+    if int(output.shape[-1]) != n or int(output.numel() // n) != m:
+        raise ValueError(
+            f"output shape {tuple(output.shape)} does not match ({m}, {n})"
+        )
+    if source.dtype != torch.bfloat16 or output.dtype != torch.bfloat16:
+        raise ValueError("hx6_linear_out requires bfloat16 source and output")
+    if not source.is_contiguous() or not output.is_contiguous():
+        raise ValueError("hx6_linear_out requires contiguous source and output")
+    if output.device != source.device:
+        raise ValueError(f"output must be on {source.device}")
+
+    arena = workspace.view(torch.uint8).reshape(-1)
+    ws_base = int(arena.data_ptr())
+    ws_cap = int(arena.numel())
+    ws_off = 0
+
+    def take(nbytes: int) -> int:
+        nonlocal ws_off
+        if nbytes <= 0:
+            return 0
+        aligned = _align_up(nbytes)
+        if ws_off + aligned > ws_cap:
+            raise ValueError(f"hx6_linear_out workspace too small: need {ws_off + aligned}, have {ws_cap}")
+        ptr = ws_base + ws_off
+        ws_off += aligned
+        return ptr
+
+    fns = load_sm89_hexint_functions(source.device)
+
+    with torch.cuda.device(source.device):
+        stream_ptr = int(torch.cuda.current_stream(source.device).cuda_stream)
+
+        # Regime 1: Decode W6A16 Swap-AB FP16 Tensor-Core GEMV (M <= 8)
+        if m <= _DEFAULT_HX8_W8A16_MAX_M:
+            if m == 1 and _hx8_use_fused_m1(k, n):
+                _launch(
+                    fns["hx6_decode_tc_m1_fused_sm89"],
+                    (_cdiv(n16, 2), 1, 1),
+                    (128, 1, 1),
+                    stream_ptr,
+                    [
+                        ctypes.c_uint64(source.data_ptr()),
+                        ctypes.c_uint64(sign_bits.data_ptr()),
+                        ctypes.c_uint64(w_packed.data_ptr()),
+                        ctypes.c_uint64(s_packed.data_ptr()),
+                        ctypes.c_uint64(output.data_ptr()),
+                        ctypes.c_int32(n),
+                        ctypes.c_int32(k),
+                    ],
+                )
+                return
+
+            if _hx8_use_fused_m8(k, n):
+                _launch(
+                    fns["hx6_decode_tc_m8_fused_sm89"],
+                    (n16, 1, 1),
+                    (256, 1, 1),
+                    stream_ptr,
+                    [
+                        ctypes.c_uint64(source.data_ptr()),
+                        ctypes.c_uint64(sign_bits.data_ptr()),
+                        ctypes.c_uint64(w_packed.data_ptr()),
+                        ctypes.c_uint64(s_packed.data_ptr()),
+                        ctypes.c_uint64(output.data_ptr()),
+                        ctypes.c_int32(m),
+                        ctypes.c_int32(n),
+                        ctypes.c_int32(k),
+                    ],
+                )
+                return
+
+            sk = _hx8_decode_split_k(m, k, n)
+            x_rot_ptr = take(m * k * 2)
+            x_s_ptr = take(m * num_kb * 4)
+            part_ptr = take(n16 * sk * m * 16 * 4) if sk > 1 else 0
+            flags_ptr = take(n16 * 4) if sk > 1 else 0
+            num_flags = n16 if sk > 1 else 0
+
+            prep_blocks = _cdiv(m * num_kb, 2)
+            _launch(
+                fns["hx_prep_rht128_f16_sm89"],
+                (prep_blocks, 1, 1),
+                (64, 1, 1),
+                stream_ptr,
+                [
+                    ctypes.c_uint64(source.data_ptr()),
+                    ctypes.c_uint64(sign_bits.data_ptr()),
+                    ctypes.c_uint64(x_rot_ptr),
+                    ctypes.c_uint64(x_s_ptr),
+                    ctypes.c_uint64(flags_ptr),
+                    ctypes.c_int32(num_flags),
+                    ctypes.c_int32(m),
+                    ctypes.c_int32(k),
+                ],
+            )
+            _launch(
+                fns["hx6_decode_tc_w6a16_sm89"],
+                (n16, sk, 1),
+                (128, 1, 1),
+                stream_ptr,
+                [
+                    ctypes.c_uint64(x_rot_ptr),
+                    ctypes.c_uint64(x_s_ptr),
+                    ctypes.c_uint64(w_packed.data_ptr()),
+                    ctypes.c_uint64(s_packed.data_ptr()),
+                    ctypes.c_uint64(output.data_ptr()),
+                    ctypes.c_uint64(part_ptr),
+                    ctypes.c_uint64(flags_ptr),
+                    ctypes.c_int32(m),
+                    ctypes.c_int32(n),
+                    ctypes.c_int32(k),
+                    ctypes.c_int32(sk),
+                ],
+            )
+            return
+
+        # Regime 2/3: Mid-batch W6A8 BM=32 BN=64 (optional split-K)
+        if _hx8_use_m32n64(m, n):
+            x_q_ptr = take(m * k)
+            x_s_ptr = take(m * num_kb * 4)
+            sk = _hx8_mid_split_k(m, k, n)
+            grid_n = _cdiv(n, 64)
+            grid_m = _cdiv(m, 32)
+            tiles = grid_m * grid_n
+            part_ptr = take(tiles * sk * 32 * 64 * 4) if sk > 1 else 0
+            flags_ptr = take(tiles * 4) if sk > 1 else 0
+            num_flags = tiles if sk > 1 else 0
+
+            prep_blocks = _cdiv(m * num_kb, 16)
+            _launch(
+                fns["hx_prep_rht128_int8_sm89"],
+                (prep_blocks, 1, 1),
+                (256, 1, 1),
+                stream_ptr,
+                [
+                    ctypes.c_uint64(source.data_ptr()),
+                    ctypes.c_uint64(sign_bits.data_ptr()),
+                    ctypes.c_uint64(x_q_ptr),
+                    ctypes.c_uint64(x_s_ptr),
+                    ctypes.c_uint64(0),
+                    ctypes.c_int32(0),
+                    ctypes.c_uint64(flags_ptr),
+                    ctypes.c_int32(num_flags),
+                    ctypes.c_uint64(0),
+                    ctypes.c_int64(0),
+                    ctypes.c_int32(m),
+                    ctypes.c_int32(k),
+                ],
+            )
+            _launch(
+                fns["hx6_gemm_w6a8_m32n64_sm89"],
+                (grid_n, grid_m, sk),
+                (128, 1, 1),
+                stream_ptr,
+                [
+                    ctypes.c_uint64(x_q_ptr),
+                    ctypes.c_uint64(x_s_ptr),
+                    ctypes.c_uint64(w_packed.data_ptr()),
+                    ctypes.c_uint64(s_packed.data_ptr()),
+                    ctypes.c_uint64(output.data_ptr()),
+                    ctypes.c_uint64(part_ptr),
+                    ctypes.c_uint64(flags_ptr),
+                    ctypes.c_int32(m),
+                    ctypes.c_int32(n),
+                    ctypes.c_int32(k),
+                    ctypes.c_int32(sk),
+                ],
+            )
+            return
+
+        # Regime 4: Prefill W6A8 (BM=128 2-stage or BM=64 3-stage)
+        x_q_ptr = take(m * k)
+        x_s_ptr = take(m * num_kb * 4)
+        prep_blocks = _cdiv(m * num_kb, 16)
+        _launch(
+            fns["hx_prep_rht128_int8_sm89"],
+            (prep_blocks, 1, 1),
+            (256, 1, 1),
+            stream_ptr,
+            [
+                ctypes.c_uint64(source.data_ptr()),
+                ctypes.c_uint64(sign_bits.data_ptr()),
+                ctypes.c_uint64(x_q_ptr),
+                ctypes.c_uint64(x_s_ptr),
+                ctypes.c_uint64(0),
+                ctypes.c_int32(0),
+                ctypes.c_uint64(0),
+                ctypes.c_int32(0),
+                ctypes.c_uint64(0),
+                ctypes.c_int64(0),
+                ctypes.c_int32(m),
+                ctypes.c_int32(k),
+            ],
+        )
+        kname, bm_tile, bn_tile, threads = _hx6_prefill_kernel_spec(
+            m, n, sm_count=_sm_count_for(source.device)
+        )
+        _launch(
+            fns[kname],
+            (_cdiv(n, bn_tile), _cdiv(m, bm_tile), 1),
+            (threads, 1, 1),
+            stream_ptr,
+            [
+                ctypes.c_uint64(x_q_ptr),
+                ctypes.c_uint64(x_s_ptr),
+                ctypes.c_uint64(w_packed.data_ptr()),
+                ctypes.c_uint64(s_packed.data_ptr()),
+                ctypes.c_uint64(output.data_ptr()),
+                ctypes.c_int32(m),
+                ctypes.c_int32(n),
+                ctypes.c_int32(k),
+            ],
+        )

@@ -30,6 +30,9 @@ import torch
 from b12x.quantization.hexint import (
     Sm89CubinProgram,
     apply_rht128_torch,
+    hx6_linear_out,
+    hx6_linear_reference,
+    hx6_linear_workspace_bytes,
     hx6_moe_out,
     hx6_moe_reference,
     hx6_moe_workspace_bytes,
@@ -40,6 +43,7 @@ from b12x.quantization.hexint import (
     make_rht_signs,
     pack_16x6b_torch,
     pack_rht_signs_u32,
+    prepare_hx6_linear_weight,
     prepare_hx6_moe_weights,
     prepare_hx8_linear_weight,
     prepare_sm89_hexint_program,
@@ -1347,3 +1351,162 @@ def test_p1_hx8_prequant_and_swiglu_down_cuda_and_graph(round_silu: bool) -> Non
     graph.replay()
     torch.cuda.synchronize(dev)
     assert torch.equal(out_buf, snap)
+
+
+# ---------------------------------------------------------------------------
+# Dense HexInt6 (HX6) Linear Tests
+# ---------------------------------------------------------------------------
+
+
+_DENSE_HX6_SHAPES = (
+    (512, 2048),
+    (2048, 2048),
+    (5376, 5376),
+    (21504, 5376),
+    (5376, 21504),
+)
+
+
+def _make_hx6_linear_fixture(n: int, k: int, device: torch.device, seed: int = 2468):
+    gen = torch.Generator(device="cpu").manual_seed(seed)
+    q = torch.randint(-31, 32, (n, k), generator=gen, dtype=torch.int8)
+    w_u32 = pack_16x6b_torch(q).to(device)
+    s_f16 = (
+        torch.rand((n, k // 128), generator=gen, dtype=torch.float32) * 0.02 + 0.002
+    ).to(torch.float16).to(device)
+    sign_bits = pack_rht_signs_u32(seed, k, device=device)
+    w_packed, s_packed, sign_bits = prepare_hx6_linear_weight(w_u32, s_f16, sign_bits)
+    return w_u32, s_f16, w_packed, s_packed, sign_bits
+
+
+@pytest.mark.parametrize("shape", [(256, 512), (512, 2048), (2048, 2048)])
+def test_prepare_hx6_linear_weight_bit_exact(shape: tuple[int, int]) -> None:
+    dev = _require_sm89()
+    n, k = shape
+    gen = torch.Generator(device="cpu").manual_seed(901 + n + k)
+    q = torch.randint(-31, 32, (n, k), generator=gen, dtype=torch.int8)
+    w_u32 = pack_16x6b_torch(q).to(dev)
+    s_f16 = torch.randn((n, k // 128), generator=gen, dtype=torch.float32).to(torch.float16).to(dev)
+    sign_bits = pack_rht_signs_u32(11, k, device=dev)
+
+    alloc_count = 0
+
+    def alloc(sh, *, dtype, device):
+        nonlocal alloc_count
+        alloc_count += 1
+        return torch.empty(sh, dtype=dtype, device=device)
+
+    w_p, s_p, sb_out = prepare_hx6_linear_weight(w_u32, s_f16, sign_bits, allocate=alloc)
+    torch.cuda.synchronize()
+    assert alloc_count == 2
+    assert sb_out is sign_bits
+    assert w_p.shape == (n // 16, k // 128, 4, 3, 32) and w_p.dtype == torch.uint32
+    assert s_p.shape == (n // 16, k // 128, 16) and s_p.dtype == torch.float16
+
+    w_ref, s_ref = repack_hx6_reference(w_u32.cpu().unsqueeze(0), s_f16.cpu().unsqueeze(0))
+    assert torch.equal(w_p.cpu(), w_ref[0])
+    assert torch.equal(s_p.cpu().view(torch.uint16), s_ref[0].view(torch.uint16))
+
+
+@pytest.mark.parametrize("shape", _DENSE_HX6_SHAPES)
+def test_hx6_linear_all_shapes_and_regimes(shape: tuple[int, int]) -> None:
+    dev = _require_sm89()
+    n, k = shape
+    w_u32, s_f16, w_p, s_p, sign_bits = _make_hx6_linear_fixture(n, k, dev, seed=1300 + n + k)
+
+    ws_bytes = hx6_linear_workspace_bytes(512, k, n)
+    ws = torch.empty((ws_bytes,), dtype=torch.uint8, device=dev)
+
+    gen = torch.Generator(device="cpu").manual_seed(1777 + n)
+    for m in (1, 2, 4, 8, 16, 32, 64, 128, 256, 512):
+        x = (torch.randn((m, k), generator=gen, dtype=torch.float32) * 0.5).to(torch.bfloat16).to(dev)
+        out = torch.full((m, n), float("nan"), dtype=torch.bfloat16, device=dev)
+        hx6_linear_out(x, w_p, s_p, sign_bits, out, ws)
+        torch.cuda.synchronize()
+
+        assert torch.isfinite(out).all(), f"NaN/Inf in HX6 ({n},{k}) M={m}"
+        ref = hx6_linear_reference(x, w_u32, s_f16, sign_bits, quantize_activations=(m > 8))
+        cos, rel = _cosine_and_rel_err(out, ref)
+        assert cos > 0.99998 and rel < 0.006, (
+            f"HX6 ({n},{k}) M={m}: cos={cos:.7f}, rel={rel:.6f}"
+        )
+
+
+def test_hx6_linear_m0_and_3d_and_zero_input() -> None:
+    dev = _require_sm89()
+    n, k = 512, 2048
+    w_u32, s_f16, w_p, s_p, sign_bits = _make_hx6_linear_fixture(n, k, dev, seed=1404)
+    ws = torch.empty((hx6_linear_workspace_bytes(16, k, n),), dtype=torch.uint8, device=dev)
+
+    # M=0 no-op
+    x0 = torch.empty((0, k), dtype=torch.bfloat16, device=dev)
+    o0 = torch.empty((0, n), dtype=torch.bfloat16, device=dev)
+    hx6_linear_out(x0, w_p, s_p, sign_bits, o0, ws)
+
+    # 3D input [B, S, K]
+    x3 = torch.randn((2, 4, k), dtype=torch.bfloat16, device=dev) * 0.25
+    o3 = torch.empty((2, 4, n), dtype=torch.bfloat16, device=dev)
+    hx6_linear_out(x3, w_p, s_p, sign_bits, o3, ws)
+    ref3 = hx6_linear_reference(x3, w_u32, s_f16, sign_bits, quantize_activations=False)
+    cos, _ = _cosine_and_rel_err(o3, ref3)
+    assert cos > 0.99999
+
+    # Exact zero input in both W6A16 (M=4) and W6A8 (M=16)
+    for m in (4, 16):
+        xz = torch.zeros((m, k), dtype=torch.bfloat16, device=dev)
+        oz = torch.full((m, n), 1.0, dtype=torch.bfloat16, device=dev)
+        hx6_linear_out(xz, w_p, s_p, sign_bits, oz, ws)
+        torch.cuda.synchronize()
+        assert torch.all(oz == 0)
+
+
+@pytest.mark.parametrize("m", [1, 8, 128])
+def test_hx6_linear_cuda_graph_capture_and_deterministic_replay(m: int) -> None:
+    dev = _require_sm89()
+    n, k = 2048, 2048
+    w_u32, s_f16, w_p, s_p, sign_bits = _make_hx6_linear_fixture(n, k, dev, seed=1600 + m)
+    ws = torch.empty((hx6_linear_workspace_bytes(m, k, n),), dtype=torch.uint8, device=dev)
+
+    x_buf = torch.randn((m, k), dtype=torch.bfloat16, device=dev) * 0.4
+    out_buf = torch.empty((m, n), dtype=torch.bfloat16, device=dev)
+
+    hx6_linear_out(x_buf, w_p, s_p, sign_bits, out_buf, ws)
+    torch.cuda.synchronize()
+
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        hx6_linear_out(x_buf, w_p, s_p, sign_bits, out_buf, ws)
+
+    x1 = torch.randn((m, k), dtype=torch.bfloat16, device=dev) * 0.5
+    x_buf.copy_(x1)
+    g.replay()
+    torch.cuda.synchronize()
+    res1 = out_buf.clone()
+
+    out_buf.fill_(float("nan"))
+    g.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(out_buf, res1), f"HX6 CUDA graph replay non-deterministic at M={m}"
+
+    ref1 = hx6_linear_reference(x1, w_u32, s_f16, sign_bits, quantize_activations=(m > 8))
+    cos, _ = _cosine_and_rel_err(res1, ref1)
+    assert cos > 0.99995
+
+
+def test_hx6_linear_odd_m_k128_halfwarp_no_deadlock() -> None:
+    """Regression test: odd M * num_kb (e.g. M=3,5,7 at K=128) must not deadlock half-warp shuffles."""
+    dev = _require_sm89()
+    n, k = 2048, 128
+    gen = torch.Generator(device="cpu").manual_seed(1808)
+    q = torch.randint(-31, 32, (n, k), generator=gen, dtype=torch.int8)
+    w_u32 = pack_16x6b_torch(q).to(dev)
+    s_f16 = torch.ones((n, k // 128), dtype=torch.float16, device=dev) * 0.01
+    sb = torch.zeros((k // 32,), dtype=torch.uint32, device=dev)
+    wp, sp, sb = prepare_hx6_linear_weight(w_u32, s_f16, sb)
+    ws = torch.empty((hx6_linear_workspace_bytes(16, k, n) + 65536,), dtype=torch.uint8, device=dev)
+    for m in (1, 2, 3, 4, 5, 6, 7, 8, 9):
+        x = torch.randn((m, k), dtype=torch.bfloat16, device=dev)
+        out = torch.empty((m, n), dtype=torch.bfloat16, device=dev)
+        hx6_linear_out(x, wp, sp, sb, out, ws)
+        torch.cuda.synchronize()
+        assert torch.isfinite(out).all(), f"Non-finite HX6 output at M={m}, K=128"
