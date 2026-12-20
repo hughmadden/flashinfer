@@ -79,8 +79,15 @@ def test_limit_active_sm_count_caps_device_preparation_and_cache_identity(
         assert get_visible_sm_count(0) == 46
         assert get_visible_sm_count(1) == 48
         assert effective_cooperative_sms(0, reserve_sms=4) == 42
+        assert get_active_sm_count(0, available_sms=48) == 46
+        assert get_active_sm_count(1, available_sms=48) == 48
+        assert get_active_sm_count(0, available_sms=40) == 40
+        assert effective_cooperative_sms(0, reserve_sms=4, available_sms=48) == 42
         assert _split_lagged._available_sm_count(0) == 46
         assert _split_lagged._available_sm_count(1) == 48
+        assert _split_lagged._available_sm_count(0, available_sms=48) == 46
+        assert _split_lagged._available_sm_count(1, available_sms=48) == 48
+        assert _split_lagged._available_sm_count(0, available_sms=40) == 40
 
         offline_active["flag"] = True
         try:
@@ -134,6 +141,72 @@ def test_limit_active_sm_count_caps_device_preparation_and_cache_identity(
             raise RuntimeError("boom")
     assert active_sm_count_limit(0) is None
     assert get_active_sm_count(0) == 48
+
+
+def test_explicit_available_sms_clamps_under_active_sm_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from b12x._lib.utils.device import (
+        effective_cooperative_sms,
+        get_active_sm_count,
+        limit_active_sm_count,
+    )
+    from b12x.norm.mhc import _split_lagged
+
+    monkeypatch.setattr(
+        device_utils, "_active_green_ctx_sm_count", lambda *_a, **_kw: None
+    )
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_capability",
+        lambda _dev=None: (12, 1),
+    )
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _dev=None: SimpleNamespace(multi_processor_count=48),
+    )
+    monkeypatch.setattr(
+        _split_lagged, "_stream_green_ctx_sm_count", lambda *_a, **_kw: None
+    )
+    monkeypatch.setattr(_split_lagged, "_device_sm_count", lambda _dev: 48)
+
+    with limit_active_sm_count(46, device=0):
+        # Explicit bounds larger than the active partition must not admit a
+        # 48-SM grid; tighter explicit bounds remain effective.
+        assert get_active_sm_count(0, available_sms=48) == 46
+        assert get_active_sm_count(1, available_sms=48) == 48
+        assert get_active_sm_count(0, available_sms=40) == 40
+        assert effective_cooperative_sms(0, reserve_sms=0, available_sms=48) == 46
+        assert effective_cooperative_sms(0, reserve_sms=4, available_sms=48) == 42
+        assert _split_lagged._available_sm_count(0, available_sms=48) == 46
+        assert _split_lagged._available_sm_count(1, available_sms=48) == 48
+        assert _split_lagged._available_sm_count(0, available_sms=40) == 40
+        assert not _split_lagged.supports_cluster_allreduce_post_y_norm(
+            torch.device("cuda", 0),
+            48,
+            5120,
+            torch.bfloat16,
+            4,
+            cluster_size=1,
+            available_sms=48,
+        )
+        assert _split_lagged.supports_cluster_allreduce_post_y_norm(
+            torch.device("cuda", 0),
+            46,
+            5120,
+            torch.bfloat16,
+            4,
+            cluster_size=1,
+            available_sms=48,
+        )
+
+    # Outside the budget the explicit bound is preserved.
+    assert get_active_sm_count(0, available_sms=48) == 48
+    assert _split_lagged._available_sm_count(0, available_sms=48) == 48
 
 
 def test_dsmem_and_offline_worker_parity_under_limit_active_sm_count(
