@@ -1461,29 +1461,28 @@ def _wht32_inv_x8(
 ) -> tuple[
     Float32, Float32, Float32, Float32, Float32, Float32, Float32, Float32
 ]:
-    """Exact inverse of ``_wht32_fwd_x8``: returns H * x, saturated finitely.
+    """Exact inverse of ``_wht32_fwd_x8``: returns 32 * (H/32) * x in FP32.
 
-    ``_wht32_fwd_x8`` keeps every butterfly intermediate in range, but its
-    final ``* 32`` can exceed FP32/BF16 max when quantization error pushes a
-    reconstructed element past the representable range.  Saturating to the
-    finite BF16 ceiling preserves all in-range outputs and converts a would-be
-    +/-Inf into the nearest representable finite value (never NaN).
+    The inverse deliberately performs no clipping.  Fused additive callers
+    (for example ``_DequantAccumLaunch`` and ``_DequantAddStoreLaunch``) add
+    the local BF16 operand after this inverse, so a finite FP32 reconstructed
+    subtotal above BF16 max must survive through that local addition.  BF16
+    saturation is applied only at the final storage boundary in
+    ``_store_bf16x8`` / ``_store_bf16x4``.
     """
     e0, e1, e2, e3, e4, e5, e6, e7 = _wht32_fwd_x8(
         v0, v1, v2, v3, v4, v5, v6, v7, h_lane
     )
     inv = Float32(_WHT32_INV_SCALE)
-    hi = Float32(_BF16_MAX)
-    lo = Float32(-_BF16_MAX)
     return (
-        fmin_f32(fmax_f32(e0 * inv, lo), hi),
-        fmin_f32(fmax_f32(e1 * inv, lo), hi),
-        fmin_f32(fmax_f32(e2 * inv, lo), hi),
-        fmin_f32(fmax_f32(e3 * inv, lo), hi),
-        fmin_f32(fmax_f32(e4 * inv, lo), hi),
-        fmin_f32(fmax_f32(e5 * inv, lo), hi),
-        fmin_f32(fmax_f32(e6 * inv, lo), hi),
-        fmin_f32(fmax_f32(e7 * inv, lo), hi),
+        e0 * inv,
+        e1 * inv,
+        e2 * inv,
+        e3 * inv,
+        e4 * inv,
+        e5 * inv,
+        e6 * inv,
+        e7 * inv,
     )
 
 
@@ -1518,6 +1517,12 @@ def _load_bf16x8(
 
 
 @cute.jit
+def _saturate_bf16_f32(v: Float32) -> Float32:
+    """Clamp an FP32 value to the finite BF16 representable range."""
+    return fmin_f32(fmax_f32(v, Float32(-_BF16_MAX)), Float32(_BF16_MAX))
+
+
+@cute.jit
 def _store_bf16x8(
     dst: cute.Tensor,
     elem0: Int64,
@@ -1532,10 +1537,10 @@ def _store_bf16x8(
     aligned16,
 ) -> None:
     addr = get_ptr_as_int64(dst, elem0)
-    w0 = _pack_bf16x2(v0, v1)
-    w1 = _pack_bf16x2(v2, v3)
-    w2 = _pack_bf16x2(v4, v5)
-    w3 = _pack_bf16x2(v6, v7)
+    w0 = _pack_bf16x2(_saturate_bf16_f32(v0), _saturate_bf16_f32(v1))
+    w1 = _pack_bf16x2(_saturate_bf16_f32(v2), _saturate_bf16_f32(v3))
+    w2 = _pack_bf16x2(_saturate_bf16_f32(v4), _saturate_bf16_f32(v5))
+    w3 = _pack_bf16x2(_saturate_bf16_f32(v6), _saturate_bf16_f32(v7))
     if aligned16:
         st_global_v4_u32(addr, w0, w1, w2, w3)
     else:
@@ -1888,8 +1893,8 @@ def _store_bf16x4(
 ) -> None:
     _st_global_v2_u32(
         get_ptr_as_int64(dst, elem0),
-        _pack_bf16x2(v0, v1),
-        _pack_bf16x2(v2, v3),
+        _pack_bf16x2(_saturate_bf16_f32(v0), _saturate_bf16_f32(v1)),
+        _pack_bf16x2(_saturate_bf16_f32(v2), _saturate_bf16_f32(v3)),
     )
 
 

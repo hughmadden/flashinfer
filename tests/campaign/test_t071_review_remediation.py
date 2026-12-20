@@ -9,8 +9,10 @@ arithmetic and source contracts:
 3. K1r's 1/32 pre-scale pushed tiny sparse groups below the 2^-126 BF16 scale
    floor (single 2^-123 impulse -> 0 for i4/i6), and quantized inverse could
    overflow to Inf for extreme blocks (five BF16-max i6 / nine BF16-max i4).
-   The quantized round-trip oracle below matches the kernel arithmetic and
-   checks both the K1r failure and the K1r-2 finite/subnormal-normalisation fix.
+   The quantized round-trip oracle below mirrors the kernel butterfly order
+   (forward H/32 and inverse 32 * (H/32 x)) and applies BF16 saturation at the
+   final storage boundary, not inside the inverse.  It checks both the K1r
+   failure and the K1r-3 finite/subnormal-normalisation/cancellation fix.
 """
 
 from __future__ import annotations
@@ -93,15 +95,20 @@ def _wht32_fwd(x: torch.Tensor) -> torch.Tensor:
     return _wht32_group(x * _f32(1.0 / 32.0))
 
 
-def _wht32_inv_legacy(x: torch.Tensor) -> torch.Tensor:
-    # Kernel inverse: 32 * (H/32 x) == H x, without final finite saturation.
+def _wht32_inv_kernel(x: torch.Tensor) -> torch.Tensor:
+    """Kernel inverse order: 32 * (H/32 x), with no BF16 saturation."""
+    return _wht32_group(x * _f32(1.0 / 32.0)) * _f32(32.0)
+
+
+def _wht32_inv_direct_h(x: torch.Tensor) -> torch.Tensor:
+    """Mathematically equal H x but different under intermediate overflow."""
     return _wht32_group(x)
 
 
-def _wht32_inv_saturated(x: torch.Tensor) -> torch.Tensor:
-    y = _wht32_group(x)
+def _bf16_store_saturated(x: torch.Tensor) -> torch.Tensor:
+    """Final BF16 storage boundary: clamp to +/-BF16 max, then round to BF16."""
     bf16_max = _f32((2.0 - 2.0**-7) * (2.0**127))
-    return y.clamp(-bf16_max, bf16_max)
+    return x.clamp(-bf16_max, bf16_max).to(torch.bfloat16).to(torch.float32)
 
 
 def _rni(value: float) -> int:
@@ -126,17 +133,19 @@ def _quantized_roundtrip_old(
         dtype=torch.float32,
     )
     y = (q * _f32(scale)).to(torch.float32)
-    out = _wht32_inv_legacy(y)
+    out = _wht32_inv_kernel(y)
+    # K1r had no final BF16 finite saturation: overflow became +/-Inf.
     return out.to(torch.bfloat16).to(torch.float32)
 
 
 def _quantized_roundtrip_kernel(x: torch.Tensor, codec: str) -> torch.Tensor:
-    """CPU model matching the K1r-2 _QuantLaunch/_DequantStore arithmetic.
+    """CPU model matching K1r-3 _QuantLaunch/_DequantStore arithmetic.
 
-    The production rcp.approx.f32 differs from exact FP32 reciprocal by <1 ULP;
-    all inputs here are far from threshold boundaries, so exact reciprocal is
-    a faithful bit-level model of the quantize/dequantize data path (including
-    BF16 scale rounding, subnormal-scale boost, and final BF16 storage).
+    Models BF16 scale rounding, subnormal-scale boost, round-to-nearest-even
+    packing, the kernel butterfly order (inverse 32 * (H/32 x)), and BF16
+    saturation at the final storage boundary.  The production
+    rcp.approx.f32 can differ from exact FP32 reciprocal by up to ~1 ULP; exact
+    reciprocal is used here and is not claimed bit-exact to hardware rcp.
     """
     from b12x.comm.pcie import _dma_kernels as dma
 
@@ -162,8 +171,8 @@ def _quantized_roundtrip_kernel(x: torch.Tensor, codec: str) -> torch.Tensor:
         dtype=torch.float32,
     )
     y = (q * _f32(scale)).to(torch.float32)
-    out = _wht32_inv_saturated(y)
-    return out.to(torch.bfloat16).to(torch.float32)
+    out = _wht32_inv_kernel(y)
+    return _bf16_store_saturated(out)
 
 
 def _function_source(path: Path, name: str) -> str:
@@ -329,8 +338,9 @@ def test_t071_b071_wht32_prescaled_prevents_constant_1e38_overflow():
     back_y = _bounded_wht32(fwd_y, fwd_scale, inv_scale, inverse=True)
     assert torch.allclose(back_y, y, rtol=1e-5, atol=1e-5)
 
-    # Source contract: forward pre-scales before the first butterfly, and the
-    # inverse calls the bounded forward transform, scales by 32, and saturates.
+    # Source contract: forward pre-scales before the first butterfly; the
+    # inverse calls the bounded forward transform and scales by 32 without
+    # clipping; saturation lives only at the final BF16 storage boundary.
     path = Path(dma.__file__)
     fwd_src = _function_source(path, "_wht32_fwd_x8")
     assert "Float32(_WHT32_FWD_SCALE)" in fwd_src
@@ -338,7 +348,12 @@ def test_t071_b071_wht32_prescaled_prevents_constant_1e38_overflow():
     inv_src = _function_source(path, "_wht32_inv_x8")
     assert "_wht32_fwd_x8(" in inv_src
     assert "Float32(_WHT32_INV_SCALE)" in inv_src
-    assert "fmin_f32(fmax_f32(" in inv_src
+    assert "fmin_f32" not in inv_src and "fmax_f32" not in inv_src
+    sat_src = _function_source(path, "_saturate_bf16_f32")
+    assert "fmin_f32(fmax_f32(" in sat_src
+    for store_name in ("_store_bf16x8", "_store_bf16x4"):
+        store_src = _function_source(path, store_name)
+        assert "_saturate_bf16_f32(" in store_src, store_name
     all_src = path.read_text(encoding="utf-8")
     assert "_wht32_unnorm_x8" not in all_src
 
@@ -421,12 +436,131 @@ def test_t071_b071_quantized_roundtrip_extreme_inputs_finite(
     assert rel_err_const < (0.05 if codec == "i6" else 0.20)
 
     # Source contract: both packed i4/i6 paths multiply by the shared boost
-    # before the boosted reciprocal, and the inverse saturates to BF16 max.
+    # before the boosted reciprocal; the inverse is unclipped and saturation
+    # happens at the final BF16 store boundary.
     path = Path(dma.__file__)
     q_src = _function_source(path, "_quantize_and_store_x8")
     assert q_src.count("v0 * boost * inv_scale") == 2  # i6 and i4 packers
     assert "scale_f32 < Float32(_MIN_NORMAL_BF16_SCALE)" in q_src
     assert "inv_scale = _rcp_approx_f32(scale_f32 * boost)" in q_src
+    inv_src = _function_source(path, "_wht32_inv_x8")
+    assert "fmin_f32" not in inv_src and "fmax_f32" not in inv_src
+    for store_name in ("_store_bf16x8", "_store_bf16x4"):
+        assert "_saturate_bf16_f32(" in _function_source(path, store_name)
+
+
+def _quantize_wht_domain(x: torch.Tensor, codec: str) -> tuple[torch.Tensor, float]:
+    """Return (q * scale) in the kernel's WHT domain for one 32-element group."""
+    from b12x.comm.pcie import _dma_kernels as dma
+
+    qmax = 31 if codec == "i6" else 7
+    v = _wht32_fwd(x)
+    amax = float(v.abs().max())
+    raw = _f32(amax / qmax)
+    max_safe = (
+        dma._MAX_SAFE_BF16_SCALE if codec == "i6" else dma._MAX_SAFE_I4_BF16_SCALE
+    )
+    raw = min(raw, _f32(max_safe))
+    raw = max(raw, _f32(dma._MIN_SAFE_BF16_SCALE))
+    scale = _bf16(raw)
+    boost = (
+        _f32(dma._BF16_SUBNORMAL_BOOST)
+        if scale < _f32(dma._MIN_NORMAL_BF16_SCALE)
+        else _f32(1.0)
+    )
+    inv = _f32(1.0 / _f32(scale * boost))
+    q = torch.tensor(
+        [
+            max(-qmax, min(qmax, _rni(_f32(_f32(float(vi) * boost) * inv))))
+            for vi in v
+        ],
+        dtype=torch.float32,
+    )
+    return q * _f32(scale), scale
+
+
+def test_t071_b071_oracle_uses_kernel_wht_inverse_order():
+    """The round-trip oracle must use 32 * (H/32 x), not direct H x.
+
+    Under intermediate overflow these differ; the previous direct-H oracle
+    reported BF16 max (0x7F7F) where the kernel-order arithmetic gives finite
+    0x7F76 for 18 BF16-max i4 values and 0x7F7E for 17 BF16-max i6 values.
+    """
+    from b12x.comm.pcie import _dma_kernels as dma
+
+    bf16_max = _f32(dma._BF16_MAX)
+    for codec, count, direct_bits, kernel_bits in (
+        ("i4", 18, 0x7F7F, 0x7F76),
+        ("i6", 17, 0x7F7F, 0x7F7E),
+    ):
+        x = torch.zeros(32, dtype=torch.float32)
+        x[:count] = bf16_max
+        y, _ = _quantize_wht_domain(x, codec)
+
+        direct = _bf16_store_saturated(_wht32_inv_direct_h(y))
+        kernel_order = _bf16_store_saturated(_wht32_inv_kernel(y))
+        assert _bf16_bits(float(direct[0])) == direct_bits, codec
+        assert _bf16_bits(float(kernel_order[0])) == kernel_bits, codec
+        assert not torch.equal(direct, kernel_order), codec
+
+        oracle = _quantized_roundtrip_kernel(x, codec)
+        assert _bf16_bits(float(oracle[0])) == kernel_bits, codec
+        assert torch.equal(oracle, kernel_order), codec
+
+
+@pytest.mark.parametrize(
+    ("codec", "subtotal_units", "residual_units"),
+    (("i4", 255.5, 0.5), ("i6", 255.75, 0.75)),
+)
+def test_t071_b071_dequant_accum_cancellation_preserves_residual(
+    codec, subtotal_units, residual_units
+):
+    """Two remote 2^127 impulses + local -BF16_MAX must keep the residual.
+
+    All values are in units of 2^120.  The finite FP32 remote subtotal is
+    255.5 (i4) / 255.75 (i6); adding local -255 must yield 0.5 / 0.75, not 0.
+    """
+    from b12x.comm.pcie import _dma_kernels as dma
+
+    unit = 2.0**120
+    bf16_max = _f32(dma._BF16_MAX)
+    assert bf16_max == _f32(255.0 * unit)
+
+    remote = torch.zeros(32, dtype=torch.float32)
+    remote[0] = _f32(2.0**127)
+    yd, _ = _quantize_wht_domain(remote, codec)
+
+    # _DequantAccumLaunch accumulates the two identical remote groups in the
+    # WHT domain, applies the kernel-order inverse, then adds local in FP32.
+    accum_wht = yd + yd
+    subtotal = _wht32_inv_kernel(accum_wht)
+    assert torch.isfinite(subtotal).all()
+    assert float(subtotal[0]) / unit == subtotal_units
+    assert torch.all(subtotal[1:] == 0.0)
+
+    local = torch.zeros(32, dtype=torch.float32)
+    local[0] = -bf16_max
+    pre_store = subtotal + local
+    assert torch.isfinite(pre_store).all()
+    assert float(pre_store[0]) / unit == residual_units
+
+    # A premature BF16 saturate inside the inverse (K1r2) clips 255.5/255.75
+    # to 255 before the local add, wiping the residual to zero.
+    k1r2_subtotal = subtotal.clamp(-bf16_max, bf16_max)
+    k1r2_out = (k1r2_subtotal + local).to(torch.bfloat16).to(torch.float32)
+    assert float(k1r2_out[0]) == 0.0
+
+    # The fixed path saturates only at the final BF16 storage boundary.
+    stored = _bf16_store_saturated(pre_store)
+    assert float(stored[0]) / unit == residual_units
+    assert torch.isfinite(stored).all()
+    assert float(stored.abs().max()) <= bf16_max
+
+    path = Path(dma.__file__)
+    inv_src = _function_source(path, "_wht32_inv_x8")
+    assert "fmin_f32" not in inv_src and "fmax_f32" not in inv_src
+    for store_name in ("_store_bf16x8", "_store_bf16x4"):
+        assert "_saturate_bf16_f32(" in _function_source(path, store_name)
 
 
 def test_t071_b071_wire_format_subnormal_scale_qualification():
