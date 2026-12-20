@@ -32,7 +32,7 @@ import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 import torch
-from cutlass import BFloat16, Float32, Int32, Int64, Uint32, Uint64
+from cutlass import BFloat16, Float32, Int32, Int64, Uint8, Uint32, Uint64
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 
@@ -102,8 +102,38 @@ def tc_chunk_k(k: int) -> int:
     return 64 if (int(k) >= 256 and int(k) % 64 == 0) else 32
 
 
+def tc_cta_mask_tiles(n: int, tile_n: int = 16) -> int:
+    """Return the number of N-tiles covered by a per-CTA skip mask."""
+    return (int(n) + int(tile_n) - 1) // int(tile_n)
+
+
 def tc_warp_contig_eligible(n: int, k: int) -> bool:
     return int(n) < TC_WARP_CONTIG_MAX_N and int(k) % TC_WARP_CONTIG_K_MULTIPLE == 0
+
+
+def tc_masked_matches_unmasked_reduction(
+    n: int,
+    k: int,
+    split_k: int,
+    *,
+    is_sm89: bool = False,
+    bias_dtype: str | None = None,
+    has_alpha: bool = False,
+    use_dsmem: bool = False,
+    max_rows: int = 1,
+) -> bool:
+    """Return True when cta-masked dispatch uses the unmasked reduction tree."""
+    if int(k) == TC_SMALL_K:
+        return False
+    if (
+        is_sm89
+        and int(max_rows) <= TC_MAX_ROWS
+        and bias_dtype is None
+        and not bool(has_alpha)
+        and not bool(use_dsmem)
+    ):
+        return True
+    return not (int(split_k) == 1 and tc_warp_contig_eligible(n, k))
 
 
 SM89_W11A_GEMV_ENV = "B12X_SM89_W11A_GEMV"
@@ -162,6 +192,162 @@ def tc_splitk_workspace_bytes(
     return tc_splitk_partials_bytes(max_rows, n, split_k, tile_n=tile_n) + align_up(
         tc_splitk_flags_bytes(n, split_k, tile_n=tile_n), SCRATCH_ALIGN_BYTES
     )
+
+
+def _tensor_byte_range(tensor: torch.Tensor) -> tuple[int, int] | None:
+    """Return the exact or conservative ``[start, end)`` byte span of ``tensor``."""
+    if tensor.numel() == 0:
+        return None
+    if hasattr(tensor, "fake_mode") or tensor.device.type == "meta":
+        return None
+    ptr = int(tensor.data_ptr())
+    elem = int(tensor.element_size())
+    if tensor.is_contiguous():
+        return ptr, ptr + int(tensor.numel()) * elem
+    min_off = 0
+    max_off = 0
+    for size, stride in zip(tensor.shape, tensor.stride()):
+        extent = (int(size) - 1) * int(stride) * elem
+        if extent < 0:
+            min_off += extent
+        else:
+            max_off += extent
+    return ptr + min_off, ptr + max_off + elem
+
+
+def _tensors_byte_overlap(a: torch.Tensor | None, b: torch.Tensor | None) -> bool:
+    """Return True when two real tensors on the same device share any byte."""
+    if a is None or b is None:
+        return False
+    if not isinstance(a, torch.Tensor) or not isinstance(b, torch.Tensor):
+        return False
+    if a.device != b.device:
+        return False
+    ra = _tensor_byte_range(a)
+    rb = _tensor_byte_range(b)
+    if ra is None or rb is None:
+        return False
+    return ra[0] < rb[1] and rb[0] < ra[1]
+
+
+def _validate_masked_splitk_buffers(
+    *,
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    out: torch.Tensor,
+    bias: torch.Tensor | None,
+    cta_mask: torch.Tensor,
+    scratch: torch.Tensor | None,
+    flags: torch.Tensor | None,
+    split_k: int,
+    use_dsmem: bool,
+    partials_bytes: int,
+    flags_bytes: int,
+    required_workspace: int,
+    cu_stream,
+) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    """Validate masked BF16 TC-GEMV split-K buffers before raw pointer/zeroing."""
+    for name, operand in (
+        ("source", x),
+        ("weight", weight),
+        ("bias", bias),
+        ("cta_mask", cta_mask),
+    ):
+        if _tensors_byte_overlap(out, operand):
+            raise ValueError(f"projection output must not overlap {name}")
+    if int(split_k) <= 1 or bool(use_dsmem):
+        return scratch, flags
+    if scratch is None:
+        raise ValueError(
+            "split_k > 1 without DSMEM requires scratch and flags buffers "
+            "(or a combined workspace)"
+        )
+    if not isinstance(scratch, torch.Tensor):
+        raise ValueError("split_k > 1 scratch must be a torch.Tensor")
+    if scratch.device != x.device:
+        raise ValueError("split_k > 1 scratch must reside on the source device")
+    if not scratch.is_contiguous():
+        raise ValueError("split_k > 1 scratch must be contiguous")
+    if not (
+        scratch.numel() == 0
+        or hasattr(scratch, "fake_mode")
+        or scratch.device.type == "meta"
+        or int(scratch.data_ptr()) % 16 == 0
+    ):
+        raise ValueError("split_k > 1 scratch must be 16-byte aligned")
+    scratch_bytes = scratch.numel() * scratch.element_size()
+    if flags is None:
+        if scratch_bytes < required_workspace:
+            raise ValueError(
+                "split_k > 1 without DSMEM requires scratch and flags buffers "
+                f"(or a combined workspace of {required_workspace} bytes, got {scratch_bytes})"
+            )
+        scratch_u8 = scratch.reshape(-1).view(torch.uint8)
+        flags_view = scratch_u8[
+            partials_bytes : partials_bytes + flags_bytes
+        ].view(torch.uint32)
+        if not (
+            flags_view.numel() == 0
+            or hasattr(flags_view, "fake_mode")
+            or flags_view.device.type == "meta"
+            or int(flags_view.data_ptr()) % 4 == 0
+        ):
+            raise ValueError("split_k > 1 flags view must be 4-byte aligned")
+        for name, operand in (
+            ("source", x),
+            ("weight", weight),
+            ("bias", bias),
+            ("output", out),
+            ("cta_mask", cta_mask),
+        ):
+            if _tensors_byte_overlap(scratch, operand) or _tensors_byte_overlap(
+                flags_view, operand
+            ):
+                raise ValueError(
+                    f"split_k > 1 combined workspace must not overlap {name}"
+                )
+        zero_u32_async(flags_view, cu_stream)
+        return scratch, flags_view
+    if scratch_bytes < partials_bytes:
+        raise ValueError(
+            f"split_k > 1 without DSMEM requires at least {partials_bytes} scratch bytes, "
+            f"got {scratch_bytes}"
+        )
+    if not isinstance(flags, torch.Tensor):
+        raise ValueError("split_k > 1 flags must be a torch.Tensor")
+    if flags.device != x.device:
+        raise ValueError("split_k > 1 flags must reside on the source device")
+    if flags.dtype != torch.uint32:
+        raise ValueError("split_k > 1 flags must have dtype torch.uint32")
+    if not flags.is_contiguous():
+        raise ValueError("split_k > 1 flags must be contiguous")
+    if not (
+        flags.numel() == 0
+        or hasattr(flags, "fake_mode")
+        or flags.device.type == "meta"
+        or int(flags.data_ptr()) % 4 == 0
+    ):
+        raise ValueError("split_k > 1 flags must be 4-byte aligned")
+    flags_byte_count = flags.numel() * flags.element_size()
+    if flags_byte_count < flags_bytes:
+        raise ValueError(
+            f"split_k > 1 requires at least {flags_bytes} flag bytes, "
+            f"got {flags_byte_count}"
+        )
+    if _tensors_byte_overlap(scratch, flags):
+        raise ValueError("split_k > 1 scratch and flags must not overlap")
+    for name, operand in (
+        ("output", out),
+        ("source", x),
+        ("weight", weight),
+        ("bias", bias),
+        ("cta_mask", cta_mask),
+    ):
+        if _tensors_byte_overlap(scratch, operand):
+            raise ValueError(f"split_k > 1 scratch must not overlap {name}")
+        if _tensors_byte_overlap(flags, operand):
+            raise ValueError(f"split_k > 1 flags must not overlap {name}")
+    return scratch, flags
 
 
 def _streamk_geometry(
@@ -284,6 +470,24 @@ def _ld_global_nc_v8_b32(ptr: Int64, *, loc=None, ip=None):
     )
     return tuple(
         Uint32(llvm.extractvalue(T.i32(), res, [i], loc=loc, ip=ip)) for i in range(8)
+    )
+
+
+@dsl_user_op
+def _ld_global_u8(addr: Int64, *, loc=None, ip=None) -> Uint32:
+    """Coherent 1-byte global load for on-device ``cta_mask`` reads under PDL."""
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [Int64(addr).ir_value(loc=loc, ip=ip)],
+            "ld.global.u8 $0, [$1];",
+            "=r,l",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
     )
 
 
@@ -1070,6 +1274,7 @@ class TensorCoreGemvKernel:
         *,
         has_bias: bool = False,
         w_aligned32: bool = True,
+        use_cta_mask: bool = False,
     ):
         if k <= 0 or k % TC_K_MULTIPLE:
             raise ValueError(
@@ -1088,6 +1293,7 @@ class TensorCoreGemvKernel:
         self.split_k = int(split_k)
         self.use_pdl = bool(use_pdl) and not target_is_pre_hopper()
         self.use_dsmem = bool(use_dsmem) and not target_is_pre_hopper()
+        self.use_cta_mask = bool(use_cta_mask)
         if self.use_dsmem and self.split_k not in SM120_DSMEM_CLUSTER_SIZES:
             raise ValueError(
                 f"DSMEM cluster split-K requires split_k in {SM120_DSMEM_CLUSTER_SIZES}, got {self.split_k}"
@@ -1139,6 +1345,56 @@ class TensorCoreGemvKernel:
             weight_stride,
             output_stride,
             alpha,
+            None,
+        )
+        n_tiles = (self.n + 15) // 16
+        if cutlass.const_expr(self.use_dsmem):
+            launch_call.launch(
+                grid=(n_tiles, self.split_k, 1),
+                block=(self.warps * _LANES, 1, 1),
+                cluster=(1, self.split_k, 1),
+                stream=stream,
+                use_pdl=self.use_pdl,
+            )
+        else:
+            grid = (self.split_k, n_tiles, 1) if self.split_k > 1 else (n_tiles, 1, 1)
+            launch_call.launch(
+                grid=grid,
+                block=(self.warps * _LANES, 1, 1),
+                stream=stream,
+                use_pdl=self.use_pdl,
+            )
+
+    @cute.jit
+    def launch_masked(
+        self,
+        x: cute.Pointer,
+        weight: cute.Pointer,
+        bias: cute.Pointer,
+        output: cute.Pointer,
+        scratch: cute.Pointer,
+        flags: cute.Pointer,
+        cta_mask: cute.Pointer,
+        rows: Int32,
+        x_stride: Int64,
+        weight_stride: Int64,
+        output_stride: Int64,
+        alpha: Float32,
+        stream: cuda.CUstream,
+    ):
+        launch_call = self.kernel(
+            _flat(x),
+            _flat(weight),
+            _flat(bias),
+            _flat(output),
+            scratch,
+            flags,
+            rows,
+            x_stride,
+            weight_stride,
+            output_stride,
+            alpha,
+            cta_mask,
         )
         n_tiles = (self.n + 15) // 16
         if cutlass.const_expr(self.use_dsmem):
@@ -1174,8 +1430,8 @@ class TensorCoreGemvKernel:
         )
         return (w0, w1, w2, w3, w4, w5, w6, w7)
 
-    @cute.kernel
-    def kernel(
+    @cute.jit
+    def _execute_tile(
         self,
         source: cute.Tensor,
         weight: cute.Tensor,
@@ -1183,30 +1439,22 @@ class TensorCoreGemvKernel:
         output: cute.Tensor,
         scratch: cute.Pointer,
         flags: cute.Pointer,
+        storage,
         rows: Int32,
         x_stride: Int64,
         weight_stride: Int64,
         output_stride: Int64,
         alpha: Float32,
+        thread: Int32,
+        n_tile: Int32,
+        k_split: Int32,
+        warp: Int32,
+        lane: Int32,
+        group: Int32,
+        quad: Int32,
+        first: Int32,
     ):
         result_dtype = output.element_type
-        thread, _, _ = cute.arch.thread_idx()
-        bx, by, _ = cute.arch.block_idx()
-        if cutlass.const_expr(self.use_dsmem):
-            n_tile = Int32(bx)
-            k_split = Int32(by)
-        elif cutlass.const_expr(self.split_k > 1):
-            k_split = Int32(bx)
-            n_tile = Int32(by)
-        else:
-            k_split = Int32(0)
-            n_tile = Int32(bx)
-        warp = Int32(thread) // Int32(_LANES)
-        lane = Int32(thread) % Int32(_LANES)
-        group = lane // Int32(4)
-        quad = lane % Int32(4)
-        first = n_tile * Int32(16)
-
         row_lo = cutlass.min(first + group, Int32(self.n - 1))
         row_hi = cutlass.min(first + group + Int32(8), Int32(self.n - 1))
         w_base = get_ptr_as_int64(weight, Int64(0))
@@ -1226,8 +1474,6 @@ class TensorCoreGemvKernel:
         chunk_start = k_split * Int32(self.chunks_per_split)
         chunk_end = chunk_start + Int32(self.chunks_per_split)
         chunk = chunk_start + warp
-        if cutlass.const_expr(self.use_pdl):
-            cute.arch.griddepcontrol_wait()
         while chunk < chunk_end:
             if cutlass.const_expr(self.chunk_k == 64):
                 k_off_bytes = Int64(chunk) * Int64(128)
@@ -1287,7 +1533,6 @@ class TensorCoreGemvKernel:
                     acc[mt, 0], acc[mt, 1], acc[mt, 2], acc[mt, 3] = d0, d1, d2, d3
             chunk += Int32(self.warps)
 
-        storage = cutlass.utils.SmemAllocator().allocate(self._shared_storage_cls())
         partials = storage.partials.get_tensor(
             cute.make_layout((self.warps * _LANES * 4 * self.max_m_tiles,))
         )
@@ -1521,6 +1766,90 @@ class TensorCoreGemvKernel:
                 cute.arch.sync_threads()
                 if Int32(thread) == 0:
                     _st_global_release_u32(flag_addr, Uint32(0))
+
+    @cute.kernel
+    def kernel(
+        self,
+        source: cute.Tensor,
+        weight: cute.Tensor,
+        bias: cute.Tensor,
+        output: cute.Tensor,
+        scratch: cute.Pointer,
+        flags: cute.Pointer,
+        rows: Int32,
+        x_stride: Int64,
+        weight_stride: Int64,
+        output_stride: Int64,
+        alpha: Float32,
+        cta_mask=None,
+    ):
+        thread, _, _ = cute.arch.thread_idx()
+        bx, by, _ = cute.arch.block_idx()
+        thread = Int32(thread)
+        if cutlass.const_expr(self.use_dsmem):
+            n_tile = Int32(bx)
+            k_split = Int32(by)
+        elif cutlass.const_expr(self.split_k > 1):
+            k_split = Int32(bx)
+            n_tile = Int32(by)
+        else:
+            k_split = Int32(0)
+            n_tile = Int32(bx)
+        warp = Int32(thread) // Int32(_LANES)
+        lane = Int32(thread) % Int32(_LANES)
+        group = lane // Int32(4)
+        quad = lane % Int32(4)
+        first = n_tile * Int32(16)
+        storage = cutlass.utils.SmemAllocator().allocate(self._shared_storage_cls())
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_wait()
+        if cutlass.const_expr(self.use_cta_mask):
+            if _ld_global_u8(Int64(cta_mask.toint()) + Int64(n_tile)) != Uint32(0):
+                self._execute_tile(
+                    source,
+                    weight,
+                    bias,
+                    output,
+                    scratch,
+                    flags,
+                    storage,
+                    rows,
+                    x_stride,
+                    weight_stride,
+                    output_stride,
+                    alpha,
+                    thread,
+                    n_tile,
+                    k_split,
+                    warp,
+                    lane,
+                    group,
+                    quad,
+                    first,
+                )
+        else:
+            self._execute_tile(
+                source,
+                weight,
+                bias,
+                output,
+                scratch,
+                flags,
+                storage,
+                rows,
+                x_stride,
+                weight_stride,
+                output_stride,
+                alpha,
+                thread,
+                n_tile,
+                k_split,
+                warp,
+                lane,
+                group,
+                quad,
+                first,
+            )
         if cutlass.const_expr(self.use_pdl):
             cute.arch.sync_threads()
             cute.arch.griddepcontrol_launch_dependents()
@@ -1538,6 +1867,8 @@ class SM89TensorCoreGemvKernel:
         tile_n: int = 16,
         cache_hint: str = "stream",
         w11a: bool = True,
+        *,
+        use_cta_mask: bool = False,
     ):
         if k <= 0 or k % TC_K_MULTIPLE:
             raise ValueError(
@@ -1547,8 +1878,11 @@ class SM89TensorCoreGemvKernel:
             raise ValueError(f"tensor-core GEMV supports 1..{TC_MAX_ROWS} rows")
         if tile_n not in (8, 16):
             raise ValueError(f"tensor-core GEMV requires tile_n in (8, 16), got {tile_n}")
+        if use_cta_mask and tile_n != 16:
+            raise ValueError("cta-masked tensor-core GEMV requires tile_n == 16")
         if cache_hint not in ("stream", "nc", "cs", "evict"):
             raise ValueError(f"unsupported cache_hint {cache_hint!r}")
+        self.use_cta_mask = bool(use_cta_mask)
         self.chunk_k = tc_chunk_k(k)
         chunks = int(k) // self.chunk_k
         if split_k <= 0 or chunks % int(split_k):
@@ -1624,6 +1958,39 @@ class SM89TensorCoreGemvKernel:
             x_stride,
             weight_stride,
             output_stride,
+            None,
+        ).launch(
+            grid=((self.n + self.tile_n - 1) // self.tile_n, self.split_k, 1),
+            block=(self.warps * _LANES, 1, 1),
+            stream=stream,
+        )
+
+    @cute.jit
+    def launch_masked(
+        self,
+        x: cute.Pointer,
+        weight: cute.Pointer,
+        output: cute.Pointer,
+        scratch: cute.Pointer,
+        flags: cute.Pointer,
+        cta_mask: cute.Pointer,
+        rows: Int32,
+        x_stride: Int64,
+        weight_stride: Int64,
+        output_stride: Int64,
+        stream: cuda.CUstream,
+    ):
+        self.kernel(
+            _flat(x),
+            _flat(weight),
+            _flat(output),
+            scratch,
+            flags,
+            rows,
+            x_stride,
+            weight_stride,
+            output_stride,
+            cta_mask,
         ).launch(
             grid=((self.n + self.tile_n - 1) // self.tile_n, self.split_k, 1),
             block=(self.warps * _LANES, 1, 1),
@@ -1749,27 +2116,29 @@ class SM89TensorCoreGemvKernel:
             offset,
         )
 
-    @cute.kernel
-    def kernel(
+    @cute.jit
+    def _execute_tile(
         self,
         x: cute.Tensor,
         weight: cute.Tensor,
         output: cute.Tensor,
         scratch: cute.Pointer,
         flags: cute.Pointer,
+        storage,
         rows: Int32,
         x_stride: Int64,
         weight_stride: Int64,
         output_stride: Int64,
+        thread: Int32,
+        n_tile: Int32,
+        k_split: Int32,
+        warp: Int32,
+        lane: Int32,
+        group: Int32,
+        quad: Int32,
+        first: Int32,
     ):
         result_dtype = output.element_type
-        thread, _, _ = cute.arch.thread_idx()
-        n_tile, k_split, _ = cute.arch.block_idx()
-        warp = Int32(thread) // _LANES
-        lane = Int32(thread) % _LANES
-        group = lane // 4
-        quad = lane % 4
-        first = Int32(n_tile) * self.tile_n
         weight_base = get_ptr_as_int64(weight, Int64(0))
         x_base = get_ptr_as_int64(x, Int64(0))
         x_row_bytes = x_stride * Int64(2)
@@ -2145,7 +2514,6 @@ class SM89TensorCoreGemvKernel:
                     last_off = base_off + Int64((self.half_chunks_per_warp - 1) * 64)
                     self._compute_half_chunk(acc, w_buf, x_row_ptr, last_off)
 
-        storage = cutlass.utils.SmemAllocator().allocate(self._shared_storage_cls())
         partials = storage.partials.get_tensor(
             cute.make_layout((self.warps * _LANES * 4 * self.max_m_tiles,))
         )
@@ -2270,7 +2638,74 @@ class SM89TensorCoreGemvKernel:
                 if Int32(thread) == 0:
                     _st_global_release_u32(flag_addr, Uint32(0))
 
-
+    @cute.kernel
+    def kernel(
+        self,
+        x: cute.Tensor,
+        weight: cute.Tensor,
+        output: cute.Tensor,
+        scratch: cute.Pointer,
+        flags: cute.Pointer,
+        rows: Int32,
+        x_stride: Int64,
+        weight_stride: Int64,
+        output_stride: Int64,
+        cta_mask=None,
+    ):
+        thread, _, _ = cute.arch.thread_idx()
+        n_tile, k_split, _ = cute.arch.block_idx()
+        thread = Int32(thread)
+        n_tile = Int32(n_tile)
+        k_split = Int32(k_split)
+        warp = thread // _LANES
+        lane = thread % _LANES
+        group = lane // 4
+        quad = lane % 4
+        first = n_tile * self.tile_n
+        storage = cutlass.utils.SmemAllocator().allocate(self._shared_storage_cls())
+        if cutlass.const_expr(self.use_cta_mask):
+            if _ld_global_u8(Int64(cta_mask.toint()) + Int64(n_tile)) != Uint32(0):
+                self._execute_tile(
+                    x,
+                    weight,
+                    output,
+                    scratch,
+                    flags,
+                    storage,
+                    rows,
+                    x_stride,
+                    weight_stride,
+                    output_stride,
+                    thread,
+                    n_tile,
+                    k_split,
+                    warp,
+                    lane,
+                    group,
+                    quad,
+                    first,
+                )
+        else:
+            self._execute_tile(
+                x,
+                weight,
+                output,
+                scratch,
+                flags,
+                storage,
+                rows,
+                x_stride,
+                weight_stride,
+                output_stride,
+                thread,
+                n_tile,
+                k_split,
+                warp,
+                lane,
+                group,
+                quad,
+                first,
+            )
 
 
 class StreamKBf16TCGemvKernel:
@@ -3506,6 +3941,231 @@ def _compile_tc_projection_cached(
     return attach_programs(run, raw_a16)
 
 
+@program_cache
+def _compile_tc_projection_masked_cached(
+    ordinal: int,
+    max_rows: int,
+    split_k: int,
+    n: int,
+    k: int,
+    output_dtype: str,
+    has_alpha: bool,
+    use_pdl: bool,
+    use_dsmem: bool,
+    bias_dtype: str | None = None,
+):
+    """Compile one cta-masked Tensor-Core GEMV for up to 64 rows and optional split-K."""
+    if int(split_k) == 1 and tc_warp_contig_eligible(n, k):
+        raise ValueError(
+            "cta-masked TensorCoreGemvKernel with split_k=1 is not bit-identical to the "
+            "unmasked specialized TC-GEMV for N < 1024 and K % 256 == 0"
+        )
+    y_type = getattr(torch, output_dtype)
+    ct_y = Float32 if y_type == torch.float32 else BFloat16
+    b_type = torch.bfloat16 if bias_dtype is None else getattr(torch, bias_dtype)
+    ct_b = Float32 if b_type == torch.float32 else BFloat16
+    has_alpha = bool(has_alpha)
+    use_pdl = bool(use_pdl)
+    use_dsmem = bool(use_dsmem)
+    has_bias = bias_dtype is not None
+    fake_x = make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16)
+    fake_w = make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16)
+    fake_b = make_ptr(ct_b, 16, cute.AddressSpace.gmem, assumed_align=b_type.itemsize)
+    fake_y = make_ptr(ct_y, 16, cute.AddressSpace.gmem, assumed_align=y_type.itemsize)
+    fake_mask = make_ptr(Uint8, 16, cute.AddressSpace.gmem, assumed_align=1)
+    max_m_tiles = (int(max_rows) + 7) // 8
+    base_key = (
+        max_m_tiles,
+        int(split_k),
+        int(n),
+        int(k),
+        output_dtype,
+        bias_dtype,
+        has_alpha,
+        use_pdl,
+        use_dsmem,
+    )
+    fake_sc = make_ptr(Float32, 16, cute.AddressSpace.gmem, assumed_align=16)
+    fake_fl = make_ptr(Uint32, 16, cute.AddressSpace.gmem, assumed_align=4)
+    uses_v8 = tc_chunk_k(k) == 64
+    with torch.cuda.device(ordinal):
+        raw_a16 = b12x_compile(
+            TensorCoreGemvKernel(
+                n,
+                k,
+                max_rows=max_m_tiles * 8,
+                split_k=split_k,
+                has_alpha=has_alpha,
+                use_pdl=use_pdl,
+                use_dsmem=use_dsmem,
+                has_bias=has_bias,
+                w_aligned32=False,
+                use_cta_mask=True,
+            ).launch_masked,
+            fake_x,
+            fake_w,
+            fake_b,
+            fake_y,
+            fake_sc,
+            fake_fl,
+            fake_mask,
+            Int32(1),
+            Int64(k),
+            Int64(k),
+            Int64(n),
+            Float32(1.0),
+            current_cuda_stream(),
+            compile_spec=KernelCompileSpec.from_key(
+                "gemm.bf16_projection.tc_multirow_masked", 1, (*base_key, False)
+            ),
+        )
+        raw_a32 = (
+            b12x_compile(
+                TensorCoreGemvKernel(
+                    n,
+                    k,
+                    max_rows=max_m_tiles * 8,
+                    split_k=split_k,
+                    has_alpha=has_alpha,
+                    use_pdl=use_pdl,
+                    use_dsmem=use_dsmem,
+                    has_bias=has_bias,
+                    w_aligned32=True,
+                    use_cta_mask=True,
+                ).launch_masked,
+                fake_x,
+                fake_w,
+                fake_b,
+                fake_y,
+                fake_sc,
+                fake_fl,
+                fake_mask,
+                Int32(1),
+                Int64(k),
+                Int64(k),
+                Int64(n),
+                Float32(1.0),
+                current_cuda_stream(),
+                compile_spec=KernelCompileSpec.from_key(
+                    "gemm.bf16_projection.tc_multirow_masked", 1, (*base_key, True)
+                ),
+            )
+            if uses_v8
+            else raw_a16
+        )
+
+    partials_bytes = tc_splitk_partials_bytes(max_m_tiles * 8, n, split_k)
+    flags_bytes = tc_splitk_flags_bytes(n, split_k)
+    required_workspace = tc_splitk_workspace_bytes(max_m_tiles * 8, n, split_k)
+    expected_mask_tiles = tc_cta_mask_tiles(n, 16)
+
+    def run(
+        x, weight, out, bias=None, *, scratch=None, flags=None, alpha=1.0, cta_mask=None
+    ):
+        if cta_mask is None:
+            raise ValueError("masked BF16 TC-GEMV requires cta_mask")
+        if (
+            not isinstance(cta_mask, torch.Tensor)
+            or cta_mask.dtype != torch.uint8
+            or cta_mask.device != x.device
+            or not cta_mask.is_contiguous()
+            or cta_mask.ndim != 1
+            or tuple(cta_mask.shape) != (expected_mask_tiles,)
+        ):
+            raise ValueError(
+                "cta_mask must be a contiguous 1D uint8 tensor on the source device "
+                f"with shape ({expected_mask_tiles},)"
+            )
+        b_tensor = x if bias is None else bias
+        w_stride = int(weight.stride(0))
+        target = (
+            raw_a32
+            if (uses_v8 and weight.data_ptr() % 32 == 0 and w_stride % 16 == 0)
+            else raw_a16
+        )
+        with torch.cuda.device(ordinal):
+            cu_stream = current_cuda_stream()
+            scratch, flags = _validate_masked_splitk_buffers(
+                x=x,
+                weight=weight,
+                out=out,
+                bias=bias,
+                cta_mask=cta_mask,
+                scratch=scratch,
+                flags=flags,
+                split_k=split_k,
+                use_dsmem=use_dsmem,
+                partials_bytes=partials_bytes,
+                flags_bytes=flags_bytes,
+                required_workspace=required_workspace,
+                cu_stream=cu_stream,
+            )
+            sc_ptr = (
+                make_ptr(
+                    Float32,
+                    scratch.data_ptr(),
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                )
+                if scratch is not None
+                else make_ptr(
+                    Float32, x.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
+                )
+            )
+            fl_ptr = (
+                make_ptr(
+                    Uint32, flags.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
+                )
+                if flags is not None
+                else make_ptr(
+                    Uint32, x.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
+                )
+            )
+            mask_ptr = make_ptr(
+                Uint8, cta_mask.data_ptr(), cute.AddressSpace.gmem, assumed_align=1
+            )
+            run_compiled(
+                target,
+                (
+                    make_ptr(
+                        BFloat16, x.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
+                    ),
+                    make_ptr(
+                        BFloat16,
+                        weight.data_ptr(),
+                        cute.AddressSpace.gmem,
+                        assumed_align=16,
+                    ),
+                    make_ptr(
+                        ct_b,
+                        b_tensor.data_ptr(),
+                        cute.AddressSpace.gmem,
+                        assumed_align=b_type.itemsize,
+                    ),
+                    make_ptr(
+                        ct_y,
+                        out.data_ptr(),
+                        cute.AddressSpace.gmem,
+                        assumed_align=y_type.itemsize,
+                    ),
+                    sc_ptr,
+                    fl_ptr,
+                    mask_ptr,
+                    Int32(x.shape[0]),
+                    Int64(x.stride(0)),
+                    Int64(w_stride),
+                    Int64(out.stride(0)),
+                    Float32(float(alpha)),
+                    cu_stream,
+                ),
+            )
+
+    run.use_dsmem = use_dsmem
+    if uses_v8:
+        return attach_programs(run, raw_a32, raw_a16)
+    return attach_programs(run, raw_a16)
+
+
 def _tc_warps(k: int, split_k: int) -> int:
     if int(k) <= 0 or int(k) % TC_K_MULTIPLE != 0 or int(split_k) <= 0:
         return 1
@@ -3672,6 +4332,157 @@ def _compile_sm89_tc_projection_cached(
                     make_ptr(ct_y, out.data_ptr(), cute.AddressSpace.gmem, assumed_align=y_type.itemsize),
                     sc_ptr,
                     fl_ptr,
+                    Int32(x.shape[0]),
+                    Int64(x.stride(0)),
+                    Int64(weight.stride(0)),
+                    Int64(out.stride(0)),
+                    cu_stream,
+                ),
+            )
+
+    run.use_dsmem = False
+    return attach_programs(run, raw)
+
+
+@program_cache
+def _compile_sm89_tc_projection_masked_cached(
+    ordinal: int,
+    max_rows: int,
+    split_k: int,
+    n: int,
+    k: int,
+    output_dtype: str,
+    tile_n: int = 16,
+    cache_hint: str = "stream",
+    w11a: bool = False,
+):
+    """Compile one cta-masked SM89TensorCoreGemvKernel (tile_n=16) with scratch flags."""
+    y_type = getattr(torch, output_dtype)
+    ct_y = Float32 if y_type == torch.float32 else BFloat16
+    tile_n = int(tile_n)
+    cache_hint = str(cache_hint)
+    w11a_flag = bool(w11a)
+    if tile_n != 16:
+        raise ValueError("cta-masked SM89 tensor-core GEMV requires tile_n == 16")
+    max_m_tiles = (int(max_rows) + 7) // 8
+    compiled_max_rows = max_m_tiles * 8
+    key = (
+        max_m_tiles,
+        int(split_k),
+        int(n),
+        int(k),
+        output_dtype,
+        tile_n,
+        cache_hint,
+        w11a_flag,
+    )
+    kernel = SM89TensorCoreGemvKernel(
+        n,
+        k,
+        max_rows=compiled_max_rows,
+        split_k=split_k,
+        tile_n=tile_n,
+        cache_hint=cache_hint,
+        w11a=w11a_flag,
+        use_cta_mask=True,
+    )
+    fake_x = make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16)
+    fake_w = make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16)
+    fake_y = make_ptr(ct_y, 16, cute.AddressSpace.gmem, assumed_align=y_type.itemsize)
+    fake_sc = make_ptr(Float32, 16, cute.AddressSpace.gmem, assumed_align=16)
+    fake_fl = make_ptr(Uint32, 16, cute.AddressSpace.gmem, assumed_align=4)
+    fake_mask = make_ptr(Uint8, 16, cute.AddressSpace.gmem, assumed_align=1)
+    with torch.cuda.device(ordinal):
+        raw = b12x_compile(
+            kernel.launch_masked,
+            fake_x,
+            fake_w,
+            fake_y,
+            fake_sc,
+            fake_fl,
+            fake_mask,
+            Int32(1),
+            Int64(k),
+            Int64(k),
+            Int64(n),
+            current_cuda_stream(),
+            compile_spec=KernelCompileSpec.from_key(
+                "gemm.bf16_projection.tc_multirow_sm89_masked", 1, key
+            ),
+        )
+
+    partials_bytes = tc_splitk_partials_bytes(
+        compiled_max_rows, n, split_k, tile_n=tile_n
+    )
+    flags_bytes = tc_splitk_flags_bytes(n, split_k, tile_n=tile_n)
+    required_workspace = tc_splitk_workspace_bytes(
+        compiled_max_rows, n, split_k, tile_n=tile_n
+    )
+    expected_mask_tiles = tc_cta_mask_tiles(n, tile_n)
+
+    def run(
+        x, weight, out, bias=None, *, scratch=None, flags=None, alpha=1.0, cta_mask=None
+    ):
+        del alpha
+        if cta_mask is None:
+            raise ValueError("masked BF16 TC-GEMV requires cta_mask")
+        if (
+            not isinstance(cta_mask, torch.Tensor)
+            or cta_mask.dtype != torch.uint8
+            or cta_mask.device != x.device
+            or not cta_mask.is_contiguous()
+            or cta_mask.ndim != 1
+            or tuple(cta_mask.shape) != (expected_mask_tiles,)
+        ):
+            raise ValueError(
+                "cta_mask must be a contiguous 1D uint8 tensor on the source device "
+                f"with shape ({expected_mask_tiles},)"
+            )
+        with torch.cuda.device(ordinal):
+            cu_stream = current_cuda_stream()
+            scratch, flags = _validate_masked_splitk_buffers(
+                x=x,
+                weight=weight,
+                out=out,
+                bias=bias,
+                cta_mask=cta_mask,
+                scratch=scratch,
+                flags=flags,
+                split_k=split_k,
+                use_dsmem=False,
+                partials_bytes=partials_bytes,
+                flags_bytes=flags_bytes,
+                required_workspace=required_workspace,
+                cu_stream=cu_stream,
+            )
+            sc_ptr = (
+                make_ptr(
+                    Float32, scratch.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
+                )
+                if scratch is not None
+                else make_ptr(
+                    Float32, out.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
+                )
+            )
+            fl_ptr = (
+                make_ptr(Uint32, flags.data_ptr(), cute.AddressSpace.gmem, assumed_align=4)
+                if flags is not None
+                else make_ptr(
+                    Uint32, out.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
+                )
+            )
+            mask_ptr = make_ptr(
+                Uint8, cta_mask.data_ptr(), cute.AddressSpace.gmem, assumed_align=1
+            )
+            run_compiled(
+                raw,
+                (
+                    make_ptr(BFloat16, x.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
+                    make_ptr(BFloat16, weight.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
+                    make_ptr(ct_y, out.data_ptr(), cute.AddressSpace.gmem, assumed_align=y_type.itemsize),
+                    sc_ptr,
+                    fl_ptr,
+                    mask_ptr,
                     Int32(x.shape[0]),
                     Int64(x.stride(0)),
                     Int64(weight.stride(0)),
@@ -3869,8 +4680,14 @@ def compile_tc_projection(
     tile_n: int = 16,
     cache_hint: str = "stream",
     w11a: bool | None = None,
+    use_cta_mask: bool = False,
 ):
+    use_cta_mask = bool(use_cta_mask)
     if int(k) == TC_SMALL_K:
+        if use_cta_mask:
+            raise ValueError(
+                "cta-masked tensor-core GEMV requires K != small-K16"
+            )
         if (
             output_dtype != "bfloat16"
             or bias_dtype is not None
@@ -3883,6 +4700,106 @@ def compile_tc_projection(
         return compile_small_k16_projection(ordinal, n)
     tile_n = int(tile_n)
     is_sm89 = target_is_pre_hopper()
+    if use_cta_mask:
+        if tile_n != 16:
+            raise ValueError("cta-masked tensor-core GEMV requires tile_n == 16")
+        if (
+            is_sm89
+            and int(max_rows) <= TC_MAX_ROWS
+            and bias_dtype is None
+            and not bool(has_alpha)
+            and not bool(use_dsmem)
+        ):
+            w11a_flag = (
+                (sm89_w11a_gemv_enabled() and is_sm89)
+                if w11a is None
+                else (bool(w11a) and is_sm89)
+            )
+            return _compile_sm89_tc_projection_masked_cached(
+                ordinal,
+                max_rows,
+                split_k,
+                n,
+                k,
+                output_dtype,
+                tile_n=16,
+                cache_hint=cache_hint,
+                w11a=w11a_flag,
+            )
+        if not tc_masked_matches_unmasked_reduction(
+            n,
+            k,
+            split_k,
+            is_sm89=is_sm89,
+            bias_dtype=bias_dtype,
+            has_alpha=bool(has_alpha),
+            use_dsmem=bool(use_dsmem),
+            max_rows=max_rows,
+        ):
+            raise ValueError(
+                "cta-masked tensor-core GEMV requires a configuration whose reduction "
+                "tree matches the unmasked BF16 projection kernel"
+            )
+        resolved_pdl = (
+            sm120_consumer_pdl_enabled(
+                ordinal, env_var="B12X_BF16_GEMV_PDL", default=True
+            )
+            if use_pdl is None
+            else bool(use_pdl)
+        )
+        auto_dsmem = use_dsmem is None
+        if auto_dsmem:
+            resolved_dsmem = tc_gemv_auto_dsmem(ordinal, max_rows, split_k, n, k)
+        else:
+            resolved_dsmem = bool(use_dsmem)
+            if resolved_dsmem and not sm120_dsmem_cluster_feasible(
+                ordinal, num_splits=split_k
+            ):
+                raise ValueError(
+                    f"DSMEM cluster split-K (split_k={split_k}) is not supported on device {ordinal} / active stream context"
+                )
+        launcher = _compile_tc_projection_masked_cached(
+            ordinal,
+            max_rows,
+            split_k,
+            n,
+            k,
+            output_dtype,
+            bool(has_alpha),
+            resolved_pdl,
+            resolved_dsmem,
+            bias_dtype,
+        )
+        if resolved_dsmem:
+            warps = _tc_warps(k, split_k)
+            n_blocks = (int(n) + 15) // 16
+            if not validate_launcher_dsmem_cluster(
+                launcher,
+                grid_x=n_blocks,
+                cluster_size=split_k,
+                threads_per_block=warps * _LANES,
+                dynamic_smem_bytes=dsmem_partials_smem_bytes(warps, max_rows, 1),
+                require_single_wave=auto_dsmem
+                and sm120_dsmem_auto_requires_single_wave(ordinal),
+                ordinal=ordinal,
+            ):
+                if auto_dsmem:
+                    return _compile_tc_projection_masked_cached(
+                        ordinal,
+                        max_rows,
+                        split_k,
+                        n,
+                        k,
+                        output_dtype,
+                        bool(has_alpha),
+                        resolved_pdl,
+                        False,
+                        bias_dtype,
+                    )
+                raise RuntimeError(
+                    f"Compiled TensorCoreGemvKernel cannot launch cluster_size={split_k} on device {ordinal}"
+                )
+        return launcher
     if (
         (tile_n == 8 or (is_sm89 and int(max_rows) <= TC_MAX_ROWS))
         and bias_dtype is None
@@ -3968,6 +4885,8 @@ def compile_tc_projection(
 def _clear_tc_projection_caches():
     _compile_tc_projection_cached.cache_clear()
     _compile_sm89_tc_projection_cached.cache_clear()
+    _compile_tc_projection_masked_cached.cache_clear()
+    _compile_sm89_tc_projection_masked_cached.cache_clear()
 
 
 compile_tc_projection.cache_clear = _clear_tc_projection_caches

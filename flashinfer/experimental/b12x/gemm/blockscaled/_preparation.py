@@ -53,6 +53,65 @@ from ._tuning import (
     quantized_query,
 )
 
+def resolve_blockscaled_output_dtype(
+    *,
+    is_mxfp8_bf16: bool,
+    out_dtype: torch.dtype | None = None,
+    out: torch.Tensor | None = None,
+    plan: Plan | None = None,
+    default_dtype: torch.dtype = torch.bfloat16,
+) -> torch.dtype:
+    """Resolve and validate one blockscaled output dtype across all declarations."""
+    allowed = (
+        (torch.bfloat16, torch.float32)
+        if bool(is_mxfp8_bf16)
+        else (torch.bfloat16,)
+    )
+    if out_dtype is not None and out_dtype not in allowed:
+        raise ValueError(
+            f"blockscaled output dtype must be in {allowed}, got {out_dtype}"
+        )
+    if out is not None and out.dtype not in allowed:
+        raise ValueError(
+            "blockscaled caller-owned output dtype must be in "
+            f"{allowed}, got {out.dtype}"
+        )
+    planned_dtype = None
+    if plan is not None:
+        raw = getattr(plan.query, "output_dtype", "bfloat16")
+        if isinstance(raw, torch.dtype):
+            planned_dtype = raw
+        elif isinstance(raw, str):
+            planned_dtype = getattr(torch, raw.removeprefix("torch."), None)
+        if planned_dtype not in allowed:
+            raise ValueError(
+                f"prepared plan output_dtype={raw!r} must be in {allowed}"
+            )
+    if out_dtype is not None and out is not None and out.dtype != out_dtype:
+        raise ValueError("out_dtype disagrees with caller-owned output")
+    if (
+        planned_dtype is not None
+        and out_dtype is not None
+        and out_dtype != planned_dtype
+    ):
+        raise ValueError(
+            f"blockscaled output dtype {out_dtype} differs from prepared plan "
+            f"output_dtype={str(planned_dtype).removeprefix('torch.')!r}"
+        )
+    if planned_dtype is not None and out is not None and out.dtype != planned_dtype:
+        raise ValueError(
+            f"blockscaled output dtype {out.dtype} differs from prepared plan "
+            f"output_dtype={str(planned_dtype).removeprefix('torch.')!r}"
+        )
+    if out_dtype is not None:
+        return out_dtype
+    if out is not None:
+        return out.dtype
+    if planned_dtype is not None:
+        return planned_dtype
+    return default_dtype
+
+
 def _compile_query_payload(query):
     return {
         name: value
@@ -318,6 +377,7 @@ def compile_packed(
                         config.mma_warps or 8,
                         config.tile_n or 16,
                         use_dsmem=config.tc_gemv_dsmem,
+                        output_dtype=query.output_dtype,
                     )
                 return {
                     "gemm": gemm,
@@ -915,7 +975,9 @@ class _PackedExecutionState:
         elif global_scale is not None:
             raise ValueError("this weight recipe has no global scale")
         if m == 0:
-            return _validate_output(source, out, q.out_features)
+            return _validate_output(
+                source, out, q.out_features, dtype=getattr(torch, q.output_dtype)
+            )
         core = (
             self.short_dense
             if self.short_dense is not None and m < _MXFP8_PREFILL_MIN_ROWS
@@ -955,7 +1017,9 @@ class _PackedExecutionState:
                 _check_tensor("source", source, self.device, torch.bfloat16)
             elif source.numel() and source.data_ptr() % 16:
                 raise ValueError("source must be 16-byte aligned")
-            out = _validate_output(source, out, q.out_features)
+            out = _validate_output(
+                source, out, q.out_features, dtype=getattr(torch, q.output_dtype)
+            )
             reads = (source, values, scale_bytes) + (
                 (global_scale,) if has_weight_global_scale else ()
             )
@@ -1537,11 +1601,26 @@ def _query_bf16_from_call(
     out=None,
     workspace=None,
     expected_m=None,
+    out_dtype=None,
 ):
     from ._a16 import MXFP4LinearWeight, _weight_parts
     from ._iq2_xs import IQ2XSLinearWeight
 
     values, scales, global_scale, fp4 = _weight_parts(weight)
+    recipe = (
+        weight.codec
+        if isinstance(weight, IQ2XSLinearWeight)
+        else "mxfp4"
+        if isinstance(weight, MXFP4LinearWeight)
+        else "nvfp4"
+        if fp4
+        else "mxfp8"
+    )
+    resolved_out_dtype = resolve_blockscaled_output_dtype(
+        is_mxfp8_bf16=(recipe == "mxfp8"),
+        out_dtype=out_dtype,
+        out=out,
+    )
     if not fp4 and not isinstance(weight, (MXFP4LinearWeight, IQ2XSLinearWeight)):
         _mxfp8_weight_view(
             scales, weight.out_features, weight.padded_in_features, source.device
@@ -1566,17 +1645,12 @@ def _query_bf16_from_call(
             "packed workspace must be contiguous uint8 storage on the source device"
         )
     return BlockscaledQuery(
-        recipe=weight.codec
-        if isinstance(weight, IQ2XSLinearWeight)
-        else "mxfp4"
-        if isinstance(weight, MXFP4LinearWeight)
-        else "nvfp4"
-        if fp4
-        else "mxfp8",
+        recipe=recipe,
         num_tokens=source.numel() // source_width,
         in_features=weight.in_features,
         padded_in_features=weight.padded_in_features,
         out_features=weight.out_features,
+        output_dtype=str(resolved_out_dtype).removeprefix("torch."),
         activation_mode=activation_mode,
         source_activation=source_activation,
         swiglu_limit=swiglu_limit,
@@ -2285,15 +2359,25 @@ def query_from_call(
     from ._linear import MXFP8LinearWeight, TensorFP8LinearWeight
     from ._tuning import FixedBlockscaledQuery
 
-    if isinstance(
-        weight, (NVFP4LinearWeight, MXFP4LinearWeight, IQ2XSLinearWeight)
-    ) or (
+    is_mxfp8_bf16 = (
         isinstance(weight, MXFP8LinearWeight)
         and isinstance(source, torch.Tensor)
         and source.dtype == torch.bfloat16
+    )
+    if (
+        isinstance(weight, (NVFP4LinearWeight, MXFP4LinearWeight, IQ2XSLinearWeight))
+        or is_mxfp8_bf16
     ):
         allow_bf16_atomic_reduction = options.pop("allow_bf16_atomic_reduction", True)
-        if options or alpha is not None or out_dtype not in (None, torch.bfloat16):
+        if is_mxfp8_bf16:
+            out_dtype_ok = out_dtype in (None, torch.bfloat16, torch.float32) and (
+                out is None or out.dtype in (torch.bfloat16, torch.float32)
+            )
+        else:
+            out_dtype_ok = out_dtype in (None, torch.bfloat16) and (
+                out is None or out.dtype == torch.bfloat16
+            )
+        if options or alpha is not None or not out_dtype_ok:
             raise ValueError("unsupported packed BF16 declaration options")
         return _query_bf16_from_call(
             source,
@@ -2307,6 +2391,7 @@ def query_from_call(
             out=out,
             workspace=workspace,
             expected_m=expected_m,
+            out_dtype=out_dtype,
         )
     if source_activation != "identity" or swiglu_limit is not None or not round_silu:
         raise ValueError(

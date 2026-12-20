@@ -57,6 +57,7 @@ class BlockscaledQuery:
     in_features: int
     padded_in_features: int
     out_features: int
+    output_dtype: str = "bfloat16"
     activation_mode: str = "auto"
     source_activation: str = "identity"
     swiglu_limit: float | None = None
@@ -312,6 +313,31 @@ def _validate_query(query, device):
         type(query.workspace_nbytes) is not int or query.workspace_nbytes < 0
     ):
         raise ValueError("workspace limit must be nonnegative or None")
+    if query.output_dtype not in ("bfloat16", "float32"):
+        raise ValueError("packed output dtype must be bfloat16 or float32")
+    if query.output_dtype == "float32":
+        if query.recipe != "mxfp8" or query.activation_mode not in ("auto", "a16"):
+            raise ValueError(
+                "FP32 packed output requires MXFP8 with auto or a16 activation mode"
+            )
+        from ._mxfp8_tc_gemv import MXFP8_TC_GEMV_MAX_ROWS
+
+        if device is not None:
+            if not mxfp8_a16_tc_gemv_eligible(query, device):
+                raise ValueError(
+                    "FP32 packed output requires an eligible MXFP8 A16 TC-GEMV shape"
+                )
+        elif not (
+            query.num_tokens <= MXFP8_TC_GEMV_MAX_ROWS
+            and (query.source_contiguous or query.num_tokens <= 32)
+            and query.in_features % 16 == 0
+            and query.padded_in_features % 32 == 0
+            and query.out_features % 8 == 0
+            and query.source_aligned
+        ):
+            raise ValueError(
+                "FP32 packed output requires an eligible MXFP8 A16 TC-GEMV shape"
+            )
     if query.codegen != _codegen_snapshot():
         raise ValueError("packed declaration code-generation snapshot changed")
 
@@ -805,6 +831,8 @@ def _nrv3_tc_gemv_default_config(query):
 
 
 def _default_config(query, device):
+    if query.output_dtype == "float32":
+        return _tc_gemv_default_config(query, device)
     if query.activation_mode == "quantized":
         return BlockscaledConfig(mode="quantized")
     if query.recipe == "mxfp4":
@@ -1155,6 +1183,20 @@ def mxfp8_a16_tc_gemv_eligible(query, device):
     )
 
 
+def _mxfp8_a16_fp32_geometry_eligible(query) -> bool:
+    from ._mxfp8_tc_gemv import MXFP8_TC_GEMV_MAX_ROWS
+
+    return (
+        query.recipe == "mxfp8"
+        and query.num_tokens <= MXFP8_TC_GEMV_MAX_ROWS
+        and (query.source_contiguous or query.num_tokens <= 32)
+        and query.in_features % 16 == 0
+        and query.padded_in_features % 32 == 0
+        and query.out_features % 8 == 0
+        and query.source_aligned
+    )
+
+
 def mxfp8_a16_simt_gemv_eligible(query, device):
     from ._mxfp8_simt_gemv import MXFP8_SIMT_GEMV_MAX_ROWS
 
@@ -1425,6 +1467,10 @@ def _validate_config(query, config, device):
         )
     if query.activation_mode != "auto" and config.mode != query.activation_mode:
         raise ValueError("configuration conflicts with caller activation precision")
+    if query.output_dtype == "float32" and (
+        config.mode != "a16" or config.a16_backend != "tc_gemv"
+    ):
+        raise ValueError("FP32 packed output requires a16_backend='tc_gemv'")
     if (
         config.a16_backend not in ("auto", "packed", "tc_gemv", "simt_gemv")
         or (
@@ -1600,7 +1646,11 @@ def _validate_config(query, config, device):
                 mxfp8_tc_gemv_workspace_bytes,
             )
 
-            if not mxfp8_a16_tc_gemv_eligible(query, device):
+            if not mxfp8_a16_tc_gemv_eligible(query, device) and not (
+                device is None
+                and query.output_dtype == "float32"
+                and _mxfp8_a16_fp32_geometry_eligible(query)
+            ):
                 raise ValueError(
                     "MXFP8 TC-GEMV A16 backend is ineligible for this query"
                 )
@@ -1694,7 +1744,7 @@ def _validate_config(query, config, device):
                 )
         if query.workspace_nbytes is not None:
             activation_bytes = _tc_gemv_activation_staging_bytes(query)
-            if query.recipe == "nvfp4":
+            if query.recipe in ("nvfp4", "mxfp4"):
                 needed = activation_bytes + ws_fn(
                     query.num_tokens, query.out_features, config.split_k, config.tile_n
                 )
@@ -1943,7 +1993,11 @@ def _tuning_parameters(query, device):
     sm89_dequant = mxfp8_sm89_a16_dequant(query, BlockscaledConfig(mode="a16"), device)
     can_quantized = query.recipe != "mxfp8" or query.padded_in_features % 64 == 0
     expanded = mxfp8_a16_dequant(query, BlockscaledConfig(mode="a16")) or sm89_dequant
-    mxfp8_tc_gemv = mxfp8_a16_tc_gemv_eligible(query, device)
+    mxfp8_tc_gemv = mxfp8_a16_tc_gemv_eligible(query, device) or (
+        device is None
+        and query.output_dtype == "float32"
+        and _mxfp8_a16_fp32_geometry_eligible(query)
+    )
     nvfp4_tc_gemv = nvfp4_a16_tc_gemv_eligible(query, device)
     q8_tc_gemv = q8_0_a16_tc_gemv_eligible(query, device)
     nrv2_tc_gemv = nrv2_a16_tc_gemv_eligible(query, device)
@@ -2709,6 +2763,10 @@ def _tuning_parameters(query, device):
             else (query.activation_mode,)
         )
 
+    if query.output_dtype == "float32":
+        modes = ("a16",)
+        a16_backends = ("tc_gemv",)
+
     values = {
         "mode": modes,
         "mma_warps": (
@@ -2987,7 +3045,7 @@ def _equivalence(query, device, config):
 
 TUNING = TuningContract(
     component_id="gemm.blockscaled_precision",
-    query_schema_version=26,
+    query_schema_version=27,
     config_schema_version=29,
     query_fields=frozenset(BlockscaledQuery.__dataclass_fields__),
     config_fields=frozenset(BlockscaledConfig.__dataclass_fields__),

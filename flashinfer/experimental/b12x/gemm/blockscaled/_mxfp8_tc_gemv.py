@@ -74,6 +74,81 @@ MXFP8_TC_GEMV_MAX_ROWS = 64
 _LANES = 32
 
 
+def _normalize_mxfp8_output_dtype(output_dtype: str | torch.dtype) -> str:
+    if output_dtype in (torch.bfloat16, "bfloat16"):
+        return "bfloat16"
+    if output_dtype in (torch.float32, "float32"):
+        return "float32"
+    raise ValueError(
+        f"MXFP8 TC-GEMV output_dtype must be bfloat16 or float32, got {output_dtype!r}"
+    )
+
+
+def _validate_mxfp8_tc_gemv_output(
+    *,
+    source: torch.Tensor,
+    output: torch.Tensor,
+    n: int,
+    max_rows: int,
+    expected_dtype: torch.dtype,
+    required_align: int,
+    label: str,
+) -> None:
+    """Reject incompatible direct-runner output layouts before pointer creation."""
+    if not isinstance(source, torch.Tensor):
+        raise ValueError(f"{label} source must be a torch.Tensor")
+    if source.ndim != 2:
+        raise ValueError(f"{label} source must be 2D, got shape {tuple(source.shape)}")
+    rows = int(source.shape[0])
+    if not 0 <= rows <= int(max_rows):
+        raise ValueError(
+            f"{label} source rows={rows} exceeds compiled max_rows={int(max_rows)}"
+        )
+    if not isinstance(output, torch.Tensor):
+        raise ValueError(f"{label} output must be a torch.Tensor")
+    if output.dtype != expected_dtype:
+        raise ValueError(
+            f"{label} output dtype must be {expected_dtype}, got {output.dtype}"
+        )
+    if output.device != source.device:
+        raise ValueError(
+            f"{label} output must reside on the source device {source.device}, "
+            f"got {output.device}"
+        )
+    if tuple(output.shape) != (rows, int(n)):
+        raise ValueError(
+            f"{label} output must have shape {(rows, int(n))}, "
+            f"got {tuple(output.shape)}"
+        )
+    if (
+        not output.is_contiguous()
+        or output.stride(-1) != 1
+        or (rows > 1 and output.stride(0) != int(n))
+    ):
+        raise ValueError(
+            f"{label} output must be a dense contiguous ({rows}, {int(n)}) tensor"
+        )
+    if not hasattr(output, "fake_mode") and output.device.type != "meta":
+        required_bytes = rows * int(n) * output.element_size()
+        avail_bytes = (
+            output.untyped_storage().nbytes()
+            - output.storage_offset() * output.element_size()
+        )
+        if required_bytes > 0 and avail_bytes < required_bytes:
+            raise ValueError(
+                f"{label} output storage is undersized: needs {required_bytes} bytes, "
+                f"available {avail_bytes}"
+            )
+        if (
+            output.numel() > 0
+            and int(required_align) > 1
+            and int(output.data_ptr()) % int(required_align) != 0
+        ):
+            raise ValueError(
+                f"{label} output requires {int(required_align)}-byte alignment"
+            )
+
+
 def mxfp8_tc_gemv_dynamic_smem_bytes(
     warps: int,
     max_rows: int,
@@ -695,6 +770,8 @@ class MXFP8MultiRowTCGemvKernel:
         rope_dim: int = 64,
         use_pdl: bool = False,
         use_dsmem: bool = False,
+        *,
+        output_dtype: str = "bfloat16",
     ):
         self.n = int(n)
         self.in_features = int(in_features)
@@ -729,6 +806,11 @@ class MXFP8MultiRowTCGemvKernel:
                     f"MXFP8 TC-GEMV fused RoPE requires positive even n so rotary pairs are complete, got n={self.n}"
                 )
         self.nope_dim = self.rope_head_dim - self.rope_dim
+        normalized_output_dtype = _normalize_mxfp8_output_dtype(output_dtype)
+        if normalized_output_dtype == "float32" and self.rope_head_dim != 0:
+            raise ValueError("MXFP8 TC-GEMV fused RoPE requires bfloat16 output")
+        self.output_dtype = normalized_output_dtype
+        self.output_is_fp32 = normalized_output_dtype == "float32"
         self.n_tiles = self.n_per_cta // 16
         self.k_blocks4 = (self.k // 32 + 3) // 4
         if self.in_features % 16 != 0 or self.in_features > self.k:
@@ -912,7 +994,22 @@ class MXFP8MultiRowTCGemvKernel:
         s2: Float32,
         s3: Float32,
     ):
-        if cutlass.const_expr(self.rope_head_dim > 0):
+        if cutlass.const_expr(self.output_is_fp32):
+            f_lo = first_n + Int32(nt * 16) + group
+            f_hi = first_n + Int32(nt * 16) + group + Int32(8)
+            r0 = Int32(mt * 8) + quad * Int32(2)
+            r1 = r0 + Int32(1)
+            if f_lo < self.n:
+                if r0 < rows:
+                    out[Int64(r0) * Int64(self.n) + Int64(f_lo)] = s0
+                if r1 < rows:
+                    out[Int64(r1) * Int64(self.n) + Int64(f_lo)] = s1
+            if f_hi < self.n:
+                if r0 < rows:
+                    out[Int64(r0) * Int64(self.n) + Int64(f_hi)] = s2
+                if r1 < rows:
+                    out[Int64(r1) * Int64(self.n) + Int64(f_hi)] = s3
+        elif cutlass.const_expr(self.rope_head_dim > 0):
             f_lo = first_n + Int32(nt * 16) + group
             f_hi = first_n + Int32(nt * 16) + group + Int32(8)
             r0 = Int32(mt * 8) + quad * Int32(2)
@@ -1757,6 +1854,7 @@ def _compile_mxfp8_tc_gemv_cached(
     n_per_cta: int,
     use_pdl: bool,
     use_dsmem: bool,
+    output_dtype: str = "bfloat16",
 ):
     max_m_tiles = (int(max_rows) + 7) // 8
     active_k = mxfp8_tc_gemv_active_k(in_features, padded_k)
@@ -1764,6 +1862,11 @@ def _compile_mxfp8_tc_gemv_cached(
     n_per_cta = int(n_per_cta)
     use_pdl = bool(use_pdl)
     use_dsmem = bool(use_dsmem)
+    output_dtype = _normalize_mxfp8_output_dtype(output_dtype)
+    output_is_fp32 = output_dtype == "float32"
+    ct_out = Float32 if output_is_fp32 else BFloat16
+    out_align = 4 if output_is_fp32 else 16
+    expected_torch_out = torch.float32 if output_is_fp32 else torch.bfloat16
     kernel = MXFP8MultiRowTCGemvKernel(
         n,
         in_features,
@@ -1774,6 +1877,7 @@ def _compile_mxfp8_tc_gemv_cached(
         n_per_cta=n_per_cta,
         use_pdl=use_pdl,
         use_dsmem=use_dsmem,
+        output_dtype=output_dtype,
     )
     key = (
         int(n),
@@ -1796,9 +1900,16 @@ def _compile_mxfp8_tc_gemv_cached(
             assumed_align=w_align,
         ),
         make_ptr(Uint8, 16, cute.AddressSpace.gmem, assumed_align=16),
-        make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16),
+        make_ptr(ct_out, 16, cute.AddressSpace.gmem, assumed_align=out_align),
         make_ptr(Float32, 16, cute.AddressSpace.gmem, assumed_align=16),
         make_ptr(Uint32, 16, cute.AddressSpace.gmem, assumed_align=4),
+    )
+    spec = (
+        KernelCompileSpec.from_key("gemm.blockscaled.mxfp8_tc_gemv", 20, key)
+        if not output_is_fp32
+        else KernelCompileSpec.from_key(
+            "gemm.blockscaled.mxfp8_tc_gemv_fp32", 1, key
+        )
     )
     with torch.cuda.device(ordinal):
         raw = b12x_compile(
@@ -1807,9 +1918,7 @@ def _compile_mxfp8_tc_gemv_cached(
             Int32(1),
             Int64(in_features),
             current_cuda_stream(),
-            compile_spec=KernelCompileSpec.from_key(
-                "gemm.blockscaled.mxfp8_tc_gemv", 20, key
-            ),
+            compile_spec=spec,
         )
 
     partials_bytes = mxfp8_tc_gemv_partials_bytes(
@@ -1820,7 +1929,9 @@ def _compile_mxfp8_tc_gemv_cached(
         max_m_tiles * 8, n, split_k, n_per_cta
     )
     require_w_align32 = kernel.pair_steps > 0 and max_m_tiles == 1
-    require_out_align16 = kernel.n % 8 == 0 and max_m_tiles == 1
+    require_out_align16 = (
+        (not output_is_fp32) and kernel.n % 8 == 0 and max_m_tiles == 1
+    )
 
     def run(
         source,
@@ -1834,13 +1945,20 @@ def _compile_mxfp8_tc_gemv_cached(
         linear_scales: bool = False,
     ):
         del linear_scales
+        _validate_mxfp8_tc_gemv_output(
+            source=source,
+            output=output,
+            n=n,
+            max_rows=max_m_tiles * 8,
+            expected_dtype=expected_torch_out,
+            required_align=(
+                4 if output_is_fp32 else (16 if require_out_align16 else 2)
+            ),
+            label="MXFP8 TC-GEMV",
+        )
         if require_w_align32 and int(values.data_ptr()) % 32 != 0:
             raise ValueError(
                 "MXFP8 TC-GEMV paired 256-bit weight loads require 32-byte-aligned weight storage"
-            )
-        if require_out_align16 and int(output.data_ptr()) % 16 != 0:
-            raise ValueError(
-                "MXFP8 TC-GEMV vectorized output stores require 16-byte-aligned output storage"
             )
         cu_stream = cuda_stream_from_int_or_current(stream)
         if split_k > 1 and not use_dsmem:
@@ -1898,10 +2016,10 @@ def _compile_mxfp8_tc_gemv_cached(
                     assumed_align=16,
                 ),
                 make_ptr(
-                    BFloat16,
+                    ct_out,
                     output.data_ptr(),
                     cute.AddressSpace.gmem,
-                    assumed_align=16,
+                    assumed_align=out_align,
                 ),
                 sc_ptr,
                 fl_ptr,
@@ -1965,7 +2083,9 @@ def compile_mxfp8_tc_gemv(
     cache_hint: str = "stream",
     w11a: bool | None = None,
     w12d: bool | None = None,
+    output_dtype: str | torch.dtype = "bfloat16",
 ):
+    output_dtype = _normalize_mxfp8_output_dtype(output_dtype)
     is_sm89 = target_is_pre_hopper()
     if int(split_k) < 0:
         num_ctas = mxfp8_tc_gemv_streamk_ctas(split_k, _mxfp8_device_sm_count(ordinal))
@@ -1980,6 +2100,7 @@ def compile_mxfp8_tc_gemv(
             sm89_dequant=sm89_dequant,
             cache_hint=cache_hint,
             w12d=w12d,
+            output_dtype=output_dtype,
         )
     if (is_sm89 or int(n_per_cta) == 8) and not bool(use_dsmem):
         w11a_flag = (
@@ -1999,6 +2120,7 @@ def compile_mxfp8_tc_gemv(
             sm89_dequant=sm89_dequant,
             cache_hint=cache_hint,
             w11a=w11a_flag,
+            output_dtype=output_dtype,
         )
     resolved_pdl = (
         sm120_consumer_pdl_enabled(ordinal, env_var="B12X_MXFP8_TC_GEMV_PDL")
@@ -2036,6 +2158,7 @@ def compile_mxfp8_tc_gemv(
         n_per_cta,
         resolved_pdl,
         resolved_dsmem,
+        output_dtype=output_dtype,
     )
     if resolved_dsmem:
         active_k = mxfp8_tc_gemv_active_k(in_features, padded_k)
@@ -2069,6 +2192,7 @@ def compile_mxfp8_tc_gemv(
                     n_per_cta,
                     resolved_pdl,
                     False,
+                    output_dtype=output_dtype,
                 )
             from b12x.preparation.types import CandidateResourceIneligibleError
 
@@ -2917,6 +3041,8 @@ class SM89MXFP8MultiRowTCGemvKernel:
         sm89_dequant: str = "f32",
         cache_hint: str = "stream",
         w11a: bool = True,
+        *,
+        output_dtype: str = "bfloat16",
     ):
         self.n = int(n)
         self.in_features = int(in_features)
@@ -2951,6 +3077,11 @@ class SM89MXFP8MultiRowTCGemvKernel:
                     f"MXFP8 TC-GEMV fused RoPE requires positive even n so rotary pairs are complete, got n={self.n}"
                 )
         self.nope_dim = self.rope_head_dim - self.rope_dim
+        normalized_output_dtype = _normalize_mxfp8_output_dtype(output_dtype)
+        if normalized_output_dtype == "float32" and self.rope_head_dim != 0:
+            raise ValueError("MXFP8 TC-GEMV fused RoPE requires bfloat16 output")
+        self.output_dtype = normalized_output_dtype
+        self.output_is_fp32 = normalized_output_dtype == "float32"
         self.n_tiles = 1 if self.n_per_cta <= 16 else self.n_per_cta // 16
         self.max_rows = (
             int(max_rows)
@@ -5275,24 +5406,38 @@ class SM89MXFP8MultiRowTCGemvKernel:
                                 t2 = t2 + partials[(wbase + 2) * _LANES + lane]
                                 t3 = t3 + partials[(wbase + 3) * _LANES + lane]
                         r_lo = Int32(mt * 16) + group
-                        b0, b1 = self._maybe_rope_pair(
-                            t0, t1, f0, r_lo, rows, in_rope, cos_sin
-                        )
-                        if r_lo < rows:
-                            if f0 < Int32(self.n):
-                                out[Int64(r_lo) * Int64(self.n) + Int64(f0)] = b0
-                            if f1 < Int32(self.n):
-                                out[Int64(r_lo) * Int64(self.n) + Int64(f1)] = b1
-                        if cutlass.const_expr(self.max_rows > mt * 16 + 8):
-                            r_hi = r_lo + Int32(8)
-                            b2, b3 = self._maybe_rope_pair(
-                                t2, t3, f0, r_hi, rows, in_rope, cos_sin
-                            )
-                            if r_hi < rows:
+                        if cutlass.const_expr(self.output_is_fp32):
+                            if r_lo < rows:
                                 if f0 < Int32(self.n):
-                                    out[Int64(r_hi) * Int64(self.n) + Int64(f0)] = b2
+                                    out[Int64(r_lo) * Int64(self.n) + Int64(f0)] = t0
                                 if f1 < Int32(self.n):
-                                    out[Int64(r_hi) * Int64(self.n) + Int64(f1)] = b3
+                                    out[Int64(r_lo) * Int64(self.n) + Int64(f1)] = t1
+                            if cutlass.const_expr(self.max_rows > mt * 16 + 8):
+                                r_hi = r_lo + Int32(8)
+                                if r_hi < rows:
+                                    if f0 < Int32(self.n):
+                                        out[Int64(r_hi) * Int64(self.n) + Int64(f0)] = t2
+                                    if f1 < Int32(self.n):
+                                        out[Int64(r_hi) * Int64(self.n) + Int64(f1)] = t3
+                        else:
+                            b0, b1 = self._maybe_rope_pair(
+                                t0, t1, f0, r_lo, rows, in_rope, cos_sin
+                            )
+                            if r_lo < rows:
+                                if f0 < Int32(self.n):
+                                    out[Int64(r_lo) * Int64(self.n) + Int64(f0)] = b0
+                                if f1 < Int32(self.n):
+                                    out[Int64(r_lo) * Int64(self.n) + Int64(f1)] = b1
+                            if cutlass.const_expr(self.max_rows > mt * 16 + 8):
+                                r_hi = r_lo + Int32(8)
+                                b2, b3 = self._maybe_rope_pair(
+                                    t2, t3, f0, r_hi, rows, in_rope, cos_sin
+                                )
+                                if r_hi < rows:
+                                    if f0 < Int32(self.n):
+                                        out[Int64(r_hi) * Int64(self.n) + Int64(f0)] = b2
+                                    if f1 < Int32(self.n):
+                                        out[Int64(r_hi) * Int64(self.n) + Int64(f1)] = b3
             else:
                 for nt in cutlass.range_constexpr(self.n_tiles):
                     in_rope = False
@@ -5323,19 +5468,25 @@ class SM89MXFP8MultiRowTCGemvKernel:
                                     first_n + nt * 16 + group + (8 if e >= 2 else 0)
                                 )
                                 row = Int32(mt * 8) + quad * 2 + (e % 2)
-                                bf_val = self._maybe_rope(
-                                    total,
-                                    feature,
-                                    row,
-                                    rows,
-                                    is_odd,
-                                    in_rope,
-                                    cos_sin,
-                                )
-                                if feature < self.n and row < rows:
-                                    out[
-                                        Int64(row) * Int64(self.n) + Int64(feature)
-                                    ] = bf_val
+                                if cutlass.const_expr(self.output_is_fp32):
+                                    if feature < self.n and row < rows:
+                                        out[
+                                            Int64(row) * Int64(self.n) + Int64(feature)
+                                        ] = total
+                                else:
+                                    bf_val = self._maybe_rope(
+                                        total,
+                                        feature,
+                                        row,
+                                        rows,
+                                        is_odd,
+                                        in_rope,
+                                        cos_sin,
+                                    )
+                                    if feature < self.n and row < rows:
+                                        out[
+                                            Int64(row) * Int64(self.n) + Int64(feature)
+                                        ] = bf_val
         else:
             tile_elems = self.n_tiles * self.max_m_tiles * 128
             scratch_base = Int64(scratch.toint())
@@ -5411,28 +5562,42 @@ class SM89MXFP8MultiRowTCGemvKernel:
                                 s2 = s2 + v2
                                 s3 = s3 + v3
                             r_lo = Int32(mt * 16) + group
-                            b0, b1 = self._maybe_rope_pair(
-                                s0, s1, f0, r_lo, rows, in_rope, cos_sin
-                            )
-                            if r_lo < rows:
-                                if f0 < Int32(self.n):
-                                    out[Int64(r_lo) * Int64(self.n) + Int64(f0)] = b0
-                                if f1 < Int32(self.n):
-                                    out[Int64(r_lo) * Int64(self.n) + Int64(f1)] = b1
-                            if cutlass.const_expr(self.max_rows > mt * 16 + 8):
-                                r_hi = r_lo + Int32(8)
-                                b2, b3 = self._maybe_rope_pair(
-                                    s2, s3, f0, r_hi, rows, in_rope, cos_sin
-                                )
-                                if r_hi < rows:
+                            if cutlass.const_expr(self.output_is_fp32):
+                                if r_lo < rows:
                                     if f0 < Int32(self.n):
-                                        out[
-                                            Int64(r_hi) * Int64(self.n) + Int64(f0)
-                                        ] = b2
+                                        out[Int64(r_lo) * Int64(self.n) + Int64(f0)] = s0
                                     if f1 < Int32(self.n):
-                                        out[
-                                            Int64(r_hi) * Int64(self.n) + Int64(f1)
-                                        ] = b3
+                                        out[Int64(r_lo) * Int64(self.n) + Int64(f1)] = s1
+                                if cutlass.const_expr(self.max_rows > mt * 16 + 8):
+                                    r_hi = r_lo + Int32(8)
+                                    if r_hi < rows:
+                                        if f0 < Int32(self.n):
+                                            out[Int64(r_hi) * Int64(self.n) + Int64(f0)] = s2
+                                        if f1 < Int32(self.n):
+                                            out[Int64(r_hi) * Int64(self.n) + Int64(f1)] = s3
+                            else:
+                                b0, b1 = self._maybe_rope_pair(
+                                    s0, s1, f0, r_lo, rows, in_rope, cos_sin
+                                )
+                                if r_lo < rows:
+                                    if f0 < Int32(self.n):
+                                        out[Int64(r_lo) * Int64(self.n) + Int64(f0)] = b0
+                                    if f1 < Int32(self.n):
+                                        out[Int64(r_lo) * Int64(self.n) + Int64(f1)] = b1
+                                if cutlass.const_expr(self.max_rows > mt * 16 + 8):
+                                    r_hi = r_lo + Int32(8)
+                                    b2, b3 = self._maybe_rope_pair(
+                                        s2, s3, f0, r_hi, rows, in_rope, cos_sin
+                                    )
+                                    if r_hi < rows:
+                                        if f0 < Int32(self.n):
+                                            out[
+                                                Int64(r_hi) * Int64(self.n) + Int64(f0)
+                                            ] = b2
+                                        if f1 < Int32(self.n):
+                                            out[
+                                                Int64(r_hi) * Int64(self.n) + Int64(f1)
+                                            ] = b3
                 else:
                     for nt in cutlass.range_constexpr(self.n_tiles):
                         in_rope = False
@@ -5461,36 +5626,56 @@ class SM89MXFP8MultiRowTCGemvKernel:
                                 f_hi = first_n + nt * 16 + group + 8
                                 r0 = Int32(mt * 8) + quad * 2
                                 r1 = r0 + 1
-                                b0 = self._maybe_rope(
-                                    s0, f_lo, r0, rows, is_odd, in_rope, cos_sin
-                                )
-                                b1 = self._maybe_rope(
-                                    s1, f_lo, r1, rows, is_odd, in_rope, cos_sin
-                                )
-                                b2 = self._maybe_rope(
-                                    s2, f_hi, r0, rows, is_odd, in_rope, cos_sin
-                                )
-                                b3 = self._maybe_rope(
-                                    s3, f_hi, r1, rows, is_odd, in_rope, cos_sin
-                                )
-                                if f_lo < self.n:
-                                    if r0 < rows:
-                                        out[
-                                            Int64(r0) * Int64(self.n) + Int64(f_lo)
-                                        ] = b0
-                                    if r1 < rows:
-                                        out[
-                                            Int64(r1) * Int64(self.n) + Int64(f_lo)
-                                        ] = b1
-                                if f_hi < self.n:
-                                    if r0 < rows:
-                                        out[
-                                            Int64(r0) * Int64(self.n) + Int64(f_hi)
-                                        ] = b2
-                                    if r1 < rows:
-                                        out[
-                                            Int64(r1) * Int64(self.n) + Int64(f_hi)
-                                        ] = b3
+                                if cutlass.const_expr(self.output_is_fp32):
+                                    if f_lo < self.n:
+                                        if r0 < rows:
+                                            out[
+                                                Int64(r0) * Int64(self.n) + Int64(f_lo)
+                                            ] = s0
+                                        if r1 < rows:
+                                            out[
+                                                Int64(r1) * Int64(self.n) + Int64(f_lo)
+                                            ] = s1
+                                    if f_hi < self.n:
+                                        if r0 < rows:
+                                            out[
+                                                Int64(r0) * Int64(self.n) + Int64(f_hi)
+                                            ] = s2
+                                        if r1 < rows:
+                                            out[
+                                                Int64(r1) * Int64(self.n) + Int64(f_hi)
+                                            ] = s3
+                                else:
+                                    b0 = self._maybe_rope(
+                                        s0, f_lo, r0, rows, is_odd, in_rope, cos_sin
+                                    )
+                                    b1 = self._maybe_rope(
+                                        s1, f_lo, r1, rows, is_odd, in_rope, cos_sin
+                                    )
+                                    b2 = self._maybe_rope(
+                                        s2, f_hi, r0, rows, is_odd, in_rope, cos_sin
+                                    )
+                                    b3 = self._maybe_rope(
+                                        s3, f_hi, r1, rows, is_odd, in_rope, cos_sin
+                                    )
+                                    if f_lo < self.n:
+                                        if r0 < rows:
+                                            out[
+                                                Int64(r0) * Int64(self.n) + Int64(f_lo)
+                                            ] = b0
+                                        if r1 < rows:
+                                            out[
+                                                Int64(r1) * Int64(self.n) + Int64(f_lo)
+                                            ] = b1
+                                    if f_hi < self.n:
+                                        if r0 < rows:
+                                            out[
+                                                Int64(r0) * Int64(self.n) + Int64(f_hi)
+                                            ] = b2
+                                        if r1 < rows:
+                                            out[
+                                                Int64(r1) * Int64(self.n) + Int64(f_hi)
+                                            ] = b3
                 cute.arch.sync_threads()
                 if Int32(tid) == 0:
                     _st_global_release_u32(flag_addr, Uint32(0))
@@ -5520,6 +5705,8 @@ class MXFP8StreamKTCGemvKernel:
         sm89_dequant: str = "f32",
         cache_hint: str = "stream",
         w12d: bool = False,
+        *,
+        output_dtype: str = "bfloat16",
     ):
         self.n = int(n)
         self.in_features = int(in_features)
@@ -5555,6 +5742,11 @@ class MXFP8StreamKTCGemvKernel:
                     "MXFP8 Stream-K fused RoPE requires positive even n"
                 )
         self.nope_dim = self.rope_head_dim - self.rope_dim
+        normalized_output_dtype = _normalize_mxfp8_output_dtype(output_dtype)
+        if normalized_output_dtype == "float32" and self.rope_head_dim != 0:
+            raise ValueError("MXFP8 TC-GEMV fused RoPE requires bfloat16 output")
+        self.output_dtype = normalized_output_dtype
+        self.output_is_fp32 = normalized_output_dtype == "float32"
         self.max_m_tiles = (self.max_rows + 15) // 16
         self._is_sm89 = target_is_pre_hopper()
         self._w12d = bool(w12d) and self._is_sm89
@@ -6160,24 +6352,38 @@ class MXFP8StreamKTCGemvKernel:
                                 t2 = t2 + partials[(wbase + 2) * _LANES + lane]
                                 t3 = t3 + partials[(wbase + 3) * _LANES + lane]
                         r_lo = Int32(mt * 16) + group
-                        b0, b1 = self._maybe_rope_pair(
-                            t0, t1, f0, r_lo, rows, in_rope, cos_sin
-                        )
-                        if r_lo < rows:
-                            if f0 < Int32(self.n):
-                                out[Int64(r_lo) * Int64(self.n) + Int64(f0)] = b0
-                            if f1 < Int32(self.n):
-                                out[Int64(r_lo) * Int64(self.n) + Int64(f1)] = b1
-                        if cutlass.const_expr(self.max_rows > mt * 16 + 8):
-                            r_hi = r_lo + Int32(8)
-                            b2, b3 = self._maybe_rope_pair(
-                                t2, t3, f0, r_hi, rows, in_rope, cos_sin
-                            )
-                            if r_hi < rows:
+                        if cutlass.const_expr(self.output_is_fp32):
+                            if r_lo < rows:
                                 if f0 < Int32(self.n):
-                                    out[Int64(r_hi) * Int64(self.n) + Int64(f0)] = b2
+                                    out[Int64(r_lo) * Int64(self.n) + Int64(f0)] = t0
                                 if f1 < Int32(self.n):
-                                    out[Int64(r_hi) * Int64(self.n) + Int64(f1)] = b3
+                                    out[Int64(r_lo) * Int64(self.n) + Int64(f1)] = t1
+                            if cutlass.const_expr(self.max_rows > mt * 16 + 8):
+                                r_hi = r_lo + Int32(8)
+                                if r_hi < rows:
+                                    if f0 < Int32(self.n):
+                                        out[Int64(r_hi) * Int64(self.n) + Int64(f0)] = t2
+                                    if f1 < Int32(self.n):
+                                        out[Int64(r_hi) * Int64(self.n) + Int64(f1)] = t3
+                        else:
+                            b0, b1 = self._maybe_rope_pair(
+                                t0, t1, f0, r_lo, rows, in_rope, cos_sin
+                            )
+                            if r_lo < rows:
+                                if f0 < Int32(self.n):
+                                    out[Int64(r_lo) * Int64(self.n) + Int64(f0)] = b0
+                                if f1 < Int32(self.n):
+                                    out[Int64(r_lo) * Int64(self.n) + Int64(f1)] = b1
+                            if cutlass.const_expr(self.max_rows > mt * 16 + 8):
+                                r_hi = r_lo + Int32(8)
+                                b2, b3 = self._maybe_rope_pair(
+                                    t2, t3, f0, r_hi, rows, in_rope, cos_sin
+                                )
+                                if r_hi < rows:
+                                    if f0 < Int32(self.n):
+                                        out[Int64(r_hi) * Int64(self.n) + Int64(f0)] = b2
+                                    if f1 < Int32(self.n):
+                                        out[Int64(r_hi) * Int64(self.n) + Int64(f1)] = b3
             else:
                 if contrib == Int32(1):
                     for mt in cutlass.range_constexpr(self.max_m_tiles):
@@ -6210,24 +6416,38 @@ class MXFP8StreamKTCGemvKernel:
                                     t2 = t2 + partials[(wbase + 2) * _LANES + lane]
                                     t3 = t3 + partials[(wbase + 3) * _LANES + lane]
                             r_lo = Int32(mt * 16) + group
-                            b0, b1 = self._maybe_rope_pair(
-                                t0, t1, f0, r_lo, rows, in_rope, cos_sin
-                            )
-                            if r_lo < rows:
-                                if f0 < Int32(self.n):
-                                    out[Int64(r_lo) * Int64(self.n) + Int64(f0)] = b0
-                                if f1 < Int32(self.n):
-                                    out[Int64(r_lo) * Int64(self.n) + Int64(f1)] = b1
-                            if cutlass.const_expr(self.max_rows > mt * 16 + 8):
-                                r_hi = r_lo + Int32(8)
-                                b2, b3 = self._maybe_rope_pair(
-                                    t2, t3, f0, r_hi, rows, in_rope, cos_sin
-                                )
-                                if r_hi < rows:
+                            if cutlass.const_expr(self.output_is_fp32):
+                                if r_lo < rows:
                                     if f0 < Int32(self.n):
-                                        out[Int64(r_hi) * Int64(self.n) + Int64(f0)] = b2
+                                        out[Int64(r_lo) * Int64(self.n) + Int64(f0)] = t0
                                     if f1 < Int32(self.n):
-                                        out[Int64(r_hi) * Int64(self.n) + Int64(f1)] = b3
+                                        out[Int64(r_lo) * Int64(self.n) + Int64(f1)] = t1
+                                if cutlass.const_expr(self.max_rows > mt * 16 + 8):
+                                    r_hi = r_lo + Int32(8)
+                                    if r_hi < rows:
+                                        if f0 < Int32(self.n):
+                                            out[Int64(r_hi) * Int64(self.n) + Int64(f0)] = t2
+                                        if f1 < Int32(self.n):
+                                            out[Int64(r_hi) * Int64(self.n) + Int64(f1)] = t3
+                            else:
+                                b0, b1 = self._maybe_rope_pair(
+                                    t0, t1, f0, r_lo, rows, in_rope, cos_sin
+                                )
+                                if r_lo < rows:
+                                    if f0 < Int32(self.n):
+                                        out[Int64(r_lo) * Int64(self.n) + Int64(f0)] = b0
+                                    if f1 < Int32(self.n):
+                                        out[Int64(r_lo) * Int64(self.n) + Int64(f1)] = b1
+                                if cutlass.const_expr(self.max_rows > mt * 16 + 8):
+                                    r_hi = r_lo + Int32(8)
+                                    b2, b3 = self._maybe_rope_pair(
+                                        t2, t3, f0, r_hi, rows, in_rope, cos_sin
+                                    )
+                                    if r_hi < rows:
+                                        if f0 < Int32(self.n):
+                                            out[Int64(r_hi) * Int64(self.n) + Int64(f0)] = b2
+                                        if f1 < Int32(self.n):
+                                            out[Int64(r_hi) * Int64(self.n) + Int64(f1)] = b3
                 else:
                     slot = cid - first_cta
                     sbase = (
@@ -6306,24 +6526,38 @@ class MXFP8StreamKTCGemvKernel:
                                     s3 = s3 + v3
                                     sp = sp + Int32(1)
                                 r_lo = Int32(mt * 16) + group
-                                b0, b1 = self._maybe_rope_pair(
-                                    s0, s1, f0, r_lo, rows, in_rope, cos_sin
-                                )
-                                if r_lo < rows:
-                                    if f0 < Int32(self.n):
-                                        out[Int64(r_lo) * Int64(self.n) + Int64(f0)] = b0
-                                    if f1 < Int32(self.n):
-                                        out[Int64(r_lo) * Int64(self.n) + Int64(f1)] = b1
-                                if cutlass.const_expr(self.max_rows > mt * 16 + 8):
-                                    r_hi = r_lo + Int32(8)
-                                    b2, b3 = self._maybe_rope_pair(
-                                        s2, s3, f0, r_hi, rows, in_rope, cos_sin
-                                    )
-                                    if r_hi < rows:
+                                if cutlass.const_expr(self.output_is_fp32):
+                                    if r_lo < rows:
                                         if f0 < Int32(self.n):
-                                            out[Int64(r_hi) * Int64(self.n) + Int64(f0)] = b2
+                                            out[Int64(r_lo) * Int64(self.n) + Int64(f0)] = s0
                                         if f1 < Int32(self.n):
-                                            out[Int64(r_hi) * Int64(self.n) + Int64(f1)] = b3
+                                            out[Int64(r_lo) * Int64(self.n) + Int64(f1)] = s1
+                                    if cutlass.const_expr(self.max_rows > mt * 16 + 8):
+                                        r_hi = r_lo + Int32(8)
+                                        if r_hi < rows:
+                                            if f0 < Int32(self.n):
+                                                out[Int64(r_hi) * Int64(self.n) + Int64(f0)] = s2
+                                            if f1 < Int32(self.n):
+                                                out[Int64(r_hi) * Int64(self.n) + Int64(f1)] = s3
+                                else:
+                                    b0, b1 = self._maybe_rope_pair(
+                                        s0, s1, f0, r_lo, rows, in_rope, cos_sin
+                                    )
+                                    if r_lo < rows:
+                                        if f0 < Int32(self.n):
+                                            out[Int64(r_lo) * Int64(self.n) + Int64(f0)] = b0
+                                        if f1 < Int32(self.n):
+                                            out[Int64(r_lo) * Int64(self.n) + Int64(f1)] = b1
+                                    if cutlass.const_expr(self.max_rows > mt * 16 + 8):
+                                        r_hi = r_lo + Int32(8)
+                                        b2, b3 = self._maybe_rope_pair(
+                                            s2, s3, f0, r_hi, rows, in_rope, cos_sin
+                                        )
+                                        if r_hi < rows:
+                                            if f0 < Int32(self.n):
+                                                out[Int64(r_hi) * Int64(self.n) + Int64(f0)] = b2
+                                            if f1 < Int32(self.n):
+                                                out[Int64(r_hi) * Int64(self.n) + Int64(f1)] = b3
                         cute.arch.sync_threads()
                         if Int32(tid) == 0:
                             _st_global_release_u32(flag_addr, Uint32(0))
@@ -6347,6 +6581,7 @@ def _compile_sm89_mxfp8_tc_gemv_cached(
     sm89_dequant: str = "f32",
     cache_hint: str = "stream",
     w11a: bool = False,
+    output_dtype: str = "bfloat16",
 ):
     n_per_cta = int(n_per_cta)
     compiled_max_rows = ((int(max_rows) + 7) // 8) * 8
@@ -6360,6 +6595,11 @@ def _compile_sm89_mxfp8_tc_gemv_cached(
     sm89_dequant = str(sm89_dequant)
     cache_hint = str(cache_hint)
     w11a_flag = bool(w11a)
+    output_dtype = _normalize_mxfp8_output_dtype(output_dtype)
+    output_is_fp32 = output_dtype == "float32"
+    ct_out = Float32 if output_is_fp32 else BFloat16
+    out_align = 4 if output_is_fp32 else 16
+    expected_torch_out = torch.float32 if output_is_fp32 else torch.bfloat16
     kernel = SM89MXFP8MultiRowTCGemvKernel(
         n,
         in_features,
@@ -6372,6 +6612,7 @@ def _compile_sm89_mxfp8_tc_gemv_cached(
         sm89_dequant=sm89_dequant,
         cache_hint=cache_hint,
         w11a=w11a_flag,
+        output_dtype=output_dtype,
     )
     partials_bytes = mxfp8_tc_gemv_partials_bytes(
         compiled_max_rows, n, split_k, n_per_cta
@@ -6397,9 +6638,16 @@ def _compile_sm89_mxfp8_tc_gemv_cached(
         make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16),
         make_ptr(Uint8, 16, cute.AddressSpace.gmem, assumed_align=16),
         make_ptr(Uint8, 16, cute.AddressSpace.gmem, assumed_align=16),
-        make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16),
+        make_ptr(ct_out, 16, cute.AddressSpace.gmem, assumed_align=out_align),
         make_ptr(Float32, 16, cute.AddressSpace.gmem, assumed_align=16),
         make_ptr(Uint32, 16, cute.AddressSpace.gmem, assumed_align=4),
+    )
+    spec = (
+        KernelCompileSpec.from_key("gemm.blockscaled.mxfp8_tc_gemv_sm89", 14, key)
+        if not output_is_fp32
+        else KernelCompileSpec.from_key(
+            "gemm.blockscaled.mxfp8_tc_gemv_sm89_fp32", 1, key
+        )
     )
     with torch.cuda.device(ordinal):
         raw = b12x_compile(
@@ -6409,9 +6657,7 @@ def _compile_sm89_mxfp8_tc_gemv_cached(
             Int64(in_features),
             Int32(0),
             current_cuda_stream(),
-            compile_spec=KernelCompileSpec.from_key(
-                "gemm.blockscaled.mxfp8_tc_gemv_sm89", 14, key
-            ),
+            compile_spec=spec,
         )
 
     def run(
@@ -6425,6 +6671,15 @@ def _compile_sm89_mxfp8_tc_gemv_cached(
         *,
         linear_scales=None,
     ):
+        _validate_mxfp8_tc_gemv_output(
+            source=source,
+            output=output,
+            n=n,
+            max_rows=compiled_max_rows,
+            expected_dtype=expected_torch_out,
+            required_align=4 if output_is_fp32 else 2,
+            label="MXFP8 TC-GEMV",
+        )
         cu_stream = cuda_stream_from_int_or_current(stream)
         if split_k > 1:
             if scratch is None:
@@ -6476,10 +6731,10 @@ def _compile_sm89_mxfp8_tc_gemv_cached(
                     assumed_align=16,
                 ),
                 make_ptr(
-                    BFloat16,
+                    ct_out,
                     output.data_ptr(),
                     cute.AddressSpace.gmem,
-                    assumed_align=16,
+                    assumed_align=out_align,
                 ),
                 sc_ptr,
                 fl_ptr,
@@ -6682,6 +6937,7 @@ def _compile_mxfp8_streamk_tc_gemv_cached(
     sm89_dequant: str = "f32",
     cache_hint: str = "stream",
     w12d: bool = False,
+    output_dtype: str = "bfloat16",
 ):
     """Compile one wave-exact SM89 MXFP8StreamKTCGemvKernel (BN=8)."""
     compiled_max_rows = (
@@ -6692,6 +6948,11 @@ def _compile_mxfp8_streamk_tc_gemv_cached(
     sm89_dequant = str(sm89_dequant)
     cache_hint = str(cache_hint)
     w12d_flag = bool(w12d)
+    output_dtype = _normalize_mxfp8_output_dtype(output_dtype)
+    output_is_fp32 = output_dtype == "float32"
+    ct_out = Float32 if output_is_fp32 else BFloat16
+    out_align = 4 if output_is_fp32 else 16
+    expected_torch_out = torch.float32 if output_is_fp32 else torch.bfloat16
     kernel = MXFP8StreamKTCGemvKernel(
         n,
         in_features,
@@ -6702,6 +6963,7 @@ def _compile_mxfp8_streamk_tc_gemv_cached(
         sm89_dequant=sm89_dequant,
         cache_hint=cache_hint,
         w12d=w12d_flag,
+        output_dtype=output_dtype,
     )
     needs_bufs = kernel.max_contrib > 1
     n_blocks = (int(n) + 7) // 8
@@ -6733,9 +6995,16 @@ def _compile_mxfp8_streamk_tc_gemv_cached(
         make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16),
         make_ptr(Uint8, 16, cute.AddressSpace.gmem, assumed_align=16),
         make_ptr(Uint8, 16, cute.AddressSpace.gmem, assumed_align=16),
-        make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16),
+        make_ptr(ct_out, 16, cute.AddressSpace.gmem, assumed_align=out_align),
         make_ptr(Float32, 16, cute.AddressSpace.gmem, assumed_align=16),
         make_ptr(Uint32, 16, cute.AddressSpace.gmem, assumed_align=4),
+    )
+    spec = (
+        KernelCompileSpec.from_key("gemm.blockscaled.mxfp8_streamk_tc_gemv", 3, key)
+        if not output_is_fp32
+        else KernelCompileSpec.from_key(
+            "gemm.blockscaled.mxfp8_streamk_tc_gemv_fp32", 1, key
+        )
     )
     with torch.cuda.device(ordinal):
         raw = b12x_compile(
@@ -6745,9 +7014,7 @@ def _compile_mxfp8_streamk_tc_gemv_cached(
             Int64(in_features),
             Int32(0),
             current_cuda_stream(),
-            compile_spec=KernelCompileSpec.from_key(
-                "gemm.blockscaled.mxfp8_streamk_tc_gemv", 3, key
-            ),
+            compile_spec=spec,
         )
 
     def run(
@@ -6761,6 +7028,15 @@ def _compile_mxfp8_streamk_tc_gemv_cached(
         *,
         linear_scales=None,
     ):
+        _validate_mxfp8_tc_gemv_output(
+            source=source,
+            output=output,
+            n=n,
+            max_rows=compiled_max_rows,
+            expected_dtype=expected_torch_out,
+            required_align=4 if output_is_fp32 else 2,
+            label="MXFP8 Stream-K TC-GEMV",
+        )
         cu_stream = cuda_stream_from_int_or_current(stream)
         if needs_bufs:
             if scratch is None:
@@ -6812,10 +7088,10 @@ def _compile_mxfp8_streamk_tc_gemv_cached(
                     assumed_align=16,
                 ),
                 make_ptr(
-                    BFloat16,
+                    ct_out,
                     output.data_ptr(),
                     cute.AddressSpace.gmem,
-                    assumed_align=16,
+                    assumed_align=out_align,
                 ),
                 sc_ptr,
                 fl_ptr,
@@ -6841,7 +7117,9 @@ def compile_mxfp8_streamk_tc_gemv(
     sm89_dequant: str = "f32",
     cache_hint: str = "stream",
     w12d: bool | None = None,
+    output_dtype: str | torch.dtype = "bfloat16",
 ):
+    output_dtype = _normalize_mxfp8_output_dtype(output_dtype)
     is_sm89 = target_is_pre_hopper()
     w12d_flag = (
         (sm89_w12d_gemv_enabled() and is_sm89)
@@ -6859,6 +7137,7 @@ def compile_mxfp8_streamk_tc_gemv(
         sm89_dequant=sm89_dequant,
         cache_hint=cache_hint,
         w12d=w12d_flag,
+        output_dtype=output_dtype,
     )
 
 

@@ -32,6 +32,7 @@ class GemvQuery:
     output_aligned: bool = True
     bias_dtype: str | None = None
     alpha: float = 1.0
+    use_cta_mask: bool = False
     autotune_effort: str = field(default_factory=capture_autotune_effort)
 
     def __post_init__(self):
@@ -120,6 +121,16 @@ def validate_query(query):
             raise TypeError(f"projection {name} must be a boolean")
     if type(query.alpha) is not float or not math.isfinite(query.alpha):
         raise ValueError("projection alpha must be a finite float")
+    if type(query.use_cta_mask) is not bool:
+        raise TypeError("projection use_cta_mask must be a boolean")
+    if query.use_cta_mask:
+        from ._tensor_core import TC_SMALL_K
+
+        if not _tc_eligible(query) or query.in_features == TC_SMALL_K:
+            raise ValueError(
+                "cta-masked projection requires an eligible tensor-core GEMV shape "
+                "with K != small-K16"
+            )
 
 
 def _mma_eligible(query):
@@ -228,6 +239,14 @@ def _device_compute_capability(device) -> tuple[int, int] | None:
     ):
         return (cap[0], cap[1])
     return None
+
+
+def _masked_query_is_sm89(device) -> bool:
+    if device is not None:
+        return _device_compute_capability(device) == (8, 9)
+    from b12x._lib.sm80_pipeline import target_is_pre_hopper
+
+    return target_is_pre_hopper()
 
 
 def _preferred_split(tc_splits: tuple[int, ...], *preferred: int) -> int:
@@ -384,6 +403,10 @@ def _tc_default_split_k(query, device, tile_n: int = 16):
 
     tile_n = int(tile_n)
     cands = _tc_split_k_candidates(query, device, tile_n=tile_n)
+    if not cands:
+        raise ValueError(
+            "cta-masked projection has no bit-exact split_k reduction candidate"
+        )
     n_blocks = (query.out_features + tile_n - 1) // tile_n
     chunks = query.in_features // tc_chunk_k(query.in_features)
     sm_count = _device_sm_count(device)
@@ -428,6 +451,70 @@ def default_config(query, device):
     cc = _device_compute_capability(device)
     sm121 = cc == (12, 1)
     sm89 = cc == (8, 9)
+    if query.use_cta_mask:
+        tc_splits = _tc_split_k_candidates(query, device, tile_n=16)
+        if not tc_splits:
+            raise ValueError(
+                "cta-masked projection has no bit-exact split_k reduction candidate "
+                "for this geometry/device"
+            )
+        n_blocks = (query.out_features + 15) // 16
+        if sm89:
+            sk = _tc_default_split_k(query, device, tile_n=16)
+        elif sm121 and (
+            _sm121_medium_m_wide_tc_split2(query, sm121)
+            or _sm121_wide_lm_tc_split2(query, sm121)
+        ):
+            sk = 2 if 2 in tc_splits else tc_splits[0]
+        elif n_blocks >= 96:
+            sk = 1 if 1 in tc_splits else tc_splits[0]
+        else:
+            weight_bytes = _weight_bytes(query)
+            min_dram_ctas = (
+                96
+                if (
+                    sm_count is not None
+                    and sm_count >= 96
+                    and weight_bytes >= (1 << 20)
+                    and any(n_blocks * s >= 96 for s in tc_splits if s > 1)
+                )
+                else 0
+            )
+            sparse_wave2_max_ctas = (
+                (sm_count * 5) // 4
+                if (
+                    sm_count is not None
+                    and sm_count >= 128
+                    and any(min_dram_ctas <= n_blocks * s <= sm_count for s in tc_splits)
+                )
+                else 0
+            )
+            eligible_splits = tuple(
+                s
+                for s in tc_splits
+                if not (n_blocks >= 96 and s > 1)
+                and not (
+                    s > 1
+                    and min_dram_ctas > 0
+                    and n_blocks * s < min_dram_ctas
+                )
+                and not (
+                    sparse_wave2_max_ctas > 0
+                    and sm_count is not None
+                    and sm_count < n_blocks * s < sparse_wave2_max_ctas
+                )
+            )
+            target_ctas = max(
+                min(96, (128 if sm_count is None else sm_count) // 2), min_dram_ctas
+            )
+            if eligible_splits:
+                sk = next(
+                    (s for s in eligible_splits if n_blocks * s >= target_ctas),
+                    eligible_splits[-1],
+                )
+            else:
+                sk = 1 if 1 in tc_splits else tc_splits[0]
+        return GemvConfig(backend="tc", split_k=sk)
     if sm89 and query.alpha == 1.0:
         if (
             query.source_dtype == query.weight_dtype == "bfloat16"
@@ -656,10 +743,13 @@ def _tc_split_k_candidates(query, device=None, tile_n: int = 16):
         TC_SMALL_K,
         TC_SPLIT_K_VALUES,
         tc_chunk_k,
+        tc_masked_matches_unmasked_reduction,
         tc_warp_contig_eligible,
     )
 
     if query.in_features == TC_SMALL_K:
+        if query.use_cta_mask:
+            return ()
         return (1,)
     tile_n = int(tile_n)
     sm_count = _device_sm_count(device)
@@ -693,6 +783,23 @@ def _tc_split_k_candidates(query, device=None, tile_n: int = 16):
         and 1 not in cands
     ):
         cands.append(1)
+    if query.use_cta_mask:
+        is_sm89 = _masked_query_is_sm89(device)
+        cands = [
+            sk
+            for sk in cands
+            if tc_masked_matches_unmasked_reduction(
+                query.out_features,
+                query.in_features,
+                sk,
+                is_sm89=is_sm89,
+                bias_dtype=query.bias_dtype,
+                has_alpha=(query.alpha != 1.0),
+                use_dsmem=False,
+                max_rows=query.max_rows,
+            )
+        ]
+        return tuple(cands)
     if not cands:
         cands.append(1)
     return tuple(cands)
@@ -707,6 +814,8 @@ def validate_config(query, config, device):
 
     if not isinstance(config, GemvConfig):
         raise TypeError("projection config must be GemvConfig")
+    if getattr(query, "use_cta_mask", False) and config.backend != "tc":
+        raise ValueError("cta-masked projection requires backend='tc'")
     if config.backend != "prefill" and config.prefill_tile is not None:
         raise ValueError("prefill_tile only configures prefill projection")
     if config.backend in ("simt", "simt_n2", "simt_n4", "mixed_vector"):
@@ -808,6 +917,23 @@ def validate_config(query, config, device):
         if query.in_features == TC_SMALL_K:
             if type(config.split_k) is not int or config.split_k != 1:
                 raise ValueError("invalid split_k for small-K16 tensor-core projection")
+            if getattr(query, "use_cta_mask", False):
+                from ._tensor_core import tc_masked_matches_unmasked_reduction
+
+                if not tc_masked_matches_unmasked_reduction(
+                    query.out_features,
+                    query.in_features,
+                    config.split_k,
+                    is_sm89=_masked_query_is_sm89(device),
+                    bias_dtype=query.bias_dtype,
+                    has_alpha=(query.alpha != 1.0),
+                    use_dsmem=False,
+                    max_rows=query.max_rows,
+                ):
+                    raise ValueError(
+                        "cta-masked projection split_k reduction tree does not match the "
+                        "unmasked BF16 projection kernel"
+                    )
             return
         chunks = query.in_features // tc_chunk_k(query.in_features)
         if (
@@ -816,6 +942,23 @@ def validate_config(query, config, device):
             or chunks % config.split_k != 0
         ):
             raise ValueError("invalid split_k for tensor-core projection")
+        if getattr(query, "use_cta_mask", False) and config.backend == "tc":
+            from ._tensor_core import tc_masked_matches_unmasked_reduction
+
+            if not tc_masked_matches_unmasked_reduction(
+                query.out_features,
+                query.in_features,
+                config.split_k,
+                is_sm89=_masked_query_is_sm89(device),
+                bias_dtype=query.bias_dtype,
+                has_alpha=(query.alpha != 1.0),
+                use_dsmem=False,
+                max_rows=query.max_rows,
+            ):
+                raise ValueError(
+                    "cta-masked projection split_k reduction tree does not match the "
+                    "unmasked BF16 projection kernel"
+                )
         return
     if config.backend in ("tc_streamk", "tc_streamk_n16"):
         if not (
@@ -862,7 +1005,7 @@ def _parameters(query, device):
     sm121 = cc == (12, 1)
     sm89 = cc == (8, 9)
     w12d = sm89 and sm89_w12d_gemv_enabled()
-    backends = ["simt"]
+    backends = ["tc"] if query.use_cta_mask else ["simt"]
     sm89_simt_multi_ok = (
         sm89
         and query.alpha == 1.0
@@ -874,7 +1017,7 @@ def _parameters(query, device):
         and query.weight_contiguous
         and query.weight_aligned
     )
-    if sm89_simt_multi_ok:
+    if sm89_simt_multi_ok and not query.use_cta_mask:
         backends.extend(("simt_n2", "simt_n4"))
     w12d_simt_streamk_ok = (
         w12d
@@ -885,22 +1028,33 @@ def _parameters(query, device):
         and query.out_features <= 2048
     )
     simt_streamk_splits = ()
-    if w12d_simt_streamk_ok:
+    if w12d_simt_streamk_ok and not query.use_cta_mask:
         backends.extend(("simt_streamk", "simt_streamk_n2", "simt_streamk_n4"))
         simt_streamk_splits = (1, 2)
-    if query.source_dtype == "bfloat16" and query.weight_dtype == "float32":
+    if (
+        not query.use_cta_mask
+        and query.source_dtype == "bfloat16"
+        and query.weight_dtype == "float32"
+    ):
         backends.append("mixed_vector")
-    if _mma_eligible(query):
+    if _mma_eligible(query) and not query.use_cta_mask:
         backends.append("mma")
     tc_splits = (1,)
     tc_n8_splits = ()
     tc_streamk_splits = ()
     tc_streamk_n16_splits = ()
     if _tc_eligible(query):
-        backends.append("tc")
+        if "tc" not in backends:
+            backends.append("tc")
         tc_splits = _tc_split_k_candidates(query, device, tile_n=16)
+        if query.use_cta_mask and not tc_splits:
+            raise ValueError(
+                "cta-masked projection has no bit-exact split_k reduction candidate "
+                "for this geometry/device"
+            )
         if (
-            sm89
+            not query.use_cta_mask
+            and sm89
             and query.bias_dtype is None
             and query.alpha == 1.0
             and query.in_features != TC_SMALL_K
@@ -929,22 +1083,37 @@ def _parameters(query, device):
         for tile in candidate_prefill_tiles
         if _prefill_tile_fits_grid_y(query.out_features, tile)
     )
-    if _prefill_eligible(query) and prefill_tiles:
+    if _prefill_eligible(query) and prefill_tiles and not query.use_cta_mask:
         backends.append("prefill")
-    if _torch_eligible(query):
+    if _torch_eligible(query) and not query.use_cta_mask:
         backends.append("torch")
-    split_values = tuple(
-        dict.fromkeys(
-            (
-                1,
-                *tc_splits,
-                *tc_n8_splits,
-                *tc_streamk_splits,
-                *tc_streamk_n16_splits,
-                *simt_streamk_splits,
+    if query.use_cta_mask:
+        prefill_tiles = (None,)
+    if query.use_cta_mask:
+        split_values = tuple(
+            dict.fromkeys(
+                (
+                    *tc_splits,
+                    *tc_n8_splits,
+                    *tc_streamk_splits,
+                    *tc_streamk_n16_splits,
+                    *simt_streamk_splits,
+                )
             )
         )
-    )
+    else:
+        split_values = tuple(
+            dict.fromkeys(
+                (
+                    1,
+                    *tc_splits,
+                    *tc_n8_splits,
+                    *tc_streamk_splits,
+                    *tc_streamk_n16_splits,
+                    *simt_streamk_splits,
+                )
+            )
+        )
     sm89_allow_rpt16 = (
         sm89
         and query.alpha == 1.0
@@ -1220,7 +1389,7 @@ def _parameters(query, device):
 
 TUNING = TuningContract(
     component_id="gemm.bf16_gemv",
-    query_schema_version=24,
+    query_schema_version=25,
     config_schema_version=26,
     query_fields=frozenset(field.name for field in fields(GemvQuery)),
     config_fields=frozenset(field.name for field in fields(GemvConfig)),

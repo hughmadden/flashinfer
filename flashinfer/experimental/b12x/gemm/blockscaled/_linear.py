@@ -38,6 +38,7 @@ from ._iq2_xs import (
     pack_nrv2_weight,
     pack_nrv3_weight,
 )
+from ._preparation import resolve_blockscaled_output_dtype
 
 
 @dataclass(frozen=True)
@@ -982,12 +983,26 @@ def mxfp8_linear(
     else:
         if source_2d.dtype not in (torch.bfloat16, torch.float16):
             raise ValueError(f"source dtype must be bf16/fp16, got {source_2d.dtype}")
-        resolved_out_dtype = source_2d.dtype if out_dtype is None else out_dtype
-        if resolved_out_dtype != source_2d.dtype:
-            raise ValueError(
-                "plain MXFP8 output dtype must match the BF16/FP16 source dtype"
+        if source_2d.dtype == torch.bfloat16:
+            resolved_out_dtype = resolve_blockscaled_output_dtype(
+                is_mxfp8_bf16=True,
+                out_dtype=out_dtype,
+                out=None,
+                plan=plan,
             )
-    _output_dtype_name(resolved_out_dtype)
+        else:
+            resolved_out_dtype = source_2d.dtype if out_dtype is None else out_dtype
+            if resolved_out_dtype != source_2d.dtype:
+                raise ValueError(
+                    "plain MXFP8 output dtype must match the BF16/FP16 source dtype "
+                    "(BF16 source also admits float32)"
+                )
+    if not (
+        not prequantized
+        and source_2d.dtype == torch.bfloat16
+        and resolved_out_dtype == torch.float32
+    ):
+        _output_dtype_name(resolved_out_dtype)
 
     if not prequantized and source_2d.dtype == torch.bfloat16:
         return blockscaled_mm(
@@ -996,7 +1011,7 @@ def mxfp8_linear(
             plan=plan,
             expected_m=expected_m,
             bias=bias,
-            out_dtype=resolved_out_dtype,
+            out_dtype=out_dtype,
             stream=stream,
         )
 
@@ -1178,12 +1193,23 @@ def blockscaled_mm(
             options.setdefault("activation_global_scale", rhs.activation_global_scale)
         bias = options.pop("bias", None)
         out_dtype = options.pop("out_dtype", None)
-        if out_dtype not in (None, torch.bfloat16):
-            raise ValueError("BF16 blockscaled linear output must be BF16")
+        is_mxfp8_bf16 = isinstance(rhs, MXFP8LinearWeight)
+        resolved_out_dtype = resolve_blockscaled_output_dtype(
+            is_mxfp8_bf16=is_mxfp8_bf16,
+            out_dtype=out_dtype,
+            out=out,
+            plan=plan,
+        )
+        if plan is None and out is None and resolved_out_dtype == torch.float32:
+            out = torch.empty(
+                (*lhs.shape[:-1], rhs.out_features),
+                dtype=torch.float32,
+                device=lhs.device,
+            )
         _validate_bias(
             bias,
             out_features=rhs.out_features,
-            out_dtype=torch.bfloat16,
+            out_dtype=resolved_out_dtype,
             device=lhs.device,
         )
         if bias is not None and out is not None:

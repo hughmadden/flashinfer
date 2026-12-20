@@ -7,6 +7,7 @@ import torch
 from b12x.preparation import Plan
 from b12x.preparation.types import plan_from_handle, require_prepared
 from b12x._lib.utils.device import cuda_stream_to_int
+from ._preparation import resolve_blockscaled_output_dtype
 
 
 def _execute(
@@ -40,9 +41,21 @@ def _execute(
                 padded_in_features=values.shape[-1]
                 * (2 if values.dtype == torch.uint8 else 1),
                 out_features=values.shape[0],
+                output_dtype=(
+                    str(out.dtype).removeprefix("torch.")
+                    if out is not None
+                    else "bfloat16"
+                ),
                 global_scale_kind=global_scale_kind,
                 expected_m=expected_m,
-                activation_mode="a16" if required_mode == "a16" else "auto",
+                activation_mode=(
+                    "a16"
+                    if (
+                        required_mode == "a16"
+                        or (out is not None and out.dtype == torch.float32)
+                    )
+                    else "auto"
+                ),
                 activation_scale_available=activation_scale is not None,
                 source_contiguous=source.is_contiguous(),
                 source_aligned=(
@@ -84,8 +97,17 @@ def _execute(
     )
 
 
-def _metadata(source, values):
-    return source.new_empty((*source.shape[:-1], values.shape[0]), dtype=torch.bfloat16)
+def _metadata(source, values, plan_handle=0):
+    declaration = plan_from_handle(plan_handle) if plan_handle != 0 else None
+    if declaration is None:
+        dtype = torch.bfloat16
+    else:
+        recipe = getattr(declaration.query, "recipe", None)
+        dtype = resolve_blockscaled_output_dtype(
+            is_mxfp8_bf16=(recipe == "mxfp8"),
+            plan=declaration,
+        )
+    return source.new_empty((*source.shape[:-1], values.shape[0]), dtype=dtype)
 
 
 @torch.library.custom_op("b12x::blockscaled_bf16", mutates_args=())
@@ -130,7 +152,7 @@ def _functional_fake(
     required_mode: str,
     expected_m: int | None = None,
 ) -> torch.Tensor:
-    return _metadata(source, values)
+    return _metadata(source, values, plan_handle)
 
 
 @torch.library.custom_op(
@@ -179,7 +201,7 @@ def _functional_workspace_fake(
     required_mode: str,
     expected_m: int | None = None,
 ) -> torch.Tensor:
-    return _metadata(source, values)
+    return _metadata(source, values, plan_handle)
 
 
 @torch.library.custom_op("b12x::blockscaled_bf16_out", mutates_args=("out",))
