@@ -1,4 +1,11 @@
-"""T085 review scope: runtime threshold vs hierarchical/const-evict paths."""
+"""T085 scope-disclosure checks: runtime threshold vs hierarchical/const-evict.
+
+This is a documentation/scope-disclosure check, not a functional regression
+test: on K1 the only failing assertion would be the presence of the new
+"Known limitation (DSF-B085 follow-up)" explanatory comment.  It records the
+runtime threshold constants/branch and the explicitly disclosed legacy paths;
+it makes no GPU performance claim.
+"""
 
 from __future__ import annotations
 
@@ -6,7 +13,8 @@ import ast
 from pathlib import Path
 
 
-def test_t085_runtime_threshold_scope_and_disclosed_legacy_paths():
+def test_t085_scope_disclosure_documentation_only():
+    """Documentation-only scope check; fails on K1 solely for the missing comment."""
     from b12x.attention.dsa_indexer import hierarchical_fused, mxfp4
 
     assert mxfp4.DSA_K_POOL_L2_EVICT_THRESHOLD_SM89_BYTES == 54 << 20
@@ -51,6 +59,8 @@ def test_t085_runtime_threshold_scope_and_disclosed_legacy_paths():
 
     # The separate hierarchical path is explicitly disclosed as retaining the
     # legacy 96 MiB threshold rather than being silently claimed as fixed.
+    # This assertion is the documentation-only part and is not a functional
+    # regression test of kernel behavior.
     hier_src = Path(hierarchical_fused.__file__).read_text(encoding="utf-8")
     assert "96 * 1024 * 1024" in hier_src
     assert "Known limitation (DSF-B085 follow-up)" in hier_src
