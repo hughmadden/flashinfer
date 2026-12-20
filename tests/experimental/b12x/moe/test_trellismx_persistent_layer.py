@@ -416,7 +416,7 @@ def test_trellismx_post_ffn_parity_vs_p8_coupled_topk(
     m_tokens: int,
 ) -> None:
     """`TrellisMXPostFFNMegakernel(world_size=1)` matches `P8CoupledTopKSumKernel` (+ shared_out)."""
-    _require_sm120_188sm()
+    _require_sm120_188sm(num_experts=num_experts)
     dev = torch.device("cuda:0")
     torch.manual_seed(900 + m_tokens + num_experts + int(fp16_route) * 17)
     inter = 1152
@@ -593,7 +593,7 @@ def test_trellismx_3stage_single_gpu_geometries(
     m_tokens: int,
 ) -> None:
     """End-to-end PreFFN -> P8.run_routed_fc1_fc2 -> PostFFN(+post_mHC) vs unfused P8 reference."""
-    _require_sm120_188sm()
+    _require_sm120_188sm(num_experts=num_experts)
     _require_p8_scratch_views()
     dev = torch.device("cuda:0")
     max_rows = resolve_layer_max_rows(m_tokens)
@@ -860,7 +860,7 @@ def test_real_2gpu_tp2_trellismx_3stage_full_layer_and_cuda_graph(
     m_tokens: int,
 ) -> None:
     """Real 2-GPU TP=2 (oa=4096, inter=1152) 3-stage TrellisMX persistent layer + CUDA Graph."""
-    _require_sm120_188sm()
+    _require_sm120_188sm(num_experts=num_experts)
     _require_p8_scratch_views()
     if torch.cuda.device_count() < 2:
         pytest.skip("requires at least 2 SM120 GPUs")

@@ -13,6 +13,9 @@ from b12x._lib.utils.device import get_active_sm_count
 from b12x.gemm.blockscaled import pack_weight
 from b12x.loader._csf_blocks import export_csf_blocks
 from b12x.moe import fused_moe as moe
+from b12x.moe._shared.kernels.persistent_layer._layout import (
+    static_router_min_grid,
+)
 from b12x.moe._shared.kernels.w4a8_persistent_ffn import (
     PERSISTENT_FFN_HIDDEN,
     PERSISTENT_FFN_INTER,
@@ -64,8 +67,22 @@ def _require_sm12x() -> torch.device:
     return device
 
 
-# Legacy name retained for the TrellisMX persistent-layer suite imports.
-_require_sm120_188sm = _require_sm12x
+def _require_sm120_188sm(
+    *,
+    num_experts: int = 384,
+    ctas_per_sm: int = 2,
+) -> torch.device:
+    """Require enough active SMs for the persistent-layer constructor CTA floor."""
+    device = _require_sm12x()
+    min_grid = static_router_min_grid(num_experts)
+    active_sms = int(get_active_sm_count(device))
+    if active_sms * int(ctas_per_sm) < min_grid:
+        pytest.skip(
+            f"persistent-layer suite requires >= {min_grid} CTAs for "
+            f"E={num_experts} ({ctas_per_sm} CTA/SM), active device exposes "
+            f"{active_sms} SMs ({active_sms * int(ctas_per_sm)} CTAs)"
+        )
+    return device
 
 
 def _dequant_mxfp4_2d(

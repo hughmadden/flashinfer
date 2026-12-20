@@ -120,6 +120,59 @@ def test_low_sm_persistent_ffn_constructor_dispatch_and_floors() -> None:
     assert k_high.use_low_sm_fc1_split_k is False
 
 
+def test_persistent_layer_suite_guard_is_capacity_aware(monkeypatch) -> None:
+    import torch
+
+    from b12x.moe._shared.kernels.trellismx_persistent_layer import (
+        TrellisMXPreFFNMegakernel,
+    )
+    from b12x.moe._shared.kernels.w4a8_persistent_layer import (
+        W4A8PersistentLayerMegakernel,
+    )
+    from tests.experimental.b12x.moe import test_w4a8_persistent_ffn as ffn_tests
+
+    active_sms = {"value": 48}
+    monkeypatch.setattr(
+        ffn_tests, "require_b12x", lambda: torch.device("cuda", 0)
+    )
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(
+        torch.cuda, "get_device_capability", lambda _dev=None: (12, 1)
+    )
+    monkeypatch.setattr(
+        ffn_tests, "get_active_sm_count", lambda _dev: active_sms["value"]
+    )
+
+    # Low-SM FFN coverage still runs on a 48-SM GB10.
+    assert ffn_tests._require_sm12x() == torch.device("cuda", 0)
+
+    # The separate persistent-layer guard skips when active capacity cannot
+    # satisfy the constructor CTA floor (96 CTAs on 48 SMs).
+    for num_experts in (384, 128):
+        with pytest.raises(pytest.skip.Exception):
+            ffn_tests._require_sm120_188sm(num_experts=num_experts)
+
+    # Both persistent-layer constructors enforce the same 160/120 CTA floor.
+    for cls in (W4A8PersistentLayerMegakernel, TrellisMXPreFFNMegakernel):
+        with pytest.raises(ValueError, match="grid_ctas=96 must be >= 160"):
+            cls(num_experts=384, sm_count=48, ctas_per_sm=2)
+        with pytest.raises(ValueError, match="grid_ctas=96 must be >= 120"):
+            cls(num_experts=128, sm_count=48, ctas_per_sm=2)
+
+    active_sms["value"] = 60
+    # E=128 fits at 60 SMs (120 CTAs); E=384 still requires 80 SMs (160 CTAs).
+    assert ffn_tests._require_sm120_188sm(num_experts=128) == torch.device(
+        "cuda", 0
+    )
+    with pytest.raises(pytest.skip.Exception):
+        ffn_tests._require_sm120_188sm(num_experts=384)
+
+    active_sms["value"] = 80
+    assert ffn_tests._require_sm120_188sm(num_experts=384) == torch.device(
+        "cuda", 0
+    )
+
+
 def test_is_supported_low_sm_does_not_apply_global_120_floor(monkeypatch) -> None:
     from b12x.moe.persistent import api as persistent_api
 

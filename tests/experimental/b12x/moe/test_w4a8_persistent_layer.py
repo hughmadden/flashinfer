@@ -343,7 +343,7 @@ def _get_bundle(num_experts: int, intermediate: int, device: torch.device) -> di
 def test_full_tail_m1_to_m96_tp3_and_tp4_target_and_draft_dense_and_csf(
     intermediate: int, num_experts: int, top_k: int, m_tokens: int
 ):
-    device = _require_sm120_188sm()
+    device = _require_sm120_188sm(num_experts=num_experts)
     b = _get_bundle(num_experts, intermediate, device)
     oa = b["oa"]
     max_rows = resolve_layer_max_rows(m_tokens)
@@ -496,7 +496,7 @@ def test_full_tail_m1_to_m96_tp3_and_tp4_target_and_draft_dense_and_csf(
 def test_full_tail_fused_post_mhc_and_next_norm_mxfp8(
     norm_dtype: torch.dtype, m_tokens: int
 ):
-    device = _require_sm120_188sm()
+    device = _require_sm120_188sm(num_experts=384)
     b = _get_bundle(384, 768, device)
     oa = b["oa"]
     max_rows = resolve_layer_max_rows(m_tokens)
@@ -603,7 +603,7 @@ def test_full_tail_fused_post_mhc_and_next_norm_mxfp8(
 def test_full_tail_skip_pad_positions(
     pos_dtype: torch.dtype, pattern: str, m_tokens: int
 ):
-    device = _require_sm120_188sm()
+    device = _require_sm120_188sm(num_experts=384)
     b = _get_bundle(384, 768, device)
     oa = b["oa"]
     max_rows = resolve_layer_max_rows(m_tokens)
@@ -743,7 +743,7 @@ def test_full_tail_skip_pad_positions(
 def test_ffn_only_mode_matches_phase_a_bit_exact(
     intermediate: int, num_experts: int, top_k: int, m_tokens: int
 ):
-    device = _require_sm120_188sm()
+    device = _require_sm120_188sm(num_experts=num_experts)
     b = _get_bundle(num_experts, intermediate, device)
     max_rows = resolve_layer_max_rows(m_tokens)
     torch.manual_seed(8000 + m_tokens + intermediate)
@@ -821,7 +821,7 @@ def test_ffn_only_mode_matches_phase_a_bit_exact(
 
 @pytest.mark.parametrize("m_tokens", [8, 16, 64])
 def test_full_tail_cuda_graph_50x_replay_zero_drift(m_tokens: int):
-    device = _require_sm120_188sm()
+    device = _require_sm120_188sm(num_experts=384)
     b = _get_bundle(384, 768, device)
     oa = b["oa"]
     max_rows = resolve_layer_max_rows(m_tokens)
