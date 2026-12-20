@@ -1428,7 +1428,7 @@ class _PackedExecutionState:
                 (packed_values.view(m, activation_k, 1), scale_view),
                 (
                     values.view(q.out_features, stored_k, 1),
-                    scales if nvfp4 else scales.view(torch.float8_e8m0fnu),
+                    scales if nvfp4_weight else scales.view(torch.float8_e8m0fnu),
                 ),
                 out=out.view(m, q.out_features, 1),
                 alpha=alpha,

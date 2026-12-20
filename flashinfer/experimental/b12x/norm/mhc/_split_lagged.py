@@ -105,6 +105,7 @@ from b12x._lib.intrinsics.memory import (
     cp_async4_shared_global_l2hint,
     create_l2_evict_first_policy,
     ld_global_nc_f32,
+    ld_global_nc_v4_u32,
     ld_shared_v2_u32,
     st_shared_v4_u32,
 )

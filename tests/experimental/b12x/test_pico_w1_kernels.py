@@ -2666,14 +2666,25 @@ def test_w1_02_masked_reduction_bit_exactness_gating(monkeypatch) -> None:
         with pytest.raises(ValueError):
             TUNING.validate_config(query, GemvConfig(backend="tc", split_k=1), sm121)
 
-    for device in (sm121, sm120, None):
+    from b12x._lib import sm80_pipeline
+
+    with monkeypatch.context() as mp:
+        mp.setattr(sm80_pipeline, "target_is_pre_hopper", lambda: False)
+        for device in (sm121, sm120, None):
+            query = _masked_query(m=1, n=768, k=1024)
+            config = TUNING.default_config(query, device)
+            assert config.backend == "tc" and config.split_k > 1
+            TUNING.validate_config(query, config, device)
+            choices = [c for _, c in TUNING.choices(query, device)]
+            assert choices and all(c.split_k != 1 for c in choices)
+            assert any(c.split_k > 1 for c in choices)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(sm80_pipeline, "target_is_pre_hopper", lambda: True)
         query = _masked_query(m=1, n=768, k=1024)
-        config = TUNING.default_config(query, device)
-        assert config.backend == "tc" and config.split_k > 1
-        TUNING.validate_config(query, config, device)
-        choices = [c for _, c in TUNING.choices(query, device)]
-        assert choices and all(c.split_k != 1 for c in choices)
-        assert any(c.split_k > 1 for c in choices)
+        TUNING.validate_config(query, GemvConfig(backend="tc", split_k=1), None)
+        choices = [c for _, c in TUNING.choices(query, None)]
+        assert any(c.split_k == 1 for c in choices)
 
     # Un-splittable narrow shape fails closed cleanly in default/candidates.
     narrow = _masked_query(m=1, n=16, k=256)
