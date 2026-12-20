@@ -20,8 +20,11 @@ from .._shared.wo_mxfp8 import (
 from ..._lib.scratch_layout import wo_mxfp8_row_storage_shapes
 from .._shared import wo_mxfp8 as _shared
 from ._preparation import plan
+from ._tc_gemv import WO_MXFP4_SUPPORTED_CAPABILITIES, compile_grouped_woa_tc_gemv
 from ._tuning import WoProjectionConfig, WoProjectionQuery
 from . import META
+
+WO_PROJECTION_SUPPORTS_MXFP4 = True
 
 
 def _scale_bytes(scale):
@@ -967,6 +970,31 @@ def is_supported(device=None) -> bool:
     return default_is_supported(device, requires=META.requires, allow_sm89=True)
 
 
+def is_mxfp4_supported(device=None) -> bool:
+    from b12x._lib.sm80_pipeline import target_arch_major_minor
+
+    if target_arch_major_minor() not in ((12, 0), (12, 1)):
+        return False
+    if isinstance(device, int) and not isinstance(device, bool):
+        dev = torch.device("cuda", int(device))
+    elif device is None:
+        dev = torch.device("cuda")
+    else:
+        try:
+            dev = torch.device(device)
+        except (TypeError, RuntimeError, ValueError):
+            return False
+    if dev.type != "cuda":
+        return False
+    if not default_is_supported(dev, requires=META.requires, allow_sm89=False):
+        return False
+    try:
+        cap = torch.cuda.get_device_capability(dev)
+    except Exception:
+        return False
+    return (int(cap[0]), int(cap[1])) in WO_MXFP4_SUPPORTED_CAPABILITIES
+
+
 __all__ = [
     "Caps",
     "Plan",
@@ -975,6 +1003,10 @@ __all__ = [
     "Weights",
     "WOProjectionMXFP8Weights",
     "MXFP8Rows",
+    "WO_MXFP4_SUPPORTED_CAPABILITIES",
+    "WO_PROJECTION_SUPPORTS_MXFP4",
+    "compile_grouped_woa_tc_gemv",
+    "is_mxfp4_supported",
     "SUPPORTS_QUANTIZE_C_MULTIROW",
     "WO_PROJECTION_SUPPORTS_PREQUANTIZED_OUT",
     "WO_PROJECTION_SUPPORTS_SPLIT_WO_AB",

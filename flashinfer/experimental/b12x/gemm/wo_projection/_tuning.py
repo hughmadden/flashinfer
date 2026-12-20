@@ -11,6 +11,7 @@ from b12x.preparation import (
     ParameterSpace,
     TuningContract,
 )
+from b12x._lib.sm80_pipeline import target_arch_major_minor
 from b12x.preparation._efficiency import (
     AutotuneEffort,
     capture_autotune_effort,
@@ -20,6 +21,7 @@ from b12x.preparation._efficiency import (
 @dataclass(frozen=True, kw_only=True)
 class WoProjectionQuery:
     dtype: str
+    recipe: str = "mxfp8"
     max_tokens: int
     dynamic_tokens: bool = False
     groups: int
@@ -378,7 +380,45 @@ def _sm89_wo_mxfp8_tile_eligible(query, device) -> bool:
     return sm89_dense_w13d_enabled()
 
 
+def _device_compute_capability(device) -> tuple[int, int] | None:
+    if device is None:
+        return None
+    cap = getattr(device, "compute_capability", None)
+    if cap is None:
+        cap = getattr(getattr(device, "identity", None), "compute_capability", None)
+    if isinstance(cap, (tuple, list)) and len(cap) == 2:
+        return (int(cap[0]), int(cap[1]))
+    return None
+
+
 def _a16_tc_gemv_eligible(query, device):
+    if query.recipe == "mxfp4":
+        if device is not None:
+            dev_ok = _device_compute_capability(device) in ((12, 0), (12, 1))
+        else:
+            dev_ok = target_arch_major_minor() in ((12, 0), (12, 1))
+        return (
+            dev_ok
+            and query.dtype == "bfloat16"
+            and not query.wo_a_tiled
+            and not query.wo_b_tiled
+            and not query.sfb_k_replicated
+            and 1 <= query.max_tokens <= 32
+            and query.group_width % 64 == 0
+            and (query.groups * query.rank) % 64 == 0
+            and query.rank % 16 == 0
+            and query.hidden % 8 == 0
+            and (
+                query.operation == "plain"
+                or (
+                    query.operation == "inv_rope"
+                    and query.nope_dim % 16 == 0
+                    and query.rope_dim > 0
+                    and query.rope_dim % 16 == 0
+                    and query.cos_sin_dtype == "float32"
+                )
+            )
+        )
     return (
         device is not None
         and device.compute_capability in ((8, 9), (12, 0), (12, 1))
@@ -425,6 +465,8 @@ def _decode_tuning_geometry(query):
 def _validate_query(query, device):
     if not isinstance(query, WoProjectionQuery):
         raise TypeError("WO query must be WoProjectionQuery")
+    if query.recipe not in ("mxfp8", "mxfp4"):
+        raise ValueError("WO recipe must be mxfp8 or mxfp4")
     if query.dtype not in ("bfloat16", "float16"):
         raise TypeError("WO input must be BF16 or FP16")
     if any(
@@ -472,6 +514,39 @@ def _validate_query(query, device):
         or query.cos_sin_dtype not in ("bfloat16", "float16", "float32")
     ):
         raise ValueError("inverse-RoPE WO geometry or pointer dtypes are invalid")
+    if query.recipe == "mxfp4":
+        if device is not None:
+            dev_ok = _device_compute_capability(device) in ((12, 0), (12, 1))
+        else:
+            dev_ok = target_arch_major_minor() in ((12, 0), (12, 1))
+        if not dev_ok:
+            raise ValueError("WO MXFP4 requires an SM120 or SM121 device")
+        if (
+            query.dtype != "bfloat16"
+            or query.operation not in ("plain", "inv_rope")
+            or not (1 <= query.max_tokens <= 32)
+            or query.group_width % 64 != 0
+            or (query.groups * query.rank) % 64 != 0
+            or query.rank % 16 != 0
+            or query.hidden % 8 != 0
+            or query.wo_a_tiled
+            or query.wo_b_tiled
+            or query.sfb_k_replicated
+            or (
+                query.operation == "inv_rope"
+                and (
+                    query.cos_sin_dtype != "float32"
+                    or query.nope_dim % 16 != 0
+                    or query.rope_dim <= 0
+                    or query.rope_dim % 16 != 0
+                )
+            )
+        ):
+            raise ValueError(
+                "WO MXFP4 requires BF16 plain/inv_rope with M<=32, "
+                "64-aligned K, 16-aligned rank, 8-aligned hidden, 16-aligned "
+                "inv_rope dims with float32 cos_sin, and non-tiled/non-replicated weights"
+            )
 
 
 def _validate(query, config, device):
@@ -481,9 +556,24 @@ def _validate(query, config, device):
         "a16_tc_gemv",
     ):
         raise ValueError("WO projection requires an MXFP8 or A16 TC-GEMV configuration")
+    if query.recipe == "mxfp4" and config.backend != "a16_tc_gemv":
+        raise ValueError("WO MXFP4 projection requires backend='a16_tc_gemv'")
     if config.backend == "a16_tc_gemv":
         if not _a16_tc_gemv_eligible(query, device):
             raise ValueError("WO A16 TC-GEMV backend is ineligible for this query")
+        if query.recipe == "mxfp4" and (
+            type(config.wo_a_split_k) is not int
+            or config.wo_a_split_k <= 0
+            or type(config.wo_b_split_k) is not int
+            or config.wo_b_split_k <= 0
+            or config.wo_a_tile_n != 16
+            or type(config.decode_tile_n) is not int
+            or config.decode_tile_n not in (16, 32)
+        ):
+            raise ValueError(
+                "invalid WO MXFP4 A16 TC-GEMV configuration: non-positive "
+                "split_k, wo_a_tile_n != 16, or decode_tile_n not in (16, 32)"
+            )
         if query.operation == "plain" and query.codegen.get("wo_b_fused_tile", ""):
             raise ValueError(
                 "WO A16 TC-GEMV backend cannot override explicit wo_b_fused_tile"
@@ -899,8 +989,24 @@ def _sm121_dense_default_config(query, device, dense_geo):
     )
 
 
+def _mxfp4_default_config(query):
+    k_b = query.groups * query.rank
+    wo_b_split_k = 2 if (k_b >= 2048 and (k_b // 64) % 2 == 0) else 1
+    wo_a_ctas = query.groups * (query.rank // 16)
+    return WoProjectionConfig(
+        backend="a16_tc_gemv",
+        decode_tile_n=16,
+        wo_a_split_k=1,
+        wo_b_split_k=wo_b_split_k,
+        wo_a_warps=8 if (query.max_tokens <= 24 or wo_a_ctas <= 64) else 4,
+        wo_b_warps=8 if query.max_tokens <= 8 else 4,
+    )
+
+
 def _default(query, device):
     _validate_query(query, device)
+    if query.recipe == "mxfp4":
+        return _mxfp4_default_config(query)
     use_inv_rope_a16 = (
         _a16_tc_gemv_eligible(query, device)
         and not query.dynamic_tokens
@@ -1015,6 +1121,100 @@ def _default(query, device):
 
 
 def _parameters(query, device):
+    if query.recipe == "mxfp4":
+        _validate_query(query, device)
+        a16_ok = _a16_tc_gemv_eligible(query, device)
+        wo_a_chunks = query.group_width // 64
+        splits_list = [1]
+        if a16_ok:
+            if wo_a_chunks % 2 == 0:
+                splits_list.append(2)
+            if wo_a_chunks % 4 == 0:
+                splits_list.append(4)
+        a16_splits = tuple(splits_list)
+        k_b = query.groups * query.rank
+        wo_b_splits = (1, 2) if (k_b // 64) % 2 == 0 else (1,)
+
+        def eligible_mxfp4(choice):
+            if not a16_ok or choice["backend"] != "a16_tc_gemv":
+                return False
+            if choice["decode_tile_n"] not in (16, 32):
+                return False
+            if choice["wo_a_tile_n"] != 16:
+                return False
+            if choice["wo_a_split_k"] not in a16_splits:
+                return False
+            if choice["wo_b_split_k"] not in wo_b_splits:
+                return False
+            if choice["wo_a_warps"] not in (4, 8) or choice["wo_b_warps"] not in (
+                4,
+                8,
+            ):
+                return False
+            if (
+                choice["wo_a_mxfp8_tile"] != ""
+                or choice["wo_b_mxfp8_tile"] != ""
+                or choice["wo_a_mma_tiler_mn"] is not None
+                or choice["wo_b_mma_tiler_mn"] is not None
+                or choice["wo_a_tile_k"] is not None
+                or choice["wo_b_tile_k"] is not None
+                or choice["wo_a_swap_ab"]
+                or choice["wo_b_swap_ab"]
+                or choice["wo_a_evict_first"]
+                or choice["wo_b_evict_first"]
+                or choice["wo_a_large_m_unroll"] is not None
+                or choice["wo_b_large_m_unroll"] is not None
+                or choice["wo_a_preserve_raster"] is not None
+                or choice["wo_b_preserve_raster"] is not None
+                or choice["wo_a_prefill_variant"] is not None
+                or choice["wo_b_prefill_variant"] is not None
+                or choice["programmatic_serialization"]
+            ):
+                return False
+            if choice["wo_a_split_k"] == 1 and choice["wo_a_dsmem"] is not None:
+                return False
+            if choice["wo_b_split_k"] == 1 and choice["wo_b_dsmem"] is not None:
+                return False
+            if choice["wo_a_dsmem"] is True and choice["wo_a_split_k"] not in (2, 4):
+                return False
+            if choice["wo_b_dsmem"] is True and choice["wo_b_split_k"] != 2:
+                return False
+            return True
+
+        values = {
+            "backend": ("a16_tc_gemv",),
+            "decode_tile_n": (16, 32),
+            "wo_a_split_k": a16_splits,
+            "wo_b_split_k": wo_b_splits,
+            "wo_a_warps": (4, 8),
+            "wo_b_warps": (4, 8),
+            "wo_a_tile_n": (16,),
+            "wo_a_mxfp8_tile": ("",),
+            "wo_b_mxfp8_tile": ("",),
+            "wo_a_dsmem": (None, False, True),
+            "wo_b_dsmem": (None, False, True),
+            "wo_a_mma_tiler_mn": (None,),
+            "wo_b_mma_tiler_mn": (None,),
+            "wo_a_tile_k": (None,),
+            "wo_b_tile_k": (None,),
+            "wo_a_swap_ab": (False,),
+            "wo_b_swap_ab": (False,),
+            "wo_a_evict_first": (False,),
+            "wo_b_evict_first": (False,),
+            "wo_a_large_m_unroll": (None,),
+            "wo_b_large_m_unroll": (None,),
+            "wo_a_preserve_raster": (None,),
+            "wo_b_preserve_raster": (None,),
+            "wo_a_prefill_variant": (None,),
+            "wo_b_prefill_variant": (None,),
+            "programmatic_serialization": (False,),
+        }
+        return ParameterSpace.create(
+            TUNING.knobs,
+            values=values,
+            predicates=(eligible_mxfp4,),
+            autotune_effort=query.autotune_effort,
+        )
     override = query.codegen.get("wo_b_fused_tile", "")
     mxfp8_tiles = (0, int(override.split("x")[1])) if override else (0, 64, 128)
     mxfp8_tiles = mxfp8_tiles if _decode_domain(query) else (0,)
@@ -1584,7 +1784,7 @@ def _parameters(query, device):
 
 TUNING = TuningContract(
     component_id="gemm.wo_projection",
-    query_schema_version=23,
+    query_schema_version=24,
     config_schema_version=28,
     query_fields=frozenset(WoProjectionQuery.__dataclass_fields__),
     config_fields=frozenset(WoProjectionConfig.__dataclass_fields__),

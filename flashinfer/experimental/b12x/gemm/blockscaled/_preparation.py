@@ -19,6 +19,7 @@ from b12x._lib.quant.block_codec import (
 
 from b12x._lib.quant.block_codec import BLOCK_CODECS, IQ2_CODECS, block_codec
 
+import math
 from collections.abc import Mapping
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
@@ -53,6 +54,110 @@ from ._tuning import (
     quantized_query,
 )
 
+def _rmsnorm_weight_dtype_name(dtype: torch.dtype) -> str:
+    if dtype == torch.bfloat16:
+        return "bfloat16"
+    if dtype == torch.float32:
+        return "float32"
+    raise ValueError(
+        f"rmsnorm_weight must have dtype torch.bfloat16 or torch.float32, got {dtype}"
+    )
+
+
+def _normalize_rmsnorm_dtype_name(value) -> str:
+    if isinstance(value, torch.dtype):
+        return _rmsnorm_weight_dtype_name(value)
+    if isinstance(value, str) and value in ("bfloat16", "float32"):
+        return value
+    raise ValueError(
+        "rmsnorm_weight_dtype must be 'bfloat16' or 'float32'"
+    )
+
+
+def _validate_rmsnorm_weight_tensor(
+    weight,
+    *,
+    in_features: int,
+    device: torch.device,
+    dtype_name: str | None = None,
+) -> str:
+    if not isinstance(weight, torch.Tensor):
+        raise ValueError("rmsnorm_weight must be a torch.Tensor")
+    if weight.device != device:
+        raise ValueError(
+            f"rmsnorm_weight must reside on {device}, got {weight.device}"
+        )
+    actual = _rmsnorm_weight_dtype_name(weight.dtype)
+    if dtype_name is not None and actual != dtype_name:
+        raise ValueError(
+            f"rmsnorm_weight dtype {actual} differs from prepared dtype {dtype_name}"
+        )
+    if weight.ndim != 1 or int(weight.shape[0]) != int(in_features):
+        raise ValueError(
+            f"rmsnorm_weight must have shape ({int(in_features)},), "
+            f"got {tuple(weight.shape)}"
+        )
+    if not weight.is_contiguous():
+        raise ValueError("rmsnorm_weight must be contiguous")
+    if not (hasattr(weight, "fake_mode") or weight.device.type == "meta"):
+        if int(weight.numel()) > 0 and int(weight.data_ptr()) % 16 != 0:
+            raise ValueError("rmsnorm_weight requires 16-byte alignment")
+        if (
+            int(weight.storage_offset()) * int(weight.element_size())
+            + int(weight.numel()) * int(weight.element_size())
+            > int(weight.untyped_storage().nbytes())
+        ):
+            raise ValueError("rmsnorm_weight exceeds its backing storage")
+    return actual
+
+
+def _validate_rmsnorm_eps(rmsnorm_eps) -> float:
+    if isinstance(rmsnorm_eps, bool):
+        raise ValueError("rmsnorm_eps must be a finite nonnegative number")
+    try:
+        value = float(rmsnorm_eps)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            "rmsnorm_eps must be a finite nonnegative number"
+        ) from exc
+    if not math.isfinite(value) or value < 0.0:
+        raise ValueError("rmsnorm_eps must be a finite nonnegative number")
+    return value
+
+
+def _resolve_plan_query(plan, rows: int | None = None):
+    """Resolve a scalar plan query or the matching variant of a composite plan."""
+    if plan is None:
+        return None
+    if hasattr(plan, "query"):
+        return plan.query
+    variants = getattr(plan, "variants", None)
+    if variants:
+        child_queries = [child.query for child in variants.values()]
+        for field in (
+            "recipe",
+            "output_dtype",
+            "source_activation",
+            "rmsnorm_weight_dtype",
+        ):
+            reference = getattr(child_queries[0], field, None)
+            for child_query in child_queries[1:]:
+                if getattr(child_query, field, None) != reference:
+                    raise ValueError(
+                        f"composite plan variants disagree on {field}"
+                    )
+        if rows is not None:
+            rows = int(rows)
+            if rows in variants:
+                return variants[rows].query
+            metadata = getattr(plan, "capacity_metadata", None) or {}
+            cutoff = metadata.get("a16_max_tokens")
+            if cutoff and rows <= int(cutoff) and int(cutoff) in variants:
+                return variants[int(cutoff)].query
+        return variants[max(variants)].query
+    return getattr(plan, "query", None)
+
+
 def resolve_blockscaled_output_dtype(
     *,
     is_mxfp8_bf16: bool,
@@ -60,6 +165,7 @@ def resolve_blockscaled_output_dtype(
     out: torch.Tensor | None = None,
     plan: Plan | None = None,
     default_dtype: torch.dtype = torch.bfloat16,
+    rows: int | None = None,
 ) -> torch.dtype:
     """Resolve and validate one blockscaled output dtype across all declarations."""
     allowed = (
@@ -78,7 +184,10 @@ def resolve_blockscaled_output_dtype(
         )
     planned_dtype = None
     if plan is not None:
-        raw = getattr(plan.query, "output_dtype", "bfloat16")
+        resolved_query = _resolve_plan_query(plan, rows=rows)
+        if resolved_query is None:
+            raise ValueError("prepared plan has no query")
+        raw = getattr(resolved_query, "output_dtype", "bfloat16")
         if isinstance(raw, torch.dtype):
             planned_dtype = raw
         elif isinstance(raw, str):
@@ -311,18 +420,33 @@ def compile_packed(
                 if query.recipe in ("nvfp4", "mxfp4"):
                     from ._nvfp4_tc_gemv import compile_nvfp4_tc_gemv
 
-                    gemm = compile_nvfp4_tc_gemv(
-                        ordinal,
-                        query.out_features,
-                        query.in_features,
-                        query.padded_in_features,
-                        query.num_tokens,
-                        config.split_k,
-                        config.mma_warps or 4,
-                        config.tile_n or 16,
-                        alpha_reciprocal=query.global_scale_kind == "reciprocal",
-                        recipe=query.recipe,
-                    )
+                    if query.rmsnorm_weight_dtype is not None:
+                        gemm = compile_nvfp4_tc_gemv(
+                            ordinal,
+                            query.out_features,
+                            query.in_features,
+                            query.padded_in_features,
+                            query.num_tokens,
+                            config.split_k,
+                            config.mma_warps or 4,
+                            config.tile_n or 16,
+                            alpha_reciprocal=query.global_scale_kind == "reciprocal",
+                            recipe=query.recipe,
+                            rmsnorm_weight_dtype=query.rmsnorm_weight_dtype,
+                        )
+                    else:
+                        gemm = compile_nvfp4_tc_gemv(
+                            ordinal,
+                            query.out_features,
+                            query.in_features,
+                            query.padded_in_features,
+                            query.num_tokens,
+                            config.split_k,
+                            config.mma_warps or 4,
+                            config.tile_n or 16,
+                            alpha_reciprocal=query.global_scale_kind == "reciprocal",
+                            recipe=query.recipe,
+                        )
                 elif query.recipe == "q8_0":
                     from ._q8_0_tc_gemv import compile_q8_0_tc_gemv
 
@@ -868,6 +992,8 @@ class _PackedExecutionState:
         out=None,
         workspace=None,
         stream=None,
+        rmsnorm_weight=None,
+        rmsnorm_eps=1e-6,
     ):
         from ._a16 import (
             _check_tensor,
@@ -916,6 +1042,14 @@ class _PackedExecutionState:
             raise ValueError("packed source layout differs from preparation")
         if (out is None) != (q.output_mode == "functional"):
             raise ValueError("packed output form differs from preparation")
+        if rmsnorm_weight is not None and q.rmsnorm_weight_dtype is None:
+            raise ValueError(
+                "rmsnorm_weight supplied for a plan not prepared with fused RMSNorm"
+            )
+        if q.rmsnorm_weight_dtype is not None and rmsnorm_weight is None:
+            raise ValueError(
+                "prepared fused RMSNorm plan requires rmsnorm_weight"
+            )
         if q.workspace_form == "provided":
             if workspace is None and self.required_workspace:
                 raise ValueError(
@@ -958,6 +1092,20 @@ class _PackedExecutionState:
                 )
             scale_bytes = scales
         else:
+            if q.recipe == "mxfp4":
+                from ._nvfp4_tc_gemv import _validate_mxfp4_swizzled_scale_layout
+
+                _validate_mxfp4_swizzled_scale_layout(
+                    scales,
+                    groups=1,
+                    rank=q.out_features,
+                    k=q.padded_in_features,
+                    name="weight scale",
+                )
+                # The legacy physical-scale flattener treats any 6-D input as the
+                # canonical MMA view; normalize physical tiled storage first.
+                if scales.ndim == 6 and scales.is_contiguous():
+                    scales = scales.reshape(-1)
             if q.recipe == "mxfp8":
                 scales = _mxfp8_weight_view(
                     scales, q.out_features, q.padded_in_features, self.device
@@ -974,6 +1122,26 @@ class _PackedExecutionState:
                 raise ValueError("weight global scale must be scalar")
         elif global_scale is not None:
             raise ValueError("this weight recipe has no global scale")
+        eps_value = None
+        if q.rmsnorm_weight_dtype is not None:
+            from ._nvfp4_tc_gemv import _normalize_and_validate_stream
+
+            _normalize_and_validate_stream(
+                stream,
+                expected_device=self.device,
+                ordinal=0 if self.device.index is None else int(self.device.index),
+            )
+            _validate_rmsnorm_weight_tensor(
+                rmsnorm_weight,
+                in_features=q.in_features,
+                device=self.device,
+                dtype_name=q.rmsnorm_weight_dtype,
+            )
+            eps_value = _validate_rmsnorm_eps(rmsnorm_eps)
+            if out is not None and _overlap(rmsnorm_weight, out):
+                raise ValueError("rmsnorm_weight must not overlap output")
+            if workspace is not None and _overlap(rmsnorm_weight, workspace):
+                raise ValueError("rmsnorm_weight must not overlap workspace")
         if m == 0:
             return _validate_output(
                 source, out, q.out_features, dtype=getattr(torch, q.output_dtype)
@@ -1022,6 +1190,8 @@ class _PackedExecutionState:
             )
             reads = (source, values, scale_bytes) + (
                 (global_scale,) if has_weight_global_scale else ()
+            ) + (
+                (rmsnorm_weight,) if rmsnorm_weight is not None else ()
             )
             if q.recipe in IQ2_CODECS:
                 reads += (self.iq2_lut,)
@@ -1132,16 +1302,34 @@ class _PackedExecutionState:
                 src_2d = source if source.ndim == 2 else source.view(m, q.in_features)
                 uses_dsmem = getattr(self.programs["gemm"], "use_dsmem", False)
                 if q.recipe in ("nvfp4", "mxfp4"):
-                    self.programs["gemm"](
-                        src_2d,
-                        values,
-                        scale_bytes,
-                        global_scale if nvfp4_weight else None,
-                        out.view(m, q.out_features),
-                        workspace if (config.split_k > 1 and not uses_dsmem) else None,
-                        None if uses_dsmem else self.tc_flags,
-                        cuda_stream_to_int(stream),
-                    )
+                    if q.rmsnorm_weight_dtype is not None:
+                        self.programs["gemm"](
+                            src_2d,
+                            values,
+                            scale_bytes,
+                            global_scale if nvfp4_weight else None,
+                            out.view(m, q.out_features),
+                            workspace
+                            if (config.split_k > 1 and not uses_dsmem)
+                            else None,
+                            None if uses_dsmem else self.tc_flags,
+                            stream,
+                            rmsnorm_weight=rmsnorm_weight,
+                            rmsnorm_eps=eps_value,
+                        )
+                    else:
+                        self.programs["gemm"](
+                            src_2d,
+                            values,
+                            scale_bytes,
+                            global_scale if nvfp4_weight else None,
+                            out.view(m, q.out_features),
+                            workspace
+                            if (config.split_k > 1 and not uses_dsmem)
+                            else None,
+                            None if uses_dsmem else self.tc_flags,
+                            cuda_stream_to_int(stream),
+                        )
                 elif q.recipe in PRQ_DENSE_CODECS:
                     self.programs["gemm"](
                         src_2d,
@@ -1602,6 +1790,8 @@ def _query_bf16_from_call(
     workspace=None,
     expected_m=None,
     out_dtype=None,
+    rmsnorm_weight=None,
+    rmsnorm_weight_dtype=None,
 ):
     from ._a16 import MXFP4LinearWeight, _weight_parts
     from ._iq2_xs import IQ2XSLinearWeight
@@ -1644,6 +1834,27 @@ def _query_bf16_from_call(
         raise ValueError(
             "packed workspace must be contiguous uint8 storage on the source device"
         )
+    resolved_rmsnorm_dtype = None
+    if rmsnorm_weight is not None or rmsnorm_weight_dtype is not None:
+        if recipe != "mxfp4":
+            raise ValueError("rmsnorm_weight requires a packed BF16 MXFP4 weight")
+    if rmsnorm_weight is not None:
+        inferred = _validate_rmsnorm_weight_tensor(
+            rmsnorm_weight,
+            in_features=weight.in_features,
+            device=source.device,
+        )
+        if rmsnorm_weight_dtype is not None:
+            named = _normalize_rmsnorm_dtype_name(rmsnorm_weight_dtype)
+            if named != inferred:
+                raise ValueError(
+                    "rmsnorm_weight dtype conflicts with rmsnorm_weight_dtype"
+                )
+        resolved_rmsnorm_dtype = inferred
+    elif rmsnorm_weight_dtype is not None:
+        resolved_rmsnorm_dtype = _normalize_rmsnorm_dtype_name(
+            rmsnorm_weight_dtype
+        )
     return BlockscaledQuery(
         recipe=recipe,
         num_tokens=source.numel() // source_width,
@@ -1678,6 +1889,7 @@ def _query_bf16_from_call(
         workspace_form="owned" if workspace is None else "provided",
         workspace_nbytes=None if workspace is None else workspace.numel(),
         expected_m=expected_m,
+        rmsnorm_weight_dtype=resolved_rmsnorm_dtype,
     )
 
 
@@ -2352,6 +2564,8 @@ def query_from_call(
     expected_m=None,
     out_dtype=None,
     alpha=None,
+    rmsnorm_weight=None,
+    rmsnorm_weight_dtype=None,
     **options,
 ):
     from ._a16 import MXFP4LinearWeight, NVFP4LinearWeight
@@ -2392,6 +2606,12 @@ def query_from_call(
             workspace=workspace,
             expected_m=expected_m,
             out_dtype=out_dtype,
+            rmsnorm_weight=rmsnorm_weight,
+            rmsnorm_weight_dtype=rmsnorm_weight_dtype,
+        )
+    if rmsnorm_weight is not None or rmsnorm_weight_dtype is not None:
+        raise ValueError(
+            "rmsnorm_weight requires a packed BF16 MXFP4 weight"
         )
     if source_activation != "identity" or swiglu_limit is not None or not round_silu:
         raise ValueError(

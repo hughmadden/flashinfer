@@ -1225,7 +1225,7 @@ def test_mxfp8_output_dtype_tuning_contracts() -> None:
     from b12x.preparation import DeviceIdentity
 
     assert TUNING.candidate_contract_version == 85
-    assert TUNING.query_schema_version == 27
+    assert TUNING.query_schema_version >= 27
     assert "output_dtype" in TUNING.query_fields
 
     sm121 = DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10")

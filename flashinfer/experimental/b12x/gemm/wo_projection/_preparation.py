@@ -82,10 +82,28 @@ def compile_a16_wo_a(
     positions_dtype,
     use_dsmem=None,
     n_per_cta=16,
+    recipe="mxfp8",
 ):
     from ._tc_gemv import compile_grouped_woa_tc_gemv
 
     kwargs = {"use_dsmem": use_dsmem} if use_dsmem is not None else {}
+    if recipe == "mxfp8":
+        return compile_grouped_woa_tc_gemv(
+            ordinal,
+            groups,
+            rank,
+            group_width,
+            max_tokens,
+            split_k,
+            warps,
+            fuse_inv_rope,
+            head_dim,
+            nope_dim,
+            rope_dim,
+            positions_dtype,
+            n_per_cta=n_per_cta,
+            **kwargs,
+        )
     return compile_grouped_woa_tc_gemv(
         ordinal,
         groups,
@@ -100,15 +118,21 @@ def compile_a16_wo_a(
         rope_dim,
         positions_dtype,
         n_per_cta=n_per_cta,
+        recipe=recipe,
         **kwargs,
     )
 
 
 def _wo_a16_wob_context_key(ordinal, *args, **kwargs):
     use_dsmem = kwargs.get("use_dsmem", args[7] if len(args) > 7 else None)
+    recipe = kwargs.get("recipe", args[8] if len(args) > 8 else "mxfp8")
     return _wo_a16_context_key(
         ordinal,
-        pdl_env_var="B12X_MXFP8_TC_GEMV_PDL",
+        pdl_env_var=(
+            "B12X_NVFP4_TC_GEMV_PDL"
+            if recipe == "mxfp4"
+            else "B12X_MXFP8_TC_GEMV_PDL"
+        ),
         explicit_dsmem=use_dsmem is True,
     )
 
@@ -124,10 +148,33 @@ def compile_a16_wo_b(
     warps,
     tile_n,
     use_dsmem=None,
+    recipe="mxfp8",
 ):
+    kwargs = {"use_dsmem": use_dsmem} if use_dsmem is not None else {}
+    if recipe == "mxfp4":
+        from ._tc_gemv import _device_supports_wo_mxfp4
+
+        if not _device_supports_wo_mxfp4(int(ordinal)):
+            raise ValueError(
+                "WO MXFP4 TC-GEMV requires an SM120 or SM121 device, got ordinal "
+                f"{ordinal}"
+            )
+        from b12x.gemm.blockscaled._nvfp4_tc_gemv import compile_nvfp4_tc_gemv
+
+        return compile_nvfp4_tc_gemv(
+            ordinal,
+            hidden,
+            in_features,
+            padded_k,
+            max_tokens,
+            split_k,
+            warps,
+            tile_n,
+            recipe="mxfp4",
+            **kwargs,
+        )
     from b12x.gemm.blockscaled._mxfp8_tc_gemv import compile_mxfp8_tc_gemv
 
-    kwargs = {"use_dsmem": use_dsmem} if use_dsmem is not None else {}
     return compile_mxfp8_tc_gemv(
         ordinal,
         hidden,
@@ -180,6 +227,7 @@ def _query(
         )
     allowed = {
         "operation",
+        "recipe",
         "heads_per_group",
         "nope_dim",
         "rope_dim",
@@ -193,6 +241,19 @@ def _query(
     }
     if set(invocation) - allowed:
         raise ValueError("unknown WO invocation field")
+    recipe = str(invocation.get("recipe", caps.recipe)).removeprefix("torch.")
+    if recipe not in ("mxfp8", "mxfp4"):
+        raise ValueError("WO invocation recipe must be mxfp8 or mxfp4")
+    if caps.recipe == "mxfp4" and recipe == "mxfp8":
+        raise ValueError(
+            "WO projection caps declared recipe='mxfp4' cannot prepare an MXFP8 plan"
+        )
+    if recipe == "mxfp8" and (
+        caps.group_width % 128 != 0 or (caps.rank * caps.groups) % 128 != 0
+    ):
+        raise ValueError(
+            "WO MXFP8 planning requires 128-aligned group_width and groups * rank"
+        )
     dtype_names = {"bfloat16", "float16"}
     if str(caps.dtype).removeprefix("torch.") not in dtype_names:
         raise ValueError("WO projection supports bfloat16 or float16 inputs")
@@ -209,6 +270,7 @@ def _query(
 
     return WoProjectionQuery(
         dtype=str(caps.dtype).removeprefix("torch."),
+        recipe=recipe,
         max_tokens=caps.max_tokens,
         dynamic_tokens=invocation.get("dynamic_tokens", False),
         groups=caps.groups,
@@ -549,10 +611,20 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
             )
         )
         k_b = caps.groups * caps.rank
-        wob_uses_dsmem = config.wo_b_split_k > 1 and (
-            bool(config.wo_b_dsmem)
-            if config.wo_b_dsmem is not None
-            else _mxfp8_tc_gemv_auto_dsmem(
+        if query.recipe == "mxfp4":
+            from b12x.gemm.blockscaled._nvfp4_tc_gemv import _nvfp4_tc_gemv_auto_dsmem
+
+            wob_auto_dsmem = _nvfp4_tc_gemv_auto_dsmem(
+                ordinal,
+                caps.hidden,
+                config.wo_b_split_k,
+                config.decode_tile_n,
+                max_rows=caps.max_tokens,
+                warps=config.wo_b_warps,
+                padded_k=k_b,
+            )
+        else:
+            wob_auto_dsmem = _mxfp8_tc_gemv_auto_dsmem(
                 ordinal,
                 caps.hidden,
                 config.wo_b_split_k,
@@ -562,6 +634,10 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
                 in_features=k_b,
                 padded_k=k_b,
             )
+        wob_uses_dsmem = config.wo_b_split_k > 1 and (
+            bool(config.wo_b_dsmem)
+            if config.wo_b_dsmem is not None
+            else wob_auto_dsmem
         )
         return woa_uses_dsmem, wob_uses_dsmem
 
@@ -576,6 +652,7 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
                 woa_use_dsmem=woa_uses_dsmem,
                 wob_use_dsmem=wob_uses_dsmem,
                 sm_count=device.identity.sm_count,
+                recipe=query.recipe,
             )
             planned_a16_bytes[(config, device.ordinal)] = layout.total_bytes
             scratch = (
@@ -635,11 +712,13 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
             query.positions_dtype,
             config.wo_a_dsmem,
         )
+        if query.recipe == "mxfp4":
+            return (*base, 16, "mxfp4")
         return base if woa_tn == 16 else (*base, woa_tn)
 
     def _a16_wob_args(config):
         k_b = caps.groups * caps.rank
-        return (
+        base = (
             caps.hidden,
             k_b,
             k_b,
@@ -649,6 +728,7 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
             config.decode_tile_n,
             config.wo_b_dsmem,
         )
+        return (*base, "mxfp4") if query.recipe == "mxfp4" else base
 
     def compile_jobs(config, device):
         if config.backend == "a16_tc_gemv":
@@ -722,6 +802,7 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
                 woa_use_dsmem=woa_uses_dsmem,
                 wob_use_dsmem=wob_uses_dsmem,
                 sm_count=device.identity.sm_count,
+                recipe=query.recipe,
             )
             planned_budget = planned_a16_bytes.get((config, device.ordinal))
             if planned_budget is None and (
@@ -736,6 +817,7 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
                     woa_use_dsmem=planned_woa_dsmem,
                     wob_use_dsmem=planned_wob_dsmem,
                     sm_count=device.identity.sm_count,
+                    recipe=query.recipe,
                 ).total_bytes
             if (
                 planned_budget is not None
@@ -754,6 +836,7 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
                     use_dsmem=woa_uses_dsmem,
                     wob_use_dsmem=wob_uses_dsmem,
                     sm_count=device.identity.sm_count,
+                    recipe=query.recipe,
                 ),
                 query,
                 None,
@@ -1034,6 +1117,7 @@ def _a16_wo_scratch_layout(
     woa_use_dsmem: bool,
     wob_use_dsmem: bool,
     sm_count: int = 114,
+    recipe: str = "mxfp8",
 ) -> _A16WOScratchLayout:
     from b12x.gemm.blockscaled._mxfp8_tc_gemv import (
         mxfp8_tc_gemv_flags_bytes,
@@ -1089,29 +1173,54 @@ def _a16_wo_scratch_layout(
     decode_tile_n = 8 if wo_b_split_k < 0 else getattr(config, "decode_tile_n", 16)
     k_b = caps.groups * caps.rank
     if wo_b_split_k != 1 and not wob_use_dsmem:
-        wob_partials_bytes = mxfp8_tc_gemv_partials_bytes(
-            caps.max_tokens,
-            caps.hidden,
-            wo_b_split_k,
-            decode_tile_n,
-            active_k=k_b,
-            sm_count=sm_count,
-        )
-        wob_flags_bytes = mxfp8_tc_gemv_flags_bytes(
-            caps.hidden,
-            wo_b_split_k,
-            decode_tile_n,
-            active_k=k_b,
-            sm_count=sm_count,
-        )
-        wob_tail = mxfp8_tc_gemv_workspace_bytes(
-            caps.max_tokens,
-            caps.hidden,
-            wo_b_split_k,
-            decode_tile_n,
-            active_k=k_b,
-            sm_count=sm_count,
-        )
+        if recipe == "mxfp4":
+            from b12x.gemm.blockscaled._nvfp4_tc_gemv import (
+                nvfp4_tc_gemv_flags_bytes,
+                nvfp4_tc_gemv_partials_bytes,
+                nvfp4_tc_gemv_workspace_bytes,
+            )
+
+            wob_partials_bytes = nvfp4_tc_gemv_partials_bytes(
+                caps.max_tokens,
+                caps.hidden,
+                wo_b_split_k,
+                decode_tile_n,
+            )
+            wob_flags_bytes = nvfp4_tc_gemv_flags_bytes(
+                caps.hidden,
+                wo_b_split_k,
+                decode_tile_n,
+            )
+            wob_tail = nvfp4_tc_gemv_workspace_bytes(
+                caps.max_tokens,
+                caps.hidden,
+                wo_b_split_k,
+                decode_tile_n,
+            )
+        else:
+            wob_partials_bytes = mxfp8_tc_gemv_partials_bytes(
+                caps.max_tokens,
+                caps.hidden,
+                wo_b_split_k,
+                decode_tile_n,
+                active_k=k_b,
+                sm_count=sm_count,
+            )
+            wob_flags_bytes = mxfp8_tc_gemv_flags_bytes(
+                caps.hidden,
+                wo_b_split_k,
+                decode_tile_n,
+                active_k=k_b,
+                sm_count=sm_count,
+            )
+            wob_tail = mxfp8_tc_gemv_workspace_bytes(
+                caps.max_tokens,
+                caps.hidden,
+                wo_b_split_k,
+                decode_tile_n,
+                active_k=k_b,
+                sm_count=sm_count,
+            )
     else:
         wob_partials_bytes = 0
         wob_flags_bytes = 0
@@ -1138,6 +1247,7 @@ class _A16WOScratchState:
         use_dsmem: bool = False,
         wob_use_dsmem: bool = False,
         sm_count: int = 114,
+        recipe: str = "mxfp8",
     ):
         from b12x._lib.scratch import scratch_buffer_spec
 
@@ -1146,12 +1256,14 @@ class _A16WOScratchState:
         self.use_dsmem = bool(use_dsmem)
         self.wob_use_dsmem = bool(wob_use_dsmem)
         self.sm_count = int(sm_count)
+        self.recipe = str(recipe)
         self._layout = _a16_wo_scratch_layout(
             caps,
             config,
             woa_use_dsmem=self.use_dsmem,
             wob_use_dsmem=self.wob_use_dsmem,
             sm_count=self.sm_count,
+            recipe=self.recipe,
         )
         self._specs = (
             scratch_buffer_spec(
@@ -1175,6 +1287,35 @@ class _A16WOScratchState:
                 "WO weights geometry differs from prepared caps: "
                 f"got {(weights.groups, weights.group_width, weights.rank, weights.hidden)}, "
                 f"expected {(self.caps.groups, self.caps.group_width, self.caps.rank, self.caps.hidden)}"
+            )
+
+    def _validate_mxfp4_weights(self, weights):
+        from .._shared.wo_mxfp8 import WOProjectionMXFP8Weights
+        from ._tc_gemv import _validate_wo_mxfp4_w_scale, _validate_wo_mxfp4_w_values
+
+        if not isinstance(weights, WOProjectionMXFP8Weights):
+            raise TypeError("weights must be a WOProjectionMXFP8Weights instance")
+        device = self.caps.device
+        for packed, groups, rank, group_width in (
+            (weights.wo_a, weights.groups, weights.rank, weights.group_width),
+            (weights.wo_b, 1, weights.hidden, weights.groups * weights.rank),
+        ):
+            _validate_wo_mxfp4_w_values(
+                packed.values,
+                expected_device=device,
+                groups=groups,
+                rank=rank,
+                group_width=group_width,
+            )
+            _validate_wo_mxfp4_w_scale(
+                packed.scale_mma,
+                expected_device=device,
+                groups=groups,
+                rank=rank,
+                k=group_width,
+            )
+            require_disjoint(
+                packed.values, (packed.scale_mma,), owner="WO weight values"
             )
 
     def _slice_a16_views(self, scratch, tokens, out, *, allocate_output: bool = True):
@@ -1254,12 +1395,17 @@ class _A16WOScratchState:
         from .._shared.wo_mxfp8 import (
             WOProjectionBinding,
             _validate_wo_projection_inputs,
+            _validate_wo_projection_source_geometry,
         )
 
         from ._tc_gemv import validate_a16_tc_gemv_source_strides
 
         self._check_caps(weights)
-        tokens = _validate_wo_projection_inputs(source_tgd, weights)
+        if self.recipe == "mxfp4":
+            tokens = _validate_wo_projection_source_geometry(source_tgd, weights)
+            self._validate_mxfp4_weights(weights)
+        else:
+            tokens = _validate_wo_projection_inputs(source_tgd, weights)
         validate_a16_tc_gemv_source_strides(
             source_tgd,
             groups=weights.groups,
@@ -1300,18 +1446,29 @@ class _A16WOScratchState:
         from .._shared.wo_mxfp8 import (
             WOProjectionInvRopeBinding,
             _validate_wo_projection_inv_rope_inputs,
+            _validate_wo_projection_inv_rope_source_geometry,
         )
 
         self._check_caps(weights)
         from ._tc_gemv import validate_a16_tc_gemv_source_strides
 
-        tokens = _validate_wo_projection_inv_rope_inputs(
-            o=o,
-            weights=weights,
-            heads_per_group=heads_per_group,
-            nope_dim=nope_dim,
-            rope_dim=rope_dim,
-        )
+        if self.recipe == "mxfp4":
+            tokens = _validate_wo_projection_inv_rope_source_geometry(
+                o=o,
+                weights=weights,
+                heads_per_group=heads_per_group,
+                nope_dim=nope_dim,
+                rope_dim=rope_dim,
+            )
+            self._validate_mxfp4_weights(weights)
+        else:
+            tokens = _validate_wo_projection_inv_rope_inputs(
+                o=o,
+                weights=weights,
+                heads_per_group=heads_per_group,
+                nope_dim=nope_dim,
+                rope_dim=rope_dim,
+            )
         validate_a16_tc_gemv_source_strides(
             o,
             groups=weights.groups,
@@ -1399,6 +1556,8 @@ def _signature(binding, storage, generation, plan):
         binding.tmp,
         binding.tmp_q,
         binding.output,
+        binding.wob_scratch,
+        binding.wob_flags,
     )
     return (
         generation,
@@ -1480,6 +1639,69 @@ class _PreparedWO:
             binding, binding.storage, self.generation, binding.plan
         ):
             raise ValueError("WO binding layout or prepared generation changed")
+        if self.a16_wo_a is not None or self.a16_wo_b is not None:
+            layout = getattr(self._scratch_state, "_layout", None)
+            if layout is None:
+                raise ValueError("WO A16 binding requires A16 scratch layout state")
+            if cls is _SavedInverse:
+                tokens = int(binding.o.shape[0])
+            else:
+                tokens = int(binding.source_tgd.shape[0])
+            base = int(binding.storage.data_ptr())
+            expected = (
+                (
+                    "tmp",
+                    binding.tmp,
+                    0,
+                    tokens * int(self.query.groups) * int(self.query.rank) * 2,
+                    torch.bfloat16,
+                ),
+                (
+                    "x_q",
+                    binding.x_q,
+                    layout.tmp_bytes,
+                    layout.woa_splitk_bytes,
+                    torch.float32,
+                ),
+                (
+                    "tmp_q",
+                    binding.tmp_q,
+                    layout.tmp_bytes + layout.woa_splitk_bytes,
+                    layout.woa_flags_bytes,
+                    torch.uint32,
+                ),
+                (
+                    "wob_scratch",
+                    binding.wob_scratch,
+                    layout.tmp_bytes,
+                    layout.wob_partials_bytes,
+                    torch.float32,
+                ),
+                (
+                    "wob_flags",
+                    binding.wob_flags,
+                    layout.tmp_bytes + layout.wob_partials_bytes,
+                    layout.wob_flags_bytes,
+                    torch.uint32,
+                ),
+            )
+            for name, tensor, offset, nbytes, dtype in expected:
+                if int(nbytes) <= 0:
+                    if tensor is not None:
+                        raise ValueError(
+                            f"WO saved binding {name} must not be present for this layout"
+                        )
+                    continue
+                if tensor is None:
+                    raise ValueError(f"WO saved binding {name} is missing")
+                if (
+                    int(tensor.data_ptr()) != base + int(offset)
+                    or int(tensor.nbytes) != int(nbytes)
+                    or tensor.dtype != dtype
+                ):
+                    raise ValueError(
+                        f"WO saved binding {name} does not match its scratch slice"
+                    )
 
     def bind(self, *, plan=None, **kwargs):
         if self.query.operation != "plain":
@@ -1515,6 +1737,30 @@ class _PreparedWO:
 
     def _check_weight(self, weight, rows, k, groups):
         device = self._expected_device()
+        if self.query.recipe == "mxfp4":
+            from ._tc_gemv import (
+                _validate_wo_mxfp4_w_scale,
+                _validate_wo_mxfp4_w_values,
+            )
+
+            _validate_wo_mxfp4_w_values(
+                weight.values,
+                expected_device=device,
+                groups=groups,
+                rank=rows,
+                group_width=k,
+            )
+            _validate_wo_mxfp4_w_scale(
+                weight.scale_mma,
+                expected_device=device,
+                groups=groups,
+                rank=rows,
+                k=k,
+            )
+            require_disjoint(
+                weight.values, (weight.scale_mma,), owner="WO weight values"
+            )
+            return
         _require_backing(weight.values)
         values = weight.values.unsqueeze(-1) if groups == 1 else weight.values
         _require_dense_value(
@@ -1791,35 +2037,116 @@ class _PreparedWO:
         fn = getattr(self._scratch_state, "streamk_workspace", None)
         return None if fn is None else fn(scratch)
 
+    def _resolve_a16_stream(self, stream, device: torch.device):
+        from b12x._lib.utils.device import cuda_stream_to_int
+
+        if self.query.recipe == "mxfp4":
+            from ._tc_gemv import _normalize_and_validate_stream
+
+            ordinal = (
+                0
+                if device.index is None
+                else int(device.index)
+            )
+            stream_int = _normalize_and_validate_stream(
+                stream, expected_device=device, ordinal=ordinal
+            )
+            return stream, stream_int
+        _check_stream_device(stream, device)
+        stream_int = cuda_stream_to_int(stream)
+        return stream_int, stream_int
+
     def _run_a16_a(
-        self, source, positions, angles, weight, tmp, partials, flags, stream
+        self,
+        source,
+        positions,
+        angles,
+        weight,
+        tmp,
+        partials,
+        flags,
+        stream,
+        *,
+        stream_int=None,
     ):
         from b12x._lib.utils.device import zero_u32_async
 
         if self.a16_split_k == 1:
             partials = flags = None
         if flags is not None:
-            zero_u32_async(flags, stream)
-        self.a16_wo_a(
-            source,
-            positions,
-            angles,
-            weight.values,
-            weight.scale_mma,
-            tmp,
-            partials,
-            flags,
-            stream,
-            **_a16_scale_options(weight),
-        )
+            zero_u32_async(flags, stream if stream_int is None else stream_int)
+        if self.query.recipe == "mxfp4":
+            self.a16_wo_a(
+                source,
+                positions,
+                angles,
+                weight.values,
+                weight.scale_mma,
+                tmp,
+                partials,
+                flags,
+                stream,
+            )
+        else:
+            self.a16_wo_a(
+                source,
+                positions,
+                angles,
+                weight.values,
+                weight.scale_mma,
+                tmp,
+                partials,
+                flags,
+                stream,
+                **_a16_scale_options(weight),
+            )
+
+    def _require_wob_dsmem_sms(self, device: torch.device, stream) -> None:
+        if (
+            self.query.recipe == "mxfp4"
+            and getattr(self.a16_wo_b, "use_dsmem", False)
+            and self.a16_wob_split_k > 1
+        ):
+            from b12x._lib.utils.device import require_min_compute_sms
+
+            require_min_compute_sms(
+                self.a16_wob_split_k,
+                device=device,
+                stream=stream,
+                owner="WOProjection(wo_b,mxfp4,dsmem)",
+            )
 
     def _run_a16_b(
-        self, tmp, weight, output, stream, wob_scratch=None, wob_flags=None
+        self,
+        tmp,
+        weight,
+        output,
+        stream,
+        wob_scratch=None,
+        wob_flags=None,
+        *,
+        stream_int=None,
+        check_dsmem: bool = True,
     ):
         from b12x._lib.utils.device import zero_u32_async
 
+        if check_dsmem:
+            self._require_wob_dsmem_sms(output.device, stream)
+        launch_stream = stream if stream_int is None else stream_int
         if wob_flags is not None:
-            zero_u32_async(wob_flags, stream)
+            zero_u32_async(wob_flags, launch_stream)
+        if self.query.recipe == "mxfp4":
+            self.a16_wo_b(
+                tmp,
+                weight.values,
+                weight.scale_mma,
+                None,
+                output[:, :, 0],
+                wob_scratch,
+                wob_flags,
+                launch_stream,
+            )
+            return
         self.a16_wo_b(
             tmp,
             weight.values,
@@ -1827,7 +2154,7 @@ class _PreparedWO:
             output[:, :, 0],
             wob_scratch,
             wob_flags,
-            stream,
+            launch_stream,
             **_a16_scale_options(weight),
         )
 
@@ -1835,11 +2162,9 @@ class _PreparedWO:
         self._check_saved(binding, _SavedBinding)
         if self.a16_wo_a is not None:
             device = binding.output.device
-            _check_stream_device(stream, device)
-            from b12x._lib.utils.device import cuda_stream_to_int
-
+            woa_stream, stream_int = self._resolve_a16_stream(stream, device)
+            self._require_wob_dsmem_sms(device, woa_stream)
             with _optional_cuda_device(device):
-                stream_int = cuda_stream_to_int(stream)
                 self._run_a16_a(
                     binding.source_tgd,
                     None,
@@ -1848,15 +2173,18 @@ class _PreparedWO:
                     binding.tmp,
                     binding.x_q,
                     binding.tmp_q,
-                    stream_int,
+                    woa_stream,
+                    stream_int=stream_int,
                 )
                 self._run_a16_b(
                     binding.tmp,
                     binding.weights.wo_b,
                     binding.output,
-                    stream_int,
+                    woa_stream,
                     wob_scratch=getattr(binding, "wob_scratch", None),
                     wob_flags=getattr(binding, "wob_flags", None),
+                    stream_int=stream_int,
+                    check_dsmem=False,
                 )
             return binding.output if binding.return_3d else binding.output[:, :, 0]
         _require_current_stream(binding.source_tgd.device, stream)
@@ -1893,11 +2221,9 @@ class _PreparedWO:
                     "skip_quantize_a=True requires an MXFP8-input WO plan (not A16)"
                 )
             device = binding.output.device
-            _check_stream_device(stream, device)
-            from b12x._lib.utils.device import cuda_stream_to_int
-
+            woa_stream, stream_int = self._resolve_a16_stream(stream, device)
+            self._require_wob_dsmem_sms(device, woa_stream)
             with _optional_cuda_device(device):
-                stream_int = cuda_stream_to_int(stream)
                 self._run_a16_a(
                     binding.o,
                     binding.positions,
@@ -1906,15 +2232,18 @@ class _PreparedWO:
                     binding.tmp,
                     binding.x_q,
                     binding.tmp_q,
-                    stream_int,
+                    woa_stream,
+                    stream_int=stream_int,
                 )
                 self._run_a16_b(
                     binding.tmp,
                     binding.weights.wo_b,
                     binding.output,
-                    stream_int,
+                    woa_stream,
                     wob_scratch=getattr(binding, "wob_scratch", None),
                     wob_flags=getattr(binding, "wob_flags", None),
+                    stream_int=stream_int,
+                    check_dsmem=False,
                 )
             return binding.output if binding.return_3d else binding.output[:, :, 0]
         _require_current_stream(binding.o.device, stream)
@@ -2203,9 +2532,7 @@ class _PreparedWO:
         scratch = self._storage(scratch, None, source_tgd, *_planes(wo_a))
         if self.a16_wo_a is not None:
             device = source_tgd.device
-            _check_stream_device(stream, device)
-            from b12x._lib.utils.device import cuda_stream_to_int
-
+            woa_stream, stream_int = self._resolve_a16_stream(stream, device)
             tmp, splitk_scratch, splitk_flags, _ = self._scratch_state._slice_scratch(
                 scratch, tokens, None, allocate_output=False
             )
@@ -2218,7 +2545,8 @@ class _PreparedWO:
                     tmp,
                     splitk_scratch,
                     splitk_flags,
-                    cuda_stream_to_int(stream),
+                    woa_stream,
+                    stream_int=stream_int,
                 )
             return
         views = self._scratch_state._views_from_scratch(
@@ -2267,9 +2595,7 @@ class _PreparedWO:
         )
         if self.a16_wo_a is not None:
             device = o.device
-            _check_stream_device(stream, device)
-            from b12x._lib.utils.device import cuda_stream_to_int
-
+            woa_stream, stream_int = self._resolve_a16_stream(stream, device)
             tmp, splitk_scratch, splitk_flags, _ = self._scratch_state._slice_scratch(
                 scratch, tokens, None, allocate_output=False
             )
@@ -2282,7 +2608,8 @@ class _PreparedWO:
                     tmp,
                     splitk_scratch,
                     splitk_flags,
-                    cuda_stream_to_int(stream),
+                    woa_stream,
+                    stream_int=stream_int,
                 )
             return
         views = self._scratch_state._views_from_scratch(
@@ -2325,9 +2652,7 @@ class _PreparedWO:
         scratch = self._storage(scratch, out, *_planes(wo_b))
         if self.a16_wo_b is not None:
             device = out.device
-            _check_stream_device(stream, device)
-            from b12x._lib.utils.device import cuda_stream_to_int
-
+            wob_stream, stream_int = self._resolve_a16_stream(stream, device)
             tmp, _, _, wob_sc, wob_fl, output = self._scratch_state._slice_a16_views(
                 scratch, tokens, out
             )
@@ -2336,9 +2661,10 @@ class _PreparedWO:
                     tmp,
                     wo_b,
                     output,
-                    cuda_stream_to_int(stream),
+                    wob_stream,
                     wob_scratch=wob_sc,
                     wob_flags=wob_fl,
+                    stream_int=stream_int,
                 )
             return output if return_3d else output[:, :, 0]
         _require_current_stream(out.device, stream)

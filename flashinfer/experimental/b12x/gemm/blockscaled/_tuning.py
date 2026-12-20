@@ -31,6 +31,7 @@ from b12x._lib.dense_gemm.config import (
     prefill_variant_flags,
 )
 from b12x.gemm._tuning import _codegen_snapshot, _is_sm121_device
+from b12x._lib.sm80_pipeline import target_arch_major_minor
 
 MXFP8_PREFILL_MIN_ROWS = 2048
 _MXFP8_TC_GEMV_LARGE_K_MAX_M = 20
@@ -71,6 +72,7 @@ class BlockscaledQuery:
     workspace_form: str = "owned"
     workspace_nbytes: int | None = None
     expected_m: int | None = None
+    rmsnorm_weight_dtype: str | None = None
     codegen: FrozenMapping | None = None
     autotune_effort: str = field(default_factory=capture_autotune_effort)
 
@@ -191,6 +193,17 @@ def quantized_expected_m(query):
         and query.num_tokens >= MXFP8_PREFILL_MIN_ROWS
         else query.expected_m
     )
+
+
+def _device_compute_capability(device) -> tuple[int, int] | None:
+    if device is None:
+        return None
+    cap = getattr(device, "compute_capability", None)
+    if cap is None:
+        cap = getattr(getattr(device, "identity", None), "compute_capability", None)
+    if isinstance(cap, (tuple, list)) and len(cap) == 2:
+        return (int(cap[0]), int(cap[1]))
+    return None
 
 
 def _validate_query(query, device):
@@ -338,6 +351,36 @@ def _validate_query(query, device):
             raise ValueError(
                 "FP32 packed output requires an eligible MXFP8 A16 TC-GEMV shape"
             )
+    if query.rmsnorm_weight_dtype is not None:
+        if query.rmsnorm_weight_dtype not in ("bfloat16", "float32"):
+            raise ValueError(
+                "MXFP4 fused RMSNorm requires rmsnorm_weight_dtype in "
+                "('bfloat16', 'float32')"
+            )
+        if (
+            query.recipe != "mxfp4"
+            or query.activation_mode not in ("auto", "a16")
+            or query.output_dtype != "bfloat16"
+            or query.source_activation != "identity"
+            or not (1 <= query.num_tokens <= 16)
+            or query.in_features % 32 != 0
+            or query.padded_in_features % 64 != 0
+            or query.in_features > query.padded_in_features
+            or query.out_features % 8 != 0
+            or not query.source_aligned
+        ):
+            raise ValueError(
+                "MXFP4 fused RMSNorm requires recipe='mxfp4', auto/a16 activation "
+                "mode, bfloat16 output, identity source activation, aligned source, "
+                "1..16 tokens, K%32==0, padded K%64==0, in_features <= padded_in_features, "
+                "and out_features % 8 == 0"
+            )
+        if device is not None:
+            dev_ok = _device_compute_capability(device) in ((12, 0), (12, 1))
+        else:
+            dev_ok = target_arch_major_minor() in ((12, 0), (12, 1))
+        if not dev_ok:
+            raise ValueError("MXFP4 fused RMSNorm requires an SM120 or SM121 device")
     if query.codegen != _codegen_snapshot():
         raise ValueError("packed declaration code-generation snapshot changed")
 
@@ -830,7 +873,32 @@ def _nrv3_tc_gemv_default_config(query):
     )
 
 
+def _mxfp4_rmsnorm_default_config(query, device=None):
+    tile_n = 16
+    if (
+        _device_compute_capability(device) == (12, 1)
+        and query.out_features >= 24576
+        and query.padded_in_features % 256 == 0
+    ):
+        tile_n = 32
+    splits = nvfp4_a16_tc_gemv_splits(query, tile_n, device=device)
+    sk = splits[0] if splits else 1
+    chunks_per_split = (query.padded_in_features // 64) // sk
+    warps = 2 if chunks_per_split <= 4 else 4
+    return BlockscaledConfig(
+        mode="a16",
+        tile_m=16,
+        tile_n=tile_n,
+        tile_k=64,
+        split_k=sk,
+        mma_warps=warps,
+        a16_backend="tc_gemv",
+    )
+
+
 def _default_config(query, device):
+    if query.rmsnorm_weight_dtype is not None:
+        return _mxfp4_rmsnorm_default_config(query, device)
     if query.output_dtype == "float32":
         return _tc_gemv_default_config(query, device)
     if query.activation_mode == "quantized":
@@ -1471,6 +1539,16 @@ def _validate_config(query, config, device):
         config.mode != "a16" or config.a16_backend != "tc_gemv"
     ):
         raise ValueError("FP32 packed output requires a16_backend='tc_gemv'")
+    if query.rmsnorm_weight_dtype is not None and (
+        config.mode != "a16"
+        or config.a16_backend != "tc_gemv"
+        or type(config.tile_n) is not int
+        or config.tile_n not in (16, 32)
+    ):
+        raise ValueError(
+            "MXFP4 fused RMSNorm requires mode='a16', a16_backend='tc_gemv', "
+            "and tile_n in (16, 32)"
+        )
     if (
         config.a16_backend not in ("auto", "packed", "tc_gemv", "simt_gemv")
         or (
@@ -1959,7 +2037,86 @@ def _validate_config(query, config, device):
             raise ValueError("MXFP8 does not use an activation global scale")
 
 
+def _rmsnorm_tuning_parameters(query, device):
+    from ._nvfp4_tc_gemv import nvfp4_tc_gemv_workspace_bytes
+
+    eligible = nvfp4_a16_tc_gemv_eligible(query, device)
+    splits_16 = (
+        nvfp4_a16_tc_gemv_splits(query, 16, device=device) if eligible else ()
+    )
+    splits_32 = (
+        nvfp4_a16_tc_gemv_splits(query, 32, device=device) if eligible else ()
+    )
+    all_splits = tuple(dict.fromkeys((*splits_16, *splits_32))) or (1,)
+
+    def eligible_rmsnorm(parameters):
+        if not eligible:
+            return False
+        if (
+            parameters["mode"] != "a16"
+            or parameters["a16_backend"] != "tc_gemv"
+            or type(parameters["tile_m"]) is not int
+            or parameters["tile_m"] != 16
+            or type(parameters["tile_n"]) is not int
+            or parameters["tile_n"] not in (16, 32)
+            or type(parameters["tile_k"]) is not int
+            or parameters["tile_k"] != 64
+            or type(parameters["split_k"]) is not int
+            or parameters["split_k"] not in all_splits
+            or parameters["tc_gemv_dsmem"] is not None
+            or parameters["fuse_swiglu"] is not False
+            or parameters["dense_config"] is not None
+            or parameters["prefill_variant"] is not None
+        ):
+            return False
+        if parameters["tile_n"] == 16:
+            if parameters["split_k"] not in splits_16:
+                return False
+            if parameters["mma_warps"] not in (2, 4, 8, 16):
+                return False
+        else:
+            if parameters["split_k"] not in splits_32:
+                return False
+            if parameters["mma_warps"] not in (2, 4, 8):
+                return False
+        if (
+            query.workspace_nbytes is not None
+            and parameters["split_k"] > 1
+            and query.workspace_nbytes
+            < nvfp4_tc_gemv_workspace_bytes(
+                query.num_tokens,
+                query.out_features,
+                parameters["split_k"],
+                parameters["tile_n"],
+            )
+        ):
+            return False
+        return True
+
+    return ParameterSpace.create(
+        TUNING.knobs,
+        values={
+            "mode": ("a16",),
+            "tile_m": (16,),
+            "tile_n": (16, 32),
+            "tile_k": (64,),
+            "split_k": all_splits,
+            "mma_warps": (2, 4, 8, 16),
+            "a16_backend": ("tc_gemv",),
+            "tc_gemv_dsmem": (None,),
+            "fuse_swiglu": (False,),
+            "dense_config": (None,),
+            "prefill_variant": (None,),
+        },
+        predicates=(eligible_rmsnorm,),
+        autotune_effort=query.autotune_effort,
+    )
+
+
 def _tuning_parameters(query, device):
+    if query.rmsnorm_weight_dtype is not None:
+        _validate_query(query, device)
+        return _rmsnorm_tuning_parameters(query, device)
     dense_configs = (None,)
     if (
         query.recipe in ("nvfp4", "mxfp4", "mxfp8")
@@ -3045,7 +3202,7 @@ def _equivalence(query, device, config):
 
 TUNING = TuningContract(
     component_id="gemm.blockscaled_precision",
-    query_schema_version=27,
+    query_schema_version=28,
     config_schema_version=29,
     query_fields=frozenset(BlockscaledQuery.__dataclass_fields__),
     config_fields=frozenset(BlockscaledConfig.__dataclass_fields__),

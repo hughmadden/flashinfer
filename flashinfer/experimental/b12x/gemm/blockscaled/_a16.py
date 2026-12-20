@@ -63,6 +63,16 @@ def pack_mxfp4_weight(weight, scale):
     k = packed_k * 2
     if scale.dtype not in (torch.uint8, torch.float8_e8m0fnu):
         raise ValueError("MXFP4 requires E8M0 block scales")
+    from ._nvfp4_tc_gemv import _validate_mxfp4_swizzled_scale_layout
+
+    _validate_mxfp4_swizzled_scale_layout(
+        scale,
+        groups=1,
+        rank=n,
+        k=k,
+        name="scale",
+        allow_tagged_2d=True,
+    )
     storage = scale_storage(scale, n, k, 32)
     _check_tensor("scale", storage, weight.device, torch.uint8)
     from b12x._lib.intrinsics.reference import as_grouped_scale_view_mx
@@ -98,15 +108,41 @@ def scale_storage(scale: torch.Tensor, n: int, k: int, group: int) -> torch.Tens
 
         if is_sm89(scale.device):
             return scale.view(torch.uint8).view(-1)
+        raise ValueError(
+            "linear UE8M0 scales are only supported on SM89; SM120/SM121 require "
+            "F8_128x4 swizzled storage"
+        )
     nt, kt = triton.cdiv(n, 128), triton.cdiv(k // group, 4)
+    total = nt * kt * 512
     if scale.ndim == 6:
-        if tuple(scale.shape) != (32, 4, nt, 4, kt, 1):
+        if tuple(scale.shape) == (32, 4, nt, 4, kt, 1):
+            physical = scale.permute(5, 2, 4, 0, 1, 3)
+        elif tuple(scale.shape) == (1, nt, kt, 32, 4, 4):
+            physical = scale
+        else:
             raise ValueError("block scale MMA view has the wrong shape")
-        physical = scale.permute(5, 2, 4, 0, 1, 3)
-    else:
+    elif scale.ndim == 5 and tuple(scale.shape) == (nt, kt, 32, 4, 4):
         physical = scale
-    if not physical.is_contiguous() or physical.numel() != nt * kt * 512:
-        raise ValueError("block scales must use contiguous F8_128x4 swizzled storage")
+    elif scale.ndim == 1 and tuple(scale.shape) == (total,):
+        physical = scale
+    elif scale.ndim == 2 and tuple(scale.shape) == (nt * 128, kt * 4):
+        if group == 32 and not bool(
+            getattr(scale, "_b12x_f8_128x4_swizzled", False)
+        ):
+            raise ValueError(
+                "block scales must use contiguous explicit F8_128x4 swizzled storage "
+                "(pass swizzle_block_scale(...) output, flat 1D, physical tiled, "
+                "or 6D MMA view)"
+            )
+        physical = scale
+    else:
+        raise ValueError(
+            "block scales must use contiguous F8_128x4 swizzled storage"
+        )
+    if not physical.is_contiguous() or physical.numel() != total:
+        raise ValueError(
+            "block scales must use contiguous F8_128x4 swizzled storage"
+        )
     return physical.view(torch.uint8).view(-1)
 
 

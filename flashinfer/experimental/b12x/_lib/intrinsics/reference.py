@@ -60,7 +60,9 @@ def swizzle_block_scale(scale: torch.Tensor, *, allocate=None) -> torch.Tensor:
     swizzled = swizzled.permute(0, 1, 4, 3, 2, 5)
     if allocate is None:
         swizzled = swizzled.contiguous().reshape(batch, rows_padded, cols_padded)
-        return swizzled[0] if squeeze_batch else swizzled
+        result = swizzled[0] if squeeze_batch else swizzled
+        result._b12x_f8_128x4_swizzled = True
+        return result
     shape = (
         (rows_padded, cols_padded)
         if squeeze_batch
@@ -68,6 +70,7 @@ def swizzle_block_scale(scale: torch.Tensor, *, allocate=None) -> torch.Tensor:
     )
     result = allocate(shape, dtype=scale.dtype, device=scale.device)
     result.view(batch, rows_padded // 128, cols_padded // 4, 32, 4, 4).copy_(swizzled)
+    result._b12x_f8_128x4_swizzled = True
     return result
 
 

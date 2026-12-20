@@ -38,7 +38,7 @@ from ._iq2_xs import (
     pack_nrv2_weight,
     pack_nrv3_weight,
 )
-from ._preparation import resolve_blockscaled_output_dtype
+from ._preparation import _resolve_plan_query, resolve_blockscaled_output_dtype
 
 
 @dataclass(frozen=True)
@@ -989,6 +989,7 @@ def mxfp8_linear(
                 out_dtype=out_dtype,
                 out=None,
                 plan=plan,
+                rows=tokens,
             )
         else:
             resolved_out_dtype = source_2d.dtype if out_dtype is None else out_dtype
@@ -1178,8 +1179,47 @@ def blockscaled_mm(
 ) -> torch.Tensor:
     """Dispatch packed linear weights or preserve the raw ``dense_gemm`` API."""
 
+    rmsnorm_weight = kwargs.pop("rmsnorm_weight", None)
+    rmsnorm_eps = kwargs.pop("rmsnorm_eps", 1e-6)
+    rows = None
+    if (
+        isinstance(lhs, torch.Tensor)
+        and lhs.ndim >= 2
+        and int(lhs.shape[-1]) > 0
+    ):
+        rows = int(lhs.numel() // lhs.shape[-1])
+    resolved_query = _resolve_plan_query(plan, rows=rows)
     if plan is None and isinstance(rhs, IQ2XSLinearWeight):
         raise TypeError("block-quantized linear weights require a prepared Plan")
+    if rmsnorm_weight is None:
+        if plan is not None and (
+            getattr(resolved_query, "rmsnorm_weight_dtype", None) is not None
+        ):
+            raise ValueError(
+                "prepared fused RMSNorm plan requires rmsnorm_weight"
+            )
+    else:
+        if not isinstance(rhs, MXFP4LinearWeight):
+            raise ValueError("rmsnorm_weight requires an MXFP4 packed weight")
+        if not isinstance(lhs, torch.Tensor) or lhs.dtype != torch.bfloat16:
+            raise ValueError("fused MXFP4 RMSNorm requires a BF16 source tensor")
+        from ._preparation import (
+            _validate_rmsnorm_eps,
+            _validate_rmsnorm_weight_tensor,
+        )
+
+        rmsnorm_dtype = _validate_rmsnorm_weight_tensor(
+            rmsnorm_weight,
+            in_features=rhs.in_features,
+            device=lhs.device,
+        )
+        rmsnorm_eps_value = _validate_rmsnorm_eps(rmsnorm_eps)
+        if plan is not None:
+            planned_dtype = getattr(resolved_query, "rmsnorm_weight_dtype", None)
+            if planned_dtype != rmsnorm_dtype:
+                raise ValueError(
+                    "prepared plan rmsnorm_weight_dtype differs from the call"
+                )
 
     if isinstance(rhs, (NVFP4LinearWeight, MXFP4LinearWeight, IQ2XSLinearWeight)) or (
         isinstance(rhs, MXFP8LinearWeight)
@@ -1199,6 +1239,7 @@ def blockscaled_mm(
             out_dtype=out_dtype,
             out=out,
             plan=plan,
+            rows=rows,
         )
         if plan is None and out is None and resolved_out_dtype == torch.float32:
             out = torch.empty(
@@ -1212,15 +1253,31 @@ def blockscaled_mm(
             out_dtype=resolved_out_dtype,
             device=lhs.device,
         )
+        workspace = options.get("workspace")
+        if bias is not None and isinstance(workspace, torch.Tensor):
+            from b12x.gemm.bf16_gemv._tensor_core import _tensors_byte_overlap
+
+            if _tensors_byte_overlap(bias, workspace):
+                raise ValueError("bias must not overlap workspace")
         if bias is not None and out is not None:
             from ._a16 import _overlap
 
             if _overlap(out, bias):
                 raise ValueError("out must not overlap bias")
+        if rmsnorm_weight is not None:
+            from ._a16 import _overlap
+
+            if out is not None and _overlap(out, rmsnorm_weight):
+                raise ValueError("out must not overlap rmsnorm_weight")
+            if bias is not None and _overlap(bias, rmsnorm_weight):
+                raise ValueError("bias must not overlap rmsnorm_weight")
+            options["rmsnorm_weight"] = rmsnorm_weight
+            options["rmsnorm_eps"] = float(rmsnorm_eps_value)
         source_width = rhs.in_features * (
             2
             if plan is not None
-            and getattr(plan.query, "source_activation", "identity") == "swiglu_bf16"
+            and getattr(resolved_query, "source_activation", "identity")
+            == "swiglu_bf16"
             else 1
         )
         if lhs.shape[-1] != source_width:
@@ -1256,6 +1313,8 @@ def blockscaled_mm(
     if isinstance(rhs, MXFP8LinearWeight):
         if out is not None:
             raise ValueError("packed MXFP8 blockscaled.mm does not accept out")
+        if rmsnorm_weight is not None:
+            raise ValueError("rmsnorm_weight requires an MXFP4 packed weight")
         return mxfp8_linear(lhs, rhs, plan=plan, expected_m=expected_m, **kwargs)
     if isinstance(rhs, TensorFP8LinearWeight):
         if out is not None:

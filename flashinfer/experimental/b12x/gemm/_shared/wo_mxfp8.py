@@ -203,6 +203,7 @@ class WOProjectionScratchCaps:
     rank: int
     hidden: int
     dtype: torch.dtype = torch.bfloat16
+    recipe: str = "mxfp8"
 
     def __post_init__(self) -> None:
         device = torch.device(self.device)
@@ -219,8 +220,26 @@ class WOProjectionScratchCaps:
                 "WO projection scratch currently supports torch.bfloat16 outputs, "
                 f"got {self.dtype}"
             )
-        _check_mxfp8_k(self.group_width)
-        _check_mxfp8_k(self.rank * self.groups)
+        if self.recipe not in ("mxfp8", "mxfp4"):
+            raise ValueError(
+                f"WO projection scratch recipe must be 'mxfp8' or 'mxfp4', got {self.recipe!r}"
+            )
+        if self.recipe == "mxfp4":
+            _check_mxfp4_k(self.group_width, "group_width")
+            _check_mxfp4_k(self.rank * self.groups, "rank * groups")
+            if self.rank % 16 != 0:
+                raise ValueError(
+                    "MXFP4 WO-A requires rank divisible by 16, got "
+                    f"rank={self.rank}"
+                )
+            if self.hidden % 8 != 0:
+                raise ValueError(
+                    "MXFP4 WO-B requires hidden divisible by 8, got "
+                    f"hidden={self.hidden}"
+                )
+        else:
+            _check_mxfp8_k(self.group_width)
+            _check_mxfp8_k(self.rank * self.groups)
         if self.groups > 1 and (self.rank * self.dtype.itemsize) % 16 != 0:
             raise ValueError(
                 "grouped WO-A requires a 16-byte-aligned rank row stride "
@@ -523,6 +542,13 @@ def _check_mxfp8_k(k: int) -> None:
     if k <= 0 or k % 128 != 0:
         raise ValueError(
             f"MXFP8 dense_gemm K must be a positive multiple of 128, got {k}"
+        )
+
+
+def _check_mxfp4_k(k: int, name: str = "K") -> None:
+    if k <= 0 or k % 64 != 0:
+        raise ValueError(
+            f"MXFP4 WO {name} must be a positive multiple of 64, got {k}"
         )
 
 
@@ -2876,12 +2902,27 @@ def _check_wo_projection_views(
         raise ValueError(f"output must be bfloat16, got {output.dtype}")
 
 
-def _validate_wo_projection_inputs(
+def _check_wo_projection_geometry_weights(
+    weights: WOProjectionMXFP8Weights,
+) -> None:
+    if not isinstance(weights, WOProjectionMXFP8Weights):
+        raise TypeError("weights must be a WOProjectionMXFP8Weights instance")
+    if (
+        weights.groups <= 0
+        or weights.group_width <= 0
+        or weights.rank <= 0
+        or weights.hidden <= 0
+    ):
+        raise ValueError("WO projection dimensions must be positive")
+
+
+def _validate_wo_projection_source_geometry(
     source_tgd: torch.Tensor,
     weights: WOProjectionMXFP8Weights,
 ) -> int:
+    """Validate WO source layout and weight geometry without weight storage checks."""
+    _check_wo_projection_geometry_weights(weights)
     _check_gpu_tensor("source_tgd", source_tgd)
-    _check_wo_projection_weights(weights)
     if source_tgd.ndim != 3:
         raise ValueError(
             f"source_tgd must have shape [tokens, groups, group_width], got {tuple(source_tgd.shape)}"
@@ -2895,7 +2936,7 @@ def _validate_wo_projection_inputs(
     return int(tokens)
 
 
-def _validate_wo_projection_inv_rope_inputs(
+def _validate_wo_projection_inv_rope_source_geometry(
     *,
     o: torch.Tensor,
     weights: WOProjectionMXFP8Weights,
@@ -2903,8 +2944,9 @@ def _validate_wo_projection_inv_rope_inputs(
     nope_dim: int,
     rope_dim: int,
 ) -> int:
+    """Validate inverse-RoPE source geometry without weight storage checks."""
+    _check_wo_projection_geometry_weights(weights)
     _check_gpu_tensor("o", o)
-    _check_wo_projection_weights(weights)
     heads_per_group = int(heads_per_group)
     nope_dim = int(nope_dim)
     rope_dim = int(rope_dim)
@@ -2931,6 +2973,32 @@ def _validate_wo_projection_inv_rope_inputs(
             f"{weights.group_width} != {heads_per_group * head_dim}"
         )
     return int(tokens)
+
+
+def _validate_wo_projection_inputs(
+    source_tgd: torch.Tensor,
+    weights: WOProjectionMXFP8Weights,
+) -> int:
+    _check_wo_projection_weights(weights)
+    return _validate_wo_projection_source_geometry(source_tgd, weights)
+
+
+def _validate_wo_projection_inv_rope_inputs(
+    *,
+    o: torch.Tensor,
+    weights: WOProjectionMXFP8Weights,
+    heads_per_group: int,
+    nope_dim: int,
+    rope_dim: int,
+) -> int:
+    _check_wo_projection_weights(weights)
+    return _validate_wo_projection_inv_rope_source_geometry(
+        o=o,
+        weights=weights,
+        heads_per_group=heads_per_group,
+        nope_dim=nope_dim,
+        rope_dim=rope_dim,
+    )
 
 
 def build_wo_projection_binding(

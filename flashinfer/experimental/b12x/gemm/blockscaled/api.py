@@ -59,9 +59,12 @@ from ._epilogues import (
     supports_swiglu_down_policy,
 )
 from ._iq2_xs import IQ2XSLinearWeight, BlockQuantLinearWeight
+from ._nvfp4_tc_gemv import MXFP4_RMSNORM_SUPPORTED_CAPABILITIES
 from ._ops import _out_workspace as out_workspace
 from ._quantize import _quantize as _quantize_kernel
 from ._quantize import _scale_offset as mxfp8_scale_offset
+
+SUPPORTS_MXFP4_FUSED_RMSNORM = True
 
 
 def quantize_warmup(*args, **kwargs):
@@ -77,6 +80,36 @@ def is_supported(device=None) -> bool:
     """True on SM89/SM120/SM121 with nvidia-cutlass-dsl >= 4.6.0 and triton."""
 
     return default_is_supported(device, requires=META.requires, allow_sm89=True)
+
+
+def is_mxfp4_rmsnorm_supported(device=None) -> bool:
+    """True only on SM120/SM121 for MXFP4 A16 TC-GEMV with fused RMSNorm."""
+    from b12x._lib.sm80_pipeline import target_arch_major_minor
+
+    if target_arch_major_minor() not in MXFP4_RMSNORM_SUPPORTED_CAPABILITIES:
+        return False
+    if isinstance(device, int) and not isinstance(device, bool):
+        dev = torch.device("cuda", int(device))
+    elif device is None:
+        dev = torch.device("cuda")
+    else:
+        try:
+            dev = torch.device(device)
+        except (TypeError, RuntimeError, ValueError):
+            return False
+    if dev.type != "cuda":
+        return False
+    if not default_is_supported(dev, requires=META.requires, allow_sm89=False):
+        return False
+    try:
+        cap = torch.cuda.get_device_capability(dev)
+    except Exception:
+        return False
+    return (
+        isinstance(cap, (tuple, list))
+        and len(cap) == 2
+        and (int(cap[0]), int(cap[1])) in MXFP4_RMSNORM_SUPPORTED_CAPABILITIES
+    )
 
 
 def _output_dtype_name(dtype: torch.dtype) -> str:
@@ -175,6 +208,8 @@ __all__ = [
     "BlockQuantLinearWeight",
     "SUPPORTS_DENSE_RESIDUAL_EPILOGUE",
     "SUPPORTS_DENSE_ROPE_EPILOGUE",
+    "SUPPORTS_MXFP4_FUSED_RMSNORM",
+    "MXFP4_RMSNORM_SUPPORTED_CAPABILITIES",
     "SUPPORTS_K_ALIGNMENT_64",
     "SUPPORTS_SWIGLU_QUANTIZE_ROWS",
     "SUPPORTS_SWIGLU_QUANT_MTAIL_127",
@@ -187,6 +222,7 @@ __all__ = [
     "TcGemvRopeRunner",
     "check_tensor",
     "dense_rope_lowering",
+    "is_mxfp4_rmsnorm_supported",
     "is_supported",
     "mm",
     "mm_block_fp8",

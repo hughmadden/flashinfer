@@ -7,7 +7,12 @@ import torch
 from b12x.preparation import Plan
 from b12x.preparation.types import plan_from_handle, require_prepared
 from b12x._lib.utils.device import cuda_stream_to_int
-from ._preparation import resolve_blockscaled_output_dtype
+from ._preparation import (
+    _resolve_plan_query,
+    _rmsnorm_weight_dtype_name,
+    _validate_rmsnorm_eps,
+    resolve_blockscaled_output_dtype,
+)
 
 
 def _execute(
@@ -23,7 +28,15 @@ def _execute(
     plan_handle,
     required_mode,
     expected_m=None,
+    rmsnorm_weight=None,
+    rmsnorm_eps=1e-6,
 ):
+    rmsnorm_dtype = None
+    if rmsnorm_weight is not None:
+        if not isinstance(rmsnorm_weight, torch.Tensor):
+            raise ValueError("rmsnorm_weight must be a torch.Tensor")
+        rmsnorm_dtype = _rmsnorm_weight_dtype_name(rmsnorm_weight.dtype)
+        _validate_rmsnorm_eps(rmsnorm_eps)
     declaration = plan_from_handle(plan_handle) if plan_handle else None
     if declaration is None:
         from ._preparation import heuristic_plan
@@ -72,6 +85,7 @@ def _execute(
                 output_mode="functional" if out is None else "provided",
                 workspace_form="owned" if workspace is None else "provided",
                 workspace_nbytes=None if workspace is None else workspace.numel(),
+                rmsnorm_weight_dtype=rmsnorm_dtype,
             ),
             source.device,
         )
@@ -94,6 +108,8 @@ def _execute(
         workspace=workspace,
         out=out,
         stream=stream,
+        rmsnorm_weight=rmsnorm_weight,
+        rmsnorm_eps=rmsnorm_eps,
     )
 
 
@@ -102,10 +118,17 @@ def _metadata(source, values, plan_handle=0):
     if declaration is None:
         dtype = torch.bfloat16
     else:
-        recipe = getattr(declaration.query, "recipe", None)
+        rows = (
+            int(source.numel() // source.shape[-1])
+            if source.ndim >= 1 and int(source.shape[-1]) > 0
+            else None
+        )
+        query = _resolve_plan_query(declaration, rows=rows)
+        recipe = getattr(query, "recipe", None)
         dtype = resolve_blockscaled_output_dtype(
             is_mxfp8_bf16=(recipe == "mxfp8"),
             plan=declaration,
+            rows=rows,
         )
     return source.new_empty((*source.shape[:-1], values.shape[0]), dtype=dtype)
 
@@ -323,6 +346,259 @@ def _out_workspace_fake(
     )
 
 
+@torch.library.custom_op("b12x::blockscaled_bf16_rmsnorm", mutates_args=())
+def _functional_rmsnorm(
+    source: torch.Tensor,
+    values: torch.Tensor,
+    scales: torch.Tensor,
+    global_scale: torch.Tensor | None,
+    activation_scale: torch.Tensor | None,
+    rmsnorm_weight: torch.Tensor,
+    rmsnorm_eps: float,
+    global_scale_kind: str,
+    stream: int | None,
+    plan_handle: int,
+    required_mode: str,
+    expected_m: int | None = None,
+) -> torch.Tensor:
+    return _execute(
+        source,
+        values,
+        scales,
+        global_scale,
+        activation_scale,
+        None,
+        None,
+        global_scale_kind,
+        stream,
+        plan_handle,
+        required_mode,
+        expected_m,
+        rmsnorm_weight=rmsnorm_weight,
+        rmsnorm_eps=rmsnorm_eps,
+    )
+
+
+@_functional_rmsnorm.register_fake
+def _functional_rmsnorm_fake(
+    source: torch.Tensor,
+    values: torch.Tensor,
+    scales: torch.Tensor,
+    global_scale: torch.Tensor | None,
+    activation_scale: torch.Tensor | None,
+    rmsnorm_weight: torch.Tensor,
+    rmsnorm_eps: float,
+    global_scale_kind: str,
+    stream: int | None,
+    plan_handle: int,
+    required_mode: str,
+    expected_m: int | None = None,
+) -> torch.Tensor:
+    del scales, global_scale, activation_scale, rmsnorm_weight, rmsnorm_eps
+    del global_scale_kind, stream, required_mode, expected_m
+    return _metadata(source, values, plan_handle)
+
+
+@torch.library.custom_op(
+    "b12x::blockscaled_bf16_rmsnorm_workspace", mutates_args=("workspace",)
+)
+def _functional_rmsnorm_workspace(
+    source: torch.Tensor,
+    values: torch.Tensor,
+    scales: torch.Tensor,
+    global_scale: torch.Tensor | None,
+    activation_scale: torch.Tensor | None,
+    workspace: torch.Tensor,
+    rmsnorm_weight: torch.Tensor,
+    rmsnorm_eps: float,
+    global_scale_kind: str,
+    stream: int | None,
+    plan_handle: int,
+    required_mode: str,
+    expected_m: int | None = None,
+) -> torch.Tensor:
+    return _execute(
+        source,
+        values,
+        scales,
+        global_scale,
+        activation_scale,
+        workspace,
+        None,
+        global_scale_kind,
+        stream,
+        plan_handle,
+        required_mode,
+        expected_m,
+        rmsnorm_weight=rmsnorm_weight,
+        rmsnorm_eps=rmsnorm_eps,
+    )
+
+
+@_functional_rmsnorm_workspace.register_fake
+def _functional_rmsnorm_workspace_fake(
+    source: torch.Tensor,
+    values: torch.Tensor,
+    scales: torch.Tensor,
+    global_scale: torch.Tensor | None,
+    activation_scale: torch.Tensor | None,
+    workspace: torch.Tensor,
+    rmsnorm_weight: torch.Tensor,
+    rmsnorm_eps: float,
+    global_scale_kind: str,
+    stream: int | None,
+    plan_handle: int,
+    required_mode: str,
+    expected_m: int | None = None,
+) -> torch.Tensor:
+    del scales, global_scale, activation_scale, workspace
+    del rmsnorm_weight, rmsnorm_eps, global_scale_kind, stream, required_mode
+    del expected_m
+    return _metadata(source, values, plan_handle)
+
+
+@torch.library.custom_op(
+    "b12x::blockscaled_bf16_rmsnorm_out", mutates_args=("out",)
+)
+def _out_rmsnorm(
+    source: torch.Tensor,
+    values: torch.Tensor,
+    scales: torch.Tensor,
+    global_scale: torch.Tensor | None,
+    activation_scale: torch.Tensor | None,
+    out: torch.Tensor,
+    rmsnorm_weight: torch.Tensor,
+    rmsnorm_eps: float,
+    global_scale_kind: str,
+    stream: int | None,
+    plan_handle: int,
+    required_mode: str,
+    expected_m: int | None = None,
+) -> None:
+    _execute(
+        source,
+        values,
+        scales,
+        global_scale,
+        activation_scale,
+        None,
+        out,
+        global_scale_kind,
+        stream,
+        plan_handle,
+        required_mode,
+        expected_m,
+        rmsnorm_weight=rmsnorm_weight,
+        rmsnorm_eps=rmsnorm_eps,
+    )
+
+
+@_out_rmsnorm.register_fake
+def _out_rmsnorm_fake(
+    source: torch.Tensor,
+    values: torch.Tensor,
+    scales: torch.Tensor,
+    global_scale: torch.Tensor | None,
+    activation_scale: torch.Tensor | None,
+    out: torch.Tensor,
+    rmsnorm_weight: torch.Tensor,
+    rmsnorm_eps: float,
+    global_scale_kind: str,
+    stream: int | None,
+    plan_handle: int,
+    required_mode: str,
+    expected_m: int | None = None,
+) -> None:
+    del (
+        source,
+        values,
+        scales,
+        global_scale,
+        activation_scale,
+        out,
+        rmsnorm_weight,
+        rmsnorm_eps,
+        global_scale_kind,
+        stream,
+        plan_handle,
+        required_mode,
+        expected_m,
+    )
+
+
+@torch.library.custom_op(
+    "b12x::blockscaled_bf16_rmsnorm_out_workspace",
+    mutates_args=("out", "workspace"),
+)
+def _out_workspace_rmsnorm(
+    source: torch.Tensor,
+    values: torch.Tensor,
+    scales: torch.Tensor,
+    global_scale: torch.Tensor | None,
+    activation_scale: torch.Tensor | None,
+    out: torch.Tensor,
+    workspace: torch.Tensor,
+    rmsnorm_weight: torch.Tensor,
+    rmsnorm_eps: float,
+    global_scale_kind: str,
+    stream: int | None,
+    plan_handle: int,
+    required_mode: str,
+    expected_m: int | None = None,
+) -> None:
+    _execute(
+        source,
+        values,
+        scales,
+        global_scale,
+        activation_scale,
+        workspace,
+        out,
+        global_scale_kind,
+        stream,
+        plan_handle,
+        required_mode,
+        expected_m,
+        rmsnorm_weight=rmsnorm_weight,
+        rmsnorm_eps=rmsnorm_eps,
+    )
+
+
+@_out_workspace_rmsnorm.register_fake
+def _out_workspace_rmsnorm_fake(
+    source: torch.Tensor,
+    values: torch.Tensor,
+    scales: torch.Tensor,
+    global_scale: torch.Tensor | None,
+    activation_scale: torch.Tensor | None,
+    out: torch.Tensor,
+    workspace: torch.Tensor,
+    rmsnorm_weight: torch.Tensor,
+    rmsnorm_eps: float,
+    global_scale_kind: str,
+    stream: int | None,
+    plan_handle: int,
+    required_mode: str,
+    expected_m: int | None = None,
+) -> None:
+    del (
+        source,
+        values,
+        scales,
+        global_scale,
+        activation_scale,
+        out,
+        workspace,
+        rmsnorm_weight,
+        rmsnorm_eps,
+        global_scale_kind,
+        stream,
+        plan_handle,
+        required_mode,
+        expected_m,
+    )
+
+
 def linear(
     source,
     values,
@@ -337,12 +613,84 @@ def linear(
     stream=None,
     required_mode="any",
     expected_m=None,
+    rmsnorm_weight=None,
+    rmsnorm_eps=1e-6,
 ):
     if scales.dtype == torch.float8_e8m0fnu:
         scales = scales.view(torch.uint8)
     args = (source, values, scales, global_scale, activation_global_scale)
-    stream_int = cuda_stream_to_int(stream)
     handle = 0 if plan is None else plan.handle
+    if rmsnorm_weight is not None:
+        from ._nvfp4_tc_gemv import _normalize_and_validate_stream
+        from ._preparation import _validate_rmsnorm_weight_tensor
+
+        _validate_rmsnorm_weight_tensor(
+            rmsnorm_weight,
+            in_features=source.shape[-1],
+            device=source.device,
+        )
+        rmsnorm_eps_value = _validate_rmsnorm_eps(rmsnorm_eps)
+        if (
+            source.device.type == "cuda"
+            and not hasattr(source, "fake_mode")
+        ):
+            stream_int = _normalize_and_validate_stream(
+                stream,
+                expected_device=source.device,
+                ordinal=0 if source.device.index is None else int(source.device.index),
+            )
+        else:
+            stream_int = cuda_stream_to_int(stream)
+        if out is None:
+            if workspace is None:
+                return torch.ops.b12x.blockscaled_bf16_rmsnorm(
+                    *args,
+                    rmsnorm_weight,
+                    rmsnorm_eps_value,
+                    global_scale_kind,
+                    stream_int,
+                    handle,
+                    required_mode,
+                    expected_m,
+                )
+            return torch.ops.b12x.blockscaled_bf16_rmsnorm_workspace(
+                *args,
+                workspace,
+                rmsnorm_weight,
+                rmsnorm_eps_value,
+                global_scale_kind,
+                stream_int,
+                handle,
+                required_mode,
+                expected_m,
+            )
+        if workspace is None:
+            torch.ops.b12x.blockscaled_bf16_rmsnorm_out(
+                *args,
+                out,
+                rmsnorm_weight,
+                rmsnorm_eps_value,
+                global_scale_kind,
+                stream_int,
+                handle,
+                required_mode,
+                expected_m,
+            )
+        else:
+            torch.ops.b12x.blockscaled_bf16_rmsnorm_out_workspace(
+                *args,
+                out,
+                workspace,
+                rmsnorm_weight,
+                rmsnorm_eps_value,
+                global_scale_kind,
+                stream_int,
+                handle,
+                required_mode,
+                expected_m,
+            )
+        return out
+    stream_int = cuda_stream_to_int(stream)
     if out is None:
         if workspace is None:
             return torch.ops.b12x.blockscaled_bf16(

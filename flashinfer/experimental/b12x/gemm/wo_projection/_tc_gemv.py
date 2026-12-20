@@ -22,6 +22,7 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 
 from b12x._lib.compile_plan import attach_programs
 from b12x._lib.compiler import KernelCompileSpec, compile as b12x_compile, run_compiled
+from b12x._lib.intrinsics.arch import get_sm_version
 from b12x._lib.intrinsics.conversion import (
     e4m3x8_scaled_to_bf16x2x4_sm89_f32,
     e4m3x8_scaled_to_bf16x2x4_sm89_lowreg,
@@ -38,10 +39,11 @@ from b12x._lib.intrinsics.memory import (
 )
 from b12x._lib.intrinsics.mma import bf16_mma_m16n8k16_f32
 from b12x._lib.program_cache import program_cache
-from b12x._lib.sm80_pipeline import target_is_pre_hopper
+from b12x._lib.sm80_pipeline import target_arch_major_minor, target_is_pre_hopper
 from b12x._lib.utils.device import (
     cuda_stream_from_int_or_current,
     current_cuda_stream,
+    require_min_compute_sms,
     zero_u32_async,
 )
 from b12x._lib.utils.dsmem import (
@@ -53,7 +55,11 @@ from b12x._lib.utils.dsmem import (
 )
 from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 from b12x._lib.utils.pointers import make_ptr
-from b12x.gemm.bf16_gemv._tensor_core import _ld_act_nc_v4_u32, sm89_w12d_gemv_enabled
+from b12x.gemm.bf16_gemv._tensor_core import (
+    _ld_act_nc_v4_u32,
+    _tensors_byte_overlap,
+    sm89_w12d_gemv_enabled,
+)
 from b12x.gemm.blockscaled._mxfp8_tc_gemv import (
     _atomic_add_gpu_u32,
     _bfe_u32,
@@ -78,13 +84,147 @@ from b12x.gemm.blockscaled._mxfp8_tc_gemv import (
     _st_global_release_u32,
     _st_global_wb_v4_f32,
     _store_tile_f32_to_bf16_vec128,
-    _ue8m0_to_bf16x2_sm120,
     _ue8m0_to_scale,
     effective_mxfp8_tc_gemv_warps,
     mxfp8_tc_gemv_dynamic_smem_bytes,
 )
+from b12x.gemm.blockscaled._nvfp4_tc_gemv import (
+    _e2m1x8_scaled_to_bf16x2x4_sm120,
+    _ue8m0_to_bf16x2_sm120,
+)
 
 _LANES = 32
+
+WO_MXFP4_SUPPORTED_CAPABILITIES = ((12, 0), (12, 1))
+
+
+def _capability_supports_wo_mxfp4(cap: tuple[int, int]) -> bool:
+    return (int(cap[0]), int(cap[1])) in WO_MXFP4_SUPPORTED_CAPABILITIES
+
+
+def _device_supports_wo_mxfp4(device: torch.device | int) -> bool:
+    if isinstance(device, torch.device):
+        return (
+            device.type == "cuda"
+            and _capability_supports_wo_mxfp4(target_arch_major_minor())
+            and _capability_supports_wo_mxfp4(
+                torch.cuda.get_device_capability(device)
+            )
+        )
+    sm = get_sm_version(int(device))
+    return _capability_supports_wo_mxfp4(
+        target_arch_major_minor()
+    ) and _capability_supports_wo_mxfp4((sm // 10, sm % 10))
+
+
+def _verify_raw_cuda_stream_device(
+    raw_handle: int, *, expected_device: torch.device, ordinal: int
+) -> None:
+    if not torch.cuda.is_initialized():
+        raise ValueError(
+            f"cannot verify CUDA device locality of raw stream handle {raw_handle:#x} for {expected_device}: CUDA is not initialized"
+        )
+    query_fn = getattr(cuda, "cuStreamGetDevice", None)
+    if query_fn is None:
+        raise ValueError(
+            f"cannot verify CUDA device locality of raw stream handle {raw_handle:#x} for {expected_device}: cuStreamGetDevice is unavailable"
+        )
+    err, dev_id = query_fn(cuda.CUstream(raw_handle))
+    if err != cuda.CUresult.CUDA_SUCCESS:
+        raise ValueError(
+            f"cannot verify CUDA device locality of raw stream handle {raw_handle:#x} for {expected_device}: cuStreamGetDevice returned {err}"
+        )
+    if int(dev_id) != int(ordinal):
+        raise ValueError(
+            f"stream must reside on {expected_device}, got cuda:{int(dev_id)}"
+        )
+
+
+def _parse_stream_device(stream_device: object) -> torch.device:
+    try:
+        return torch.device(stream_device)
+    except (TypeError, RuntimeError, ValueError) as exc:
+        raise ValueError(
+            f"stream has invalid device metadata {stream_device!r}"
+        ) from exc
+
+
+def _normalize_and_validate_stream(
+    stream: object | None, *, expected_device: torch.device, ordinal: int
+) -> int | None:
+    if stream is None:
+        return None
+    if isinstance(stream, bool):
+        raise ValueError(
+            "stream must be None, a torch.cuda.Stream, CUstream, or non-negative int"
+        )
+    if isinstance(stream, torch.cuda.Stream):
+        stream_device = getattr(stream, "device", None)
+        if stream_device is None:
+            raise ValueError(
+                f"stream must expose a CUDA device matching {expected_device}"
+            )
+        resolved_dev = _parse_stream_device(stream_device)
+        if resolved_dev != expected_device:
+            raise ValueError(
+                f"stream must reside on {expected_device}, got {resolved_dev}"
+            )
+        raw_handle = getattr(stream, "cuda_stream", None)
+        if (
+            isinstance(raw_handle, bool)
+            or not isinstance(raw_handle, int)
+            or raw_handle < 0
+        ):
+            raise ValueError(f"invalid CUDA stream handle {raw_handle!r}")
+        raw_int = int(raw_handle)
+        if raw_int != 0:
+            _verify_raw_cuda_stream_device(
+                raw_int, expected_device=expected_device, ordinal=ordinal
+            )
+        return raw_int
+    if isinstance(stream, (int, cuda.CUstream)):
+        raw_handle = int(stream)
+        if raw_handle < 0:
+            raise ValueError(f"invalid CUDA stream handle {raw_handle}")
+        if raw_handle == 0:
+            return 0
+        _verify_raw_cuda_stream_device(
+            raw_handle, expected_device=expected_device, ordinal=ordinal
+        )
+        return raw_handle
+    if hasattr(stream, "cuda_stream"):
+        raw_attr = getattr(stream, "cuda_stream", None)
+        if isinstance(raw_attr, bool) or not isinstance(
+            raw_attr, (int, cuda.CUstream)
+        ):
+            raise ValueError(
+                f"unsupported stream object {type(stream).__name__} with invalid cuda_stream={raw_attr!r}"
+            )
+        raw_handle = int(raw_attr)
+        if raw_handle < 0:
+            raise ValueError(f"invalid CUDA stream handle {raw_handle}")
+        stream_device = getattr(stream, "device", None)
+        if stream_device is not None:
+            resolved_dev = _parse_stream_device(stream_device)
+            if resolved_dev != expected_device:
+                raise ValueError(
+                    f"stream must reside on {expected_device}, got {resolved_dev}"
+                )
+        if raw_handle != 0:
+            _verify_raw_cuda_stream_device(
+                raw_handle, expected_device=expected_device, ordinal=ordinal
+            )
+        return raw_handle
+    device = getattr(stream, "device", None)
+    if device is not None:
+        resolved_dev = _parse_stream_device(device)
+        if resolved_dev != expected_device:
+            raise ValueError(
+                f"stream must reside on {expected_device}, got {resolved_dev}"
+            )
+    raise ValueError(
+        f"unsupported stream object of type {type(stream).__name__}; expected None, torch.cuda.Stream, CUstream, or int"
+    )
 
 
 def _align_up(value: int, alignment: int = 256) -> int:
@@ -274,6 +414,53 @@ def _inv_rotate_bf16x2(
     )
 
 
+@dsl_user_op
+def _ld_global_v2_u32(addr: Int64, *, loc=None, ip=None):
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32()]),
+        [Int64(addr).ir_value(loc=loc, ip=ip)],
+        "ld.global.v2.u32 {$0, $1}, [$2];",
+        "=r,=r,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), res, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), res, [1], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def _ld_global_nc_v2_u32(addr: Int64, *, loc=None, ip=None):
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32()]),
+        [Int64(addr).ir_value(loc=loc, ip=ip)],
+        "ld.global.nc.v2.u32 {$0, $1}, [$2];",
+        "=r,=r,l",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), res, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), res, [1], loc=loc, ip=ip)),
+    )
+
+
+@cute.jit
+def _load_weight_v2_u32(addr: Int64, coherent: cutlass.Constexpr[bool] = False):
+    if cutlass.const_expr(coherent):
+        result = _ld_global_v2_u32(addr)
+    else:
+        result = _ld_global_nc_v2_u32(addr)
+    return result
+
+
 class GroupedWoaTCGemvKernel:
     """Single-launch grouped MXFP8 A16 TC-GEMV for WO-A with optional fused inverse RoPE."""
 
@@ -292,6 +479,7 @@ class GroupedWoaTCGemvKernel:
         positions_dtype: str = "int64",
         use_pdl: bool = False,
         use_dsmem: bool = False,
+        recipe: str = "mxfp8",
     ):
         self.groups = int(groups)
         self.rank = int(rank)
@@ -301,6 +489,12 @@ class GroupedWoaTCGemvKernel:
         self.fuse_inv_rope = bool(fuse_inv_rope)
         self.use_pdl = bool(use_pdl)
         self.use_dsmem = bool(use_dsmem)
+        self.recipe = str(recipe)
+        if self.recipe not in ("mxfp8", "mxfp4"):
+            raise ValueError(
+                f"GroupedWoaTCGemvKernel requires recipe in ('mxfp8', 'mxfp4'), got {self.recipe!r}"
+            )
+        self.is_mxfp4 = self.recipe == "mxfp4"
         if self.use_dsmem and self.split_k not in SM120_DSMEM_CLUSTER_SIZES:
             raise ValueError(
                 f"DSMEM cluster split-K requires split_k in {SM120_DSMEM_CLUSTER_SIZES}, got {self.split_k}"
@@ -313,10 +507,56 @@ class GroupedWoaTCGemvKernel:
         self.n_blocks_per_group = (self.rank + 15) // 16
         self.total_n_blocks = self.groups * self.n_blocks_per_group
         self.total_out_cols = self.groups * self.rank
-        self.k_blocks4 = (self.k // 32 + 3) // 4
-        self.s_group_bytes = ((self.rank + 127) // 128) * self.k_blocks4 * 512
-        self.w_group_bytes = self.rank * self.k
-        self.chunks_per_split = (self.k // 64) // self.split_k
+        if self.is_mxfp4:
+            if (
+                self.groups <= 0
+                or self.rank <= 0
+                or self.k <= 0
+                or self.max_m_tiles <= 0
+                or int(warps) <= 0
+            ):
+                raise ValueError(
+                    "WO MXFP4 TC-GEMV requires positive groups, rank, group_width, "
+                    "max_m_tiles, and warps"
+                )
+            if positions_dtype not in ("int32", "int64"):
+                raise ValueError(
+                    f"WO MXFP4 TC-GEMV requires positions_dtype in ('int32', 'int64'), got {positions_dtype!r}"
+                )
+            if self.k % 64 != 0:
+                raise ValueError(
+                    f"WO MXFP4 TC-GEMV requires group_width divisible by 64, got {self.k}"
+                )
+            if self.split_k <= 0 or (self.k // 64) % self.split_k != 0:
+                raise ValueError(
+                    f"WO MXFP4 TC-GEMV requires (group_width // 64) divisible by split_k, got split_k={self.split_k}"
+                )
+            if self.fuse_inv_rope and (
+                self.head_dim <= 0
+                or self.nope_dim < 0
+                or self.rope_dim <= 0
+                or self.nope_dim + self.rope_dim != self.head_dim
+                or self.k % self.head_dim != 0
+                or self.nope_dim % 16 != 0
+                or self.rope_dim % 16 != 0
+            ):
+                raise ValueError(
+                    "WO MXFP4 TC-GEMV fuse_inv_rope requires positive head_dim dividing "
+                    "group_width, nope_dim + rope_dim == head_dim, and 16-aligned "
+                    "nope_dim/rope_dim"
+                )
+            self.packed_k = self.k // 2
+            self.w_group_bytes = self.rank * self.packed_k
+            self.k_blocks4 = (self.k // 32 + 3) // 4
+            self.s_group_bytes = (
+                ((self.rank + 127) // 128) * self.k_blocks4 * 512
+            )
+            self.chunks_per_split = (self.k // 64) // self.split_k
+        else:
+            self.k_blocks4 = (self.k // 32 + 3) // 4
+            self.s_group_bytes = ((self.rank + 127) // 128) * self.k_blocks4 * 512
+            self.w_group_bytes = self.rank * self.k
+            self.chunks_per_split = (self.k // 64) // self.split_k
         self.warps = effective_mxfp8_tc_gemv_warps(self.k, self.split_k, warps)
         self.chunks_per_warp = self.chunks_per_split // self.warps
         self.pair_steps = (
@@ -539,8 +779,20 @@ class GroupedWoaTCGemvKernel:
                 chunk0 = split_chunk_base + warp * self.chunks_per_warp
                 k_col0 = chunk0 * Int32(64) + quad * Int32(32)
                 sf_g0 = chunk0 * Int32(2) + quad
-                wa_base = w_base + Int64(row_a) * Int64(self.k) + Int64(k_col0)
-                wb_base = w_base + Int64(row_b) * Int64(self.k) + Int64(k_col0)
+                if cutlass.const_expr(self.is_mxfp4):
+                    wa_base = (
+                        w_base
+                        + Int64(row_a) * Int64(self.packed_k)
+                        + Int64(k_col0 >> Int32(1))
+                    )
+                    wb_base = (
+                        w_base
+                        + Int64(row_b) * Int64(self.packed_k)
+                        + Int64(k_col0 >> Int32(1))
+                    )
+                else:
+                    wa_base = w_base + Int64(row_a) * Int64(self.k) + Int64(k_col0)
+                    wb_base = w_base + Int64(row_b) * Int64(self.k) + Int64(k_col0)
                 sa_base = s_base + _f8_128x4_offset(row_a, sf_g0, self.k_blocks4)
                 sb_base = s_base + _f8_128x4_offset(row_b, sf_g0, self.k_blocks4)
                 x_ptr0 = (
@@ -550,19 +802,31 @@ class GroupedWoaTCGemvKernel:
                 )
                 use_pipe = pair_steps >= 2
                 if cutlass.const_expr(use_pipe):
-                    cur_pa = _load_weight_v8_u32(wa_base, self.use_pdl)
-                    cur_pb = _load_weight_v8_u32(wb_base, self.use_pdl)
+                    if cutlass.const_expr(self.is_mxfp4):
+                        cur_pa = _load_weight_v4_u32(wa_base, self.use_pdl)
+                        cur_pb = _load_weight_v4_u32(wb_base, self.use_pdl)
+                    else:
+                        cur_pa = _load_weight_v8_u32(wa_base, self.use_pdl)
+                        cur_pb = _load_weight_v8_u32(wb_base, self.use_pdl)
                     cur_sa_u8 = _load_u8(sa_base, self.use_pdl)
                     cur_sb_u8 = _load_u8(sb_base, self.use_pdl)
                 for pstep in cutlass.range_constexpr(pair_steps):
                     if cutlass.const_expr(use_pipe):
                         if cutlass.const_expr(pstep + 1 < pair_steps):
-                            next_pa = _load_weight_v8_u32(
-                                wa_base + Int64((pstep + 1) * 128), self.use_pdl
-                            )
-                            next_pb = _load_weight_v8_u32(
-                                wb_base + Int64((pstep + 1) * 128), self.use_pdl
-                            )
+                            if cutlass.const_expr(self.is_mxfp4):
+                                next_pa = _load_weight_v4_u32(
+                                    wa_base + Int64((pstep + 1) * 64), self.use_pdl
+                                )
+                                next_pb = _load_weight_v4_u32(
+                                    wb_base + Int64((pstep + 1) * 64), self.use_pdl
+                                )
+                            else:
+                                next_pa = _load_weight_v8_u32(
+                                    wa_base + Int64((pstep + 1) * 128), self.use_pdl
+                                )
+                                next_pb = _load_weight_v8_u32(
+                                    wb_base + Int64((pstep + 1) * 128), self.use_pdl
+                                )
                             next_sa_u8 = _load_u8(
                                 sa_base + Int64((pstep + 1) * 512), self.use_pdl
                             )
@@ -574,12 +838,20 @@ class GroupedWoaTCGemvKernel:
                         sa = _ue8m0_to_bf16x2_sm120(cur_sa_u8)
                         sb = _ue8m0_to_bf16x2_sm120(cur_sb_u8)
                     else:
-                        pa_words = _load_weight_v8_u32(
-                            wa_base + Int64(pstep * 128), self.use_pdl
-                        )
-                        pb_words = _load_weight_v8_u32(
-                            wb_base + Int64(pstep * 128), self.use_pdl
-                        )
+                        if cutlass.const_expr(self.is_mxfp4):
+                            pa_words = _load_weight_v4_u32(
+                                wa_base + Int64(pstep * 64), self.use_pdl
+                            )
+                            pb_words = _load_weight_v4_u32(
+                                wb_base + Int64(pstep * 64), self.use_pdl
+                            )
+                        else:
+                            pa_words = _load_weight_v8_u32(
+                                wa_base + Int64(pstep * 128), self.use_pdl
+                            )
+                            pb_words = _load_weight_v8_u32(
+                                wb_base + Int64(pstep * 128), self.use_pdl
+                            )
                         sa = _ue8m0_to_bf16x2_sm120(
                             _load_u8(sa_base + Int64(pstep * 512), self.use_pdl)
                         )
@@ -625,18 +897,30 @@ class GroupedWoaTCGemvKernel:
                             )
 
                     for quarter in cutlass.range_constexpr(4):
-                        wa0, wa1 = _e4m3x4_scaled_to_bf16x2x2_sm120(
-                            pa_words[quarter * 2], sa
-                        )
-                        wa2, wa3 = _e4m3x4_scaled_to_bf16x2x2_sm120(
-                            pa_words[quarter * 2 + 1], sa
-                        )
-                        wb0, wb1 = _e4m3x4_scaled_to_bf16x2x2_sm120(
-                            pb_words[quarter * 2], sb
-                        )
-                        wb2, wb3 = _e4m3x4_scaled_to_bf16x2x2_sm120(
-                            pb_words[quarter * 2 + 1], sb
-                        )
+                        if cutlass.const_expr(self.is_mxfp4):
+                            wa0, wa1, wa2, wa3 = (
+                                _e2m1x8_scaled_to_bf16x2x4_sm120(
+                                    pa_words[quarter], sa
+                                )
+                            )
+                            wb0, wb1, wb2, wb3 = (
+                                _e2m1x8_scaled_to_bf16x2x4_sm120(
+                                    pb_words[quarter], sb
+                                )
+                            )
+                        else:
+                            wa0, wa1 = _e4m3x4_scaled_to_bf16x2x2_sm120(
+                                pa_words[quarter * 2], sa
+                            )
+                            wa2, wa3 = _e4m3x4_scaled_to_bf16x2x2_sm120(
+                                pa_words[quarter * 2 + 1], sa
+                            )
+                            wb0, wb1 = _e4m3x4_scaled_to_bf16x2x2_sm120(
+                                pb_words[quarter * 2], sb
+                            )
+                            wb2, wb3 = _e4m3x4_scaled_to_bf16x2x2_sm120(
+                                pb_words[quarter * 2 + 1], sb
+                            )
                         px = x_ptr0 + Int64(pstep * 256 + quarter * 16)
                         x0, x1, x2, x3 = _load_v4_u32(px, self.use_pdl)
                         if cutlass.const_expr(pstep_has_rope):
@@ -688,19 +972,36 @@ class GroupedWoaTCGemvKernel:
                     chunk = split_chunk_base + warp * self.chunks_per_warp + pstep * 2
                     k_col = chunk * Int32(64) + quad * Int32(32)
                     sf_g = chunk * Int32(2) + quad
-                    w_off = Int64(k_col)
+                    if cutlass.const_expr(self.is_mxfp4):
+                        w_off = Int64(k_col >> Int32(1))
+                    else:
+                        w_off = Int64(k_col)
                     x_off = Int64(k_col) * Int64(2)
 
-                    pa_words = _load_weight_v8_u32_checked(
-                        w_base,
-                        w_base + Int64(row_a) * Int64(self.k) + w_off,
-                        self.use_pdl,
-                    )
-                    pb_words = _load_weight_v8_u32_checked(
-                        w_base,
-                        w_base + Int64(row_b) * Int64(self.k) + w_off,
-                        self.use_pdl,
-                    )
+                    if cutlass.const_expr(self.is_mxfp4):
+                        pa_words = _load_weight_v4_u32(
+                            w_base
+                            + Int64(row_a) * Int64(self.packed_k)
+                            + w_off,
+                            self.use_pdl,
+                        )
+                        pb_words = _load_weight_v4_u32(
+                            w_base
+                            + Int64(row_b) * Int64(self.packed_k)
+                            + w_off,
+                            self.use_pdl,
+                        )
+                    else:
+                        pa_words = _load_weight_v8_u32_checked(
+                            w_base,
+                            w_base + Int64(row_a) * Int64(self.k) + w_off,
+                            self.use_pdl,
+                        )
+                        pb_words = _load_weight_v8_u32_checked(
+                            w_base,
+                            w_base + Int64(row_b) * Int64(self.k) + w_off,
+                            self.use_pdl,
+                        )
                     sa = _ue8m0_to_bf16x2_sm120(
                         _load_u8(
                             s_base + _f8_128x4_offset(row_a, sf_g, self.k_blocks4),
@@ -714,18 +1015,30 @@ class GroupedWoaTCGemvKernel:
                         )
                     )
                     for quarter in cutlass.range_constexpr(4):
-                        wa0, wa1 = _e4m3x4_scaled_to_bf16x2x2_sm120(
-                            pa_words[quarter * 2], sa
-                        )
-                        wa2, wa3 = _e4m3x4_scaled_to_bf16x2x2_sm120(
-                            pa_words[quarter * 2 + 1], sa
-                        )
-                        wb0, wb1 = _e4m3x4_scaled_to_bf16x2x2_sm120(
-                            pb_words[quarter * 2], sb
-                        )
-                        wb2, wb3 = _e4m3x4_scaled_to_bf16x2x2_sm120(
-                            pb_words[quarter * 2 + 1], sb
-                        )
+                        if cutlass.const_expr(self.is_mxfp4):
+                            wa0, wa1, wa2, wa3 = (
+                                _e2m1x8_scaled_to_bf16x2x4_sm120(
+                                    pa_words[quarter], sa
+                                )
+                            )
+                            wb0, wb1, wb2, wb3 = (
+                                _e2m1x8_scaled_to_bf16x2x4_sm120(
+                                    pb_words[quarter], sb
+                                )
+                            )
+                        else:
+                            wa0, wa1 = _e4m3x4_scaled_to_bf16x2x2_sm120(
+                                pa_words[quarter * 2], sa
+                            )
+                            wa2, wa3 = _e4m3x4_scaled_to_bf16x2x2_sm120(
+                                pa_words[quarter * 2 + 1], sa
+                            )
+                            wb0, wb1 = _e4m3x4_scaled_to_bf16x2x2_sm120(
+                                pb_words[quarter * 2], sb
+                            )
+                            wb2, wb3 = _e4m3x4_scaled_to_bf16x2x2_sm120(
+                                pb_words[quarter * 2 + 1], sb
+                            )
                         h_off = x_off + Int64(quarter * 16)
                         head_d = (k_col + Int32(quarter * 8)) % Int32(self.head_dim)
                         for mt in cutlass.range_constexpr(self.max_m_tiles):
@@ -791,15 +1104,32 @@ class GroupedWoaTCGemvKernel:
             chunk = split_chunk_base + warp * self.chunks_per_warp + step
             k_col = chunk * Int32(64) + quad * Int32(16)
             sf_g = chunk * Int32(2) + (quad >> Int32(1))
-            w_off = Int64(k_col)
+            if cutlass.const_expr(self.is_mxfp4):
+                w_off = Int64(k_col >> Int32(1))
+            else:
+                w_off = Int64(k_col)
             x_off = Int64(k_col) * Int64(2)
 
-            pa0, pa1, pa2, pa3 = _load_weight_v4_u32(
-                w_base + Int64(row_a) * Int64(self.k) + w_off, self.use_pdl
-            )
-            pb0, pb1, pb2, pb3 = _load_weight_v4_u32(
-                w_base + Int64(row_b) * Int64(self.k) + w_off, self.use_pdl
-            )
+            if cutlass.const_expr(self.is_mxfp4):
+                pa0, pa1 = _load_weight_v2_u32(
+                    w_base
+                    + Int64(row_a) * Int64(self.packed_k)
+                    + w_off,
+                    self.use_pdl,
+                )
+                pb0, pb1 = _load_weight_v2_u32(
+                    w_base
+                    + Int64(row_b) * Int64(self.packed_k)
+                    + w_off,
+                    self.use_pdl,
+                )
+            else:
+                pa0, pa1, pa2, pa3 = _load_weight_v4_u32(
+                    w_base + Int64(row_a) * Int64(self.k) + w_off, self.use_pdl
+                )
+                pb0, pb1, pb2, pb3 = _load_weight_v4_u32(
+                    w_base + Int64(row_b) * Int64(self.k) + w_off, self.use_pdl
+                )
             sa = _ue8m0_to_bf16x2_sm120(
                 _load_u8(
                     s_base + _f8_128x4_offset(row_a, sf_g, self.k_blocks4), self.use_pdl
@@ -812,18 +1142,26 @@ class GroupedWoaTCGemvKernel:
             )
 
             for half in cutlass.range_constexpr(2):
-                wa0, wa1 = _e4m3x4_scaled_to_bf16x2x2_sm120(
-                    pa0 if cutlass.const_expr(half == 0) else pa2, sa
-                )
-                wa2, wa3 = _e4m3x4_scaled_to_bf16x2x2_sm120(
-                    pa1 if cutlass.const_expr(half == 0) else pa3, sa
-                )
-                wb0, wb1 = _e4m3x4_scaled_to_bf16x2x2_sm120(
-                    pb0 if cutlass.const_expr(half == 0) else pb2, sb
-                )
-                wb2, wb3 = _e4m3x4_scaled_to_bf16x2x2_sm120(
-                    pb1 if cutlass.const_expr(half == 0) else pb3, sb
-                )
+                if cutlass.const_expr(self.is_mxfp4):
+                    wa0, wa1, wa2, wa3 = _e2m1x8_scaled_to_bf16x2x4_sm120(
+                        pa0 if cutlass.const_expr(half == 0) else pa1, sa
+                    )
+                    wb0, wb1, wb2, wb3 = _e2m1x8_scaled_to_bf16x2x4_sm120(
+                        pb0 if cutlass.const_expr(half == 0) else pb1, sb
+                    )
+                else:
+                    wa0, wa1 = _e4m3x4_scaled_to_bf16x2x2_sm120(
+                        pa0 if cutlass.const_expr(half == 0) else pa2, sa
+                    )
+                    wa2, wa3 = _e4m3x4_scaled_to_bf16x2x2_sm120(
+                        pa1 if cutlass.const_expr(half == 0) else pa3, sa
+                    )
+                    wb0, wb1 = _e4m3x4_scaled_to_bf16x2x2_sm120(
+                        pb0 if cutlass.const_expr(half == 0) else pb2, sb
+                    )
+                    wb2, wb3 = _e4m3x4_scaled_to_bf16x2x2_sm120(
+                        pb1 if cutlass.const_expr(half == 0) else pb3, sb
+                    )
                 h_off = x_off + Int64(half * 16)
                 head_d = (k_col + Int32(half * 8)) % Int32(self.head_dim)
                 for mt in cutlass.range_constexpr(self.max_m_tiles):
@@ -1332,6 +1670,606 @@ def _compile_grouped_woa_tc_gemv_cached(
     return attach_programs(run, raw)
 
 
+def _is_fake_or_meta_tensor(tensor: torch.Tensor) -> bool:
+    return hasattr(tensor, "fake_mode") or tensor.device.type == "meta"
+
+
+def _tensor_span_bytes(tensor: torch.Tensor) -> int:
+    elem = int(tensor.element_size())
+    if int(tensor.numel()) == 0:
+        return 0
+    max_off = 0
+    for size, stride in zip(tensor.shape, tensor.stride()):
+        size = int(size)
+        stride = int(stride)
+        if size > 1:
+            if stride < 0:
+                raise ValueError("tensor views with negative strides are not supported")
+            max_off += (size - 1) * stride
+    return (max_off + 1) * elem
+
+
+def _check_tensor_backing(tensor: torch.Tensor, name: str) -> None:
+    if _is_fake_or_meta_tensor(tensor):
+        return
+    span = _tensor_span_bytes(tensor)
+    offset = int(tensor.storage_offset()) * int(tensor.element_size())
+    if offset + span > int(tensor.untyped_storage().nbytes()):
+        raise ValueError(f"{name} exceeds its backing storage")
+
+
+def _validate_mxfp4_common_tensor(
+    tensor: torch.Tensor,
+    name: str,
+    *,
+    expected_device: torch.device,
+    dtypes: tuple[torch.dtype, ...] | None = None,
+    align: int = 1,
+    require_contiguous: bool = False,
+) -> None:
+    if not isinstance(tensor, torch.Tensor):
+        raise ValueError(f"{name} must be a torch.Tensor")
+    if tensor.device != expected_device:
+        raise ValueError(
+            f"{name} must reside on {expected_device}, got {tensor.device}"
+        )
+    if dtypes is not None and tensor.dtype not in dtypes:
+        raise ValueError(f"{name} must have dtype in {dtypes}, got {tensor.dtype}")
+    if require_contiguous and not tensor.is_contiguous():
+        raise ValueError(f"{name} must be contiguous")
+    if (
+        align > 1
+        and int(tensor.numel()) > 0
+        and not _is_fake_or_meta_tensor(tensor)
+        and int(tensor.data_ptr()) % align != 0
+    ):
+        raise ValueError(f"{name} requires {align}-byte alignment")
+    _check_tensor_backing(tensor, name)
+
+
+def _validate_wo_mxfp4_w_values(
+    w_values: torch.Tensor,
+    *,
+    expected_device: torch.device,
+    groups: int,
+    rank: int,
+    group_width: int,
+) -> None:
+    _validate_mxfp4_common_tensor(
+        w_values,
+        "w_values",
+        expected_device=expected_device,
+        dtypes=(torch.uint8,),
+        align=16,
+    )
+    packed_k = int(group_width) // 2
+    shape = tuple(int(v) for v in w_values.shape)
+    strides = tuple(int(v) for v in w_values.stride())
+    contiguous_ok = w_values.is_contiguous() and (
+        shape == (int(groups), int(rank), packed_k)
+        or (int(groups) == 1 and shape == (int(rank), packed_k))
+    )
+    dense_view_ok = False
+    if shape == (int(rank), packed_k, int(groups)):
+        dense_view_ok = (
+            (int(rank) <= 1 or strides[0] == packed_k)
+            and (packed_k <= 1 or strides[1] == 1)
+            and (int(groups) <= 1 or strides[2] == int(rank) * packed_k)
+        )
+    if not (contiguous_ok or dense_view_ok):
+        raise ValueError(
+            "w_values must have contiguous grouped [groups, rank, group_width//2] "
+            "or dense-GEMM [rank, group_width//2, groups] storage"
+        )
+    total = int(groups) * int(rank) * packed_k
+    if int(w_values.numel()) != total:
+        raise ValueError(
+            f"w_values needs exactly {total} bytes, got {int(w_values.numel())}"
+        )
+
+
+def _mxfp4_scale_group_bytes(rank: int, k: int, groups: int) -> int:
+    k_blocks4 = (int(k) // 32 + 3) // 4
+    rt = (int(rank) + 127) // 128
+    return int(groups) * rt * k_blocks4 * 512
+
+
+def _validate_mxfp4_f8_128x4_layout(
+    scale: torch.Tensor,
+    *,
+    groups: int,
+    rank: int,
+    k: int,
+    name: str,
+) -> int:
+    """Accept only explicit F8_128x4 swizzled storage (flat, physical, or 6D MMA)."""
+    if not isinstance(scale, torch.Tensor):
+        raise ValueError(f"{name} must be a torch.Tensor")
+    k_blocks4 = (int(k) // 32 + 3) // 4
+    rt = (int(rank) + 127) // 128
+    total = _mxfp4_scale_group_bytes(rank, k, groups)
+    shape = tuple(int(v) for v in scale.shape)
+    flat_ok = (
+        scale.ndim == 1
+        and scale.is_contiguous()
+        and shape == (total,)
+    )
+    physical_6d_ok = (
+        scale.ndim == 6
+        and shape == (int(groups), rt, k_blocks4, 32, 4, 4)
+        and scale.is_contiguous()
+    )
+    physical_5d_ok = (
+        int(groups) == 1
+        and scale.ndim == 5
+        and shape == (rt, k_blocks4, 32, 4, 4)
+        and scale.is_contiguous()
+    )
+    mma_6d_ok = (
+        scale.ndim == 6
+        and shape == (32, 4, rt, 4, k_blocks4, int(groups))
+        and scale.permute(5, 2, 4, 0, 1, 3).is_contiguous()
+    )
+    if not (flat_ok or physical_6d_ok or physical_5d_ok or mma_6d_ok):
+        raise ValueError(
+            f"{name} must use explicit F8_128x4 swizzled storage of {total} elements "
+            "(flat 1D, physical tiled [groups, rt, k_blocks4, 32, 4, 4], or canonical "
+            f"6D MMA view); got shape {shape}"
+        )
+    if int(scale.numel()) != total:
+        raise ValueError(
+            f"{name} needs exactly {total} elements, got {int(scale.numel())}"
+        )
+    return total
+
+
+def _validate_wo_mxfp4_w_scale(
+    w_scale_mma: torch.Tensor,
+    *,
+    expected_device: torch.device,
+    groups: int,
+    rank: int,
+    k: int,
+) -> None:
+    _validate_mxfp4_common_tensor(
+        w_scale_mma,
+        "w_scale_mma",
+        expected_device=expected_device,
+        dtypes=(torch.uint8, torch.float8_e8m0fnu),
+        align=16,
+    )
+    _validate_mxfp4_f8_128x4_layout(
+        w_scale_mma,
+        groups=groups,
+        rank=rank,
+        k=k,
+        name="w_scale_mma",
+    )
+
+
+@program_cache
+def _compile_grouped_woa_mxfp4_tc_gemv_cached(
+    ordinal: int,
+    groups: int,
+    rank: int,
+    group_width: int,
+    max_rows: int,
+    split_k: int,
+    warps: int,
+    fuse_inv_rope: bool,
+    head_dim: int,
+    nope_dim: int,
+    rope_dim: int,
+    positions_dtype: str,
+    use_pdl: bool,
+    use_dsmem: bool,
+):
+    if not _device_supports_wo_mxfp4(int(ordinal)):
+        raise ValueError(
+            "WO MXFP4 TC-GEMV requires an SM120 or SM121 device, got ordinal "
+            f"{ordinal}"
+        )
+    max_m_tiles = (int(max_rows) + 7) // 8
+    eff_warps = effective_mxfp8_tc_gemv_warps(group_width, split_k, warps)
+    fuse_inv_rope = bool(fuse_inv_rope)
+    use_pdl = bool(use_pdl)
+    use_dsmem = bool(use_dsmem)
+    pos_ct = Int64 if positions_dtype == "int64" else Int32
+    kernel = GroupedWoaTCGemvKernel(
+        groups=groups,
+        rank=rank,
+        group_width=group_width,
+        max_m_tiles=max_m_tiles,
+        split_k=split_k,
+        warps=eff_warps,
+        fuse_inv_rope=fuse_inv_rope,
+        head_dim=head_dim,
+        nope_dim=nope_dim,
+        rope_dim=rope_dim,
+        positions_dtype=positions_dtype,
+        use_pdl=use_pdl,
+        use_dsmem=use_dsmem,
+        recipe="mxfp4",
+    )
+    key = (
+        int(groups),
+        int(rank),
+        int(group_width),
+        max_m_tiles,
+        int(split_k),
+        eff_warps,
+        fuse_inv_rope,
+        int(head_dim) if fuse_inv_rope else 0,
+        int(nope_dim) if fuse_inv_rope else 0,
+        int(rope_dim) if fuse_inv_rope else 0,
+        positions_dtype if fuse_inv_rope else "",
+        use_pdl,
+        use_dsmem,
+    )
+    w_align = 16
+    fake = (
+        make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16),
+        make_ptr(
+            pos_ct,
+            16,
+            cute.AddressSpace.gmem,
+            assumed_align=8 if positions_dtype == "int64" else 4,
+        ),
+        make_ptr(Float32, 16, cute.AddressSpace.gmem, assumed_align=16),
+        make_ptr(Uint8, 16, cute.AddressSpace.gmem, assumed_align=16),
+        make_ptr(Uint8, 16, cute.AddressSpace.gmem, assumed_align=16),
+        make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16),
+        make_ptr(Float32, 16, cute.AddressSpace.gmem, assumed_align=16),
+        make_ptr(Uint32, 16, cute.AddressSpace.gmem, assumed_align=4),
+    )
+    with torch.cuda.device(ordinal):
+        raw = b12x_compile(
+            kernel,
+            *fake,
+            Int32(1),
+            Int64(groups * group_width * 2),
+            Int64(group_width * 2),
+            Int64(rope_dim),
+            current_cuda_stream(),
+            compile_spec=KernelCompileSpec.from_key(
+                "gemm.wo_projection.grouped_woa_mxfp4_tc_gemv", 1, key
+            ),
+        )
+
+    splitk_bytes = wo_a16_tc_gemv_splitk_bytes(max_m_tiles * 8, groups, rank, split_k)
+    flags_bytes = wo_a16_tc_gemv_flags_bytes(groups, rank, split_k)
+    required_splitk = splitk_bytes + _align_up(flags_bytes, 256)
+
+    def run(
+        source,
+        positions,
+        cos_sin,
+        w_values,
+        w_scale_mma,
+        tmp_out,
+        scratch,
+        flags,
+        stream,
+        *,
+        linear_scales: bool = False,
+    ):
+        if linear_scales:
+            raise ValueError(
+                "WO MXFP4 TC-GEMV requires F8_128x4 swizzled scales"
+            )
+        expected_device = torch.device("cuda", int(ordinal))
+        stream_int = _normalize_and_validate_stream(
+            stream, expected_device=expected_device, ordinal=int(ordinal)
+        )
+        if not isinstance(source, torch.Tensor):
+            raise ValueError("source must be a torch.Tensor")
+        if source.device != expected_device:
+            raise ValueError(
+                f"source must reside on {expected_device}, got {source.device}"
+            )
+        if source.dtype != torch.bfloat16:
+            raise ValueError(f"source must be torch.bfloat16, got {source.dtype}")
+        x_row_bytes, x_group_bytes = validate_a16_tc_gemv_source_strides(
+            source,
+            groups=groups,
+            group_width=group_width,
+            fuse_inv_rope=fuse_inv_rope,
+            head_dim=head_dim,
+            max_tokens=max_m_tiles * 8,
+        )
+        _check_tensor_backing(source, "source")
+        tokens = int(source.shape[0])
+        _validate_wo_mxfp4_w_values(
+            w_values,
+            expected_device=expected_device,
+            groups=groups,
+            rank=rank,
+            group_width=group_width,
+        )
+        _validate_wo_mxfp4_w_scale(
+            w_scale_mma,
+            expected_device=expected_device,
+            groups=groups,
+            rank=rank,
+            k=group_width,
+        )
+        _validate_mxfp4_common_tensor(
+            tmp_out,
+            "tmp_out",
+            expected_device=expected_device,
+            dtypes=(torch.bfloat16,),
+            align=16,
+            require_contiguous=True,
+        )
+        if tuple(int(v) for v in tmp_out.shape) not in (
+            (tokens, int(groups) * int(rank)),
+            (tokens, int(groups), int(rank)),
+        ):
+            raise ValueError(
+                "tmp_out must have shape "
+                f"({tokens}, {int(groups) * int(rank)}) or "
+                f"({tokens}, {int(groups)}, {int(rank)}), got {tuple(tmp_out.shape)}"
+            )
+        if int(tmp_out.numel()) != tokens * int(groups) * int(rank):
+            raise ValueError("tmp_out byte count does not match tokens * groups * rank")
+        if fuse_inv_rope:
+            pos_dtype = torch.int64 if positions_dtype == "int64" else torch.int32
+            pos_align = 8 if positions_dtype == "int64" else 4
+            _validate_mxfp4_common_tensor(
+                positions,
+                "positions",
+                expected_device=expected_device,
+                dtypes=(pos_dtype,),
+                align=pos_align,
+                require_contiguous=True,
+            )
+            if positions.ndim != 1 or int(positions.numel()) < tokens:
+                raise ValueError(
+                    f"positions must be 1D with at least {tokens} entries"
+                )
+            _validate_mxfp4_common_tensor(
+                cos_sin,
+                "cos_sin",
+                expected_device=expected_device,
+                dtypes=(torch.float32,),
+                align=16,
+                require_contiguous=True,
+            )
+            if (
+                cos_sin.ndim != 2
+                or int(cos_sin.shape[0]) < 1
+                or int(cos_sin.shape[1]) < int(rope_dim)
+                or (int(cos_sin.shape[0]) > 1 and int(cos_sin.stride(0)) % 4 != 0)
+            ):
+                raise ValueError(
+                    "cos_sin must be 2D with at least 1 row, rope_dim columns, "
+                    "and 16-byte aligned row stride"
+                )
+        for name, operand in (
+            ("source", source),
+            ("positions", positions),
+            ("cos_sin", cos_sin),
+            ("w_values", w_values),
+            ("w_scale_mma", w_scale_mma),
+        ):
+            if _tensors_byte_overlap(tmp_out, operand):
+                raise ValueError(f"tmp_out must not overlap {name}")
+        combined_flags = None
+        if split_k > 1 and not use_dsmem:
+            if scratch is None:
+                raise ValueError(
+                    "split_k > 1 without DSMEM requires scratch and flags buffers "
+                    "(or a combined workspace)"
+                )
+            _validate_mxfp4_common_tensor(
+                scratch,
+                "scratch",
+                expected_device=expected_device,
+                align=16,
+                require_contiguous=True,
+            )
+            scratch_bytes = int(scratch.numel()) * int(scratch.element_size())
+            if flags is None:
+                if scratch_bytes < required_splitk:
+                    raise ValueError(
+                        "split_k > 1 without DSMEM requires scratch and flags buffers "
+                        f"(or a combined workspace of {required_splitk} bytes, got {scratch_bytes})"
+                    )
+                flags_view = (
+                    scratch.reshape(-1)
+                    .view(torch.uint8)[splitk_bytes : splitk_bytes + flags_bytes]
+                    .view(torch.uint32)
+                )
+                if (
+                    int(flags_view.numel()) > 0
+                    and not _is_fake_or_meta_tensor(flags_view)
+                    and int(flags_view.data_ptr()) % 4 != 0
+                ):
+                    raise ValueError("split_k > 1 flags view must be 4-byte aligned")
+                for name, operand in (
+                    ("tmp_out", tmp_out),
+                    ("source", source),
+                    ("positions", positions),
+                    ("cos_sin", cos_sin),
+                    ("w_values", w_values),
+                    ("w_scale_mma", w_scale_mma),
+                ):
+                    if _tensors_byte_overlap(
+                        scratch, operand
+                    ) or _tensors_byte_overlap(flags_view, operand):
+                        raise ValueError(
+                            f"split_k > 1 combined workspace must not overlap {name}"
+                        )
+                combined_flags = flags_view
+                flags = flags_view
+            else:
+                if scratch_bytes < splitk_bytes:
+                    raise ValueError(
+                        f"split_k > 1 requires at least {splitk_bytes} scratch bytes, "
+                        f"got {scratch_bytes}"
+                    )
+                _validate_mxfp4_common_tensor(
+                    flags,
+                    "flags",
+                    expected_device=expected_device,
+                    dtypes=(torch.uint32,),
+                    align=4,
+                    require_contiguous=True,
+                )
+                flags_byte_count = int(flags.numel()) * int(flags.element_size())
+                if flags_byte_count < flags_bytes:
+                    raise ValueError(
+                        f"split_k > 1 requires at least {flags_bytes} flag bytes, "
+                        f"got {flags_byte_count}"
+                    )
+                if _tensors_byte_overlap(scratch, flags):
+                    raise ValueError("split_k > 1 scratch and flags must not overlap")
+                if _tensors_byte_overlap(scratch, tmp_out):
+                    raise ValueError("split_k > 1 scratch must not overlap tmp_out")
+                if _tensors_byte_overlap(flags, tmp_out):
+                    raise ValueError("split_k > 1 flags must not overlap tmp_out")
+                for name, operand in (
+                    ("source", source),
+                    ("positions", positions),
+                    ("cos_sin", cos_sin),
+                    ("w_values", w_values),
+                    ("w_scale_mma", w_scale_mma),
+                ):
+                    if _tensors_byte_overlap(scratch, operand):
+                        raise ValueError(
+                            f"split_k > 1 scratch must not overlap {name}"
+                        )
+                    if _tensors_byte_overlap(flags, operand):
+                        raise ValueError(
+                            f"split_k > 1 flags must not overlap {name}"
+                        )
+        else:
+            if scratch is not None and not isinstance(scratch, torch.Tensor):
+                raise ValueError("scratch must be a torch.Tensor")
+            if flags is not None and not isinstance(flags, torch.Tensor):
+                raise ValueError("flags must be a torch.Tensor")
+        if use_dsmem:
+            require_min_compute_sms(
+                split_k,
+                device=expected_device,
+                stream=(
+                    stream
+                    if (stream is None or isinstance(stream, torch.cuda.Stream))
+                    else stream_int
+                ),
+                owner="GroupedWoaTCGemv(mxfp4,dsmem)",
+            )
+        with torch.cuda.device(int(ordinal)):
+            cu_stream = cuda_stream_from_int_or_current(stream_int)
+            if combined_flags is not None:
+                zero_u32_async(combined_flags, cu_stream)
+            pos_ptr = (
+                make_ptr(
+                    pos_ct,
+                    positions.data_ptr(),
+                    cute.AddressSpace.gmem,
+                    assumed_align=8 if positions_dtype == "int64" else 4,
+                )
+                if isinstance(positions, torch.Tensor)
+                else make_ptr(
+                    pos_ct,
+                    tmp_out.data_ptr(),
+                    cute.AddressSpace.gmem,
+                    assumed_align=8,
+                )
+            )
+            cs_ptr = (
+                make_ptr(
+                    Float32,
+                    cos_sin.data_ptr(),
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                )
+                if isinstance(cos_sin, torch.Tensor)
+                else make_ptr(
+                    Float32,
+                    tmp_out.data_ptr(),
+                    cute.AddressSpace.gmem,
+                    assumed_align=4,
+                )
+            )
+            cs_stride = (
+                Int64(cos_sin.stride(0))
+                if isinstance(cos_sin, torch.Tensor)
+                else Int64(rope_dim)
+            )
+            sc_ptr = (
+                make_ptr(
+                    Float32,
+                    scratch.data_ptr(),
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                )
+                if scratch is not None
+                else make_ptr(
+                    Float32,
+                    source.data_ptr(),
+                    cute.AddressSpace.gmem,
+                    assumed_align=4,
+                )
+            )
+            fl_ptr = (
+                make_ptr(
+                    Uint32, flags.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
+                )
+                if flags is not None
+                else make_ptr(
+                    Uint32,
+                    source.data_ptr(),
+                    cute.AddressSpace.gmem,
+                    assumed_align=4,
+                )
+            )
+            run_compiled(
+                raw,
+                (
+                    make_ptr(
+                        BFloat16,
+                        source.data_ptr(),
+                        cute.AddressSpace.gmem,
+                        assumed_align=16,
+                    ),
+                    pos_ptr,
+                    cs_ptr,
+                    make_ptr(
+                        Uint8,
+                        w_values.data_ptr(),
+                        cute.AddressSpace.gmem,
+                        assumed_align=w_align,
+                    ),
+                    make_ptr(
+                        Uint8,
+                        w_scale_mma.data_ptr(),
+                        cute.AddressSpace.gmem,
+                        assumed_align=16,
+                    ),
+                    make_ptr(
+                        BFloat16,
+                        tmp_out.data_ptr(),
+                        cute.AddressSpace.gmem,
+                        assumed_align=16,
+                    ),
+                    sc_ptr,
+                    fl_ptr,
+                    Int32(source.shape[0]),
+                    Int64(x_row_bytes),
+                    Int64(x_group_bytes),
+                    cs_stride,
+                    cu_stream,
+                ),
+            )
+
+    run.use_dsmem = use_dsmem
+    run.dynamic_smem_bytes = kernel.dynamic_smem_bytes
+    run.recipe = "mxfp4"
+    return attach_programs(run, raw)
+
+
 def grouped_woa_auto_dsmem(
     ordinal: int,
     groups: int,
@@ -1382,7 +2320,11 @@ def validate_a16_tc_gemv_source_strides(
             "WO A16 TC-GEMV source requires unit innermost stride, "
             f"got strides {tuple(source.stride())}"
         )
-    if int(source.data_ptr()) % 16 != 0:
+    if (
+        int(source.data_ptr()) % 16 != 0
+        and not hasattr(source, "fake_mode")
+        and source.device.type != "meta"
+    ):
         raise ValueError("WO A16 TC-GEMV source data pointer must be 16-byte aligned")
     x_row_bytes = int(source.stride(0)) * elem_bytes
     if tokens > 1 and x_row_bytes % 16 != 0:
@@ -1449,7 +2391,131 @@ def compile_grouped_woa_tc_gemv(
     *,
     use_pdl: bool | None = None,
     use_dsmem: bool | None = None,
+    recipe: str = "mxfp8",
 ):
+    recipe = str(recipe)
+    if recipe not in ("mxfp8", "mxfp4"):
+        raise ValueError(
+            f"WO TC-GEMV requires recipe in ('mxfp8', 'mxfp4'), got {recipe!r}"
+        )
+    if recipe == "mxfp4":
+        if not _device_supports_wo_mxfp4(int(ordinal)):
+            raise ValueError(
+                "WO MXFP4 TC-GEMV requires an SM120 or SM121 device, got ordinal "
+                f"{ordinal}"
+            )
+        if any(
+            isinstance(v, bool) or not isinstance(v, int) or v <= 0
+            for v in (groups, rank, group_width, max_rows, split_k, warps)
+        ):
+            raise ValueError(
+                "WO MXFP4 TC-GEMV requires positive integer groups, rank, "
+                "group_width, max_rows, split_k, and warps"
+            )
+        if positions_dtype not in ("int32", "int64"):
+            raise ValueError(
+                f"WO MXFP4 TC-GEMV requires positions_dtype in ('int32', 'int64'), got {positions_dtype!r}"
+            )
+        if (
+            int(n_per_cta) != 16
+            or int(group_width) % 64 != 0
+            or (int(group_width) // 64) % int(split_k) != 0
+        ):
+            raise ValueError(
+                "WO MXFP4 TC-GEMV requires split_k > 0, n_per_cta == 16, "
+                "group_width divisible by 64, and (group_width // 64) divisible "
+                "by split_k"
+            )
+        if bool(fuse_inv_rope) and (
+            any(isinstance(v, bool) or not isinstance(v, int) for v in (head_dim, nope_dim, rope_dim))
+            or int(head_dim) <= 0
+            or int(nope_dim) < 0
+            or int(rope_dim) <= 0
+            or int(nope_dim) + int(rope_dim) != int(head_dim)
+            or int(group_width) % int(head_dim) != 0
+            or int(nope_dim) % 16 != 0
+            or int(rope_dim) % 16 != 0
+        ):
+            raise ValueError(
+                "WO MXFP4 TC-GEMV fuse_inv_rope requires positive head_dim dividing "
+                "group_width, nope_dim + rope_dim == head_dim, and 16-aligned "
+                "nope_dim/rope_dim"
+            )
+        resolved_pdl = (
+            sm120_consumer_pdl_enabled(ordinal, env_var="B12X_WO_TC_GEMV_PDL")
+            if use_pdl is None
+            else bool(use_pdl)
+        )
+        auto_dsmem = use_dsmem is None
+        if auto_dsmem:
+            resolved_dsmem = grouped_woa_auto_dsmem(
+                ordinal, groups, rank, group_width, max_rows, split_k, warps
+            )
+        else:
+            resolved_dsmem = bool(use_dsmem)
+            if resolved_dsmem and not sm120_dsmem_cluster_feasible(
+                ordinal, num_splits=split_k
+            ):
+                raise ValueError(
+                    f"DSMEM cluster split-K (split_k={split_k}) is not supported on device {ordinal} / active stream context"
+                )
+        launcher = _compile_grouped_woa_mxfp4_tc_gemv_cached(
+            ordinal,
+            groups,
+            rank,
+            group_width,
+            max_rows,
+            split_k,
+            warps,
+            fuse_inv_rope,
+            head_dim,
+            nope_dim,
+            rope_dim,
+            positions_dtype,
+            resolved_pdl,
+            resolved_dsmem,
+        )
+        if resolved_dsmem:
+            eff_warps = effective_mxfp8_tc_gemv_warps(group_width, split_k, warps)
+            total_n_blocks = int(groups) * ((int(rank) + 15) // 16)
+            dynamic_smem = getattr(
+                launcher,
+                "dynamic_smem_bytes",
+                mxfp8_tc_gemv_dynamic_smem_bytes(eff_warps, max_rows, 1),
+            )
+            if not validate_launcher_dsmem_cluster(
+                launcher,
+                grid_x=total_n_blocks,
+                cluster_size=split_k,
+                threads_per_block=eff_warps * _LANES,
+                dynamic_smem_bytes=dynamic_smem,
+                require_single_wave=auto_dsmem
+                and sm120_dsmem_auto_requires_single_wave(ordinal),
+                ordinal=ordinal,
+            ):
+                if auto_dsmem:
+                    return _compile_grouped_woa_mxfp4_tc_gemv_cached(
+                        ordinal,
+                        groups,
+                        rank,
+                        group_width,
+                        max_rows,
+                        split_k,
+                        warps,
+                        fuse_inv_rope,
+                        head_dim,
+                        nope_dim,
+                        rope_dim,
+                        positions_dtype,
+                        resolved_pdl,
+                        False,
+                    )
+                from b12x.preparation.types import CandidateResourceIneligibleError
+
+                raise CandidateResourceIneligibleError(
+                    f"Compiled GroupedWoaTCGemvKernel cannot launch cluster_size={split_k} on device {ordinal}"
+                )
+        return launcher
     is_sm89 = target_is_pre_hopper()
     w12d_flag = (
         (sm89_w12d_gemv_enabled() and is_sm89)
@@ -1573,6 +2639,7 @@ def compile_grouped_woa_tc_gemv(
 
 def _clear_grouped_woa_tc_gemv_caches():
     _compile_grouped_woa_tc_gemv_cached.cache_clear()
+    _compile_grouped_woa_mxfp4_tc_gemv_cached.cache_clear()
     _compile_sm89_grouped_woa_tc_gemv_cached.cache_clear()
     _compile_grouped_woa_streamk_tc_gemv_cached.cache_clear()
 
