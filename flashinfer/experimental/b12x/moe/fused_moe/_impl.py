@@ -9308,7 +9308,15 @@ def _w4a8_prepared_dict(prepared: object) -> dict[str, torch.Tensor]:
     """Normalize public prepared metadata to the dynamic launch ABI."""
 
     if isinstance(prepared, dict):
-        values = prepared
+        if "weight_pack" in prepared or "w4a8_weight_pack" in prepared:
+            resolved_pack = _w4a8_weight_pack_of(prepared)
+            if "weight_pack" not in prepared:
+                values = dict(prepared)
+                values["weight_pack"] = resolved_pack
+            else:
+                values = prepared
+        else:
+            values = prepared
     elif getattr(prepared, "weight_layout", None) == "trellis_t256":
         # Trellis-native representation: the rp slots carry the
         # projection-major payloads and the sfb slots carry the fp16 boundary
@@ -9338,8 +9346,16 @@ def _w4a8_prepared_dict(prepared: object) -> dict[str, torch.Tensor]:
             name: getattr(prepared, name)
             for name in ("w13_rp", "w13_sfb", "w2_rp", "w2_sfb")
         }
+        if (
+            getattr(prepared, "weight_pack", None) is not None
+            or getattr(prepared, "w4a8_weight_pack", None) is not None
+        ):
+            values["weight_pack"] = _w4a8_weight_pack_of(prepared)
+        n64_repack = getattr(prepared, "n64_repack", None)
+        if n64_repack is not None:
+            values["n64_repack"] = bool(n64_repack)
     for name, value in values.items():
-        if name in ("boundary", "weight_pack", "n64_repack"):
+        if name in ("boundary", "weight_pack", "w4a8_weight_pack", "n64_repack"):
             continue
         if not isinstance(value, torch.Tensor):
             raise TypeError(f"prepared W4A8 {name} must be a tensor")
@@ -9407,8 +9423,21 @@ def _w4a8_weight_pack_of(prepared: object) -> str:
     if prepared is None:
         return W4A8_DEFAULT_WEIGHT_PACK
     if isinstance(prepared, dict):
-        return normalize_w4a8_weight_pack(prepared.get("weight_pack"))
-    return normalize_w4a8_weight_pack(getattr(prepared, "weight_pack", None))
+        primary = prepared.get("weight_pack")
+        alias = prepared.get("w4a8_weight_pack")
+    else:
+        primary = getattr(prepared, "weight_pack", None)
+        alias = getattr(prepared, "w4a8_weight_pack", None)
+    if primary is not None and alias is not None:
+        p_norm = normalize_w4a8_weight_pack(primary)
+        a_norm = normalize_w4a8_weight_pack(alias)
+        if p_norm != a_norm:
+            raise ValueError(
+                f"conflicting W4A8 weight_pack metadata: weight_pack={p_norm!r} "
+                f"vs w4a8_weight_pack={a_norm!r}"
+            )
+        return p_norm
+    return normalize_w4a8_weight_pack(primary if primary is not None else alias)
 
 
 def _prepare_w4a8_from_e8m0_source(
@@ -9430,6 +9459,11 @@ def _prepare_w4a8_from_e8m0_source(
     scale_allocate=None,
 ) -> _PreparedW4A8Weights:
     resolved_pack = normalize_w4a8_weight_pack(weight_pack)
+    if sm89_unpadded and resolved_pack != W4A8_DEFAULT_WEIGHT_PACK:
+        raise ValueError(
+            "SM89 W4A8 MoE preparation only supports "
+            f"w4a8_weight_pack={W4A8_DEFAULT_WEIGHT_PACK!r}, got {resolved_pack!r}"
+        )
     source_format = _normalize_fp4_source_format(source_format)
     if source_format != "fp4_e8m0_k32":
         raise ValueError(
@@ -20769,6 +20803,12 @@ def b12x_moe_fp4(
             and k % 32 == 0
             and n % 32 == 0
         ):
+            sm89_pack = _w4a8_weight_pack_of(prepared_payload)
+            if sm89_pack != W4A8_DEFAULT_WEIGHT_PACK:
+                raise ValueError(
+                    "SM89 W4A8 MoE kernels only support "
+                    f"w4a8_weight_pack={W4A8_DEFAULT_WEIGHT_PACK!r}, got {sm89_pack!r}"
+                )
             from b12x.moe._shared.kernels.w4a8_sm89 import compile_sm89_w4a8_moe
 
             sm89_launches = compile_sm89_w4a8_moe(
@@ -20853,6 +20893,12 @@ def b12x_moe_fp4(
                 prequant_a_values=binding.prequant_a_values,
                 prequant_a_scales=binding.prequant_a_scales,
                 a_scales=binding.a_scales,
+            )
+        sm89_pack = _w4a8_weight_pack_of(prepared_payload)
+        if sm89_pack != W4A8_DEFAULT_WEIGHT_PACK:
+            raise ValueError(
+                "SM89 W4A8 MoE kernels only support "
+                f"w4a8_weight_pack={W4A8_DEFAULT_WEIGHT_PACK!r}, got {sm89_pack!r}"
             )
         from b12x.moe._shared.kernels.w4a8_sm89 import launch_sm89_w4a8_moe
 

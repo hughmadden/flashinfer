@@ -1582,7 +1582,12 @@ def _clamped_relu2_options(plan) -> dict[str, float]:
     )
 
 
-def _sm89_launches(plan, caps):
+def _sm89_launches(
+    plan,
+    caps,
+    *,
+    w4a8_weight_pack: str = W4A8_DEFAULT_WEIGHT_PACK,
+):
     from . import _impl
 
     if not _impl._is_sm89_device(plan.device):
@@ -1607,6 +1612,12 @@ def _sm89_launches(plan, caps):
         and plan.k % 32 == 0
         and plan.n % 32 == 0
     ):
+        resolved_pack = normalize_w4a8_weight_pack(w4a8_weight_pack)
+        if resolved_pack != W4A8_DEFAULT_WEIGHT_PACK:
+            raise ValueError(
+                "SM89 W4A8 MoE kernels only support "
+                f"w4a8_weight_pack={W4A8_DEFAULT_WEIGHT_PACK!r}, got {resolved_pack!r}"
+            )
         from b12x.moe._shared.kernels.w4a8_sm89 import compile_sm89_w4a8_moe
 
         return compile_sm89_w4a8_moe(
@@ -2338,7 +2349,11 @@ def compile_fused_moe(
             w4a8_weight_pack=w4a8_weight_pack,
         )
         nvfp4_tc = _nvfp4_decode_tc_launches(scratch.launch_plan, caps)
-        sm89 = _sm89_launches(scratch.launch_plan, caps)
+        sm89 = _sm89_launches(
+            scratch.launch_plan,
+            caps,
+            w4a8_weight_pack=w4a8_weight_pack,
+        )
         launchers = _program_carriers(
             scratch,
             caps,
