@@ -7,6 +7,13 @@ uplink per direction). This runtime drives a classic reduce-scatter +
 all-gather ring where the data plane is CE copies and the SM only
 synchronizes (monotonic flag kernels) and reduces, so captured graphs
 replay without host patching.
+
+Completion barriers are emitted unconditionally inside each captured
+collective. Deferred done-flag waits (upstream #496) remain BLOCKED /
+GPU_REQUIRED: a host-conditioned deferral is not graph-replay-safe, and
+validating a replay-safe variant requires multi-rank CUDA-graph capture/replay
+stress on hardware. The immediate barriers here are the safe rollback, not
+the deferred-wait optimisation.
 """
 
 from __future__ import annotations
