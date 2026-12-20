@@ -179,6 +179,43 @@ def test_t073_oracle_byte0_and_nan_contract_cpu():
     assert torch.all(packed_tiny == 0x11)
 
 
+def _assert_t073_quantizer_fixture_outputs(
+    q_scales, q_packed, q_scales_rope, q_packed_rope
+):
+    """Validate the tiny/NaN GPU fixture outputs and fused-RoPE agreement.
+
+    Shared with a CPU PyTorch test so the tensor indexing and the reachable
+    fused-RoPE comparison are exercised without a GPU.
+    """
+    torch = pytest.importorskip("torch")
+    assert tuple(q_scales.shape) == (2, 1, 4), q_scales.shape
+    assert tuple(q_packed.shape) == (2, 1, 64), q_packed.shape
+    assert tuple(q_scales_rope.shape) == (2, 1, 4), q_scales_rope.shape
+    assert tuple(q_packed_rope.shape) == (2, 1, 64), q_packed_rope.shape
+    assert torch.all(q_scales[0] == 0), q_scales[0]
+    assert torch.all(q_packed[0] == 0x11), q_packed[0]
+    # A single NaN at index 7 poisons only its own 32-element group (scale
+    # byte 0xFF); the three all-zero groups use OCP byte 0 (2^-127).
+    assert q_scales[1, 0, :].tolist() == [0xFF, 0, 0, 0], q_scales[1]
+    assert torch.equal(q_scales_rope, q_scales)
+    assert torch.equal(q_packed_rope, q_packed)
+
+
+def test_t073_gpu_fixture_assertions_reachable_cpu():
+    """Exercise the corrected GPU-fixture assertions and RoPE comparison on CPU."""
+    torch = pytest.importorskip("torch")
+    q_scales = torch.zeros((2, 1, 4), dtype=torch.uint8)
+    q_scales[1, 0, :] = torch.tensor([0xFF, 0, 0, 0], dtype=torch.uint8)
+    q_packed = torch.full((2, 1, 64), 0x11, dtype=torch.uint8)
+    _assert_t073_quantizer_fixture_outputs(
+        q_scales, q_packed, q_scales.clone(), q_packed.clone()
+    )
+    # Confirm the old expression really failed/escaped on this CPU tensor shape.
+    with pytest.raises(RuntimeError):
+        q_scales[1, 0].item()
+    assert tuple(q_scales[1, 1:].shape) == (0, 4)
+
+
 def test_t073_both_quantizer_launchers_are_wired(monkeypatch):
     torch = pytest.importorskip("torch")
     from b12x.attention.dsa_indexer import mxfp4
@@ -251,12 +288,6 @@ def test_t073_gpu_dsa_mxfp4_nan_and_tiny_blocks():
         launcher=quantize,
     )
     torch.cuda.synchronize(device)
-    assert torch.all(q_scales[0] == 0), q_scales[0]
-    assert torch.all(q_packed[0] == 0x11), q_packed[0]
-    # A single NaN at index 7 poisons only its own 32-element group (scale
-    # byte 0xFF); the three all-zero groups use OCP byte 0 (2^-127).
-    assert int(q_scales[1, 0].item()) == 0xFF, q_scales[1]
-    assert torch.all(q_scales[1, 1:] == 0), q_scales[1]
 
     # Invoke the fused Q-RoPE quantizer as well; cos=1/sin=0 leaves the
     # already-BF16 input unchanged so its packed/scaled output must match.
@@ -278,5 +309,6 @@ def test_t073_gpu_dsa_mxfp4_nan_and_tiny_blocks():
         launcher=quantize_rope,
     )
     torch.cuda.synchronize(device)
-    assert torch.equal(q_scales_rope, q_scales)
-    assert torch.equal(q_packed_rope, q_packed)
+    _assert_t073_quantizer_fixture_outputs(
+        q_scales, q_packed, q_scales_rope, q_packed_rope
+    )
