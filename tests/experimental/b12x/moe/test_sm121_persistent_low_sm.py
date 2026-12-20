@@ -147,7 +147,11 @@ def test_persistent_layer_suite_guard_is_capacity_aware(monkeypatch) -> None:
     assert ffn_tests._require_sm12x() == torch.device("cuda", 0)
 
     # The separate persistent-layer guard skips when active capacity cannot
-    # satisfy the constructor CTA floor (96 CTAs on 48 SMs).
+    # satisfy the constructor CTA floor (96 CTAs on 48 SMs).  Exercise the
+    # no-argument default first so against the pre-fix relaxed alias this fails
+    # at the capacity check ("DID NOT RAISE") rather than on a new keyword.
+    with pytest.raises(pytest.skip.Exception):
+        ffn_tests._require_sm120_188sm()
     for num_experts in (384, 128):
         with pytest.raises(pytest.skip.Exception):
             ffn_tests._require_sm120_188sm(num_experts=num_experts)
@@ -171,6 +175,58 @@ def test_persistent_layer_suite_guard_is_capacity_aware(monkeypatch) -> None:
     assert ffn_tests._require_sm120_188sm(num_experts=384) == torch.device(
         "cuda", 0
     )
+
+
+def test_standalone_post_ffn_parity_uses_sm12x_guard_and_low_sm_constructors() -> None:
+    import ast
+    import inspect
+
+    from b12x.moe._shared.kernels.trellismx_persistent_layer import (
+        TrellisMXPostFFNMegakernel,
+    )
+    from tests.experimental.b12x.moe import test_trellismx_persistent_layer as tmx_tests
+
+    tree = ast.parse(inspect.getsource(tmx_tests))
+    functions = {
+        node.name: node
+        for node in tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+
+    def guard_calls(name: str) -> set[str]:
+        return {
+            node.func.id
+            for node in ast.walk(functions[name])
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id in ("_require_sm12x", "_require_sm120_188sm")
+        }
+
+    # Standalone Post-FFN has no static-router CTA floor, so its parity test
+    # must run on any SM12x capacity.  Pre-FFN and composite layer suites keep
+    # the capacity-aware 160/120-CTA guard.
+    assert guard_calls("test_trellismx_post_ffn_parity_vs_p8_coupled_topk") == {
+        "_require_sm12x"
+    }
+    assert guard_calls("test_trellismx_pre_ffn_p8_input_prep_bit_exact") == {
+        "_require_sm120_188sm"
+    }
+    assert guard_calls("test_trellismx_3stage_single_gpu_geometries") == {
+        "_require_sm120_188sm"
+    }
+    assert guard_calls(
+        "test_real_2gpu_tp2_trellismx_3stage_full_layer_and_cuda_graph"
+    ) == {"_require_sm120_188sm"}
+
+    for sms in (46, 48):
+        for num_experts, top_k in ((384, 6), (128, 3)):
+            kernel = TrellisMXPostFFNMegakernel(
+                num_experts=num_experts,
+                top_k=top_k,
+                sm_count=sms,
+            )
+            assert kernel.sm_count == sms
+            assert kernel.grid_ctas == sms * 2
 
 
 def test_is_supported_low_sm_does_not_apply_global_120_floor(monkeypatch) -> None:

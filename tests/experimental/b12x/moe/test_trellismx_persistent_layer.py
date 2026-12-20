@@ -66,6 +66,7 @@ from tests.experimental.b12x.moe.test_w4a8_persistent_ffn import (
     _dequant_mxfp8_2d,
     _enable_p2p_all,
     _quant_dequant_mxfp8,
+    _require_sm12x,
     _require_sm120_188sm,
 )
 from tests.experimental.b12x.moe.test_w4a8_persistent_layer import (
@@ -416,7 +417,7 @@ def test_trellismx_post_ffn_parity_vs_p8_coupled_topk(
     m_tokens: int,
 ) -> None:
     """`TrellisMXPostFFNMegakernel(world_size=1)` matches `P8CoupledTopKSumKernel` (+ shared_out)."""
-    _require_sm120_188sm(num_experts=num_experts)
+    _require_sm12x()
     dev = torch.device("cuda:0")
     torch.manual_seed(900 + m_tokens + num_experts + int(fp16_route) * 17)
     inter = 1152
