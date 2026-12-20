@@ -9,6 +9,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from b12x._lib.utils.device import get_active_sm_count
 from b12x.gemm.blockscaled import pack_weight
 from b12x.loader._csf_blocks import export_csf_blocks
 from b12x.moe import fused_moe as moe
@@ -52,18 +53,19 @@ E2M1_LUT = torch.tensor(
 )
 
 
-def _require_sm120_188sm() -> torch.device:
+def _require_sm12x() -> torch.device:
     device = require_b12x()
     device = torch.device(
         "cuda", torch.cuda.current_device() if device.index is None else device.index
     )
     cap = torch.cuda.get_device_capability(device)
-    if cap != (12, 0):
-        pytest.skip(f"W4A8PersistentFFNMegakernel requires SM120, got {cap}")
-    sm_count = torch.cuda.get_device_properties(device).multi_processor_count
-    if sm_count < 160:
-        pytest.skip(f"requires >= 160 SMs for E=384 layout, got {sm_count}")
+    if cap not in ((12, 0), (12, 1)):
+        pytest.skip(f"W4A8PersistentFFNMegakernel requires SM120/SM121, got {cap}")
     return device
+
+
+# Legacy name retained for the TrellisMX persistent-layer suite imports.
+_require_sm120_188sm = _require_sm12x
 
 
 def _dequant_mxfp4_2d(
@@ -356,7 +358,7 @@ def _make_layer(
 
 @pytest.fixture(scope="module")
 def mega_fixtures():
-    device = _require_sm120_188sm()
+    device = _require_sm12x()
     layers = {
         384: _make_layer(384, device, intermediate=576, sh_dn_k_align=64),
         128: _make_layer(128, device, intermediate=576, sh_dn_k_align=64),
@@ -456,10 +458,772 @@ def test_persistent_megakernels_resolve_sm_count_from_active_device(monkeypatch)
             assert k.sm_count == sku_sms, name
             assert k.grid_ctas == sku_sms * 2, name
 
+    # 3b. Low-SM GPUs (48-SM GB10, 34-SM RTX PRO 2000) pick wave-aligned static Router
+    # partitioning + low-SM FC1 split-K on max_rows=8 while undersized or multi-tg grids
+    # fall back to cooperative Phase-0/Router dispatch.
+    for low_sms in (48, 34):
+        monkeypatch.setattr(_layout, "get_active_sm_count", lambda _dev, n=low_sms: n)
+        for num_experts, top_k, exp_rsk in ((384, 6, 2), (128, 3, 5)):
+            k_low = W4A8PersistentFFNMegakernel(num_experts, top_k, ctas_per_sm=2)
+            assert k_low.sm_count == low_sms
+            assert k_low.grid_ctas == low_sms * 2
+            assert k_low.router_split_k == exp_rsk
+            assert k_low.use_static_router_partition is True
+            assert k_low.use_cooperative_phase0_router is False
+            assert k_low.use_low_sm_fc1_split_k is True
+            k_r96 = W4A8PersistentFFNMegakernel(
+                num_experts, top_k, max_rows=96, ctas_per_sm=2
+            )
+            assert k_r96.use_static_router_partition is False
+            assert k_r96.use_cooperative_phase0_router is True
+            assert k_r96.use_low_sm_fc1_split_k is True
+    k_tiny = W4A8PersistentFFNMegakernel(384, 6, ctas_per_sm=2, sm_count=12)
+    assert k_tiny.router_split_k == 1
+    assert k_tiny.use_static_router_partition is False
+    assert k_tiny.use_cooperative_phase0_router is True
+    assert k_tiny.use_low_sm_fc1_split_k is True
+    k_high = W4A8PersistentFFNMegakernel(384, 6, ctas_per_sm=2, sm_count=188)
+    assert k_high.router_split_k == 5
+    assert k_high.use_static_router_partition is True
+    assert k_high.use_cooperative_phase0_router is False
+    assert k_high.use_low_sm_fc1_split_k is False
+
     # 4. Undersized derived grid (84 SMs * 1 CTA/SM < min_grid) fails closed on pre-FFN.
     monkeypatch.setattr(_layout, "get_active_sm_count", lambda _dev: 84)
     with pytest.raises(ValueError, match="grid_ctas"):
         TrellisMXPreFFNMegakernel(ctas_per_sm=1)
+
+
+def test_persistent_megakernels_enforce_and_record_min_compute_sms(monkeypatch):
+    from contextlib import nullcontext
+
+    from b12x._lib.utils import device as device_utils
+    from b12x._lib.utils.device import track_capture_min_compute_sms
+    from b12x.moe._shared.kernels import (
+        trellismx_persistent_layer as tmx_mod,
+        w4a8_persistent_ffn as ffn_mod,
+        w4a8_persistent_layer as layer_mod,
+    )
+    from b12x.moe._shared.kernels.persistent_layer._layout import (
+        LAYER_HIDDEN,
+        attach_compiled_meta,
+    )
+
+    active_sms = {"value": 188}
+    launched: list[object] = []
+
+    monkeypatch.setattr(device_utils, "_offline_compile_active", lambda: False)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
+    monkeypatch.setattr(
+        device_utils,
+        "_normalize_cuda_device",
+        lambda _dev=None: (torch.device("cuda", 0), 0),
+    )
+    monkeypatch.setattr(
+        device_utils,
+        "get_active_sm_count",
+        lambda _dev=None, stream=None, available_sms=None: (
+            int(available_sms) if available_sms is not None else active_sms["value"]
+        ),
+    )
+    monkeypatch.setattr(torch.cuda, "device", lambda _idx: nullcontext())
+    for mod in (layer_mod, ffn_mod, tmx_mod):
+        monkeypatch.setattr(mod, "current_cuda_stream", lambda: 0)
+        monkeypatch.setattr(mod, "resolve_cuda_device_index", lambda _dev=None: 0)
+        monkeypatch.setattr(
+            mod,
+            "run_compiled",
+            lambda compiled, args: launched.append((compiled, len(args))),
+        )
+
+    class _CompiledHandle:
+        pass
+
+    dummy_u8 = torch.empty((128,), dtype=torch.uint8)
+    y_norm = torch.empty((1, LAYER_HIDDEN), dtype=torch.bfloat16)
+    out = torch.empty((1, LAYER_HIDDEN), dtype=torch.bfloat16)
+    w_router = torch.empty((128, LAYER_HIDDEN), dtype=torch.bfloat16)
+    sh_gu = torch.empty((1536, LAYER_HIDDEN), dtype=torch.uint8)
+    sh_dn = torch.empty((LAYER_HIDDEN, 768), dtype=torch.uint8)
+    ws_layer = torch.empty(
+        (
+            layer_mod.persistent_layer_workspace_nbytes(
+                768, 8, oa=3072, full_tail=False
+            ),
+        ),
+        dtype=torch.uint8,
+    )
+    ws_ffn = torch.empty(
+        (ffn_mod.persistent_ffn_workspace_nbytes(768, 8),),
+        dtype=torch.uint8,
+    )
+    ws_tmx = torch.empty(
+        (
+            tmx_mod.trellismx_persistent_layer_workspace_nbytes(
+                1152, 8, full_tail=False
+            ),
+        ),
+        dtype=torch.uint8,
+    )
+    sh_gu_tmx = torch.empty((2304, LAYER_HIDDEN), dtype=torch.uint8)
+    sh_dn_tmx = torch.empty((LAYER_HIDDEN, 1152), dtype=torch.uint8)
+    topk_ids = torch.empty((1, 3), dtype=torch.int32)
+    topk_w = torch.empty((1, 3), dtype=torch.float32)
+
+    def _make_handles(sm_count: int):
+        layer_h = attach_compiled_meta(
+            _CompiledHandle(),
+            "w4a8_persistent_layer",
+            {
+                "device_index": 0,
+                "mode": "ffn_only",
+                "num_experts": 128,
+                "top_k": 3,
+                "hidden": LAYER_HIDDEN,
+                "intermediate": 768,
+                "oa": 3072,
+                "max_rows": 8,
+                "ctas_per_sm": 2,
+                "sm_count": sm_count,
+                "csf_inline": False,
+                "world_size": 1,
+                "fuse_post_mhc": False,
+                "score_func": "sqrtsoftplus",
+                "use_pdl": True,
+                "two_shot_w0_min": layer_mod.PUSH_V2_TWO_SHOT_W0_MIN_M,
+                "two_shot_w1_min": layer_mod.PUSH_V2_TWO_SHOT_W1_MIN_M,
+                "inbox_max_rows": 8,
+            },
+        )
+        ffn_h = attach_compiled_meta(
+            _CompiledHandle(),
+            "w4a8_persistent_ffn",
+            {
+                "device_index": 0,
+                "num_experts": 128,
+                "top_k": 3,
+                "hidden": LAYER_HIDDEN,
+                "intermediate": 768,
+                "max_rows": 8,
+                "ctas_per_sm": 2,
+                "sm_count": sm_count,
+                "use_pdl": True,
+                "score_func": "sqrtsoftplus",
+                "csf_inline": False,
+                "world_size": 1,
+                "fuse_post_mhc": False,
+                "two_shot_w1_min": ffn_mod.PUSH_V2_TWO_SHOT_W1_MIN_M,
+                "inbox_max_rows": 8,
+            },
+        )
+        pre_h = attach_compiled_meta(
+            _CompiledHandle(),
+            "trellismx_pre_ffn",
+            {
+                "device_index": 0,
+                "mode": "ffn_only",
+                "num_experts": 128,
+                "top_k": 3,
+                "hidden": LAYER_HIDDEN,
+                "intermediate": 1152,
+                "oa": 4096,
+                "max_rows": 8,
+                "ctas_per_sm": 2,
+                "sm_count": sm_count,
+                "world_size": 1,
+                "p8_input_mode": "1plane",
+                "score_func": "sqrtsoftplus",
+                "use_pdl": True,
+                "two_shot_w0_min": tmx_mod.PUSH_V2_TWO_SHOT_W0_MIN_M,
+                "inbox_max_rows": 8,
+            },
+        )
+        post_h = attach_compiled_meta(
+            _CompiledHandle(),
+            "trellismx_post_ffn",
+            {
+                "device_index": 0,
+                "num_experts": 128,
+                "top_k": 3,
+                "hidden": LAYER_HIDDEN,
+                "max_rows": 8,
+                "ctas_per_sm": 2,
+                "sm_count": sm_count,
+                "world_size": 1,
+                "fp16_route_output": False,
+                "has_shared_out": True,
+                "fuse_post_mhc": False,
+                "use_pdl": True,
+                "inbox_max_rows": 8,
+            },
+        )
+        return layer_h, ffn_h, pre_h, post_h
+
+    def _call_all(sm_count: int, *, explicit_sm_count: int | None = None):
+        layer_h, ffn_h, pre_h, post_h = _make_handles(sm_count)
+        return (
+            (
+                "W4A8PersistentLayerMegakernel",
+                lambda: layer_mod.launch_w4a8_persistent_layer(
+                    mode="ffn_only",
+                    y_norm=y_norm,
+                    w_router=w_router,
+                    correction_bias=dummy_u8,
+                    w13_rp=dummy_u8,
+                    w13_sfb=dummy_u8,
+                    w2_rp=dummy_u8,
+                    w2_sfb=dummy_u8,
+                    sh_gu_vals=sh_gu,
+                    sh_gu_scale_mma=dummy_u8,
+                    sh_dn_vals=sh_dn,
+                    sh_dn_scale_mma=dummy_u8,
+                    ws=ws_layer,
+                    combined_out=out,
+                    max_rows=8,
+                    ctas_per_sm=2,
+                    sm_count=explicit_sm_count,
+                    compiled=layer_h,
+                ),
+            ),
+            (
+                "W4A8PersistentFFNMegakernel",
+                lambda: ffn_mod.launch_w4a8_persistent_ffn(
+                    y_norm=y_norm,
+                    w_router=w_router,
+                    correction_bias=dummy_u8,
+                    w13_rp=dummy_u8,
+                    w13_sfb=dummy_u8,
+                    w2_rp=dummy_u8,
+                    w2_sfb=dummy_u8,
+                    sh_gu_vals=sh_gu,
+                    sh_gu_scale_mma=dummy_u8,
+                    sh_dn_vals=sh_dn,
+                    sh_dn_scale_mma=dummy_u8,
+                    workspace=ws_ffn,
+                    out=out,
+                    top_k=3,
+                    routed_scaling_factor=1.0,
+                    max_rows=8,
+                    ctas_per_sm=2,
+                    sm_count=explicit_sm_count,
+                    compiled=ffn_h,
+                ),
+            ),
+            (
+                "TrellisMXPreFFNMegakernel",
+                lambda: tmx_mod.launch_trellismx_pre_ffn(
+                    mode="ffn_only",
+                    y_norm=y_norm,
+                    w_router=w_router,
+                    correction_bias=dummy_u8,
+                    sh_gu_vals=sh_gu_tmx,
+                    sh_gu_scale_mma=dummy_u8,
+                    sh_dn_vals=sh_dn_tmx,
+                    sh_dn_scale_mma=dummy_u8,
+                    gate_up_suh=dummy_u8,
+                    p8_packed_a=dummy_u8,
+                    p8_scale_flat=dummy_u8,
+                    topk_ids_out=topk_ids,
+                    topk_weights_out=topk_w,
+                    shared_out=out,
+                    ws=ws_tmx,
+                    max_rows=8,
+                    ctas_per_sm=2,
+                    sm_count=explicit_sm_count,
+                    compiled=pre_h,
+                ),
+            ),
+            (
+                "TrellisMXPostFFNMegakernel",
+                lambda: tmx_mod.launch_trellismx_post_ffn(
+                    routes=dummy_u8,
+                    topk_weights=topk_w,
+                    topk_ids=topk_ids,
+                    shared_out=out,
+                    ws=ws_tmx,
+                    combined_out=out,
+                    num_experts=128,
+                    full_tail=False,
+                    max_rows=8,
+                    ctas_per_sm=2,
+                    sm_count=explicit_sm_count,
+                    compiled=post_h,
+                ),
+            ),
+        )
+
+    # 1. 188-SM compiled 376-CTA kernels emit min_compute_sms=188 on a 188-SM host.
+    active_sms["value"] = 188
+    for owner, launch_fn in _call_all(188):
+        launched.clear()
+        with track_capture_min_compute_sms() as tracker:
+            launch_fn()
+        assert tracker["min_compute_sms"] == 188, owner
+        assert len(launched) == 1, owner
+
+    # 2. The same 188-SM (376-CTA) kernels must fail closed on a 110-SM RTX PRO 5000
+    #    before run_compiled is invoked and without recording a graph floor.
+    active_sms["value"] = 110
+    for owner, launch_fn in _call_all(188):
+        launched.clear()
+        with track_capture_min_compute_sms() as tracker:
+            with pytest.raises(
+                ValueError,
+                match=rf"{owner} requires 188 co-resident SMs.*exposes 110",
+            ):
+                launch_fn()
+        assert tracker["min_compute_sms"] == 0, owner
+        assert launched == [], owner
+
+    # 3. 110-SM compiled 220-CTA kernels run on both 188-SM export hosts and 110-SM GPUs,
+    #    recording min_compute_sms=110, and reject 84-SM partitions.
+    for host_sms in (188, 110):
+        active_sms["value"] = host_sms
+        for owner, launch_fn in _call_all(110, explicit_sm_count=110):
+            launched.clear()
+            with track_capture_min_compute_sms() as tracker:
+                launch_fn()
+            assert tracker["min_compute_sms"] == 110, (owner, host_sms)
+            assert len(launched) == 1, (owner, host_sms)
+
+    active_sms["value"] = 84
+    for owner, launch_fn in _call_all(110, explicit_sm_count=110):
+        launched.clear()
+        with pytest.raises(
+            ValueError,
+            match=rf"{owner} requires 110 co-resident SMs.*exposes 84",
+        ):
+            launch_fn()
+        assert launched == [], owner
+
+    # 4. launch_w4a8_persistent_layer validates sm_count against compiled metadata.
+    active_sms["value"] = 188
+    layer_h_188 = _make_handles(188)[0]
+    with pytest.raises(ValueError, match="sm_count: compiled=188, launch=110"):
+        layer_mod.launch_w4a8_persistent_layer(
+            mode="ffn_only",
+            y_norm=y_norm,
+            w_router=w_router,
+            correction_bias=dummy_u8,
+            w13_rp=dummy_u8,
+            w13_sfb=dummy_u8,
+            w2_rp=dummy_u8,
+            w2_sfb=dummy_u8,
+            sh_gu_vals=sh_gu,
+            sh_gu_scale_mma=dummy_u8,
+            sh_dn_vals=sh_dn,
+            sh_dn_scale_mma=dummy_u8,
+            ws=ws_layer,
+            combined_out=out,
+            max_rows=8,
+            ctas_per_sm=2,
+            sm_count=110,
+            compiled=layer_h_188,
+        )
+
+    # 5. require_persistent_min_compute_sms fails closed when metadata and sm_count are both absent.
+    with pytest.raises(ValueError, match="missing persistent sm_count metadata"):
+        layer_mod.require_persistent_min_compute_sms(
+            lambda *args: None,
+            "w4a8_persistent_layer",
+            device=torch.device("cuda", 0),
+            stream=0,
+            sm_count=None,
+        )
+
+
+def test_launch_w4a8_persistent_ffn_lazy_sm_count_query(monkeypatch):
+    """Avoid driver SM-count queries on precompiled launches and duplicate queries on compile."""
+    from b12x.moe._shared.kernels import w4a8_persistent_ffn as ffn_mod
+
+    sm_calls = []
+    compile_calls = []
+    floor_calls = []
+    run_calls = []
+
+    def _fake_active_sms(dev):
+        sm_calls.append(dev)
+        return 34
+
+    def _fake_compile(*args, **kwargs):
+        compile_calls.append((args, kwargs))
+        return object()
+
+    def _fake_require_sms(compiled, kind, *, device, stream, sm_count=None, owner=None):
+        floor_calls.append((kind, sm_count, owner))
+        return 34
+
+    def _fake_run(compiled, call_args):
+        run_calls.append((compiled, len(call_args)))
+
+    class _DummyCtx:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+    monkeypatch.setattr(ffn_mod, "resolve_cuda_device_index", lambda _dev: 0)
+    monkeypatch.setattr(ffn_mod, "get_active_sm_count", _fake_active_sms)
+    monkeypatch.setattr(ffn_mod, "compile_w4a8_persistent_ffn", _fake_compile)
+    monkeypatch.setattr(ffn_mod, "validate_compiled_meta", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        ffn_mod, "require_persistent_min_compute_sms", _fake_require_sms
+    )
+    monkeypatch.setattr(ffn_mod, "run_compiled", _fake_run)
+    monkeypatch.setattr(ffn_mod, "current_cuda_stream", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "device", lambda _idx: _DummyCtx())
+
+    y_norm = torch.zeros((4, H), dtype=torch.bfloat16)
+    out = torch.empty_like(y_norm)
+    w_router = torch.zeros((384, H), dtype=torch.bfloat16)
+    cb = torch.zeros((384,), dtype=torch.float32)
+    dummy = torch.zeros((16,), dtype=torch.uint8)
+    sh_gu_vals = torch.zeros((2 * N, H), dtype=torch.uint8)
+    sh_dn_vals = torch.zeros((H, N), dtype=torch.uint8)
+    ws = torch.zeros(persistent_ffn_workspace_nbytes(N, 8), dtype=torch.uint8)
+
+    common = dict(
+        y_norm=y_norm,
+        w_router=w_router,
+        correction_bias=cb,
+        w13_rp=dummy,
+        w13_sfb=dummy,
+        w2_rp=dummy,
+        w2_sfb=dummy,
+        sh_gu_vals=sh_gu_vals,
+        sh_gu_scale_mma=dummy,
+        sh_dn_vals=sh_dn_vals,
+        sh_dn_scale_mma=dummy,
+        sh_dn_k_stride=N,
+        workspace=ws,
+        out=out,
+        top_k=6,
+        routed_scaling_factor=ROUTED_SCALE,
+        intermediate=N,
+        max_rows=8,
+    )
+
+    # 1. Precompiled launch with explicit ctas_per_sm performs zero SM-count queries.
+    launch_w4a8_persistent_ffn(**common, ctas_per_sm=2, compiled=object())
+    assert sm_calls == []
+    assert len(run_calls) == 1
+    assert len(floor_calls) == 1
+
+    # 2. Uncompiled dense launch with ctas_per_sm=None queries once and forwards sm_count.
+    launch_w4a8_persistent_ffn(**common, ctas_per_sm=None, csf_inline=False)
+    assert sm_calls == [0]
+    assert len(compile_calls) == 1
+    assert compile_calls[0][1]["ctas_per_sm"] == 2
+    assert compile_calls[0][1]["sm_count"] == 34
+    assert len(floor_calls) == 2
+
+
+@pytest.mark.parametrize("num_experts,top_k", [(384, 6), (128, 3)])
+@pytest.mark.parametrize("csf_inline", [False, True])
+@pytest.mark.parametrize("sm_count", [None, 34, 48])
+def test_low_sm_cooperative_ffn_parity_and_graph_replay(
+    num_experts: int, top_k: int, csf_inline: bool, sm_count: int | None
+):
+    """Validate low-SM persistent FFN parity and CUDA-graph self-reset without oversubscription."""
+    device = _require_sm12x()
+    active_sms = get_active_sm_count(device)
+    if sm_count is not None and sm_count > active_sms:
+        pytest.skip(f"sm_count={sm_count} exceeds active_sms={active_sms} on this GPU")
+    layer = _make_layer(num_experts, device, intermediate=576, sh_dn_k_align=64)
+    rep = layer["rep"]
+    w13_sfb = layer["csf_w13_sfb"] if csf_inline else rep.w13_sfb
+    w2_sfb = layer["csf_w2_sfb"] if csf_inline else rep.w2_sfb
+    sh_gu = layer["sh_gu_w"]
+    sh_dn = layer["sh_dn_w"]
+    ws = torch.zeros(
+        persistent_ffn_workspace_nbytes(576, 8), dtype=torch.uint8, device=device
+    )
+    lut = E2M1_LUT.to(device)
+
+    for m_tokens in (1, 3, 4, 7, 8):
+        torch.manual_seed(5000 + num_experts + m_tokens * 19 + int(csf_inline))
+        y_norm = (
+            torch.randn((m_tokens, H), dtype=torch.bfloat16, device=device) * 0.25
+        ).contiguous()
+        out = torch.empty_like(y_norm)
+        launch_w4a8_persistent_ffn(
+            y_norm=y_norm,
+            w_router=layer["w_router"],
+            correction_bias=layer["cb"],
+            w13_rp=rep.w13_rp,
+            w13_sfb=w13_sfb,
+            w2_rp=rep.w2_rp,
+            w2_sfb=w2_sfb,
+            sh_gu_vals=sh_gu.weight.values,
+            sh_gu_scale_mma=sh_gu.weight.scale_mma,
+            sh_dn_vals=sh_dn.weight.values,
+            sh_dn_scale_mma=sh_dn.weight.scale_mma,
+            sh_dn_k_stride=sh_dn.padded_in_features,
+            workspace=ws,
+            out=out,
+            top_k=top_k,
+            routed_scaling_factor=ROUTED_SCALE,
+            swiglu_limit=SWIGLU_LIMIT,
+            intermediate=576,
+            max_rows=8,
+            ctas_per_sm=2,
+            sm_count=sm_count,
+            csf_inline=csf_inline,
+        )
+        torch.cuda.synchronize(device)
+        ref = _ref_ffn(
+            top_k=top_k,
+            score_func="sqrtsoftplus",
+            y_norm=y_norm,
+            w_router=layer["w_router"],
+            cb=layer["cb"],
+            vcb=None,
+            image_mask=None,
+            num_valid_tokens=None,
+            w13_raw=layer["w13_raw"],
+            w13_sf=layer["w13_sf"],
+            w2_raw=layer["w2_raw"],
+            w2_sf=layer["w2_sf"],
+            sh_gu_q=layer["sh_gu_q"],
+            sh_gu_s=layer["sh_gu_s"],
+            sh_dn_q=layer["sh_dn_q"],
+            sh_dn_s=layer["sh_dn_s"],
+            lut=lut,
+        )
+        cos = float(
+            F.cosine_similarity(
+                out.float().reshape(1, -1), ref.float().reshape(1, -1)
+            ).item()
+        )
+        assert torch.isfinite(out).all()
+        assert cos > 0.999, (
+            f"cos too low for E={num_experts} M={m_tokens} sm={sm_count}: {cos}"
+        )
+
+    # Verify CUDA-graph self-reset determinism and num_valid_tokens=0 handling.
+    y4 = (torch.randn((4, H), dtype=torch.bfloat16, device=device) * 0.25).contiguous()
+    out_g = torch.empty_like(y4)
+    nv = torch.tensor([4], dtype=torch.int32, device=device)
+
+    def _run_step():
+        launch_w4a8_persistent_ffn(
+            y_norm=y4,
+            w_router=layer["w_router"],
+            correction_bias=layer["cb"],
+            w13_rp=rep.w13_rp,
+            w13_sfb=w13_sfb,
+            w2_rp=rep.w2_rp,
+            w2_sfb=w2_sfb,
+            sh_gu_vals=sh_gu.weight.values,
+            sh_gu_scale_mma=sh_gu.weight.scale_mma,
+            sh_dn_vals=sh_dn.weight.values,
+            sh_dn_scale_mma=sh_dn.weight.scale_mma,
+            sh_dn_k_stride=sh_dn.padded_in_features,
+            workspace=ws,
+            out=out_g,
+            top_k=top_k,
+            routed_scaling_factor=ROUTED_SCALE,
+            swiglu_limit=SWIGLU_LIMIT,
+            num_valid_tokens=nv,
+            intermediate=576,
+            max_rows=8,
+            ctas_per_sm=2,
+            sm_count=sm_count,
+            csf_inline=csf_inline,
+        )
+
+    _run_step()
+    torch.cuda.synchronize(device)
+    eager_ref = out_g.clone()
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        _run_step()
+    for _ in range(10):
+        out_g.zero_()
+        graph.replay()
+    torch.cuda.synchronize(device)
+    assert torch.equal(out_g, eager_ref)
+
+    nv.fill_(0)
+    out_g.fill_(7.0)
+    graph.replay()
+    torch.cuda.synchronize(device)
+    assert (out_g == 0).all()
+
+    nv.fill_(4)
+    out_g.zero_()
+    graph.replay()
+    torch.cuda.synchronize(device)
+    assert torch.equal(out_g, eager_ref)
+
+
+def test_low_sm_true_cooperative_and_csf_splitk_parity():
+    """Validate true cooperative Phase-0/Router dispatch (sm_count=12) and inline-CSF sk>1."""
+    device = _require_sm12x()
+    active_sms = get_active_sm_count(device)
+    lut = E2M1_LUT.to(device)
+
+    # 1. True cooperative Phase-0/Router dispatch (E=384, sm_count=12 -> grid=24 CTAs).
+    if active_sms >= 12:
+        k_coop = W4A8PersistentFFNMegakernel(
+            384,
+            6,
+            intermediate=576,
+            max_rows=8,
+            ctas_per_sm=2,
+            sm_count=12,
+            csf_inline=True,
+        )
+        assert k_coop.use_cooperative_phase0_router is True
+        assert k_coop.use_static_router_partition is False
+        layer384 = _make_layer(384, device, intermediate=576, sh_dn_k_align=64)
+        rep = layer384["rep"]
+        sh_gu = layer384["sh_gu_w"]
+        sh_dn = layer384["sh_dn_w"]
+        ws8 = torch.zeros(
+            persistent_ffn_workspace_nbytes(576, 8), dtype=torch.uint8, device=device
+        )
+        for m_tokens in (1, 4, 8):
+            torch.manual_seed(7100 + m_tokens * 13)
+            y_norm = (
+                torch.randn((m_tokens, H), dtype=torch.bfloat16, device=device) * 0.25
+            ).contiguous()
+            out_csf = torch.empty_like(y_norm)
+            out_dense = torch.empty_like(y_norm)
+            for out_t, w13_sf_t, w2_sf_t, is_csf in (
+                (out_csf, layer384["csf_w13_sfb"], layer384["csf_w2_sfb"], True),
+                (out_dense, rep.w13_sfb, rep.w2_sfb, False),
+            ):
+                launch_w4a8_persistent_ffn(
+                    y_norm=y_norm,
+                    w_router=layer384["w_router"],
+                    correction_bias=layer384["cb"],
+                    w13_rp=rep.w13_rp,
+                    w13_sfb=w13_sf_t,
+                    w2_rp=rep.w2_rp,
+                    w2_sfb=w2_sf_t,
+                    sh_gu_vals=sh_gu.weight.values,
+                    sh_gu_scale_mma=sh_gu.weight.scale_mma,
+                    sh_dn_vals=sh_dn.weight.values,
+                    sh_dn_scale_mma=sh_dn.weight.scale_mma,
+                    sh_dn_k_stride=sh_dn.padded_in_features,
+                    workspace=ws8,
+                    out=out_t,
+                    top_k=6,
+                    routed_scaling_factor=ROUTED_SCALE,
+                    swiglu_limit=SWIGLU_LIMIT,
+                    intermediate=576,
+                    max_rows=8,
+                    ctas_per_sm=2,
+                    sm_count=12,
+                    csf_inline=is_csf,
+                )
+            torch.cuda.synchronize(device)
+            ref = _ref_ffn(
+                top_k=6,
+                score_func="sqrtsoftplus",
+                y_norm=y_norm,
+                w_router=layer384["w_router"],
+                cb=layer384["cb"],
+                vcb=None,
+                image_mask=None,
+                num_valid_tokens=None,
+                w13_raw=layer384["w13_raw"],
+                w13_sf=layer384["w13_sf"],
+                w2_raw=layer384["w2_raw"],
+                w2_sf=layer384["w2_sf"],
+                sh_gu_q=layer384["sh_gu_q"],
+                sh_gu_s=layer384["sh_gu_s"],
+                sh_dn_q=layer384["sh_dn_q"],
+                sh_dn_s=layer384["sh_dn_s"],
+                lut=lut,
+            )
+            cos = float(
+                F.cosine_similarity(
+                    out_csf.float().reshape(1, -1), ref.float().reshape(1, -1)
+                ).item()
+            )
+            assert torch.isfinite(out_csf).all()
+            assert cos > 0.999, f"cooperative sm=12 M={m_tokens} cos={cos}"
+            assert torch.equal(out_csf, out_dense)
+        del layer384, ws8
+        torch.cuda.empty_cache()
+
+    # 2. Inline-CSF FC1 split-K (sk=2) on max_rows=16 (E=128, K=3, N=576, M=1, sm=34).
+    sm_sk = min(34, active_sms)
+    if sm_sk >= 22:
+        layer128 = _make_layer(128, device, intermediate=576, sh_dn_k_align=64)
+        rep = layer128["rep"]
+        sh_gu = layer128["sh_gu_w"]
+        sh_dn = layer128["sh_dn_w"]
+        ws16 = torch.zeros(
+            persistent_ffn_workspace_nbytes(576, 16), dtype=torch.uint8, device=device
+        )
+        torch.manual_seed(7200)
+        y1 = (
+            torch.randn((1, H), dtype=torch.bfloat16, device=device) * 0.25
+        ).contiguous()
+        out_csf = torch.empty_like(y1)
+        out_dense = torch.empty_like(y1)
+        for out_t, w13_sf_t, w2_sf_t, is_csf in (
+            (out_csf, layer128["csf_w13_sfb"], layer128["csf_w2_sfb"], True),
+            (out_dense, rep.w13_sfb, rep.w2_sfb, False),
+        ):
+            launch_w4a8_persistent_ffn(
+                y_norm=y1,
+                w_router=layer128["w_router"],
+                correction_bias=layer128["cb"],
+                w13_rp=rep.w13_rp,
+                w13_sfb=w13_sf_t,
+                w2_rp=rep.w2_rp,
+                w2_sfb=w2_sf_t,
+                sh_gu_vals=sh_gu.weight.values,
+                sh_gu_scale_mma=sh_gu.weight.scale_mma,
+                sh_dn_vals=sh_dn.weight.values,
+                sh_dn_scale_mma=sh_dn.weight.scale_mma,
+                sh_dn_k_stride=sh_dn.padded_in_features,
+                workspace=ws16,
+                out=out_t,
+                top_k=3,
+                routed_scaling_factor=ROUTED_SCALE,
+                swiglu_limit=SWIGLU_LIMIT,
+                intermediate=576,
+                max_rows=16,
+                ctas_per_sm=2,
+                sm_count=sm_sk,
+                csf_inline=is_csf,
+            )
+        torch.cuda.synchronize(device)
+        ref = _ref_ffn(
+            top_k=3,
+            score_func="sqrtsoftplus",
+            y_norm=y1,
+            w_router=layer128["w_router"],
+            cb=layer128["cb"],
+            vcb=None,
+            image_mask=None,
+            num_valid_tokens=None,
+            w13_raw=layer128["w13_raw"],
+            w13_sf=layer128["w13_sf"],
+            w2_raw=layer128["w2_raw"],
+            w2_sf=layer128["w2_sf"],
+            sh_gu_q=layer128["sh_gu_q"],
+            sh_gu_s=layer128["sh_gu_s"],
+            sh_dn_q=layer128["sh_dn_q"],
+            sh_dn_s=layer128["sh_dn_s"],
+            lut=lut,
+        )
+        cos = float(
+            F.cosine_similarity(
+                out_csf.float().reshape(1, -1), ref.float().reshape(1, -1)
+            ).item()
+        )
+        assert torch.isfinite(out_csf).all()
+        assert cos > 0.999, f"csf split-K max_rows=16 sm={sm_sk} cos={cos}"
+        assert torch.equal(out_csf, out_dense)
 
 
 @pytest.mark.parametrize("num_experts,top_k", [(384, 6), (128, 3)])

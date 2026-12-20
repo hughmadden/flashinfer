@@ -86,6 +86,7 @@ from .persistent_layer._layout import (
     LAYER_SUPPORTED_MAX_ROWS,
     attach_compiled_meta,
     materialize_default_executor,
+    require_persistent_min_compute_sms,
     resolve_cuda_device_index,
     resolve_layer_max_rows,
     resolve_persistent_sm_count,
@@ -7564,6 +7565,15 @@ def launch_w4a8_persistent_ffn(
         )
 
     with torch.cuda.device(device_index):
+        stream = current_cuda_stream()
+        require_persistent_min_compute_sms(
+            compiled,
+            "w4a8_persistent_ffn",
+            device=device,
+            stream=stream,
+            sm_count=sm_count,
+            owner="W4A8PersistentFFNMegakernel",
+        )
         run_compiled(
             compiled,
             (
@@ -7607,7 +7617,7 @@ def launch_w4a8_persistent_ffn(
                 Float32(float(swiglu_limit)),
                 Float32(pm_norm_eps),
                 Float32(pm_min_amax),
-                current_cuda_stream(),
+                stream,
             ),
         )
     return out
