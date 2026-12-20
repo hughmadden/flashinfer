@@ -701,7 +701,7 @@ def test_t071_b071_saturate_bf16_preserves_nan_source_and_model():
 
 
 def test_t071_b071_saturate_bf16_contract_rejects_selp_mutant():
-    """Negative control: the strengthened contract rejects the review mutant."""
+    """Negative controls: contract rejects PTX, operand and docstring mutants."""
     from b12x.comm.pcie import _dma_kernels as dma
 
     path = Path(dma.__file__)
@@ -730,6 +730,88 @@ def test_t071_b071_saturate_bf16_contract_rejects_selp_mutant():
     assert mutant_setp != source
     with pytest.raises(AssertionError, match="setp.nan.f32 must test original"):
         assert_saturate_bf16_nan_contract(mutant_setp, source_name="mutant-setp")
+
+    # Swapped +/-BF16_MAX inline_asm operands (would clamp to -BF16_MAX).
+    negative_operand = "                Float32(-_BF16_MAX).ir_value(loc=loc, ip=ip),"
+    positive_operand = "                Float32(_BF16_MAX).ir_value(loc=loc, ip=ip),"
+    assert negative_operand in source and positive_operand in source
+    swapped_operands = source.replace(
+        negative_operand + "\n" + positive_operand,
+        positive_operand + "\n" + negative_operand,
+    )
+    assert swapped_operands != source
+    with pytest.raises(AssertionError, match="operands must be"):
+        assert_saturate_bf16_nan_contract(
+            swapped_operands, source_name="mutant-swapped-operands"
+        )
+
+    # Wrong constraint string.
+    constraint_original = '"=f,f,f,f"'
+    assert constraint_original in source
+    mutant_constraint = source.replace(constraint_original, '"=f,f,f"')
+    assert mutant_constraint != source
+    with pytest.raises(AssertionError, match="constraints must be"):
+        assert_saturate_bf16_nan_contract(
+            mutant_constraint, source_name="mutant-constraints"
+        )
+
+    # Extra unrecognized PTX instruction before selp or after selp.
+    selp_line = "                " + selp_original
+    assert selp_line in source
+    extra_before = source.replace(
+        selp_line, "                not.pred is_nan, is_nan;\n" + selp_line
+    )
+    assert extra_before != source
+    with pytest.raises(AssertionError, match="unrecognized PTX line"):
+        assert_saturate_bf16_nan_contract(extra_before, source_name="mutant-extra-before")
+
+    extra_after = source.replace(
+        selp_line, selp_line + "\n                mov.f32 $0, clamped;"
+    )
+    assert extra_after != source
+    with pytest.raises(AssertionError, match="unrecognized PTX line"):
+        assert_saturate_bf16_nan_contract(extra_after, source_name="mutant-extra-after")
+
+    # Docstring-only insertion: replace the real inline_asm PTX with a benign
+    # stub and move the expected PTX contract text into the function docstring.
+    tree = ast.parse(source)
+    sat_function = next(
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef) and node.name == "_saturate_bf16_f32"
+    )
+    asm_call = next(
+        node
+        for node in ast.walk(sat_function)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "inline_asm"
+    )
+    asm_node = asm_call.args[2]
+    assert isinstance(asm_node, ast.Constant) and isinstance(asm_node.value, str)
+    lines = source.splitlines(keepends=True)
+    offsets = [0]
+    for line in lines:
+        offsets.append(offsets[-1] + len(line))
+    start = offsets[asm_node.lineno - 1] + asm_node.col_offset
+    end = offsets[asm_node.end_lineno - 1] + asm_node.end_col_offset
+    benign_asm = '"{ mov.f32 $0, $1; }"'
+    docstring_injected = (
+        source[:start]
+        + benign_asm
+        + source[end:]
+    )
+    docstring_injected = docstring_injected.replace(
+        "    \"\"\"Clamp finite FP32 to +/-BF16 max while propagating NaN.",
+        "    \"\"\"Clamp finite FP32 to +/-BF16 max while propagating NaN.\n"
+        "    Injected docstring PTX: .reg .f32 clamped; selp.f32 $0, $1, clamped, is_nan;",
+        1,
+    )
+    assert docstring_injected != source
+    with pytest.raises(AssertionError, match="unexpected inline PTX text"):
+        assert_saturate_bf16_nan_contract(
+            docstring_injected, source_name="mutant-docstring-only"
+        )
 
 
 @pytest.mark.parametrize("codec", ("i4", "i6"))
