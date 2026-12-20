@@ -44,7 +44,25 @@ _SOURCE = Path(__file__).with_name("paged_decode_sm89.cu")
 _CUBIN_CACHE: dict[tuple[int, int], bytes] = {}
 _MODULES: dict[int, tuple[object, dict[str, object]]] = {}
 
-_DEFAULT_SM_COUNT_SM89 = 114  # RTX 4090 D (AD102)
+_DEFAULT_SM_COUNT_SM89 = 114  # RTX 4090 D (AD102) fallback
+
+
+def _sm_count_for(device: torch.device | int | None = None) -> int:
+    if torch.cuda.is_available():
+        try:
+            if isinstance(device, torch.device):
+                if device.type == "cuda":
+                    ordinal = torch.cuda.current_device() if device.index is None else int(device.index)
+                    return int(torch.cuda.get_device_properties(ordinal).multi_processor_count)
+            elif isinstance(device, int) and not isinstance(device, bool):
+                return int(torch.cuda.get_device_properties(int(device)).multi_processor_count)
+            else:
+                return int(torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count)
+        except Exception:
+            pass
+    return _DEFAULT_SM_COUNT_SM89
+
+
 _MAX_TC_Q_ROWS = 80           # 5 warps x 16 Q-rows/warp (W=1..10 x 8Q)
 _TC_TILE_KV = 32
 _FB_TILE_KV = 16
@@ -370,7 +388,7 @@ def recommended_num_splits(
     max_q_per_req: int,
     window_left: int,
     use_tc: bool,
-    sm_count: int = _DEFAULT_SM_COUNT_SM89,
+    sm_count: int | None = None,
     max_splits_cap: int = _MAX_RETUNED_SPLITS,
 ) -> int:
     """Compute optimal Split-KV split count targeting 2 CTAs/SM on SM89."""
@@ -384,7 +402,7 @@ def recommended_num_splits(
         base_ctas = max(1, int(batch) * num_kv_heads * q_row_blocks)
         tile_kv = _FB_TILE_KV
 
-    target_ctas = max(1, 2 * int(sm_count))
+    target_ctas = max(1, 2 * int(_sm_count_for() if sm_count is None else sm_count))
     target = (target_ctas + base_ctas - 1) // base_ctas
     target = max(1, min(target, int(max_splits_cap)))
 
@@ -692,7 +710,8 @@ def run_sm89_paged_decode(query, config, binding, device: torch.device) -> torch
     num_q_heads = int(query.num_q_heads)
     num_kv_heads = int(query.num_kv_heads)
     max_q_per_req = int(query.max_q_per_req)
-    sm_count = int(getattr(query, "sm_count", _DEFAULT_SM_COUNT_SM89))
+    q_sm = getattr(query, "sm_count", None)
+    sm_count = int(_sm_count_for(device) if q_sm is None else q_sm)
 
     split_kv = bool(config.split_kv)
     if split_kv:

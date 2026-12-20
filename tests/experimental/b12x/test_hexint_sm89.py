@@ -1302,7 +1302,7 @@ def test_p1_hx8_prequant_and_swiglu_down_cuda_and_graph(round_silu: bool) -> Non
     ws = torch.empty((hx8_linear_workspace_bytes(1024, k, n),), dtype=torch.uint8, device=dev)
     gen = torch.Generator(device="cpu").manual_seed(9960 + int(round_silu))
 
-    for m in (256, 257, 1024):
+    for m in (8, 16, 64, 256, 257, 1024):
         gate_up = (torch.randn((m, 2 * k), generator=gen) * 0.5).to(torch.bfloat16).to(dev)
         out_fused = torch.full((m, n), float("nan"), dtype=torch.bfloat16, device=dev)
         hx8_swiglu_down_out(gate_up, w_p, s_p, sign_bits, out_fused, ws, round_silu=round_silu)
@@ -1325,9 +1325,17 @@ def test_p1_hx8_prequant_and_swiglu_down_cuda_and_graph(round_silu: bool) -> Non
         hx8_linear_out(inter, w_p, s_p, sign_bits, out_std, ws)
         torch.cuda.synchronize(dev)
 
-        assert torch.equal(out_preq, out_std), f"prequant path mismatch at M={m}"
-        cos, rel = _cosine_and_rel_err(out_fused, out_std)
-        assert cos > 0.99999 and rel < 2e-3, f"fused SwiGLU->HX8 drift at M={m}: cos={cos:.7f}, rel={rel:.6f}"
+        if m >= 64:
+            assert torch.equal(out_preq, out_std), f"prequant path mismatch at M={m}"
+            cos, rel = _cosine_and_rel_err(out_fused, out_std)
+            assert cos > 0.99999 and rel < 2e-3, f"fused SwiGLU->HX8 drift at M={m}: cos={cos:.7f}, rel={rel:.6f}"
+        else:
+            # For M < 64, hx8_linear_out uses W8A16 decode while prequant/fused use W8A8 m32n64.
+            assert torch.isfinite(out_preq).all() and torch.isfinite(out_fused).all()
+            cos_p, rel_p = _cosine_and_rel_err(out_preq, out_std)
+            assert cos_p > 0.9995 and rel_p < 0.02, f"prequant vs decode drift at M={m}: cos={cos_p:.7f}, rel={rel_p:.6f}"
+            cos_f, rel_f = _cosine_and_rel_err(out_fused, out_preq)
+            assert cos_f > 0.9999 and rel_f < 0.01, f"fused vs prequant drift at M={m}: cos={cos_f:.7f}, rel={rel_f:.6f}"
 
     # Deterministic CUDA graph replay for fused SwiGLU->HX8 down
     m_g = 256
@@ -1347,3 +1355,66 @@ def test_p1_hx8_prequant_and_swiglu_down_cuda_and_graph(round_silu: bool) -> Non
     graph.replay()
     torch.cuda.synchronize(dev)
     assert torch.equal(out_buf, snap)
+
+
+def test_dynamic_sm_count_helpers_and_workspace_sizing_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
+    """CPU unit tests for dynamic SM count fallback, mocking, and cross-device workspace sizing."""
+    from types import SimpleNamespace
+    from b12x.attention.paged._sm89_paged_decode import (
+        _sm_count_for as paged_sm_count_for,
+        recommended_num_splits,
+    )
+    from b12x.quantization.hexint._sm89_hexint import (
+        _hx6_decode_fc2_config,
+        _sm_count_for as hexint_sm_count_for,
+    )
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    assert paged_sm_count_for() == 114
+    assert paged_sm_count_for(torch.device("cuda:0")) == 114
+    assert hexint_sm_count_for() == 114
+    assert hexint_sm_count_for(torch.device("cpu")) == 114
+
+    props_by_idx = {
+        0: SimpleNamespace(multi_processor_count=128),
+        1: SimpleNamespace(multi_processor_count=114),
+    }
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 1)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda idx: props_by_idx[int(idx)])
+
+    assert paged_sm_count_for() == 114
+    assert paged_sm_count_for(torch.device("cuda:0")) == 128
+    assert paged_sm_count_for(torch.device("cpu")) == 114
+    assert hexint_sm_count_for() == 114
+    assert hexint_sm_count_for(torch.device("cuda:0")) == 128
+
+    s_auto_114 = recommended_num_splits(
+        batch=1, num_q_heads=32, num_kv_heads=4, max_q_per_req=1, window_left=-1, use_tc=True, max_splits_cap=128
+    )
+    assert s_auto_114 == 57
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    s_auto_128 = recommended_num_splits(
+        batch=1, num_q_heads=32, num_kv_heads=4, max_q_per_req=1, window_left=-1, use_tc=True, max_splits_cap=128
+    )
+    assert s_auto_128 == 64
+    s_override_114 = recommended_num_splits(
+        batch=1, num_q_heads=32, num_kv_heads=4, max_q_per_req=1, window_left=-1, use_tc=True, sm_count=114, max_splits_cap=128
+    )
+    assert s_override_114 == 57
+
+    # Cross-device workspace sizing must honor explicit device/sm_count rather than ambient current_device().
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 1)
+    ws_hx8_114 = hx8_linear_workspace_bytes(8, 2048, 464, sm_count=114)
+    ws_hx8_128 = hx8_linear_workspace_bytes(8, 2048, 464, device=torch.device("cuda:0"))
+    assert ws_hx8_128 > ws_hx8_114
+
+    ws_hx6_114 = hx6_moe_workspace_bytes(62, 2048, 256, 64, 8, sm_count=114)
+    ws_hx6_128 = hx6_moe_workspace_bytes(62, 2048, 256, 64, 8, device=torch.device("cuda:0"))
+    assert ws_hx6_128 > ws_hx6_114
+
+    # _hx6_decode_fc2_config skips SM lookup when num_tokens > 32.
+    def _boom(_idx):
+        raise AssertionError("should not query device properties for num_tokens > 32")
+    monkeypatch.setattr(torch.cuda, "get_device_properties", _boom)
+    assert _hx6_decode_fc2_config(64, 2048, 64, 8) == (128, False)
