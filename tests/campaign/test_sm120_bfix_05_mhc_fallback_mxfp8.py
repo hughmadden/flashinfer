@@ -281,12 +281,19 @@ def test_run_finalize_or_mxfp8_real_fallback_launcher_sliced_buffers(monkeypatch
     ).view(tokens, hidden_size)
     bad_smma = _sliced_view(scale_bytes, torch.uint8, align_mod16=4)
 
-    raw_calls: list[tuple] = []
+    raw_calls: list[tuple[float, tuple]] = []
+    compiled_min_amaxes: list[float] = []
 
-    def _raw(*args):
-        raw_calls.append(args)
+    def _compile(launch, *args, **kwargs):
+        specialization_min_amax = float(launch._min_amax)
+        compiled_min_amaxes.append(specialization_min_amax)
 
-    monkeypatch.setattr(mxfp8_rows, "b12x_compile", lambda *a, **kw: _raw)
+        def _raw(*call_args):
+            raw_calls.append((specialization_min_amax, call_args))
+
+        return _raw
+
+    monkeypatch.setattr(mxfp8_rows, "b12x_compile", _compile)
     monkeypatch.setattr(mxfp8_rows, "current_cuda_stream", lambda: 7)
     monkeypatch.setattr(
         mxfp8_rows.torch.cuda, "device", lambda *_a, **_kw: nullcontext()
@@ -330,6 +337,10 @@ def test_run_finalize_or_mxfp8_real_fallback_launcher_sliced_buffers(monkeypatch
                 "fallback_mxfp8_quant_m1": _real_launcher(1e-4),
             },
         )
+        assert sorted(compiled_min_amaxes) == [0.0, 1e-4]
+        assert state.launchers["fallback_mxfp8_quant_m0"] is not state.launchers[
+            "fallback_mxfp8_quant_m1"
+        ]
         common = dict(
             residual=dummy,
             partials=dummy,
@@ -372,7 +383,8 @@ def test_run_finalize_or_mxfp8_real_fallback_launcher_sliced_buffers(monkeypatch
             )
             assert events == [("finalize", True)]
             assert len(raw_calls) == 1
-            raw = raw_calls[0]
+            selected_min_amax, raw = raw_calls[0]
+            assert selected_min_amax == min_amax
             assert [int(arg._pointer) for arg in raw[:4]] == [
                 y.data_ptr(),
                 fp8_vals.data_ptr(),
