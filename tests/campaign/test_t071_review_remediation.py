@@ -1,11 +1,16 @@
 """T071 review remediation: safe DMA dequant ceilings and bounded WHT32.
 
-Reproduces the two K1 Astra review blockers for DSF-B071 using CPU float32
+Reproduces the K1 and K1r Astra review blockers for DSF-B071 using CPU float32
 arithmetic and source contracts:
 1. A 1e38 scale ceiling lets saturated INT8/E4M3 codes overflow FP32 on
    dequantization; every codec now uses a codec-specific safe ceiling.
 2. The unnormalised WHT32 overflows before quantization for constant 1e38
-   inputs; the transform is now pre-scaled by 1/32 and inverted by 32x.
+   inputs; the transform is pre-scaled by 1/32 and inverted exactly by H.
+3. K1r's 1/32 pre-scale pushed tiny sparse groups below the 2^-126 BF16 scale
+   floor (single 2^-123 impulse -> 0 for i4/i6), and quantized inverse could
+   overflow to Inf for extreme blocks (five BF16-max i6 / nine BF16-max i4).
+   The quantized round-trip oracle below matches the kernel arithmetic and
+   checks both the K1r failure and the K1r-2 finite/subnormal-normalisation fix.
 """
 
 from __future__ import annotations
@@ -15,11 +20,158 @@ import math
 import struct
 from pathlib import Path
 
+import pytest
 import torch
 
 
 def _f32(value: float) -> float:
     return struct.unpack("f", struct.pack("f", float(value)))[0]
+
+
+def _bf16(value: float) -> float:
+    return _f32(
+        torch.tensor([_f32(value)], dtype=torch.float32)
+        .to(torch.bfloat16)
+        .to(torch.float32)
+        .item()
+    )
+
+
+def _bf16_bits(value: float) -> int:
+    return int(
+        torch.tensor([_f32(value)], dtype=torch.float32)
+        .to(torch.bfloat16)
+        .view(torch.uint16)
+        .item()
+    )
+
+
+def _wht32_group(x: torch.Tensor) -> torch.Tensor:
+    """Kernel-order 32-point unnormalised WHT (H) over 4 lanes x 8 elements."""
+    assert x.numel() == 32
+    v = x.reshape(4, 8)
+    a = torch.empty_like(v)
+    a[:, 0] = v[:, 0] + v[:, 1]
+    a[:, 1] = v[:, 0] - v[:, 1]
+    a[:, 2] = v[:, 2] + v[:, 3]
+    a[:, 3] = v[:, 2] - v[:, 3]
+    a[:, 4] = v[:, 4] + v[:, 5]
+    a[:, 5] = v[:, 4] - v[:, 5]
+    a[:, 6] = v[:, 6] + v[:, 7]
+    a[:, 7] = v[:, 6] - v[:, 7]
+    b = torch.empty_like(a)
+    b[:, 0] = a[:, 0] + a[:, 2]
+    b[:, 2] = a[:, 0] - a[:, 2]
+    b[:, 1] = a[:, 1] + a[:, 3]
+    b[:, 3] = a[:, 1] - a[:, 3]
+    b[:, 4] = a[:, 4] + a[:, 6]
+    b[:, 6] = a[:, 4] - a[:, 6]
+    b[:, 5] = a[:, 5] + a[:, 7]
+    b[:, 7] = a[:, 5] - a[:, 7]
+    c = torch.empty_like(b)
+    c[:, 0] = b[:, 0] + b[:, 4]
+    c[:, 4] = b[:, 0] - b[:, 4]
+    c[:, 1] = b[:, 1] + b[:, 5]
+    c[:, 5] = b[:, 1] - b[:, 5]
+    c[:, 2] = b[:, 2] + b[:, 6]
+    c[:, 6] = b[:, 2] - b[:, 6]
+    c[:, 3] = b[:, 3] + b[:, 7]
+    c[:, 7] = b[:, 3] - b[:, 7]
+
+    def step(vals: torch.Tensor, offset: int, bit: int) -> torch.Tensor:
+        out = torch.empty_like(vals)
+        for lane in range(4):
+            peer = lane ^ offset
+            sign = -1.0 if (lane & bit) else 1.0
+            out[lane] = (vals[peer] + sign * vals[lane]).to(torch.float32)
+        return out
+
+    return step(step(c, 1, 1), 2, 2).reshape(32)
+
+
+def _wht32_fwd(x: torch.Tensor) -> torch.Tensor:
+    return _wht32_group(x * _f32(1.0 / 32.0))
+
+
+def _wht32_inv_legacy(x: torch.Tensor) -> torch.Tensor:
+    # Kernel inverse: 32 * (H/32 x) == H x, without final finite saturation.
+    return _wht32_group(x)
+
+
+def _wht32_inv_saturated(x: torch.Tensor) -> torch.Tensor:
+    y = _wht32_group(x)
+    bf16_max = _f32((2.0 - 2.0**-7) * (2.0**127))
+    return y.clamp(-bf16_max, bf16_max)
+
+
+def _rni(value: float) -> int:
+    return int(torch.round(torch.tensor([value], dtype=torch.float32)).item())
+
+
+def _quantized_roundtrip_old(
+    x: torch.Tensor, codec: str
+) -> torch.Tensor:
+    """K1r model: H/32 forward, 2^-126 floor, rcp overflow risk, H inverse."""
+    qmax = 31 if codec == "i6" else 7
+    v = _wht32_fwd(x)
+    amax = float(v.abs().max())
+    raw = _f32(amax / qmax)
+    bf16_max = _f32((2.0 - 2.0**-7) * (2.0**127))
+    raw = min(raw, _f32(bf16_max * 0.99 / qmax))
+    raw = max(raw, _f32(2.0**-126))
+    scale = _bf16(raw)
+    inv = _f32(1.0 / scale)
+    q = torch.tensor(
+        [max(-qmax, min(qmax, _rni(_f32(float(vi) * inv)))) for vi in v],
+        dtype=torch.float32,
+    )
+    y = (q * _f32(scale)).to(torch.float32)
+    out = _wht32_inv_legacy(y)
+    return out.to(torch.bfloat16).to(torch.float32)
+
+
+def _quantized_roundtrip_kernel(x: torch.Tensor, codec: str) -> torch.Tensor:
+    """CPU model matching the K1r-2 _QuantLaunch/_DequantStore arithmetic.
+
+    The production rcp.approx.f32 differs from exact FP32 reciprocal by <1 ULP;
+    all inputs here are far from threshold boundaries, so exact reciprocal is
+    a faithful bit-level model of the quantize/dequantize data path (including
+    BF16 scale rounding, subnormal-scale boost, and final BF16 storage).
+    """
+    from b12x.comm.pcie import _dma_kernels as dma
+
+    qmax = 31 if codec == "i6" else 7
+    v = _wht32_fwd(x)
+    amax = float(v.abs().max())
+    raw = _f32(amax / qmax)
+    max_safe = (
+        dma._MAX_SAFE_BF16_SCALE if codec == "i6" else dma._MAX_SAFE_I4_BF16_SCALE
+    )
+    raw = min(raw, _f32(max_safe))
+    raw = max(raw, _f32(dma._MIN_SAFE_BF16_SCALE))
+    scale = _bf16(raw)
+    boost = _f32(dma._BF16_SUBNORMAL_BOOST) if scale < _f32(
+        dma._MIN_NORMAL_BF16_SCALE
+    ) else _f32(1.0)
+    inv = _f32(1.0 / _f32(scale * boost))
+    q = torch.tensor(
+        [
+            max(-qmax, min(qmax, _rni(_f32(_f32(float(vi) * boost) * inv))))
+            for vi in v
+        ],
+        dtype=torch.float32,
+    )
+    y = (q * _f32(scale)).to(torch.float32)
+    out = _wht32_inv_saturated(y)
+    return out.to(torch.bfloat16).to(torch.float32)
+
+
+def _function_source(path: Path, name: str) -> str:
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and node.name == name:
+            return ast.unparse(node)
+    raise AssertionError(f"{name} not found in {path}")
 
 
 def _legacy_wht32(x: torch.Tensor) -> torch.Tensor:
@@ -48,19 +200,13 @@ def _legacy_wht32(x: torch.Tensor) -> torch.Tensor:
     return vals
 
 
-def _bounded_wht32(x: torch.Tensor, fwd_scale: float, inv_scale: float, *, inverse: bool) -> torch.Tensor:
+def _bounded_wht32(
+    x: torch.Tensor, fwd_scale: float, inv_scale: float, *, inverse: bool
+) -> torch.Tensor:
     y = _legacy_wht32(x * _f32(fwd_scale))
     if inverse:
         y = y * _f32(inv_scale)
     return y
-
-
-def _function_source(path: Path, name: str) -> str:
-    tree = ast.parse(path.read_text(encoding="utf-8"))
-    for node in ast.walk(tree):
-        if isinstance(node, ast.FunctionDef) and node.name == name:
-            return ast.unparse(node)
-    raise AssertionError(f"{name} not found in {path}")
 
 
 def test_t071_b071_scale_ceilings_keep_saturated_dequant_finite():
@@ -101,10 +247,7 @@ def test_t071_b071_scale_ceilings_keep_saturated_dequant_finite():
         ("i6", dma._MAX_SAFE_BF16_SCALE, dma._INT6_MAX),
         ("i4", dma._MAX_SAFE_I4_BF16_SCALE, dma._INT4_MAX),
     ):
-        scale_bf16 = struct.unpack(
-            "f", struct.pack("f", _f32(bound))
-        )[0]
-        # Round to nearest BF16 by clearing low 16 mantissa bits with rounding.
+        scale_bf16 = struct.unpack("f", struct.pack("f", _f32(bound)))[0]
         bits = struct.unpack("I", struct.pack("f", scale_bf16))[0]
         bits_rounded = (bits + 0x8000) & 0xFFFF0000
         scale_rounded = struct.unpack("f", struct.pack("I", bits_rounded))[0]
@@ -140,7 +283,6 @@ def test_t071_b071_wht32_prescaled_prevents_constant_1e38_overflow():
     # Recompute the bounded path while recording intermediates: pre-scaling by
     # 1/32 keeps every intermediate at or below max|input| == 1e38.
     pre = x * _f32(fwd_scale)
-    # Instrumented butterfly mirroring the production operation order.
     v = pre
     stages = []
     a0, a1 = v[:, 0] + v[:, 1], v[:, 0] - v[:, 1]
@@ -188,7 +330,7 @@ def test_t071_b071_wht32_prescaled_prevents_constant_1e38_overflow():
     assert torch.allclose(back_y, y, rtol=1e-5, atol=1e-5)
 
     # Source contract: forward pre-scales before the first butterfly, and the
-    # inverse calls the bounded forward transform then scales by 32.
+    # inverse calls the bounded forward transform, scales by 32, and saturates.
     path = Path(dma.__file__)
     fwd_src = _function_source(path, "_wht32_fwd_x8")
     assert "Float32(_WHT32_FWD_SCALE)" in fwd_src
@@ -196,5 +338,120 @@ def test_t071_b071_wht32_prescaled_prevents_constant_1e38_overflow():
     inv_src = _function_source(path, "_wht32_inv_x8")
     assert "_wht32_fwd_x8(" in inv_src
     assert "Float32(_WHT32_INV_SCALE)" in inv_src
+    assert "fmin_f32(fmax_f32(" in inv_src
     all_src = path.read_text(encoding="utf-8")
     assert "_wht32_unnorm_x8" not in all_src
+
+
+@pytest.mark.parametrize(("codec", "qmax"), (("i4", 7), ("i6", 31)))
+def test_t071_b071_quantized_roundtrip_tiny_sparse_survives(codec, qmax):
+    from b12x.comm.pcie import _dma_kernels as dma
+
+    assert dma._MIN_SAFE_BF16_SCALE == 2.0**-133
+    assert dma._MIN_NORMAL_BF16_SCALE == 2.0**-126
+    assert dma._BF16_SUBNORMAL_BOOST == 65536.0
+
+    for exponent, relative_tol in ((-123, 0.25), (-126, 0.25), (-128, 0.25)):
+        value = _f32(2.0**exponent)
+        x = torch.zeros(32, dtype=torch.float32)
+        x[0] = value
+        old = _quantized_roundtrip_old(x, codec)
+        assert float(old[0]) == 0.0, (
+            f"K1r {codec} model unexpectedly preserved 2^{exponent}: {old[0]}"
+        )
+        new = _quantized_roundtrip_kernel(x, codec)
+        assert torch.isfinite(new).all()
+        assert float(new.abs().max()) > 0.0, (
+            f"{codec}: quantized round-trip wiped 2^{exponent} to zero"
+        )
+        assert abs(float(new[0]) - value) <= abs(value) * relative_tol, (
+            f"{codec}: 2^{exponent} round-trip {float(new[0])} outside tolerance"
+        )
+        # Only the impulse position is populated; no other element may dominate.
+        assert float(new[1:].abs().max()) <= abs(value) * relative_tol
+
+    # K1r even wiped a BF16-normal tiny block value (2^-126); K1r-2 preserves it.
+    assert float(_quantized_roundtrip_old(
+        torch.tensor([2.0**-126] + [0.0] * 31, dtype=torch.float32), codec
+    )[0]) == 0.0
+
+
+@pytest.mark.parametrize(
+    ("codec", "qmax", "count", "old_overflows"),
+    (
+        ("i6", 31, 5, True),
+        ("i4", 7, 9, True),
+        ("i6", 31, 32, False),
+        ("i4", 7, 32, False),
+    ),
+)
+def test_t071_b071_quantized_roundtrip_extreme_inputs_finite(
+    codec, qmax, count, old_overflows
+):
+    from b12x.comm.pcie import _dma_kernels as dma
+
+    bf16_max = _f32(dma._BF16_MAX)
+    x = torch.zeros(32, dtype=torch.float32)
+    x[:count] = bf16_max
+
+    old = _quantized_roundtrip_old(x, codec)
+    if old_overflows:
+        assert not torch.isfinite(old).all(), (
+            f"K1r {codec} model unexpectedly finite for {count} BF16-max values"
+        )
+
+    new = _quantized_roundtrip_kernel(x, codec)
+    assert torch.isfinite(new).all(), (
+        f"{codec}: {count} BF16-max values produced non-finite inverse"
+    )
+    assert float(new.abs().max()) <= bf16_max
+    # Quantized reconstruction must remain within the WHT/codec local-error
+    # envelope relative to the BF16 max magnitude.
+    rel_err = float((new - x).abs().max()) / bf16_max
+    assert rel_err <= (0.65 if codec == "i6" else 0.95), (
+        f"{codec}: extreme quantized round-trip relative error {rel_err}"
+    )
+
+    const = torch.full((32,), _f32(1.0e38), dtype=torch.float32)
+    new_const = _quantized_roundtrip_kernel(const, codec)
+    assert torch.isfinite(new_const).all(), (
+        f"{codec}: constant 1e38 quantized round-trip produced non-finite"
+    )
+    rel_err_const = float((new_const - const).abs().max()) / _f32(1.0e38)
+    assert rel_err_const < (0.05 if codec == "i6" else 0.20)
+
+    # Source contract: both packed i4/i6 paths multiply by the shared boost
+    # before the boosted reciprocal, and the inverse saturates to BF16 max.
+    path = Path(dma.__file__)
+    q_src = _function_source(path, "_quantize_and_store_x8")
+    assert q_src.count("v0 * boost * inv_scale") == 2  # i6 and i4 packers
+    assert "scale_f32 < Float32(_MIN_NORMAL_BF16_SCALE)" in q_src
+    assert "inv_scale = _rcp_approx_f32(scale_f32 * boost)" in q_src
+
+
+def test_t071_b071_wire_format_subnormal_scale_qualification():
+    """Qualify format impact: layout unchanged; BF16 subnormal scales now emitted.
+
+    K1r-2 keeps the K1r payload (128 elements, 4 independent BF16 scales per
+    128-element block, WHT H/32 domain).  It additionally emits previously
+    unused BF16 subnormal scale bit patterns (exponent field 0, mantissa 1..127)
+    for tiny groups.  A K1r decoder already extracts those bits as subnormal
+    FP32 scales, so the encoding is decode-compatible with K1r; K1 (pre-remediation
+    unnormalised-H wire) remains incompatible because K1r changed scale meanings
+    by 1/32.
+    """
+    from b12x.comm.pcie import _dma_kernels as dma
+
+    assert dma._MIN_SAFE_BF16_SCALE == 2.0**-133
+    # Bit layout of 5 * 2^-133 (the scale emitted for single 2^-123 i4 input).
+    scale = _bf16(5.0 * 2.0**-133)
+    bits = _bf16_bits(scale)
+    assert (bits & 0x7F80) == 0 and (bits & 0x7F) == 5
+    # Existing extractor bit-shifts BF16 into FP32: value matches exactly.
+    decoded_bits = (bits & 0xFFFF) << 16
+    decoded = struct.unpack("f", struct.pack("I", decoded_bits))[0]
+    assert decoded == _f32(5.0 * 2.0**-133)
+    # Quantisation ratio with the kernel's shared boost is bounded by qmax.
+    boosted_scale = _f32(decoded * _f32(dma._BF16_SUBNORMAL_BOOST))
+    assert math.isfinite(boosted_scale) and boosted_scale > 0.0
+    assert math.isfinite(_f32(1.0 / boosted_scale))

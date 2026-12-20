@@ -35,7 +35,7 @@ from b12x._lib.intrinsics.conversion import (
     cvt_f32x4_to_e4m3x4,
     f16x2_to_f32x2,
 )
-from b12x._lib.intrinsics.math import div_rn_f32, fabs_f32, fmax_f32
+from b12x._lib.intrinsics.math import div_rn_f32, fabs_f32, fmax_f32, fmin_f32
 from b12x._lib.intrinsics.memory import (
     get_ptr_as_int64,
     ld_global_v4_f32,
@@ -85,7 +85,14 @@ _WHT32_INV_SCALE = 32.0
 _BF16_MAX = (2.0 - 2.0**-7) * (2.0**127)
 _SCALE_HEADROOM = 0.99
 _MIN_SAFE_SCALE = 2.0**-126  # FP32 FLT_MIN: rcp.approx.f32 maps subnormals to Inf
-_MIN_SAFE_BF16_SCALE = 2.0**-126
+# i6/i4 scales are stored as BF16.  Keeping the minimum at the BF16 subnormal
+# floor (2^-133) preserves tiny sparse groups: the normal 1/32 WHT pre-scale
+# maps a single 2^-123 impulse to 2^-128, which needs a subnormal BF16 scale.
+# The quantizer boosts subnormal scales and the transformed values by the same
+# power of two before rcp so neither side overflows FP32.
+_MIN_NORMAL_BF16_SCALE = 2.0**-126
+_MIN_SAFE_BF16_SCALE = 2.0**-133
+_BF16_SUBNORMAL_BOOST = 65536.0
 # i8/e4m3 FP32 scales: |q_max| * scale must not overflow dequantization.
 _MAX_SAFE_SCALE = (_BF16_MAX * _SCALE_HEADROOM) / _INT8_MAX
 _MAX_SAFE_FP8_SCALE = (_BF16_MAX * _SCALE_HEADROOM) / _FP8_MAX
@@ -1454,20 +1461,29 @@ def _wht32_inv_x8(
 ) -> tuple[
     Float32, Float32, Float32, Float32, Float32, Float32, Float32, Float32
 ]:
-    """Exact inverse of ``_wht32_fwd_x8``: returns H * x without overflow."""
+    """Exact inverse of ``_wht32_fwd_x8``: returns H * x, saturated finitely.
+
+    ``_wht32_fwd_x8`` keeps every butterfly intermediate in range, but its
+    final ``* 32`` can exceed FP32/BF16 max when quantization error pushes a
+    reconstructed element past the representable range.  Saturating to the
+    finite BF16 ceiling preserves all in-range outputs and converts a would-be
+    +/-Inf into the nearest representable finite value (never NaN).
+    """
     e0, e1, e2, e3, e4, e5, e6, e7 = _wht32_fwd_x8(
         v0, v1, v2, v3, v4, v5, v6, v7, h_lane
     )
     inv = Float32(_WHT32_INV_SCALE)
+    hi = Float32(_BF16_MAX)
+    lo = Float32(-_BF16_MAX)
     return (
-        e0 * inv,
-        e1 * inv,
-        e2 * inv,
-        e3 * inv,
-        e4 * inv,
-        e5 * inv,
-        e6 * inv,
-        e7 * inv,
+        fmin_f32(fmax_f32(e0 * inv, lo), hi),
+        fmin_f32(fmax_f32(e1 * inv, lo), hi),
+        fmin_f32(fmax_f32(e2 * inv, lo), hi),
+        fmin_f32(fmax_f32(e3 * inv, lo), hi),
+        fmin_f32(fmax_f32(e4 * inv, lo), hi),
+        fmin_f32(fmax_f32(e5 * inv, lo), hi),
+        fmin_f32(fmax_f32(e6 * inv, lo), hi),
+        fmin_f32(fmax_f32(e7 * inv, lo), hi),
     )
 
 
@@ -1723,12 +1739,18 @@ def _quantize_and_store_x8(
             # dequantization (BF16 max), instead of overflowing to Inf.
             raw_scale = max_safe_scale
         if not (raw_scale >= Float32(_MIN_SAFE_BF16_SCALE)):
-            # Clamp subnormal/zero scales to FLT_MIN rather than resetting to 1.0,
-            # which would wipe small non-zero blocks to zero.
+            # Clamp subnormal/zero scales to the BF16 subnormal floor rather
+            # than resetting to 1.0, which would wipe small non-zero blocks.
             raw_scale = Float32(_MIN_SAFE_BF16_SCALE)
         scale_u16, scale_f32 = _f32_to_bf16_scale_and_f32(raw_scale)
         s01, s23 = _bf16_pack_4scales_halfwarp(scale_u16)
-        inv_scale = _rcp_approx_f32(scale_f32)
+        # rcp.approx.f32 maps subnormal inputs to Inf.  For BF16 subnormal
+        # scales, scale both the reciprocal input and the values by 2^16 so
+        # the reciprocal stays normal and v/scale remains finite (q <= qmax).
+        boost = Float32(1.0)
+        if scale_f32 < Float32(_MIN_NORMAL_BF16_SCALE):
+            boost = Float32(_BF16_SUBNORMAL_BOOST)
+        inv_scale = _rcp_approx_f32(scale_f32 * boost)
         if active and h_lane == Int32(0):
             s_addr = get_ptr_as_int64(scales_out, block * Int64(2))
             if sout_aligned8:
@@ -1738,14 +1760,14 @@ def _quantize_and_store_x8(
                 _st_global_u32(s_addr + Int64(4), s23)
         if cutlass.const_expr(codec == "i6"):
             w0, w1 = _pack_i6x8(
-                v0 * inv_scale,
-                v1 * inv_scale,
-                v2 * inv_scale,
-                v3 * inv_scale,
-                v4 * inv_scale,
-                v5 * inv_scale,
-                v6 * inv_scale,
-                v7 * inv_scale,
+                (v0 * boost) * inv_scale,
+                (v1 * boost) * inv_scale,
+                (v2 * boost) * inv_scale,
+                (v3 * boost) * inv_scale,
+                (v4 * boost) * inv_scale,
+                (v5 * boost) * inv_scale,
+                (v6 * boost) * inv_scale,
+                (v7 * boost) * inv_scale,
             )
             if active:
                 blk_word = block * Int64(24)
@@ -1759,14 +1781,14 @@ def _quantize_and_store_x8(
                 )
         else:
             w0 = _pack_i4x8(
-                v0 * inv_scale,
-                v1 * inv_scale,
-                v2 * inv_scale,
-                v3 * inv_scale,
-                v4 * inv_scale,
-                v5 * inv_scale,
-                v6 * inv_scale,
-                v7 * inv_scale,
+                (v0 * boost) * inv_scale,
+                (v1 * boost) * inv_scale,
+                (v2 * boost) * inv_scale,
+                (v3 * boost) * inv_scale,
+                (v4 * boost) * inv_scale,
+                (v5 * boost) * inv_scale,
+                (v6 * boost) * inv_scale,
+                (v7 * boost) * inv_scale,
             )
             if active:
                 blk_word = block * Int64(16)
