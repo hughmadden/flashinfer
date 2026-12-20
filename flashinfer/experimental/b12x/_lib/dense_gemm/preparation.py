@@ -33,6 +33,12 @@ from typing import Callable
 from typing import Literal
 from typing import Optional
 from typing import Tuple
+from b12x._lib.dense_gemm.layout import (
+    _require_dense_value,
+    validate_sm89_call,
+    validate_sm89_split,
+)
+from b12x._lib.sm80_pipeline import target_is_pre_hopper, target_smem_arch
 from b12x._lib.utils.device import cuda_stream_to_int
 import cutlass
 from dataclasses import dataclass
@@ -46,7 +52,11 @@ import triton
 
 from b12x._lib.compile_plan import load_programs
 from b12x._lib.dense_gemm._prefill_128x256 import prefill_128x256_pdl_enabled
-from b12x._lib.dense_gemm.buffers import _cached_alpha_one, _empty_dense_gemm_output
+from b12x._lib.dense_gemm.buffers import (
+    _cached_alpha_one,
+    _empty_dense_gemm_output,
+    _require_current_stream,
+)
 from b12x._lib.dense_gemm.compile import (
     _cutlass_cos_sin_dtype,
     _cutlass_positions_dtype,
@@ -467,6 +477,28 @@ def _lower_dense_gemm(
         if not a_preexpanded:
             if mxfp6_fmt_a == "e4m3":
                 raise ValueError("e4m3 activations require a_preexpanded=True")
+    pre_hopper = target_is_pre_hopper()
+    sm89_fp8 = pre_hopper and is_mxfp8 and not block_fp8 and sf_vec_size == 32
+    if sm89_fp8:
+        if strided_a:
+            raise ValueError("SM89 dense GEMM does not support strided A")
+        validate_sm89_call(
+            a_torch,
+            b_torch,
+            sfa_torch,
+            sfb_torch,
+            out,
+            c_dtype=c_dtype,
+            plain_fp8=plain_fp8,
+            tiled_b=rhs_values_tiled,
+            streamk=_prefill_streamk_override,
+            quantized_c=_quantized_c,
+            split=_split_k_slices_override,
+        )
+    if pre_hopper:
+        allow_bf16_atomic_reduction = False
+        _programmatic_serialization = False
+        _evict_first = False
     c_cutlass_dtype = get_cutlass_dtype(c_dtype)
     strided_a = bool(strided_a)
     if strided_a:
@@ -486,14 +518,19 @@ def _lower_dense_gemm(
             )
         swap_ab = False
     c_row_stride_bytes = n * c_cutlass_dtype.width // 8
-    output_requires_swapped_store = (m > 1 or l > 1) and c_row_stride_bytes % 16 != 0
-    supports_swap_ab = _supports_dense_swap_ab(
-        l=l,
-        ab_dtype=ab_dtype,
-        sf_vec_size=sf_vec_size,
-        is_mxfp8=is_mxfp8,
-        block_fp8=block_fp8,
-        k=k,
+    output_requires_swapped_store = (
+        not pre_hopper and (m > 1 or l > 1) and c_row_stride_bytes % 16 != 0
+    )
+    supports_swap_ab = (
+        not pre_hopper
+        and _supports_dense_swap_ab(
+            l=l,
+            ab_dtype=ab_dtype,
+            sf_vec_size=sf_vec_size,
+            is_mxfp8=is_mxfp8,
+            block_fp8=block_fp8,
+            k=k,
+        )
     )
     use_default_mma_tiler = mma_tiler_mn is None
     use_default_output_storage = mma_tiler_mn is None and swap_ab is None
@@ -512,13 +549,16 @@ def _lower_dense_gemm(
                 and (ab_dtype != "float4_e2m1fn" or sf_vec_size == 16)
             ),
             expected_m=expected_m,
-            select_swapped_output_storage=_select_swapped_output_storage(
-                use_default_output_storage=use_default_output_storage,
-                supports_swap_ab=supports_swap_ab,
-                output_requires_swapped_store=output_requires_swapped_store,
-                is_mxfp8=is_mxfp8,
-                block_fp8=block_fp8,
-                n=n,
+            select_swapped_output_storage=(
+                not pre_hopper
+                and _select_swapped_output_storage(
+                    use_default_output_storage=use_default_output_storage,
+                    supports_swap_ab=supports_swap_ab,
+                    output_requires_swapped_store=output_requires_swapped_store,
+                    is_mxfp8=is_mxfp8,
+                    block_fp8=block_fp8,
+                    n=n,
+                )
             ),
             batch=l,
         )
@@ -527,7 +567,9 @@ def _lower_dense_gemm(
         if load_path is None:
             load_path = default_plan.load_path
         if swap_ab is None:
-            if use_default_mma_tiler:
+            if pre_hopper and is_mxfp8:
+                swap_ab = False
+            elif use_default_mma_tiler:
                 swap_ab = default_plan.swap_ab
             else:
                 swap_ab = _infer_explicit_tile_swap_ab(
@@ -535,6 +577,10 @@ def _lower_dense_gemm(
                     supports_swap_ab=supports_swap_ab,
                     output_requires_swapped_store=output_requires_swapped_store,
                 )
+    if pre_hopper and is_mxfp8:
+        swap_ab = False
+        if _tile_k_override is None:
+            tile_k = 64 if (k % 128 != 0 and k % 64 == 0) else 128
     assert load_path is not None
     assert swap_ab is not None
     if ab_dtype == "float4_e2m1fn" and _tile_k_override is None:
@@ -810,6 +856,10 @@ def _lower_dense_gemm(
             large_m_unroll=False,
         )
         split_k_slices = 1
+    if sm89_fp8:
+        validate_sm89_split(
+            split_k_slices, k, l, epilogue=_quantized_c is not None
+        )
     split_k_output = split_k_slices > 1
     split_k_atomic_bf16 = split_k_output and policy.split_k_atomic_bf16
     if _programmatic_serialization and split_k_atomic_bf16:
@@ -980,7 +1030,7 @@ def _compile_dense_lowering(payload, device_ordinal):
         cluster_shape_mn=p.cluster_shape_mn,
         policy=p.policy,
         sm_count=p.sm_count,
-        sm_version="sm_120",
+        sm_version=target_smem_arch(),
         alpha_is_one=p.alpha_is_one,
     )
     with torch.cuda.device(device_ordinal):
@@ -1034,49 +1084,20 @@ def _compile_dense_lowering(payload, device_ordinal):
                 raise ValueError(
                     "non-atomic dense reduction requires 2, 4, 5, or 8 slices"
                 )
+            reduce_pdl = (
+                bool(p.programmatic_serialization)
+                and torch.cuda.get_device_capability(device_ordinal)[0] >= 9
+            )
             programs["reduce"] = reducer.warmup(
                 torch.float32,
                 torch.bfloat16,
                 p.m * p.n,
                 BLOCK=1024,
-                PDL=p.programmatic_serialization,
+                PDL=reduce_pdl,
                 grid=(triton.cdiv(p.m * p.n, 1024),),
-                launch_pdl=p.programmatic_serialization,
+                launch_pdl=reduce_pdl,
             )
         return programs
-
-
-def _require_dense_value(
-    tensor, shape, dtype, device, name, *, allow_row_stride: bool = False
-):
-    if tensor.shape != shape or tensor.dtype != dtype or tensor.device != device:
-        raise ValueError(f"{name} differs from prepared dense shape, dtype, or device")
-    # Pointer-based launchers use physical [L,M,K] / [L,M,N], ignoring strides
-    # on singleton axes. Reject padded rows rather than silently misaddress them
-    # unless the caller prepared the strictly scoped strided_a=True variant.
-    if allow_row_stride:
-        if shape[2] != 1:
-            raise ValueError(f"{name} strided row layout requires L == 1")
-        if shape[1] > 1 and tensor.stride(1) != 1:
-            raise ValueError(f"{name} must be contiguous along the inner dimension")
-        row_stride = int(tensor.stride(0))
-        elem_bytes = tensor.element_size()
-        if shape[0] > 1 and (
-            row_stride < shape[1] or (row_stride * elem_bytes) % 16 != 0
-        ):
-            raise ValueError(
-                f"{name} row stride must be >= {shape[1]} and 16-byte aligned, "
-                f"got {row_stride}"
-            )
-    else:
-        strides = (shape[1], 1, shape[0] * shape[1])
-        if any(
-            size > 1 and actual != expected
-            for size, actual, expected in zip(shape, tensor.stride(), strides)
-        ):
-            raise ValueError(f"{name} must retain the prepared group-major layout")
-    if tensor.numel() and tensor.data_ptr() % 16:
-        raise ValueError(f"{name} must be 16-byte aligned")
 
 
 @dataclass(frozen=True)
@@ -1171,6 +1192,16 @@ class _DenseExecutionState:
                 a = _expand_packed_mxfp6_ab(a, p.k)
             if not (p.b_preexpanded or p.b_packed):
                 b = _expand_packed_mxfp6_ab(b, p.k)
+        if p.policy.split_k_slices > 1:
+            _require_current_stream(self.device, stream)
+        if (
+            split_k_workspace is None
+            and p.policy.split_k_slices > 1
+            and p.ab_dtype == "float8_e4m3fn"
+            and p.sf_vec_size == 32
+            and target_is_pre_hopper()
+        ):
+            raise ValueError("prepared SM89 split-K needs reserved FP32 workspace")
         if out is None and not p.quantize_c:
             out = _empty_dense_gemm_output(
                 m, p.n, p.l, dtype=getattr(torch, p.c_dtype), device=self.device
@@ -1225,7 +1256,12 @@ class _DenseExecutionState:
             out.zero_()
         elif split:
             temporary = _dense_split_storage(
-                split_k_workspace, p.policy.split_k_slices, m, p.n, self.device
+                split_k_workspace,
+                p.policy.split_k_slices,
+                m,
+                p.n,
+                self.device,
+                operands=(a, b_launch, sfa, sfb, alpha_value, out),
             )
         self.gemm(
             a_tensor_gpu=a,
@@ -1598,6 +1634,8 @@ class _DenseFusedQuantState:
                 raise ValueError("fused inverse-RoPE operands differ from preparation")
         elif positions is not None or cos_sin_cache is not None:
             raise ValueError("inverse-RoPE was not declared")
+        if p.policy.split_k_slices > 1:
+            _require_current_stream(self.device, stream)
         if out is None:
             out = _empty_dense_gemm_output(
                 m, p.n, p.groups, dtype=torch.bfloat16, device=self.device
@@ -1629,7 +1667,12 @@ class _DenseFusedQuantState:
                 out.zero_()
         elif split:
             temporary = _dense_split_storage(
-                split_k_workspace, p.policy.split_k_slices, m, p.n, self.device
+                split_k_workspace,
+                p.policy.split_k_slices,
+                m,
+                p.n,
+                self.device,
+                operands=(source, b, rhs_values_tiled, sfb, out, self.alpha_one),
             )
         b_launch = b
         if rhs_values_tiled is not None:

@@ -23,6 +23,7 @@ from ._mxfp4_tuning import (
     default_fused_config,
     device_compute_capability,
     effective_device_sms,
+    is_sm89_device,
     is_sm121_device,
     resolve_mxfp4_serial_merge,
     small_output_config,
@@ -114,6 +115,10 @@ def _validate_query(query: DsaIndexerQuery, _device: DeviceIdentity | None) -> N
     validate_reserve_sms(query.reserve_sms, name="DSA reserve_sms")
     validate_active_sm_count(query.active_sm_count, name="DSA active_sm_count")
     if _device is not None:
+        if _device.compute_capability not in ((12, 0), (12, 1)) and not (
+            _device.compute_capability == (8, 9) and query.cache_format == "mxfp4"
+        ):
+            raise ValueError("DSA requires SM120 or SM121, or SM89 with MXFP4")
         if query.active_sm_count > int(_device.sm_count):
             raise ValueError("DSA active_sm_count exceeds device SM count")
         effective_device_sms(query, _device)
@@ -243,10 +248,26 @@ def _validate_config(query, config: DsaIndexerConfig, _device) -> None:
             )
         width = query.max_candidates or query.max_page_table_width * query.page_size
         if fused.mxfp4_mq_q_tile != 0:
+            sm89_qt_ok = is_sm89_device(_device) and fused.mxfp4_mq_q_tile in (
+                5,
+                6,
+                7,
+                8,
+                9,
+            )
+            if fused.mxfp4_mq_q_tile in (5, 6, 7) and not sm89_qt_ok:
+                raise ValueError(
+                    "mxfp4_mq_q_tile override (5..7) requires SM89 multiquery prefill"
+                )
             min_q_tile_rows = (
-                18 * eff_sms + 1
-                if is_sm121_device(_device) and fused.mxfp4_mq_q_tile in (8, 9, 10, 11)
-                else 3072
+                512
+                if sm89_qt_ok
+                else (
+                    18 * eff_sms + 1
+                    if is_sm121_device(_device)
+                    and fused.mxfp4_mq_q_tile in (8, 9, 10, 11)
+                    else 3072
+                )
             )
             from ._mxfp4_preparation import (
                 _multiquery_dense_spec,
@@ -269,7 +290,7 @@ def _validate_config(query, config: DsaIndexerConfig, _device) -> None:
                 or mq_spec is None
             ):
                 raise ValueError(
-                    "mxfp4_mq_q_tile override (8..14) requires eligible wide multiquery prefill "
+                    "mxfp4_mq_q_tile override (5..14) requires eligible wide multiquery prefill "
                     f"(max_q_rows >= {min_q_tile_rows}, num_q_heads <= 32, canonical multiquery config)"
                 )
         if fused.mxfp4_small_output and (
@@ -615,10 +636,11 @@ def _parameters(query, device):
                             mxfp4_serial_state_words=8968,
                         )
                     )
-            if is_sm121_device(device):
-                sm121_default = default_fused_config(query, device, sms=eff_sms)
-                if sm121_default != base:
-                    variants.append(sm121_default)
+            if is_sm121_device(device) or device_compute_capability(device) == (8, 9):
+                arch_default = default_fused_config(query, device, sms=eff_sms)
+                if arch_default != base:
+                    variants.append(arch_default)
+
             configs.extend(FrozenMapping(config.to_dict()) for config in variants)
         if (
             is_sm121_device(device)
@@ -657,6 +679,49 @@ def _parameters(query, device):
                 )
             if default_qt is not None:
                 for q_tile in (8, 9, 10, 11):
+                    if q_tile != default_qt:
+                        configs.append(
+                            FrozenMapping(
+                                replace(base, mxfp4_mq_q_tile=q_tile).to_dict()
+                            )
+                        )
+        if (
+            is_sm89_device(device)
+            and query.num_q_heads <= 32
+            and not query.max_candidates
+            and width > 512
+            and query.max_q_rows >= 512
+        ):
+            from ._mxfp4_preparation import (
+                _multiquery_hierarchical_spec,
+                _query_num_requests,
+                _query_request_aligned,
+            )
+
+            base = default_fused_config(query, device, sms=eff_sms)
+            if query.candidate_topk_blocks:
+                hier_spec = _multiquery_hierarchical_spec(
+                    query,
+                    DsaIndexerConfig(
+                        backend=_BACKEND, fused_merge=FUSED_MERGE_AUTO, mxfp4=base
+                    ),
+                    device,
+                    sms=eff_sms,
+                )
+                default_qt = None if hier_spec is None else hier_spec[0]
+            else:
+                default_qt = multiquery_q_tile(
+                    query.max_q_rows,
+                    query.num_q_heads,
+                    width=width,
+                    hierarchical=False,
+                    sms=eff_sms,
+                    num_requests=_query_num_requests(query),
+                    request_aligned=_query_request_aligned(query),
+                    compute_capability=device_compute_capability(device),
+                )
+            if default_qt is not None:
+                for q_tile in (5, 6, 7, 8, 9):
                     if q_tile != default_qt:
                         configs.append(
                             FrozenMapping(

@@ -290,10 +290,12 @@ def test_collective_race_releases_losing_lazy_twoshot(
     twoshot_rt, _, _, _, _ = _make_lazy_runtime(monkeypatch, max_rows=1024)
     oneshot_rt = SimpleNamespace()
     released = []
+    events = []
     orig_release = twoshot_rt.release_storage
 
     def track_release():
         released.append(True)
+        events.append("release")
         orig_release()
 
     twoshot_rt.release_storage = track_release
@@ -360,7 +362,7 @@ def test_collective_race_releases_losing_lazy_twoshot(
     from contextlib import nullcontext
 
     session = SimpleNamespace(
-        _synchronize=lambda: None,
+        synchronize=lambda: events.append("synchronize"),
         _plans=prior_plans,
         _race_progress_cache=None,
         _stop=SimpleNamespace(is_set=lambda: False),
@@ -416,6 +418,7 @@ def test_collective_race_releases_losing_lazy_twoshot(
     )
     assert bool(released) == expect_release
     assert twoshot_rt._allocated == (not expect_release)
+    assert events == (["synchronize", "release"] if expect_release else ["synchronize"])
 
 
 def test_lazy_storage_protocol_methods(monkeypatch):
@@ -481,7 +484,13 @@ def test_collective_race_lazy_protocol_multi_rank_agreement_and_mismatch(monkeyp
 
     monkeypatch.setattr(collective, "RaceLedger", _FakeLedger)
 
-    def _run_race(loser_rt, peer_selected_payload_fn, peer_release_payload_fn=None):
+    def _run_race(
+        loser_rt,
+        peer_selected_payload_fn,
+        peer_release_payload_fn=None,
+        *,
+        sync_events=None,
+    ):
         winner_rt = SimpleNamespace()
 
         def fake_prepare_trial(
@@ -515,7 +524,11 @@ def test_collective_race_lazy_protocol_multi_rank_agreement_and_mismatch(monkeyp
             )
 
         session = SimpleNamespace(
-            _synchronize=lambda: None,
+            synchronize=(
+                lambda: None
+                if sync_events is None
+                else sync_events.append("synchronize")
+            ),
             _plans=(),
             _race_progress_cache=None,
             _stop=SimpleNamespace(is_set=lambda: False),
@@ -575,23 +588,31 @@ def test_collective_race_lazy_protocol_multi_rank_agreement_and_mismatch(monkeyp
 
     # Disagreement on lazy_keys across ranks fails closed.
     rt_mismatch = _ProtocolLazyRuntime("custom-lazy")
+    mismatch_events = []
     with pytest.raises(ValueError, match="disagree on lazy_keys"):
         _run_race(
             rt_mismatch,
             lambda p: FrozenMapping({**p.to_dict(), "lazy_keys": ("other-lazy",)}),
+            sync_events=mismatch_events,
         )
+    assert mismatch_events == ["synchronize"]
     assert rt_mismatch.released == 0
 
     # If a peer reports releasable=False, local rank does not release either.
     rt_veto = _ProtocolLazyRuntime("custom-lazy", releasable=True)
+    veto_events = []
     _run_race(
         rt_veto,
         lambda p: p,
         lambda p: FrozenMapping({**p.to_dict(), "releasable": (False,)}),
+        sync_events=veto_events,
     )
+    assert veto_events == ["synchronize"]
     assert rt_veto.released == 0
 
     # When every rank reports releasable=True, release_storage() is invoked once.
     rt_ok = _ProtocolLazyRuntime("custom-lazy", releasable=True)
-    _run_race(rt_ok, lambda p: p, lambda p: p)
+    ok_events = []
+    _run_race(rt_ok, lambda p: p, lambda p: p, sync_events=ok_events)
+    assert ok_events == ["synchronize"]
     assert rt_ok.released == 1

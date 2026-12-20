@@ -313,7 +313,7 @@ def test_wo_a16_splitk_flags_live_in_caller_scratch_and_zero_per_launch(monkeypa
         captured["wo_b"] = args
 
     prepared = _PreparedWO(
-        _scratch_state=None,
+        _scratch_state=scratch_state,
         query=declaration.query,
         ordinary_a=None,
         ordinary_b=None,
@@ -324,28 +324,37 @@ def test_wo_a16_splitk_flags_live_in_caller_scratch_and_zero_per_launch(monkeypa
         a16_split_k=2,
     )
     dummy_out = torch.empty((8, 5120, 1), dtype=torch.bfloat16)
-    dummy_weights = SimpleNamespace(
-        wo_a=SimpleNamespace(values="wa", scale_mma="sa"),
-        wo_b=SimpleNamespace(values="wb", scale_mma="sb"),
+    from b12x.gemm._shared import wo_mxfp8 as shared
+
+    monkeypatch.setattr(shared, "_check_gpu_tensor", lambda *_: None)
+    rows = shared.empty_mxfp8_rows_for_dense_gemm
+    weights = shared.WOProjectionMXFP8Weights(
+        rows(1024, 4096, num_groups=2, device="cpu"),
+        rows(5120, 2048, device="cpu"),
+        2,
+        4096,
+        1024,
+        5120,
     )
-    binding = SimpleNamespace(
-        o="o",
-        source_tgd="src",
-        positions="pos",
-        cos_sin_cache="cs",
-        weights=dummy_weights,
-        tmp=tmp,
-        x_q=splitk_scratch,
-        tmp_q=splitk_flags,
-        output=dummy_out,
-        return_3d=False,
+    src = torch.empty((8, 2, 4096), dtype=torch.bfloat16)
+    kw = dict(scratch=storage, weights=weights, out=dummy_out)
+    binding = prepared.bind_inv_rope(
+        o=src.view(8, 16, 512),
+        positions=torch.zeros(8, dtype=torch.int64),
+        cos_sin_cache=torch.ones(8, 64),
+        heads_per_group=8,
+        **kw,
     )
     prepared.run_inv_rope(binding, stream=1234)
-    assert captured["wo_a"][7] is splitk_flags
-    assert zeroed[-1] == (splitk_flags, 1234)
-    prepared.run(binding, stream=5678)
-    assert captured["wo_a"][7] is splitk_flags
-    assert zeroed[-1] == (splitk_flags, 5678)
+    assert binding.tmp_q.data_ptr() == splitk_flags.data_ptr()
+    assert captured["wo_a"][7] is binding.tmp_q
+    assert zeroed[-1] == (binding.tmp_q, 1234)
+    plain = replace(prepared, query=wo_plan(caps).query)
+    binding = plain.bind(source_tgd=src, **kw)
+    plain.run(binding, stream=5678)
+    assert binding.tmp_q.data_ptr() == splitk_flags.data_ptr()
+    assert captured["wo_a"][7] is binding.tmp_q
+    assert zeroed[-1] == (binding.tmp_q, 5678)
 
 
 def test_all_tc_gemv_families_drop_process_global_flag_caches():

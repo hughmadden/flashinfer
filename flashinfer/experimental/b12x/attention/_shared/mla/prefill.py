@@ -392,15 +392,22 @@ def run_unified_prefill(
     ):
         from .prefill_mg import PrefillMgLaunch, run_unified_prefill_mg
 
+        from ._sm89 import target_is_pre_hopper
+
         partitions = _mg_head_partitions(heads, hpb)
         use_single_hg = False
         if model_type == ModelType.DSV41:
-            if traits.fp8_internal:
+            if traits.fp8_internal and not target_is_pre_hopper():
                 # DSV4.1 FP8-PV requires 544-byte in-place normalization plus
                 # sidecar scale/ratio buffers (99.7 KiB at mg_n_hg=1), permitting
                 # one 16-head group per CTA.
                 use_single_hg = True
-            elif not swa32_pipe and heads >= 2 * hpb and heads % hpb == 0:
+            elif (
+                not traits.fp8_internal
+                and not swa32_pipe
+                and heads >= 2 * hpb
+                and heads % hpb == 0
+            ):
                 # Single-wave SM occupancy law: when 16-head CTAs (mg_n_hg=1)
                 # fit in one wave (effective_rows * (heads // hpb) <= sm_count),
                 # each CTA computes half as many heads in the same 1-wave

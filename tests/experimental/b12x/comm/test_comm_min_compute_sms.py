@@ -1306,11 +1306,7 @@ def test_row_reduction_arguments_tp8_stream_and_dma_wait_add_guards(
     monkeypatch.setattr(device_utils, "_offline_compile_active", lambda: False)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
-    monkeypatch.setattr(
-        device_utils,
-        "_normalize_cuda_device",
-        lambda _dev=None: (torch.device("cuda", 0), 0),
-    )
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
 
     def fake_active_sm_count(_dev=None, stream=None, available_sms=None):
         seen_streams.append(stream)
@@ -1431,6 +1427,78 @@ def test_row_reduction_arguments_tp8_stream_and_dma_wait_add_guards(
             dma.dma_add(1024, 2048, 3072, 64, 0, wait=(64, 128, 192))
     assert wait_add_rej_tracker["min_compute_sms"] == 0
     assert len(wait_add_calls) == 1
+
+
+def test_dma_wait_add_uses_launch_partition_and_device(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from b12x.comm.pcie import _dma_kernels as dma
+
+    # Exercise the real stream-handle conversion and SM guard. Only the CUDA
+    # queries and the final kernel launch need stand-ins on a CPU test host.
+    ordinal = 1
+    stream = SimpleNamespace(cuda_stream=8192)
+    green_sms = None
+    devices = {1: (8, 9, 114), 0: (12, 0, 188)}
+    queries = []
+    calls = []
+
+    def properties(device):
+        index = device.index if isinstance(device, torch.device) else device
+        major, minor, sms = devices[index]
+        return SimpleNamespace(major=major, minor=minor, multi_processor_count=sms)
+
+    def partition(index, *, stream):
+        queries.append((index, int(stream)))
+        return green_sms
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: ordinal)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: stream)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", properties)
+    monkeypatch.setattr(device_utils, "_offline_compile_active", lambda: False)
+    monkeypatch.setattr(device_utils, "_active_green_ctx_sm_count", partition)
+    monkeypatch.setattr(device_utils, "_num_sm_cache", {})
+    kernels = dma.DmaKernels(None)
+    kernels._launchers = SimpleNamespace(
+        add=(lambda *args: calls.append(args),),
+        wait_add=(lambda *args: calls.append(args),),
+    )
+
+    def launch(expected_grid, expected_floor, *, grid_cap=None, wait=(64, 128, 192)):
+        queries.clear()
+        calls.clear()
+        with track_capture_min_compute_sms() as tracker:
+            kernels.dma_add(1024, 2048, 3072, 262144, 0, wait=wait, grid_cap=grid_cap)
+        assert tracker["min_compute_sms"] == expected_floor
+        assert len(calls) == 1
+        assert calls[0][-2] == expected_grid
+        assert int(calls[0][-1]) == stream.cuda_stream
+        assert queries == ([] if wait is None else [(ordinal, stream.cuda_stream)])
+
+    dma._device_ordinal_is_pre_hopper.cache_clear()
+    try:
+        launch(48, 98)
+        stream.cuda_stream = 16384
+        green_sms = 32
+        launch(15, 32)
+        launch(5, 12, grid_cap=5)
+        launch(15, 32, grid_cap=64)
+        launch(128, 0, wait=None)
+        ordinal = 0
+        launch(64, 1)
+        ordinal = 1
+        green_sms = 1
+        launch(1, 1)
+        green_sms = 0
+        calls.clear()
+        with track_capture_min_compute_sms() as rejected:
+            with pytest.raises(ValueError, match="co-resident SMs"):
+                kernels.dma_add(1024, 2048, 3072, 262144, 0, wait=(64, 128, 192))
+        assert rejected["min_compute_sms"] == 0
+        assert not calls
+    finally:
+        dma._device_ordinal_is_pre_hopper.cache_clear()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")

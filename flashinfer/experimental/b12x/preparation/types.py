@@ -27,6 +27,40 @@ if TYPE_CHECKING:
     from .tuning import TuningContract
 
 
+# A failed CUDA drain invalidates preparation across sessions. Keep explicit
+# owners, not tracebacks: callers may clear the exception during unwind.
+_DRAIN_QUARANTINE: list[object] = []
+_DRAIN_OWNERS = weakref.WeakSet()
+
+
+def quarantine_cuda_work(*owners):
+    """Pin unfinished work until process exit. There is no in-process reset."""
+    first = not _DRAIN_QUARANTINE
+    _DRAIN_QUARANTINE.append(owners)
+    if first:
+        _DRAIN_QUARANTINE.extend(tuple(_DRAIN_OWNERS))
+        _DRAIN_QUARANTINE.extend(tuple(_PLANS.values()))
+
+
+def cuda_work_quarantined():
+    return bool(_DRAIN_QUARANTINE)
+
+
+def check_cuda_work():
+    if _DRAIN_QUARANTINE:
+        raise RuntimeError("CUDA drain unconfirmed; process quarantined, restart required")
+
+
+def _confirm_drain(synchronize, *owners):
+    check_cuda_work()
+    try:
+        synchronize()
+    except BaseException as error:
+        quarantine_cuda_work(*owners)
+        error.add_note("CUDA drain unconfirmed; owners quarantined until process exit")
+        raise
+
+
 class CandidateResourceIneligibleError(RuntimeError):
     """A prepared candidate exceeds its measured CUDA resource capacity."""
 
@@ -477,6 +511,7 @@ class PreparedCall:
     benchmark_repetitions: int = 1
 
     def invoke(self):
+        check_cuda_work()
         result = self.run()
         if result is not None:
             self.output = result
@@ -505,21 +540,38 @@ def _prime(call: PreparedCall):
         return call.invoke()
 
 
-def _close_all(closers):
+class _Cancelled(Exception):
+    """Collective tuning control flow, not a primary error to preserve over cleanup."""
+
+
+def _close_all(closers, *, independent=False):
+    """Stop on a failed prerequisite, e.g. a stream gate before timer disposal.
+
+    Only explicitly independent post-drain callbacks permit best effort.
+    """
     primary = None
     for closer in closers:
+        if _DRAIN_QUARANTINE:
+            quarantine_cuda_work(closers, closer)
+            break
         if closer is not None:
             try:
                 closer()
+                check_cuda_work()
             except BaseException as error:
+                if not independent:
+                    quarantine_cuda_work(closers, closer)
+                    error.add_note("dependent cleanup stopped; owners quarantined until exit")
                 if primary is None:
                     primary = error
                 else:
                     primary.add_note(f"additional cleanup failure: {error!r}")
     if primary is not None:
         active = sys.exception()
-        if active is not None and not isinstance(active, GeneratorExit):
+        if active is not None and not isinstance(active, (GeneratorExit, _Cancelled)):
             active.add_note(f"cleanup failure: {primary!r}")
+            for note in getattr(primary, "__notes__", ()):
+                active.add_note(note)
         else:
             raise primary
 
@@ -561,6 +613,7 @@ def _register_handle(plan):
 
 def plan_from_handle(handle: int):
     """Resolve a live plan from the integer handle carried by b12x custom ops."""
+    check_cuda_work()
     plan = _PLANS.get(handle)
     if plan is None:
         raise RuntimeError(f"plan handle {handle} does not name a live plan")
@@ -893,6 +946,7 @@ def require_prepared(plan, component_id, device=None):
     first use, with a warning; after ``session.freeze()`` or during CUDA graph
     capture that is an error.
     """
+    check_cuda_work()
     if not isinstance(plan, (Plan, _CompositePlan)):
         raise TypeError(f"{component_id} requires a Plan, got {type(plan).__name__}")
     if plan.component_id != component_id:
@@ -923,6 +977,7 @@ class PreparationResult:
         coverage=None,
         benchmark_calls=None,
         benchmark_closers=(),
+        benchmark_drain=None,
         cache_hits=0,
         benchmarked_candidates=0,
         restored_candidates=0,
@@ -960,14 +1015,20 @@ class PreparationResult:
         self.overlapped_benchmark_samples = overlapped_benchmark_samples
         self.program_counts = MappingProxyType(dict(program_counts or {}))
         self._benchmark_closers = tuple(benchmark_closers)
+        self._benchmark_drain = benchmark_drain if self._benchmark_closers else None
+        if self._benchmark_closers:
+            _DRAIN_OWNERS.add(self)
         self.closed = False
 
     def close(self):
         """Release retained benchmark trials; prepared plans are unaffected."""
-        if not self.closed:
+        if not self.closed and not _DRAIN_QUARANTINE:
+            if self._benchmark_drain is not None:
+                self._benchmark_drain()
+                self._benchmark_drain = None
             self.closed = True
             closers, self._benchmark_closers = self._benchmark_closers, ()
-            _close_all(closers)
+            _close_all(closers, independent=True)
 
     def __enter__(self):
         if self.closed:

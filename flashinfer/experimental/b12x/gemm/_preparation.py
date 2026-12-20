@@ -5,7 +5,8 @@ from __future__ import annotations
 import b12x._lib.dense_gemm.buffers as _module__lib_dense_gemm_buffers
 
 
-from dataclasses import dataclass
+from contextlib import nullcontext
+from dataclasses import dataclass, field
 
 import torch
 
@@ -82,6 +83,19 @@ def _lower_query(query, device, constraints):
         raise ValueError("dense preparation requires a device SM count")
     from b12x._lib.dense_gemm.preparation import _lower_dense_gemm
 
+    sm89 = getattr(device, "compute_capability", None) == (8, 9)
+    if sm89 and query.recipe in ("mxfp8", "tensor_fp8"):
+        from b12x._lib.dense_gemm.layout import validate_sm89_split
+        from ._tuning import validate_sm89_query
+
+        validate_sm89_query(query)
+        validate_sm89_split(
+            constraints.get("_split_k_slices_override", 1),
+            query.in_features,
+            query.batch,
+        )
+        if constraints.get("_prefill_streamk_override"):
+            raise ValueError("SM89 dense GEMM does not implement Stream-K")
     lhs, rhs, out, alpha, options = _metadata_operands(query)
     return _lower_dense_gemm(
         lhs,
@@ -91,7 +105,11 @@ def _lower_query(query, device, constraints):
         c_dtype=query.output_dtype,
         alpha=alpha,
         expected_m=query.expected_m,
-        allow_bf16_atomic_reduction=query.allow_bf16_atomic_reduction,
+        allow_bf16_atomic_reduction=(
+            False
+            if sm89 and query.recipe == "mxfp8"
+            else query.allow_bf16_atomic_reduction
+        ),
         strided_a=query.strided_a,
         sm_count=query.sm_count if query.sm_count is not None else device.sm_count,
         **constraints,
@@ -162,6 +180,11 @@ class _PreparedDense:
     query: DenseGemmQuery
     core: object
     workspace: torch.Tensor | None = None
+    _owner: _module__lib_dense_gemm_buffers._OwnedWorkspace = field(
+        default_factory=_module__lib_dense_gemm_buffers._OwnedWorkspace,
+        compare=False,
+        repr=False,
+    )
 
     @property
     def __b12x_dependencies__(self):
@@ -192,14 +215,20 @@ class _PreparedDense:
             and workspace.numel() * workspace.element_size() < q.workspace_nbytes
         ):
             raise ValueError("dense workspace capacity is smaller than declared")
-        return self.core.run(
-            (a, sfa),
-            (b, sfb),
-            out=out,
-            alpha=alpha,
-            stream=stream,
-            split_k_workspace=workspace,
-        )
+        if self.workspace is not None:
+            _module__lib_dense_gemm_buffers._require_current_stream(a.device, stream)
+            lease = self._owner.use(workspace)
+        else:
+            lease = nullcontext((workspace, None))
+        with lease as (planes, _):
+            return self.core.run(
+                (a, sfa),
+                (b, sfb),
+                out=out,
+                alpha=alpha,
+                stream=stream,
+                split_k_workspace=planes,
+            )
 
 
 def plan(query: DenseGemmQuery, *, invocation=FrozenMapping(), override=None):
@@ -280,11 +309,10 @@ def plan(query: DenseGemmQuery, *, invocation=FrozenMapping(), override=None):
                     and previous.numel() >= needed
                     and previous.device == resolved_device
                 ):
-                    workspace = previous
-                else:
-                    workspace = torch.empty(
-                        needed, dtype=torch.float32, device=resolved_device
-                    )
+                    return _PreparedDense(query, core, previous, existing._owner)
+                workspace = torch.empty(
+                    needed, dtype=torch.float32, device=resolved_device
+                )
         return _PreparedDense(query, core, workspace)
 
     return Plan(
@@ -452,7 +480,12 @@ def mm(
     workspace=None,
     stream=None,
 ):
-    """Execute the declared recipe; planning hints belong to the declaration."""
+    """Execute the declared recipe; planning hints belong to the declaration.
+
+    Enter the requested stream before a split-K launch. Concurrent executions
+    need disjoint caller workspaces or separate CUDA graph allocation pools.
+    Eager reuse of a plan-owned workspace on another busy stream is rejected.
+    """
     a, sfa = lhs
     b, sfb = rhs
     if sfa.dtype == torch.uint8 or sfb.dtype == torch.uint8:
@@ -589,8 +622,22 @@ def _mxfp8_mm_bases_prepared(
     n = int(b_values_base.shape[0])
     if b_values_base.shape[1] != k:
         raise ValueError("MXFP8 physical-base operands require matching K")
-    sfa = dense_scale_view_from_storage(a_scale_mma_base, m, k)
-    sfb = dense_scale_view_from_storage(b_scale_mma_base, n, k)
+    from b12x._lib.gating import is_sm89
+
+    sm89_dev = is_sm89(a_values_base.device)
+    if sm89_dev:
+        from b12x._lib.dense_gemm.layout import mxfp8_scale_view
+
+        sfa = mxfp8_scale_view(
+            a_scale_mma_base, m, k, a_values_base.device, physical=True
+        )
+        sfb = mxfp8_scale_view(
+            b_scale_mma_base, n, k, a_values_base.device, physical=True
+        )
+    else:
+        k_align = 64 if k % 128 else 128
+        sfa = dense_scale_view_from_storage(a_scale_mma_base, m, k, k_alignment=k_align)
+        sfb = dense_scale_view_from_storage(b_scale_mma_base, n, k, k_alignment=k_align)
     a_3d = (
         a_values_base.unsqueeze(-1) if query.strided_a else a_values_base.view(m, k, 1)
     )

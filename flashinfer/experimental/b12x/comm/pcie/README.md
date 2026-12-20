@@ -19,6 +19,22 @@ tuning keys. Every caller still binds its own serving operands.
 | BF16 two-shot push, TP4 | Direct and XOR pairwise payload schedules |
 | IslandRS `all_reduce`, TP16 | Thread and active-CTA counts; four SM transports combining local pull or push with cross-island full reduction or reduce-scatter/all-gather; hybrid local SM writes and cross-island copy-engine transfers |
 
+SM89 TP8 is an exception to the direct-group catalog. Eager and captured
+plain reductions, with or without live-row trimming, use ordinary peer-barrier
+pull. The 4+4 source is not qualified or selectable. Its codec, staging and
+pacing overrides cannot enable it. Plan and launcher lookup enforce the same
+restriction as cold compilation. TP4 retains its existing default crossovers.
+
+For the precise plain BF16 paths, each optional addend forms a local BF16
+operand (`BF16(input + addend)`) before reduction. Sum the resulting operands
+in FP32 in rank order and round once to BF16, with zero returned as +0.
+Lamport -0 is a ready marker for zero on the wire, not a distinct result.
+
+For separate TP4/TP8 DMA channels, pass `fp8=""` on every rank for the
+uncompressed wire. Environment-only compression is rejected; an explicit
+compressed experiment must agree on one mode across all ranks. Disabling
+compression does **not** promote the DMA ring's per-hop arithmetic to FP32.
+
 Payload-ready transports require their reserved incoming slots, BF16 support,
 and sufficient SMs to keep their grid resident. Two-shot retains its native
 capacity and alignment constraints. Pairwise schedules require SM120 with at

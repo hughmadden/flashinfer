@@ -93,6 +93,81 @@ def test_launcher_planning_memo_is_evicted_before_in_process_compile(
         launcher.cache_clear()
 
 
+@pytest.mark.parametrize("pre_hopper", (True, False))
+def test_twoshot_pull_caches_effective_pdl(monkeypatch, pre_hopper):
+    from b12x.comm.pcie import _twoshot_bf16_cute as kernels
+
+    monkeypatch.setattr(kernels, "target_is_pre_hopper", lambda: pre_hopper)
+    monkeypatch.setattr(kernels, "current_cuda_stream", lambda: 0)
+    compiler = Mock(return_value=Mock(__b12x_programs__=()))
+    monkeypatch.setattr(kernels, "b12x_compile", compiler)
+    get = kernels.get_twoshot_bf16_allreduce_launcher
+    args = (4, 0, True, 1, 512, 5120, 0)
+    get.cache_clear()
+    try:
+        default = get(*args)
+        assert compiler.call_args.args[0]._pdl is not pre_hopper
+        default_spec = compiler.call_args.kwargs["compile_spec"]
+        explicit_off = get(*args, use_pdl=False)
+        assert compiler.call_args.args[0]._pdl is False
+        assert (default is explicit_off) is pre_hopper
+        assert (default_spec == compiler.call_args.kwargs["compile_spec"]) is pre_hopper
+    finally:
+        get.cache_clear()
+
+
+@pytest.mark.parametrize("dtype", ("bfloat16", "float32"))
+@pytest.mark.parametrize("bias", (0, 1))
+@pytest.mark.parametrize("trimmed", (False, True))
+def test_pull_cache_never_authorizes_unqualified_4x2(monkeypatch, dtype, bias, trimmed):
+    from b12x.comm.pcie import _oneshot_cute as kernels
+    from b12x.comm.pcie import pcie_oneshot as native
+
+    compiled = Mock(__b12x_programs__=(), __b12x_dependencies__=())
+    compiler = Mock(return_value=compiled)
+    monkeypatch.setattr(kernels, "b12x_compile", compiler)
+    monkeypatch.setattr(kernels, "make_ptr", lambda *args, **kwargs: 0)
+    monkeypatch.setattr(kernels, "current_cuda_stream", lambda: 0)
+    monkeypatch.setattr(kernels, "target_is_pre_hopper", lambda: True)
+    monkeypatch.setattr(
+        kernels, "raise_if_kernel_resolution_frozen", lambda *args, **kwargs: None
+    )
+    args = (dtype, 8, 2, True, True, bias, "pull", 256, 0)
+    get = kernels.get_oneshot_launcher
+    ready = kernels.is_oneshot_launcher_prepared
+    get.cache_clear()
+    try:
+        assert not ready(*args, has_live_rows=trimmed)
+        launcher = get(*args, has_live_rows=trimmed)
+        assert ready(*args, has_live_rows=trimmed)
+        assert not ready(*args, has_live_rows=not trimmed)
+        assert not ready(*args[:5], 1 - bias, *args[6:], has_live_rows=trimmed)
+        assert launcher is get(*args, has_live_rows=trimmed, hier4x2_2stage_max_packs=0)
+        for check in (get, ready):
+            with pytest.raises(ValueError, match="unqualified"):
+                check(
+                    *args[:6], "hier4x2_sentinel_rsag", *args[7:], has_live_rows=trimmed
+                )
+            for key in ("hier4x2_2stage_max_packs", "hier4x2_quant_min_packs"):
+                with pytest.raises(ValueError, match="unqualified"):
+                    check(*args, has_live_rows=trimmed, **{key: 2560})
+        assert not native.is_sm89_w11b_hier4x2_launcher_prepared(*args)
+        with pytest.raises(ValueError, match="unqualified"):
+            native.get_sm89_w11b_hier4x2_launcher(*args)
+        compiler.assert_called_once()
+        # A warmed launcher still checks the actual launch stream, not just device SMs.
+        guard = Mock(side_effect=RuntimeError("constrained stream"))
+        monkeypatch.setattr(kernels, "require_min_compute_sms", guard)
+        extra = {"live_rows_address": 16, "row_packs": 640} if trimmed else {}
+        with pytest.raises(RuntimeError, match="constrained stream"):
+            launcher(16, 32, 48, 64, 81920, 0, 81920, 0, 0, 0, 0, 36, **extra)
+        assert guard.call_args.args == (36,)
+        assert guard.call_args.kwargs["stream"] == 0
+        compiled.assert_not_called()
+    finally:
+        get.cache_clear()
+
+
 @pytest.mark.parametrize("world", [9, 10, 12])
 @pytest.mark.parametrize("owner", ["DcpAllToAll", "DcpAllToAllPool"])
 @pytest.mark.parametrize("operation", ["all_gather_heads", "lse_reduce_scatter"])

@@ -2,14 +2,23 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
+import itertools
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import torch
 
 from b12x._lib.compile_plan import load_programs
 from b12x._lib.compile_pool import CompileJob
+from b12x._lib.dense_gemm.buffers import _require_current_stream
+from b12x._lib.dense_gemm.layout import (
+    _require_backing,
+    _require_dense_value,
+    mxfp8_scale_view,
+)
 from b12x._lib.program_cache import program_cache
+from b12x._lib.scratch import require_disjoint, scratch_tensor
 from b12x._lib.utils.dsmem import (
     _is_no_compile_phase,
     get_active_sm_count,
@@ -19,6 +28,8 @@ from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 from b12x.preparation import FrozenMapping, MemoryRequirements, PersistentMemory, Plan
 
 from .._shared.wo_mxfp8 import (
+    WOProjectionBinding,
+    WOProjectionInvRopeBinding,
     WOProjectionScratchCaps,
     _materialize_wo_projection_scratch,
 )
@@ -26,6 +37,13 @@ from ._tuning import TUNING, WoProjectionQuery
 
 
 def _wo_a16_context_key(ordinal, *, pdl_env_var, explicit_dsmem: bool = False):
+    from b12x._lib.sm80_pipeline import target_is_pre_hopper
+    from b12x.gemm.bf16_gemv._tensor_core import (
+        sm89_w11a_gemv_enabled,
+        sm89_w12d_gemv_enabled,
+    )
+
+    is_sm89 = target_is_pre_hopper()
     dsmem_key = sm120_dsmem_context_key(ordinal, env_var="B12X_TC_GEMV_DSMEM_SPLIT")
     if explicit_dsmem and not dsmem_key[0]:
         dsmem_key = (True, get_active_sm_count(ordinal))
@@ -33,6 +51,9 @@ def _wo_a16_context_key(ordinal, *, pdl_env_var, explicit_dsmem: bool = False):
         sm120_consumer_pdl_enabled(ordinal, env_var=pdl_env_var),
         dsmem_key,
         _is_no_compile_phase() if dsmem_key[0] else False,
+        is_sm89,
+        sm89_w11a_gemv_enabled() if is_sm89 else False,
+        sm89_w12d_gemv_enabled() if is_sm89 else False,
     )
 
 
@@ -60,6 +81,7 @@ def compile_a16_wo_a(
     rope_dim,
     positions_dtype,
     use_dsmem=None,
+    n_per_cta=16,
 ):
     from ._tc_gemv import compile_grouped_woa_tc_gemv
 
@@ -77,6 +99,7 @@ def compile_a16_wo_a(
         nope_dim,
         rope_dim,
         positions_dtype,
+        n_per_cta=n_per_cta,
         **kwargs,
     )
 
@@ -116,6 +139,22 @@ def compile_a16_wo_b(
         tile_n,
         **kwargs,
     )
+
+
+def _optional_cuda_device(device: torch.device):
+    if device.type != "cuda":
+        return nullcontext()
+    return torch.cuda.device(device)
+
+
+def _check_stream_device(stream, device: torch.device) -> None:
+    if stream is None or device.type != "cuda":
+        return
+    stream_device = getattr(stream, "device", None)
+    if stream_device is not None and torch.device(stream_device) != device:
+        raise ValueError(
+            f"WO execution stream device {stream_device} differs from operand device {device}"
+        )
 
 
 def _fused_tile_override():
@@ -241,12 +280,15 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
     invocation = FrozenMapping(invocation)
     query = _query(caps, invocation)
     # _lower_dense_gemm_fused_quant_a currently quantizes rows 0..7 per M-tile
-    # (row_local = lane // 4) and validates 1 <= M <= 8.
+    # (row_local = lane // 4), validates 1 <= M <= 8, and uses Hopper+ TMA.
     use_fused_b = caps.max_tokens <= 8 and not query.dynamic_tokens
     fused = {}
 
+    def _use_fused_b(device):
+        return use_fused_b and device.identity.compute_capability[0] >= 9
+
     def fused_b(config, device):
-        if not use_fused_b:
+        if not _use_fused_b(device):
             return None
         key = (device.identity, config)
         if key not in fused:
@@ -314,6 +356,8 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
     def ordinary_states(config, device):
         key = (
             device.identity,
+            config.wo_a_mxfp8_tile,
+            config.wo_b_mxfp8_tile,
             config.wo_a_mma_tiler_mn,
             config.wo_b_mma_tiler_mn,
             config.wo_a_tile_k,
@@ -336,8 +380,16 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
             from b12x.gemm._tuning import DenseGemmQuery
             from .._shared.wo_mxfp8 import _wo_a_mma_tiler
 
+            def _parse_mxfp8_tile(tag: str):
+                if not tag:
+                    return None
+                m_s, n_s = tag.split("x")
+                return (int(m_s), int(n_s))
+
             a_tile = (
-                config.wo_a_mma_tiler_mn
+                _parse_mxfp8_tile(config.wo_a_mxfp8_tile)
+                if config.wo_a_mxfp8_tile
+                else config.wo_a_mma_tiler_mn
                 if config.wo_a_mma_tiler_mn is not None
                 else (
                     None
@@ -378,7 +430,14 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
                 expected_m=caps.max_tokens,
                 sfb_k_replicated=query.sfb_k_replicated,
             )
-            a_options = {"mma_tiler_mn": a_tile}
+            # WO has no external FP32 reduction planes. Neither projection may
+            # allocate an unplanned split workspace in a prepared launch.
+            unsplit = (
+                {"_split_k_slices_override": 1}
+                if device.identity.compute_capability == (8, 9)
+                else {}
+            )
+            a_options = {"mma_tiler_mn": a_tile, **unsplit}
             if query.wo_a_tiled and a_tile in ((16, 64), (32, 64), (64, 64)):
                 a_options["rhs_values_tiled"] = torch.empty(
                     (4, 16, 32, 64, 128),
@@ -405,7 +464,7 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
                 a_options["_prefill_streamk_override"] = a_sk
             a_lowering = _lower_query(a_query, device.identity, a_options)
             if (
-                not use_fused_b
+                not _use_fused_b(device)
                 and caps.dtype == torch.bfloat16
                 and caps.rank % 32 == 0
                 and (caps.rank * caps.groups) % 128 == 0
@@ -429,20 +488,22 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
                     None,
                     torch.empty(
                         (
+                            1,
+                            (caps.max_tokens + 127) // 128,
+                            quant_width // 128,
                             32,
                             4,
-                            (caps.max_tokens + 127) // 128,
                             4,
-                            quant_width // 128,
-                            1,
                         ),
                         dtype=torch.float8_e8m0fnu,
                         device="meta",
-                    ),
+                    ).permute(3, 4, 1, 5, 2, 0),
                 )
                 a_lowering = _lower_query(a_query, device.identity, a_quant_options)
-            b_options = {}
-            if config.wo_b_mma_tiler_mn is not None:
+            b_options = dict(unsplit)
+            if config.wo_b_mxfp8_tile:
+                b_options["mma_tiler_mn"] = _parse_mxfp8_tile(config.wo_b_mxfp8_tile)
+            elif config.wo_b_mma_tiler_mn is not None:
                 b_options["mma_tiler_mn"] = config.wo_b_mma_tiler_mn
             if config.wo_b_tile_k is not None:
                 b_options["_tile_k_override"] = config.wo_b_tile_k
@@ -514,6 +575,7 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
                 config,
                 woa_use_dsmem=woa_uses_dsmem,
                 wob_use_dsmem=wob_uses_dsmem,
+                sm_count=device.identity.sm_count,
             )
             planned_a16_bytes[(config, device.ordinal)] = layout.total_bytes
             scratch = (
@@ -525,6 +587,7 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
             )
             return MemoryRequirements(scratch=scratch, persistent=())
         a_lowering, b_lowering = ordinary_states(config, device)
+        fused_lowering = fused_b(config, device) if _use_fused_b(device) else None
         base_scratch_state = _materialize_wo_projection_scratch(
             caps,
             config=config,
@@ -532,8 +595,11 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
             quantize_c=a_lowering.quantize_c,
             include_scale_rows=False,
         )
-        sk_nbytes = _wo_streamk_bytes(
-            a_lowering, b_lowering, dynamic_tokens=query.dynamic_tokens
+        sk_nbytes = _wo_extra_workspace_bytes(
+            a_lowering,
+            b_lowering,
+            fused_lowering,
+            dynamic_tokens=query.dynamic_tokens,
         )
         scratch_state = (
             _WOScratchWithStreamK(base_scratch_state, sk_nbytes=sk_nbytes)
@@ -554,7 +620,8 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
     def _a16_woa_args(config):
         inv_rope = query.operation == "inv_rope"
         head_dim = (query.nope_dim + query.rope_dim) if inv_rope else 512
-        return (
+        woa_tn = 8 if config.wo_a_split_k < 0 else config.wo_a_tile_n
+        base = (
             caps.groups,
             caps.rank,
             caps.group_width,
@@ -568,6 +635,7 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
             query.positions_dtype,
             config.wo_a_dsmem,
         )
+        return base if woa_tn == 16 else (*base, woa_tn)
 
     def _a16_wob_args(config):
         k_b = caps.groups * caps.rank
@@ -598,7 +666,7 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
             )
         a_lowering, b_lowering = ordinary_states(config, device)
         need_quantizers = query.operation != "prequantized" or (
-            not use_fused_b and not a_lowering.quantize_c
+            not _use_fused_b(device) and not a_lowering.quantize_c
         )
         return (
             CompileJob.create(
@@ -619,7 +687,7 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
                         CompileJob.DEVICE_ORDINAL,
                     ),
                 )
-                if use_fused_b
+                if _use_fused_b(device)
                 else ()
             ),
             *(
@@ -653,6 +721,7 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
                 config,
                 woa_use_dsmem=woa_uses_dsmem,
                 wob_use_dsmem=wob_uses_dsmem,
+                sm_count=device.identity.sm_count,
             )
             planned_budget = planned_a16_bytes.get((config, device.ordinal))
             if planned_budget is None and (
@@ -666,6 +735,7 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
                     config,
                     woa_use_dsmem=planned_woa_dsmem,
                     wob_use_dsmem=planned_wob_dsmem,
+                    sm_count=device.identity.sm_count,
                 ).total_bytes
             if (
                 planned_budget is not None
@@ -683,6 +753,7 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
                     config,
                     use_dsmem=woa_uses_dsmem,
                     wob_use_dsmem=wob_uses_dsmem,
+                    sm_count=device.identity.sm_count,
                 ),
                 query,
                 None,
@@ -692,6 +763,7 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
                 a16_wo_a=a_fn,
                 a16_wo_b=b_fn,
                 a16_split_k=config.wo_a_split_k,
+                a16_wob_split_k=config.wo_b_split_k,
             )
         from b12x._lib.dense_gemm.preparation import (
             _materialize_dense,
@@ -700,8 +772,9 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
         from .._shared.wo_mxfp8 import compile_wo_quantizers
 
         a_lowering, b_lowering = ordinary_states(config, device)
+        fused_lowering = fused_b(config, device) if _use_fused_b(device) else None
         need_quantizers = query.operation != "prequantized" or (
-            not use_fused_b and not a_lowering.quantize_c
+            not _use_fused_b(device) and not a_lowering.quantize_c
         )
         quantizers = (
             compile_wo_quantizers(_compile_query_payload(query), device.ordinal)
@@ -717,8 +790,11 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
             quantize_c=a_lowering.quantize_c,
             include_scale_rows=False,
         )
-        sk_nbytes = _wo_streamk_bytes(
-            a_lowering, b_lowering, dynamic_tokens=query.dynamic_tokens
+        sk_nbytes = _wo_extra_workspace_bytes(
+            a_lowering,
+            b_lowering,
+            fused_lowering,
+            dynamic_tokens=query.dynamic_tokens,
         )
         scratch_state = (
             _WOScratchWithStreamK(base_scratch_state, sk_nbytes=sk_nbytes)
@@ -732,10 +808,10 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
             _materialize_dense(b_lowering, torch.device("cuda", device.ordinal)),
             (
                 _materialize_dense_fused_quant(
-                    fused_b(config, device),
+                    fused_lowering,
                     torch.device("cuda", device.ordinal),
                 )
-                if use_fused_b
+                if fused_lowering is not None
                 else None
             ),
             quantizers,
@@ -809,6 +885,46 @@ def _wo_streamk_bytes(
     return needed
 
 
+def _dense_splitk_workspace_bytes(lowering) -> int:
+    if lowering is None:
+        return 0
+    ws = getattr(lowering, "workspace_nbytes", None)
+    if ws is not None:
+        return int(ws)
+    policy = getattr(lowering, "policy", None)
+    if (
+        policy is not None
+        and not getattr(lowering, "quantize_c", False)
+        and int(policy.split_k_slices) > 1
+        and not bool(policy.split_k_atomic_bf16)
+    ):
+        return int(policy.split_k_slices) * int(lowering.m) * int(lowering.n) * 4
+    return 0
+
+
+def _wo_extra_workspace_bytes(
+    a_lowering,
+    b_lowering,
+    fused_lowering=None,
+    *,
+    dynamic_tokens: bool = False,
+) -> int:
+    """Return transient FP32 workspace bytes for Stream-K or non-atomic split-K."""
+    return max(
+        _wo_streamk_bytes(a_lowering, b_lowering, dynamic_tokens=dynamic_tokens),
+        _dense_splitk_workspace_bytes(a_lowering),
+        _dense_splitk_workspace_bytes(b_lowering),
+        _dense_splitk_workspace_bytes(fused_lowering),
+    )
+
+
+def _needs_dense_split_workspace(lowering) -> bool:
+    return (
+        getattr(lowering, "mma_tiler_mn", None) == (128, 256)
+        or _dense_splitk_workspace_bytes(lowering) > 0
+    )
+
+
 class _WOScratchWithStreamK:
     """Extends ``_WOProjectionState``'s single scratch spec with a transient Stream-K tail."""
 
@@ -824,6 +940,7 @@ class _WOScratchWithStreamK:
                 base_spec.name,
                 nbytes=self.base_aligned + self.sk_nbytes,
                 device=base_spec.device,
+                alignment=base_spec.alignment,
             ),
         )
 
@@ -851,27 +968,11 @@ class _WOScratchWithStreamK:
     def streamk_workspace(self, scratch) -> torch.Tensor | None:
         if self.sk_nbytes <= 0:
             return None
-        from b12x._lib.scratch import scratch_tensor
 
         storage = scratch_tensor(scratch, self._specs, owner="WO projection")
         return storage[self.base_aligned : self.base_aligned + self.sk_nbytes].view(
             torch.float32
         )
-
-    def streamk_workspace_from_binding(self, binding) -> torch.Tensor | None:
-        if self.sk_nbytes <= 0:
-            return None
-        anchor = binding.x_q.values
-        storage = anchor.untyped_storage()
-        base_off = int(anchor.storage_offset()) - int(
-            self._base.layout.x_q_values_offset_bytes
-        )
-        sk_off = base_off + self.base_aligned
-        if base_off < 0 or sk_off + self.sk_nbytes > int(storage.size()):
-            return None
-        buf = torch.empty(0, dtype=torch.uint8, device=anchor.device)
-        buf.set_(storage, sk_off, (self.sk_nbytes,), (1,))
-        return buf.view(torch.float32)
 
 
 def _validate_inv_rope_aux_tensors(
@@ -932,6 +1033,7 @@ def _a16_wo_scratch_layout(
     *,
     woa_use_dsmem: bool,
     wob_use_dsmem: bool,
+    sm_count: int = 114,
 ) -> _A16WOScratchLayout:
     from b12x.gemm.blockscaled._mxfp8_tc_gemv import (
         mxfp8_tc_gemv_flags_bytes,
@@ -946,16 +1048,35 @@ def _a16_wo_scratch_layout(
     )
 
     tmp_bytes = wo_a16_tc_gemv_tmp_bytes(caps.max_tokens, caps.groups, caps.rank)
-    if config.wo_a_split_k > 1 and not woa_use_dsmem:
+    woa_sk = config.wo_a_split_k
+    woa_tn = 8 if woa_sk < 0 else getattr(config, "wo_a_tile_n", 16)
+    if woa_sk != 1 and not woa_use_dsmem:
         woa_splitk_bytes = wo_a16_tc_gemv_splitk_bytes(
-            caps.max_tokens, caps.groups, caps.rank, config.wo_a_split_k
+            caps.max_tokens,
+            caps.groups,
+            caps.rank,
+            woa_sk,
+            woa_tn,
+            group_width=caps.group_width,
+            sm_count=sm_count,
         )
         woa_flags_bytes = wo_a16_tc_gemv_flags_bytes(
-            caps.groups, caps.rank, config.wo_a_split_k
+            caps.groups,
+            caps.rank,
+            woa_sk,
+            woa_tn,
+            group_width=caps.group_width,
+            sm_count=sm_count,
         )
         woa_tail = (
             wo_a16_tc_gemv_scratch_bytes(
-                caps.max_tokens, caps.groups, caps.rank, config.wo_a_split_k
+                caps.max_tokens,
+                caps.groups,
+                caps.rank,
+                woa_sk,
+                woa_tn,
+                group_width=caps.group_width,
+                sm_count=sm_count,
             )
             - tmp_bytes
         )
@@ -965,16 +1086,31 @@ def _a16_wo_scratch_layout(
         woa_tail = 0
 
     wo_b_split_k = getattr(config, "wo_b_split_k", 1)
-    decode_tile_n = getattr(config, "decode_tile_n", 16)
-    if wo_b_split_k > 1 and not wob_use_dsmem:
+    decode_tile_n = 8 if wo_b_split_k < 0 else getattr(config, "decode_tile_n", 16)
+    k_b = caps.groups * caps.rank
+    if wo_b_split_k != 1 and not wob_use_dsmem:
         wob_partials_bytes = mxfp8_tc_gemv_partials_bytes(
-            caps.max_tokens, caps.hidden, wo_b_split_k, decode_tile_n
+            caps.max_tokens,
+            caps.hidden,
+            wo_b_split_k,
+            decode_tile_n,
+            active_k=k_b,
+            sm_count=sm_count,
         )
         wob_flags_bytes = mxfp8_tc_gemv_flags_bytes(
-            caps.hidden, wo_b_split_k, decode_tile_n
+            caps.hidden,
+            wo_b_split_k,
+            decode_tile_n,
+            active_k=k_b,
+            sm_count=sm_count,
         )
         wob_tail = mxfp8_tc_gemv_workspace_bytes(
-            caps.max_tokens, caps.hidden, wo_b_split_k, decode_tile_n
+            caps.max_tokens,
+            caps.hidden,
+            wo_b_split_k,
+            decode_tile_n,
+            active_k=k_b,
+            sm_count=sm_count,
         )
     else:
         wob_partials_bytes = 0
@@ -1001,6 +1137,7 @@ class _A16WOScratchState:
         *,
         use_dsmem: bool = False,
         wob_use_dsmem: bool = False,
+        sm_count: int = 114,
     ):
         from b12x._lib.scratch import scratch_buffer_spec
 
@@ -1008,11 +1145,13 @@ class _A16WOScratchState:
         self.config = config
         self.use_dsmem = bool(use_dsmem)
         self.wob_use_dsmem = bool(wob_use_dsmem)
+        self.sm_count = int(sm_count)
         self._layout = _a16_wo_scratch_layout(
             caps,
             config,
             woa_use_dsmem=self.use_dsmem,
             wob_use_dsmem=self.wob_use_dsmem,
+            sm_count=self.sm_count,
         )
         self._specs = (
             scratch_buffer_spec(
@@ -1211,6 +1350,74 @@ class _A16WOScratchState:
         )
 
 
+def _a16_scale_options(weight):
+    return (
+        {"linear_scales": True} if getattr(weight.scale_mma, "ndim", None) == 3 else {}
+    )
+
+
+@dataclass(frozen=True, kw_only=True)
+class _SavedBinding(WOProjectionBinding):
+    storage: torch.Tensor
+    signature: tuple
+
+
+@dataclass(frozen=True, kw_only=True)
+class _SavedInverse(WOProjectionInvRopeBinding):
+    storage: torch.Tensor
+    signature: tuple
+
+
+def _planes(rows):
+    return rows.values, rows.scale_mma, rows.scale_rows, rows.values_tiled
+
+
+def _signature(binding, storage, generation, plan):
+    # Frozen dataclasses still contain mutable tensor views. Preserve the exact
+    # launch metadata, including scratch offsets and any Stream-K tail, not data.
+    def describe(t):
+        if t is None:
+            return None
+        if not isinstance(t, torch.Tensor):
+            return tuple(describe(v) for v in _planes(t))
+        _require_backing(t)
+        return t.data_ptr(), t.device, t.dtype, t.shape, t.stride()
+
+    if isinstance(binding, WOProjectionInvRopeBinding):
+        inputs = binding.o, binding.positions, binding.cos_sin_cache
+        geometry = binding.heads_per_group, binding.nope_dim, binding.rope_dim
+    else:
+        inputs = (binding.source_tgd,)
+        geometry = ()
+    w = binding.weights
+    tensors = (
+        storage,
+        *inputs,
+        w.wo_a,
+        w.wo_b,
+        binding.x_q,
+        binding.tmp,
+        binding.tmp_q,
+        binding.output,
+    )
+    return (
+        generation,
+        plan,
+        geometry,
+        w.groups,
+        w.group_width,
+        w.rank,
+        w.hidden,
+        w.sfb_k_replicated,
+        binding.return_3d,
+        binding.expected_m,
+        *map(describe, tensors),
+    )
+
+
+_generations = itertools.count(1)
+
+
 @dataclass(frozen=True)
 class _PreparedWO:
     """Private ready WO state; public callers receive a prepared Plan only."""
@@ -1224,11 +1431,57 @@ class _PreparedWO:
     a16_wo_a: object = None
     a16_wo_b: object = None
     a16_split_k: int = 1
+    a16_wob_split_k: int = 1
+    generation: int = field(default_factory=_generations.__next__, init=False)
 
     def scratch_specs(self):
         return self._scratch_state.scratch_specs()
 
-    def bind(self, **kwargs):
+    def _storage(self, scratch, out=None, *inputs):
+        if isinstance(scratch, torch.Tensor):
+            _require_backing(scratch)
+        storage = scratch_tensor(scratch, self.scratch_specs(), owner="WO projection")
+        _require_backing(storage)
+        if storage.data_ptr() % 16:
+            raise ValueError("WO scratch must be 16-byte aligned")
+        require_disjoint(storage, inputs, owner="WO scratch")
+        if out is not None:
+            _require_backing(out)
+            if out.dtype != torch.bfloat16 or out.data_ptr() % 16:
+                raise ValueError("WO output must be aligned bfloat16")
+            require_disjoint(out, (storage, *inputs), owner="WO output")
+        return storage
+
+    def _bind(self, kwargs, plan, *inputs):
+        weights = kwargs["weights"]
+        self._check_weights(weights)
+        storage = self._storage(
+            kwargs["scratch"],
+            kwargs.get("out"),
+            *inputs,
+            *_planes(weights.wo_a),
+            *_planes(weights.wo_b),
+        )
+        kwargs["scratch"] = storage
+        if self.query.operation == "plain":
+            raw = self._scratch_state.bind(**kwargs)
+            cls = _SavedBinding
+        else:
+            raw = self._scratch_state.bind_inv_rope(**kwargs)
+            cls = _SavedInverse
+        return cls(
+            **{**vars(raw), "plan": plan},
+            storage=storage,
+            signature=_signature(raw, storage, self.generation, plan),
+        )
+
+    def _check_saved(self, binding, cls):
+        if not isinstance(binding, cls) or binding.signature != _signature(
+            binding, binding.storage, self.generation, binding.plan
+        ):
+            raise ValueError("WO binding layout or prepared generation changed")
+
+    def bind(self, *, plan=None, **kwargs):
         if self.query.operation != "plain":
             raise ValueError(
                 "prequantized WO declaration requires run_prequantized"
@@ -1238,60 +1491,73 @@ class _PreparedWO:
         if kwargs.get("return_3d", False) != self.query.return_3d:
             raise ValueError("WO output form differs from declaration")
         source = kwargs["source_tgd"]
-        if str(source.dtype).removeprefix("torch.") != self.query.dtype:
-            raise ValueError("WO source dtype differs from declaration")
-        self._check_tokens(source.shape[0])
-        self._check_weights(kwargs["weights"])
-        return self._scratch_state.bind(**kwargs)
+        self._check_source(source, allow_strided_a16=self.a16_wo_a is not None)
+        return self._bind(kwargs, plan, source)
 
-    def bind_inv_rope(self, **kwargs):
-        if self.query.operation != "inv_rope":
-            raise ValueError(
-                "prequantized WO declaration requires run_prequantized"
-                if self.query.operation == "prequantized"
-                else "plain WO declaration requires bind"
-            )
-        actual = (
-            kwargs.get("heads_per_group"),
+    def bind_inv_rope(self, *, plan=None, **kwargs):
+        if kwargs.get("return_3d", False) != self.query.return_3d:
+            raise ValueError("WO output form differs from declaration")
+        inputs = kwargs["o"], kwargs["positions"], kwargs["cos_sin_cache"]
+        self._check_inverse(
+            *inputs,
+            self.query.groups,
+            kwargs["heads_per_group"],
             kwargs.get("nope_dim", 448),
             kwargs.get("rope_dim", 64),
+            allow_strided_a16=self.a16_wo_a is not None,
         )
-        expected = (
-            self.query.heads_per_group,
-            self.query.nope_dim,
-            self.query.rope_dim,
+        return self._bind(kwargs, plan, *inputs)
+
+    def _expected_device(self):
+        if hasattr(self._scratch_state, "caps"):
+            return self._scratch_state.caps.device
+        return self._scratch_state.scratch_specs()[0].device
+
+    def _check_weight(self, weight, rows, k, groups):
+        device = self._expected_device()
+        _require_backing(weight.values)
+        values = weight.values.unsqueeze(-1) if groups == 1 else weight.values
+        _require_dense_value(
+            values, (rows, k, groups), torch.float8_e4m3fn, device, "WO weight"
         )
-        if actual != expected or kwargs.get("return_3d", False) != self.query.return_3d:
-            raise ValueError("inverse-RoPE WO invocation differs from declaration")
-        o, positions, cos_sin_cache = (
-            kwargs[name] for name in ("o", "positions", "cos_sin_cache")
-        )
-        if (
-            str(o.dtype).removeprefix("torch.") != self.query.dtype
-            or str(positions.dtype).removeprefix("torch.") != self.query.positions_dtype
-            or str(cos_sin_cache.dtype).removeprefix("torch.")
-            != self.query.cos_sin_dtype
-        ):
-            raise ValueError("inverse-RoPE WO tensor dtypes differ from declaration")
-        self._check_tokens(o.shape[0])
-        self._check_weights(kwargs["weights"])
-        return self._scratch_state.bind_inv_rope(**kwargs)
+        mxfp8_scale_view(weight.scale_mma, rows, k, device, groups=groups)
+        require_disjoint(weight.values, (weight.scale_mma,), owner="WO weight values")
+        if weight.values_tiled is not None:
+            from .._shared.wo_mxfp8 import _check_mxfp8_rows_storage
+
+            _require_backing(weight.values_tiled)
+            if weight.values_tiled.data_ptr() % 16:
+                raise ValueError("WO tiled weights must be 16-byte aligned")
+            _check_mxfp8_rows_storage(
+                weight,
+                m=rows,
+                k=k,
+                num_groups=groups,
+                writable=False,
+                require_scale_rows=False,
+            )
 
     def _check_wo_a(self, wo_a):
         if self.query.wo_a_tiled and wo_a.values_tiled is None:
             raise ValueError("WO weights do not provide the declared tiled WO-A layout")
 
+        q = self.query
+        self._check_weight(wo_a, q.rank, q.group_width, q.groups)
+
     def _check_wo_b(self, wo_b):
         if self.query.wo_b_tiled and wo_b.values_tiled is None:
             raise ValueError("WO weights do not provide the declared tiled WO-B layout")
 
+        q = self.query
+        self._check_weight(wo_b, q.hidden, q.rank * q.groups, 1)
+
     def _check_weights(self, weights):
         if self.query.sfb_k_replicated and not weights.sfb_k_replicated:
             raise ValueError("WO weights do not guarantee replicated block scales")
-        if self.query.wo_a_tiled:
-            self._check_wo_a(weights.wo_a)
-        if self.query.wo_b_tiled:
-            self._check_wo_b(weights.wo_b)
+        if self.query.wo_b_tiled and weights.wo_b.values_tiled is None:
+            raise ValueError("WO weights do not provide the declared tiled WO-B layout")
+        self._check_wo_a(weights.wo_a)
+        self._check_wo_b(weights.wo_b)
 
     def _check_tokens(self, tokens):
         if not 1 <= int(tokens) <= self.query.max_tokens:
@@ -1306,12 +1572,149 @@ class _PreparedWO:
 
         return compile_wo_quantizers(_compile_query_payload(self.query), device.index)
 
+    def _check_quantizer_input(self, tensor, shape, dtype):
+        from .._shared.wo_mxfp8 import _dtype_from_name
+
+        _require_backing(tensor)
+        if tensor.dtype != _dtype_from_name(dtype):
+            raise ValueError("WO tensor dtypes differ from declaration")
+        if (
+            tensor.shape != shape
+            or tensor.device != self._expected_device()
+            or not tensor.is_contiguous()
+            or tensor.data_ptr() % 16
+        ):
+            raise ValueError(
+                f"WO quantization requires aligned, contiguous {dtype} {shape} "
+                "on the prepared device"
+            )
+
+    def _check_source(self, source_tgd, *, allow_strided_a16: bool = False):
+        expected_device = self._expected_device()
+        if source_tgd.device != expected_device:
+            raise ValueError("WO source device differs from declaration")
+        if str(source_tgd.dtype).removeprefix("torch.") != self.query.dtype:
+            raise ValueError("WO source dtype differs from declaration")
+        if source_tgd.ndim != 3 or tuple(source_tgd.shape[1:]) != (
+            self.query.groups,
+            self.query.group_width,
+        ):
+            raise ValueError(
+                "WO source shape must match prepared geometry "
+                f"(tokens, {self.query.groups}, {self.query.group_width}), "
+                f"got {tuple(source_tgd.shape)}"
+            )
+        self._check_tokens(source_tgd.shape[0])
+        _require_backing(source_tgd)
+        if allow_strided_a16:
+            from ._tc_gemv import validate_a16_tc_gemv_source_strides
+
+            validate_a16_tc_gemv_source_strides(
+                source_tgd,
+                groups=self.query.groups,
+                group_width=self.query.group_width,
+                fuse_inv_rope=False,
+                max_tokens=self.query.max_tokens,
+            )
+        else:
+            self._check_quantizer_input(
+                source_tgd,
+                (source_tgd.shape[0], self.query.groups, self.query.group_width),
+                self.query.dtype,
+            )
+
+    def _check_inverse(
+        self,
+        o,
+        positions,
+        cos_sin_cache,
+        groups,
+        heads_per_group,
+        nope_dim,
+        rope_dim,
+        *,
+        allow_strided_a16: bool = False,
+    ):
+        # Values are device-resident. Producers must guarantee every position
+        # indexes a cache row, including padded tokens, for the entire replay.
+        q = self.query
+        if q.operation != "inv_rope":
+            raise ValueError(
+                "plain WO declaration requires run_wo_a"
+                if q.operation == "plain"
+                else "inverse-RoPE WO quantization differs from declaration"
+            )
+        if (groups, heads_per_group, nope_dim, rope_dim) != (
+            q.groups,
+            q.heads_per_group,
+            q.nope_dim,
+            q.rope_dim,
+        ) or q.group_width != heads_per_group * (nope_dim + rope_dim):
+            raise ValueError("inverse-RoPE WO invocation differs from declaration")
+        expected_device = self._expected_device()
+        if (
+            o.device != expected_device
+            or positions.device != expected_device
+            or cos_sin_cache.device != expected_device
+        ):
+            raise ValueError("inverse-RoPE WO tensor devices differ from declaration")
+        if (
+            str(o.dtype).removeprefix("torch.") != q.dtype
+            or str(positions.dtype).removeprefix("torch.") != q.positions_dtype
+            or str(cos_sin_cache.dtype).removeprefix("torch.") != q.cos_sin_dtype
+        ):
+            raise ValueError("inverse-RoPE WO tensor dtypes differ from declaration")
+        head_dim = int(nope_dim) + int(rope_dim)
+        expected_heads = q.groups * int(heads_per_group)
+        if o.ndim != 3 or tuple(o.shape[1:]) != (expected_heads, head_dim):
+            raise ValueError(
+                "inverse-RoPE WO source shape must match prepared geometry "
+                f"(tokens, {expected_heads}, {head_dim}), got {tuple(o.shape)}"
+            )
+        tokens = int(o.shape[0])
+        self._check_tokens(tokens)
+        if positions.dtype == torch.int32 and cos_sin_cache.numel() > 2**31:
+            raise ValueError("inverse-RoPE WO quantization differs from declaration")
+        _require_backing(o)
+        _require_backing(positions)
+        _require_backing(cos_sin_cache)
+        _validate_inv_rope_aux_tensors(
+            o=o,
+            positions=positions,
+            cos_sin_cache=cos_sin_cache,
+            tokens=tokens,
+            nope_dim=nope_dim,
+            rope_dim=rope_dim,
+            require_a16_alignment=self.a16_wo_a is not None,
+        )
+        if positions.data_ptr() % 16 != 0:
+            raise ValueError("WO inverse-RoPE positions must be 16-byte aligned")
+        if not cos_sin_cache.is_contiguous() or cos_sin_cache.data_ptr() % 16 != 0:
+            raise ValueError(
+                "WO inverse-RoPE cos_sin_cache must be contiguous and 16-byte aligned"
+            )
+        if allow_strided_a16:
+            from ._tc_gemv import validate_a16_tc_gemv_source_strides
+
+            validate_a16_tc_gemv_source_strides(
+                o,
+                groups=groups,
+                group_width=q.group_width,
+                fuse_inv_rope=True,
+                head_dim=head_dim,
+                max_tokens=q.max_tokens,
+            )
+        else:
+            self._check_quantizer_input(
+                o, (tokens, expected_heads, head_dim), q.dtype
+            )
+
     def quantize_a(self, source_tgd, *, out=None):
         if self.query.operation == "prequantized":
             raise ValueError("prequantized WO plan does not compile quantize_a")
         from .._shared.wo_mxfp8 import empty_mxfp8_rows_for_dense_gemm
 
-        self._check_tokens(source_tgd.shape[0])
+        self._check_source(source_tgd)
         if out is None:
             out = empty_mxfp8_rows_for_dense_gemm(
                 source_tgd.shape[0],
@@ -1338,14 +1741,9 @@ class _PreparedWO:
     ):
         from .._shared.wo_mxfp8 import empty_mxfp8_rows_for_dense_gemm
 
-        self._check_tokens(o.shape[0])
-        if (groups, heads_per_group, nope_dim, rope_dim) != (
-            self.query.groups,
-            self.query.heads_per_group,
-            self.query.nope_dim,
-            self.query.rope_dim,
-        ):
-            raise ValueError("inverse-RoPE WO quantization differs from declaration")
+        self._check_inverse(
+            o, positions, cos_sin_cache, groups, heads_per_group, nope_dim, rope_dim
+        )
         if out is None:
             out = empty_mxfp8_rows_for_dense_gemm(
                 o.shape[0],
@@ -1369,7 +1767,14 @@ class _PreparedWO:
     def quantize_b(self, tmp_trg, *, out=None):
         from .._shared.wo_mxfp8 import empty_mxfp8_rows_for_dense_gemm
 
+        if tmp_trg.ndim != 3:
+            raise ValueError("WO-B source must be [tokens, rank, groups]")
         self._check_tokens(tmp_trg.shape[0])
+        self._check_quantizer_input(
+            tmp_trg.permute(2, 0, 1),
+            (self.query.groups, tmp_trg.shape[0], self.query.rank),
+            "bfloat16",
+        )
         if out is None:
             out = empty_mxfp8_rows_for_dense_gemm(
                 tmp_trg.shape[0],
@@ -1386,49 +1791,82 @@ class _PreparedWO:
         fn = getattr(self._scratch_state, "streamk_workspace", None)
         return None if fn is None else fn(scratch)
 
-    def _streamk_workspace_from_binding(self, binding) -> torch.Tensor | None:
-        fn = getattr(self._scratch_state, "streamk_workspace_from_binding", None)
-        return None if fn is None else fn(binding)
+    def _run_a16_a(
+        self, source, positions, angles, weight, tmp, partials, flags, stream
+    ):
+        from b12x._lib.utils.device import zero_u32_async
+
+        if self.a16_split_k == 1:
+            partials = flags = None
+        if flags is not None:
+            zero_u32_async(flags, stream)
+        self.a16_wo_a(
+            source,
+            positions,
+            angles,
+            weight.values,
+            weight.scale_mma,
+            tmp,
+            partials,
+            flags,
+            stream,
+            **_a16_scale_options(weight),
+        )
+
+    def _run_a16_b(
+        self, tmp, weight, output, stream, wob_scratch=None, wob_flags=None
+    ):
+        from b12x._lib.utils.device import zero_u32_async
+
+        if wob_flags is not None:
+            zero_u32_async(wob_flags, stream)
+        self.a16_wo_b(
+            tmp,
+            weight.values,
+            weight.scale_mma,
+            output[:, :, 0],
+            wob_scratch,
+            wob_flags,
+            stream,
+            **_a16_scale_options(weight),
+        )
 
     def run(self, binding, *, stream=None):
+        self._check_saved(binding, _SavedBinding)
         if self.a16_wo_a is not None:
-            from b12x._lib.utils.device import cuda_stream_to_int, zero_u32_async
+            device = binding.output.device
+            _check_stream_device(stream, device)
+            from b12x._lib.utils.device import cuda_stream_to_int
 
-            stream_int = cuda_stream_to_int(stream)
-            flags = binding.tmp_q if self.a16_split_k > 1 else None
-            if flags is not None:
-                zero_u32_async(flags, stream_int)
-            self.a16_wo_a(
-                binding.source_tgd,
-                None,
-                None,
-                binding.weights.wo_a.values,
-                binding.weights.wo_a.scale_mma,
-                binding.tmp,
-                binding.x_q if self.a16_split_k > 1 else None,
-                flags,
-                stream_int,
-            )
-            wob_fl = getattr(binding, "wob_flags", None)
-            if wob_fl is not None:
-                zero_u32_async(wob_fl, stream_int)
-            self.a16_wo_b(
-                binding.tmp,
-                binding.weights.wo_b.values,
-                binding.weights.wo_b.scale_mma,
-                binding.output[:, :, 0],
-                getattr(binding, "wob_scratch", None),
-                wob_fl,
-                stream_int,
-            )
+            with _optional_cuda_device(device):
+                stream_int = cuda_stream_to_int(stream)
+                self._run_a16_a(
+                    binding.source_tgd,
+                    None,
+                    None,
+                    binding.weights.wo_a,
+                    binding.tmp,
+                    binding.x_q,
+                    binding.tmp_q,
+                    stream_int,
+                )
+                self._run_a16_b(
+                    binding.tmp,
+                    binding.weights.wo_b,
+                    binding.output,
+                    stream_int,
+                    wob_scratch=getattr(binding, "wob_scratch", None),
+                    wob_flags=getattr(binding, "wob_flags", None),
+                )
             return binding.output if binding.return_3d else binding.output[:, :, 0]
+        _require_current_stream(binding.source_tgd.device, stream)
         tokens = binding.source_tgd.shape[0]
         self.quantizers.quantize_a(
             binding.source_tgd,
             binding.x_q,
             write_scale_rows=binding.x_q.scale_rows is not None,
         )
-        sk_ws = self._streamk_workspace_from_binding(binding)
+        sk_ws = self._streamk_workspace(binding.storage)
         self._run_ordinary_wo_a(
             x_q_values=binding.x_q.values,
             x_q_scale_mma=binding.x_q.scale_mma,
@@ -1448,41 +1886,38 @@ class _PreparedWO:
         )
 
     def run_inv_rope(self, binding, *, stream=None, skip_quantize_a: bool = False):
+        self._check_saved(binding, _SavedInverse)
         if self.a16_wo_a is not None:
             if skip_quantize_a:
                 raise ValueError(
                     "skip_quantize_a=True requires an MXFP8-input WO plan (not A16)"
                 )
-            from b12x._lib.utils.device import cuda_stream_to_int, zero_u32_async
+            device = binding.output.device
+            _check_stream_device(stream, device)
+            from b12x._lib.utils.device import cuda_stream_to_int
 
-            stream_int = cuda_stream_to_int(stream)
-            flags = binding.tmp_q if self.a16_split_k > 1 else None
-            if flags is not None:
-                zero_u32_async(flags, stream_int)
-            self.a16_wo_a(
-                binding.o,
-                binding.positions,
-                binding.cos_sin_cache,
-                binding.weights.wo_a.values,
-                binding.weights.wo_a.scale_mma,
-                binding.tmp,
-                binding.x_q if self.a16_split_k > 1 else None,
-                flags,
-                stream_int,
-            )
-            wob_fl = getattr(binding, "wob_flags", None)
-            if wob_fl is not None:
-                zero_u32_async(wob_fl, stream_int)
-            self.a16_wo_b(
-                binding.tmp,
-                binding.weights.wo_b.values,
-                binding.weights.wo_b.scale_mma,
-                binding.output[:, :, 0],
-                getattr(binding, "wob_scratch", None),
-                wob_fl,
-                stream_int,
-            )
+            with _optional_cuda_device(device):
+                stream_int = cuda_stream_to_int(stream)
+                self._run_a16_a(
+                    binding.o,
+                    binding.positions,
+                    binding.cos_sin_cache,
+                    binding.weights.wo_a,
+                    binding.tmp,
+                    binding.x_q,
+                    binding.tmp_q,
+                    stream_int,
+                )
+                self._run_a16_b(
+                    binding.tmp,
+                    binding.weights.wo_b,
+                    binding.output,
+                    stream_int,
+                    wob_scratch=getattr(binding, "wob_scratch", None),
+                    wob_flags=getattr(binding, "wob_flags", None),
+                )
             return binding.output if binding.return_3d else binding.output[:, :, 0]
+        _require_current_stream(binding.o.device, stream)
         tokens = binding.o.shape[0]
         if not skip_quantize_a:
             self.quantizers.quantize_a_inv_rope(
@@ -1496,7 +1931,7 @@ class _PreparedWO:
                 rope_dim=binding.rope_dim,
                 write_scale_rows=binding.x_q.scale_rows is not None,
             )
-        sk_ws = self._streamk_workspace_from_binding(binding)
+        sk_ws = self._streamk_workspace(binding.storage)
         self._run_ordinary_wo_a(
             x_q_values=binding.x_q.values,
             x_q_scale_mma=binding.x_q.scale_mma,
@@ -1529,8 +1964,10 @@ class _PreparedWO:
                 "prequantized_x_q_views requires MXFP8 WO-A path, not A16 TC-GEMV"
             )
         self._check_tokens(tokens)
+        if not self._scratch_state.include_x_q:
+            raise ValueError("prequantized WO scratch omits the input slots")
         views = self._scratch_state._views_from_scratch(
-            scratch=scratch,
+            scratch=self._storage(scratch),
             tokens=int(tokens),
             out=None,
             allocate_output=False,
@@ -1548,18 +1985,26 @@ class _PreparedWO:
         stream=None,
         streamk_workspace=None,
     ) -> None:
-        x_q_val_3d = x_q_values.view(tokens, self.query.group_width, self.query.groups)
-        x_q_sc_mma = (
-            x_q_scale_mma.view(torch.float8_e8m0fnu)
-            if x_q_scale_mma.dtype == torch.uint8
-            else x_q_scale_mma
+        _require_current_stream(x_q_values.device, stream)
+        q = self.query
+        _require_backing(x_q_values)
+        x_q_val_3d = x_q_values.unsqueeze(-1) if x_q_values.ndim == 2 else x_q_values
+        device = self._scratch_state.caps.device
+        _require_dense_value(
+            x_q_val_3d,
+            (tokens, q.group_width, q.groups),
+            torch.float8_e4m3fn,
+            device,
+            "WO input",
         )
-        if (
-            x_q_sc_mma.ndim == 6
-            and x_q_sc_mma.shape[0] == self.query.groups
-            and x_q_sc_mma.shape[3:] == (32, 4, 4)
-        ):
-            x_q_sc_mma = x_q_sc_mma.permute(3, 4, 1, 5, 2, 0)
+        x_q_sc_mma = mxfp8_scale_view(
+            x_q_scale_mma,
+            tokens,
+            q.group_width,
+            device,
+            groups=q.groups,
+            physical=x_q_scale_mma.ndim == 6 and x_q_scale_mma.shape[3:] == (32, 4, 4),
+        )
         a_values = wo_a.values
         if a_values.ndim == 2:
             a_values = a_values.unsqueeze(-1)
@@ -1569,13 +2014,20 @@ class _PreparedWO:
                 (
                     None
                     if views.tmp_q.scale_rows is None
-                    else views.tmp_q.scale_rows.reshape(tokens, -1)
+                    else views.tmp_q.scale_rows.view(tokens, -1)
                 ),
                 views.tmp_q.scale_mma,
             )
             if self.ordinary_a.lowering.quantize_c
             else None
         )
+        if (
+            _dense_splitk_workspace_bytes(self.ordinary_a.lowering) > 0
+            and streamk_workspace is None
+        ):
+            raise ValueError(
+                "WO-A non-atomic split-K requires reserved FP32 workspace"
+            )
         self.ordinary_a.run(
             (x_q_val_3d, x_q_sc_mma),
             (a_values, wo_a.scale_mma),
@@ -1584,7 +2036,7 @@ class _PreparedWO:
             stream=stream,
             split_k_workspace=(
                 streamk_workspace
-                if self.ordinary_a.lowering.mma_tiler_mn == (128, 256)
+                if _needs_dense_split_workspace(self.ordinary_a.lowering)
                 else None
             ),
             rhs_values_tiled=(
@@ -1617,6 +2069,17 @@ class _PreparedWO:
                     (tokens, self.query.rank), (self.query.rank, 1)
                 )
             )
+            fused_needs_ws = (
+                _dense_splitk_workspace_bytes(getattr(self.fused_b, "lowering", None))
+                > 0
+            )
+            if fused_needs_ws and streamk_workspace is None:
+                raise ValueError(
+                    "WO-B fused non-atomic split-K requires reserved FP32 workspace"
+                )
+            fused_kw = (
+                {"split_k_workspace": streamk_workspace} if fused_needs_ws else {}
+            )
             self.fused_b.run(
                 source,
                 wo_b.values.reshape(self.query.hidden, -1, 1),
@@ -1624,8 +2087,16 @@ class _PreparedWO:
                 out=views.output,
                 stream=stream,
                 rhs_values_tiled=(wo_b.values_tiled if self.query.wo_b_tiled else None),
+                **fused_kw,
             )
         else:
+            if (
+                _dense_splitk_workspace_bytes(self.ordinary_b.lowering) > 0
+                and streamk_workspace is None
+            ):
+                raise ValueError(
+                    "WO-B non-atomic split-K requires reserved FP32 workspace"
+                )
             self.ordinary_b.run(
                 (views.tmp_q.values.unsqueeze(-1), views.tmp_q.scale_mma),
                 (
@@ -1637,11 +2108,34 @@ class _PreparedWO:
                 stream=stream,
                 split_k_workspace=(
                     streamk_workspace
-                    if self.ordinary_b.lowering.mma_tiler_mn == (128, 256)
+                    if _needs_dense_split_workspace(self.ordinary_b.lowering)
                     else None
                 ),
             )
         return views.output if return_3d else views.output[:, :, 0]
+
+    def _prequantized_views(
+        self, scratch, tokens, values, scales, wo_a, *, wo_b=None, out=None
+    ):
+        inputs = _planes(wo_a) + (() if wo_b is None else _planes(wo_b))
+        storage = self._storage(scratch, out, *inputs)
+        views = self._scratch_state._views_from_scratch(
+            scratch=storage, tokens=tokens, out=out, allocate_output=wo_b is not None
+        )
+        require_disjoint(values, (scales,), owner="WO input")
+        if views.output is not None:
+            require_disjoint(views.output, (values, scales), owner="WO output")
+        # Only the declared input slots can be borrowed. The layout may reuse
+        # them for B scales/values after A finishes reading both planes.
+        for plane, slot in ((values, "values"), (scales, "scale_mma")):
+            reserved = None if views.x_q is None else getattr(views.x_q, slot)
+            if (
+                reserved is None
+                or plane.data_ptr() != reserved.data_ptr()
+                or plane.nbytes != reserved.nbytes
+            ):
+                require_disjoint(storage, (plane,), owner="WO prequantized scratch")
+        return views
 
     def run_prequantized_wo_a(
         self,
@@ -1661,11 +2155,8 @@ class _PreparedWO:
         live_tokens = int(x_q_values.shape[0]) if tokens is None else int(tokens)
         self._check_tokens(live_tokens)
         self._check_wo_a(wo_a)
-        views = self._scratch_state._views_from_scratch(
-            scratch=scratch,
-            tokens=live_tokens,
-            out=None,
-            allocate_output=False,
+        views = self._prequantized_views(
+            scratch, live_tokens, x_q_values, x_q_scale_mma, wo_a
         )
         self._run_ordinary_wo_a(
             x_q_values=x_q_values,
@@ -1691,19 +2182,8 @@ class _PreparedWO:
             raise ValueError(
                 "run_prequantized_wo_b requires MXFP8 WO-A path, not A16 TC-GEMV"
             )
-        tokens = int(out.shape[0])
-        self._check_tokens(tokens)
-        self._check_wo_b(wo_b)
-        views = self._scratch_state._views_from_scratch(
-            scratch=scratch, tokens=tokens, out=out
-        )
-        return self._run_ordinary_wo_b(
-            wo_b=wo_b,
-            views=views,
-            tokens=tokens,
-            return_3d=return_3d,
-            stream=stream,
-            streamk_workspace=self._streamk_workspace(scratch),
+        return self.run_wo_b(
+            wo_b=wo_b, scratch=scratch, out=out, return_3d=return_3d, stream=stream
         )
 
     def run_wo_a(
@@ -1716,54 +2196,36 @@ class _PreparedWO:
     ) -> None:
         """Run ONLY WO-A (plus input quantization / quantize_b) into ``scratch``."""
         if self.query.operation != "plain":
-            raise ValueError("inverse-RoPE declaration requires run_inv_rope_wo_a")
-        expected_device = self._scratch_state.scratch_specs()[0].device
-        if source_tgd.device != expected_device:
-            raise ValueError("WO source device differs from declaration")
-        if str(source_tgd.dtype).removeprefix("torch.") != self.query.dtype:
-            raise ValueError("WO source dtype differs from declaration")
-        if source_tgd.ndim != 3 or tuple(source_tgd.shape[1:]) != (
-            self.query.groups,
-            self.query.group_width,
-        ):
-            raise ValueError(
-                "WO source shape must match prepared geometry "
-                f"(tokens, {self.query.groups}, {self.query.group_width}), "
-                f"got {tuple(source_tgd.shape)}"
-            )
+            raise ValueError("plain WO-A requires a plain declaration")
+        self._check_source(source_tgd, allow_strided_a16=self.a16_wo_a is not None)
         tokens = int(source_tgd.shape[0])
-        self._check_tokens(tokens)
         self._check_wo_a(wo_a)
+        scratch = self._storage(scratch, None, source_tgd, *_planes(wo_a))
         if self.a16_wo_a is not None:
-            from b12x._lib.utils.device import cuda_stream_to_int, zero_u32_async
+            device = source_tgd.device
+            _check_stream_device(stream, device)
+            from b12x._lib.utils.device import cuda_stream_to_int
 
             tmp, splitk_scratch, splitk_flags, _ = self._scratch_state._slice_scratch(
                 scratch, tokens, None, allocate_output=False
             )
-            stream_int = cuda_stream_to_int(stream)
-            flags = splitk_flags if self.a16_split_k > 1 else None
-            if flags is not None:
-                zero_u32_async(flags, stream_int)
-            self.a16_wo_a(
-                source_tgd,
-                None,
-                None,
-                wo_a.values,
-                wo_a.scale_mma,
-                tmp,
-                splitk_scratch if self.a16_split_k > 1 else None,
-                flags,
-                stream_int,
-            )
+            with _optional_cuda_device(device):
+                self._run_a16_a(
+                    source_tgd,
+                    None,
+                    None,
+                    wo_a,
+                    tmp,
+                    splitk_scratch,
+                    splitk_flags,
+                    cuda_stream_to_int(stream),
+                )
             return
         views = self._scratch_state._views_from_scratch(
             scratch=scratch, tokens=tokens, out=None, allocate_output=False
         )
-        self.quantizers.quantize_a(
-            source_tgd,
-            views.x_q,
-            write_scale_rows=views.x_q.scale_rows is not None,
-        )
+        _require_current_stream(source_tgd.device, stream)
+        self.quantize_a(source_tgd, out=views.x_q)
         self._run_ordinary_wo_a(
             x_q_values=views.x_q.values,
             x_q_scale_mma=views.x_q.scale_mma,
@@ -1788,82 +2250,54 @@ class _PreparedWO:
         stream=None,
     ) -> None:
         """Run ONLY inverse-RoPE WO-A (plus quantize_a_inv_rope / quantize_b) into ``scratch``."""
-        if self.query.operation != "inv_rope":
-            raise ValueError("plain WO declaration requires run_wo_a")
-        if (heads_per_group, nope_dim, rope_dim) != (
-            self.query.heads_per_group,
-            self.query.nope_dim,
-            self.query.rope_dim,
-        ):
-            raise ValueError("inverse-RoPE WO invocation differs from declaration")
-        expected_device = self._scratch_state.scratch_specs()[0].device
-        if (
-            o.device != expected_device
-            or positions.device != expected_device
-            or cos_sin_cache.device != expected_device
-        ):
-            raise ValueError("inverse-RoPE WO tensor devices differ from declaration")
-        if (
-            str(o.dtype).removeprefix("torch.") != self.query.dtype
-            or str(positions.dtype).removeprefix("torch.") != self.query.positions_dtype
-            or str(cos_sin_cache.dtype).removeprefix("torch.")
-            != self.query.cos_sin_dtype
-        ):
-            raise ValueError("inverse-RoPE WO tensor dtypes differ from declaration")
-        head_dim = int(nope_dim) + int(rope_dim)
-        expected_heads = self.query.groups * int(heads_per_group)
-        if o.ndim != 3 or tuple(o.shape[1:]) != (expected_heads, head_dim):
-            raise ValueError(
-                "inverse-RoPE WO source shape must match prepared geometry "
-                f"(tokens, {expected_heads}, {head_dim}), got {tuple(o.shape)}"
-            )
+        self._check_inverse(
+            o,
+            positions,
+            cos_sin_cache,
+            self.query.groups,
+            heads_per_group,
+            nope_dim,
+            rope_dim,
+            allow_strided_a16=self.a16_wo_a is not None,
+        )
         tokens = int(o.shape[0])
-        self._check_tokens(tokens)
         self._check_wo_a(wo_a)
-        _validate_inv_rope_aux_tensors(
-            o=o,
-            positions=positions,
-            cos_sin_cache=cos_sin_cache,
-            tokens=tokens,
-            nope_dim=nope_dim,
-            rope_dim=rope_dim,
-            require_a16_alignment=self.a16_wo_a is not None,
+        scratch = self._storage(
+            scratch, None, o, positions, cos_sin_cache, *_planes(wo_a)
         )
         if self.a16_wo_a is not None:
-            from b12x._lib.utils.device import cuda_stream_to_int, zero_u32_async
+            device = o.device
+            _check_stream_device(stream, device)
+            from b12x._lib.utils.device import cuda_stream_to_int
 
             tmp, splitk_scratch, splitk_flags, _ = self._scratch_state._slice_scratch(
                 scratch, tokens, None, allocate_output=False
             )
-            stream_int = cuda_stream_to_int(stream)
-            flags = splitk_flags if self.a16_split_k > 1 else None
-            if flags is not None:
-                zero_u32_async(flags, stream_int)
-            self.a16_wo_a(
-                o,
-                positions,
-                cos_sin_cache,
-                wo_a.values,
-                wo_a.scale_mma,
-                tmp,
-                splitk_scratch if self.a16_split_k > 1 else None,
-                flags,
-                stream_int,
-            )
+            with _optional_cuda_device(device):
+                self._run_a16_a(
+                    o,
+                    positions,
+                    cos_sin_cache,
+                    wo_a,
+                    tmp,
+                    splitk_scratch,
+                    splitk_flags,
+                    cuda_stream_to_int(stream),
+                )
             return
         views = self._scratch_state._views_from_scratch(
             scratch=scratch, tokens=tokens, out=None, allocate_output=False
         )
-        self.quantizers.quantize_a_inv_rope(
+        _require_current_stream(o.device, stream)
+        self.quantize_a_inv_rope(
             o,
             positions,
             cos_sin_cache,
-            views.x_q,
             groups=self.query.groups,
             heads_per_group=heads_per_group,
             nope_dim=nope_dim,
             rope_dim=rope_dim,
-            write_scale_rows=views.x_q.scale_rows is not None,
+            out=views.x_q,
         )
         self._run_ordinary_wo_a(
             x_q_values=views.x_q.values,
@@ -1888,25 +2322,26 @@ class _PreparedWO:
         tokens = int(out.shape[0])
         self._check_tokens(tokens)
         self._check_wo_b(wo_b)
+        scratch = self._storage(scratch, out, *_planes(wo_b))
         if self.a16_wo_b is not None:
-            from b12x._lib.utils.device import cuda_stream_to_int, zero_u32_async
+            device = out.device
+            _check_stream_device(stream, device)
+            from b12x._lib.utils.device import cuda_stream_to_int
 
             tmp, _, _, wob_sc, wob_fl, output = self._scratch_state._slice_a16_views(
                 scratch, tokens, out
             )
-            stream_int = cuda_stream_to_int(stream)
-            if wob_fl is not None:
-                zero_u32_async(wob_fl, stream_int)
-            self.a16_wo_b(
-                tmp,
-                wo_b.values,
-                wo_b.scale_mma,
-                output[:, :, 0],
-                wob_sc,
-                wob_fl,
-                stream_int,
-            )
+            with _optional_cuda_device(device):
+                self._run_a16_b(
+                    tmp,
+                    wo_b,
+                    output,
+                    cuda_stream_to_int(stream),
+                    wob_scratch=wob_sc,
+                    wob_flags=wob_fl,
+                )
             return output if return_3d else output[:, :, 0]
+        _require_current_stream(out.device, stream)
         views = self._scratch_state._views_from_scratch(
             scratch=scratch, tokens=tokens, out=out
         )
@@ -1966,8 +2401,14 @@ class _PreparedWO:
             tokens = int(out.shape[0])
         self._check_tokens(tokens)
         self._check_weights(weights)
-        views = self._scratch_state._views_from_scratch(
-            scratch=scratch, tokens=tokens, out=out
+        views = self._prequantized_views(
+            scratch,
+            tokens,
+            x_q_values,
+            x_q_scale_mma,
+            weights.wo_a,
+            wo_b=weights.wo_b,
+            out=out,
         )
         sk_ws = self._streamk_workspace(scratch)
         self._run_ordinary_wo_a(

@@ -18,6 +18,7 @@ from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
 from b12x._lib.utils.device import get_active_sm_count, get_num_sm
 from b12x.preparation import FrozenMapping, MemoryRequirements, Plan
+from b12x.preparation.device import detect_device
 from b12x.preparation.types import require_prepared
 
 from ._tuning import DsaIndexerConfig, DsaIndexerQuery, TUNING
@@ -266,6 +267,7 @@ def compile_indexer(query_payload, config_payload, ordinal):
     if query.source_layout != INDEXER_SOURCE_LAYOUT_PAGED:
         raise ValueError("DSA public preparation requires paged source metadata")
     device = torch.device("cuda", ordinal)
+    TUNING.validate_query(query, detect_device(device).identity)
     if query.cache_format == "mxfp4":
         return compile_fused_mxfp4(query_payload, config_payload, ordinal)
 

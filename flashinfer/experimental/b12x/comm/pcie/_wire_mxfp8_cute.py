@@ -53,6 +53,7 @@ from b12x._lib.intrinsics.memory import (
     st_global_v4_u32,
 )
 from b12x._lib.program_cache import program_cache
+from b12x._lib.sm80_pipeline import target_is_pre_hopper
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
 from b12x._lib.utils.device import current_cuda_stream, require_min_compute_sms
 from b12x._lib.utils.pointers import make_ptr
@@ -200,7 +201,7 @@ class _WireMxfp8RSAGLaunch:
         self._threads = int(threads)
         self._warps = self._threads // _WARP_SIZE
         self._pairwise = bool(pairwise)
-        self._release_dependents = bool(release_dependents)
+        self._release_dependents = bool(release_dependents) and not target_is_pre_hopper()
 
     @cute.jit
     def __call__(
@@ -278,7 +279,7 @@ class _WireMxfp8RSAGLaunch:
             block=[self._threads, 1, 1],
             max_number_threads=(self._threads, 1, 1),
             min_blocks_per_mp=1,
-            cluster=(1, 1, 1),
+            cluster=None if target_is_pre_hopper() else (1, 1, 1),
             stream=stream,
         )
 
@@ -1185,7 +1186,7 @@ def _compiled_wire_mxfp8_rsag(
     )
     spec = KernelCompileSpec.from_key(
         "comm.pcie_wire_mxfp8.rs_rmsnorm_mxfp8_ag",
-        2,
+        3,
         cache_key,
         labels=(
             "world_size",

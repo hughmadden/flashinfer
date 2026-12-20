@@ -113,11 +113,27 @@ def test_twoshot_rejects_partially_overlapping_output():
     )
 
 
-@pytest.mark.parametrize("failure", ("local", "peer", "construction"))
-def test_setup_failure_closes_existing_runtime(monkeypatch, failure):
+@pytest.mark.parametrize(
+    "failure, close_failures",
+    [
+        pytest.param("local", (), id="local"),
+        pytest.param("peer", (), id="peer"),
+        pytest.param("construction", (), id="construction"),
+        pytest.param("construction", ("runtime",), id="runtime-close"),
+        pytest.param("construction", ("island_rs",), id="island-close"),
+        pytest.param("construction", ("island_rs", "runtime"), id="both-close"),
+    ],
+)
+def test_setup_failure_closes_existing_runtime(monkeypatch, failure, close_failures):
     closed = []
+
+    def close(name):
+        closed.append(name)
+        if name in close_failures:
+            raise RuntimeError(f"injected {name} close failure")
+
     runtime = SimpleNamespace(
-        device=torch.device("cuda:0"), close=lambda: closed.append(True)
+        device=torch.device("cuda:0"), close=lambda: close("runtime")
     )
     monkeypatch.setattr(dispatch.dist, "get_world_size", lambda group: 4)
     monkeypatch.setattr(
@@ -125,9 +141,12 @@ def test_setup_failure_closes_existing_runtime(monkeypatch, failure):
         "from_exchange_group",
         lambda **kwargs: runtime,
     )
-    monkeypatch.setattr(
-        dispatch.PCIeAllReduce, "_maybe_island_rs", lambda **kwargs: None
-    )
+    if "island_rs" in close_failures:
+        # TP4 normally has only the pool. Exercise the two-owner unwind too.
+        island_rs = SimpleNamespace(close=lambda: close("island_rs"))
+        monkeypatch.setattr(
+            dispatch.PCIeAllReduce, "_maybe_island_rs", lambda **kwargs: island_rs
+        )
 
     def visible_sms(device):
         if failure == "local":
@@ -157,15 +176,29 @@ def test_setup_failure_closes_existing_runtime(monkeypatch, failure):
 
     monkeypatch.setattr(dispatch, "_broadcast_gather_object", gather)
 
+    open_error = RuntimeError("injected import failure")
+    primary = RuntimeError("injected construction failure")
+    ticket = object()
+    primary.retryable_setup = ticket
+
     def construct(**kwargs):
-        raise RuntimeError("injected construction failure")
+        raise primary from open_error
 
     monkeypatch.setattr(dispatch.PCIeTwoShotBF16, "from_exchange_group", construct)
-    with pytest.raises(RuntimeError, match="injected"):
+    with pytest.raises(RuntimeError, match="injected") as caught:
         dispatch.PCIeAllReduce.from_exchange_group(
             exchange_group=object(), device="cuda:0", single_channel=True
         )
-    assert closed == [True]
+    assert closed == (
+        ["island_rs", "runtime"] if "island_rs" in close_failures else ["runtime"]
+    )
+    if failure == "construction":
+        assert caught.value is primary
+        assert caught.value.__cause__ is open_error
+        assert caught.value.retryable_setup is ticket
+        notes = getattr(caught.value, "__notes__", ())
+        for name, note in zip(close_failures, notes, strict=True):
+            assert f"injected {name} close failure" in note
 
 
 @pytest.mark.parametrize(
@@ -189,6 +222,132 @@ def test_capability_requires_resident_grid_on_every_rank(monkeypatch, counts, ex
     )
 
 
+@pytest.mark.parametrize("local_sm89", (False, True))
+@pytest.mark.parametrize("field", (0, 1, 2, 3))
+def test_tp8_rejects_disagreement_before_conditional_sm_exchange(
+    monkeypatch, local_sm89, field
+):
+    monkeypatch.setattr(dispatch.dist, "get_world_size", lambda group: 8)
+    monkeypatch.setattr(dispatch, "_is_sm89_cuda_device", lambda _: local_sm89)
+    monkeypatch.setattr(
+        oneshot, "_exchange_setup_failures", lambda *args, **kwargs: ((),) * 8
+    )
+
+    def disagree(vote, group):
+        assert vote == ("auto", not local_sm89, False, 4096)
+        peer = list(vote)
+        peer[field] = ("island_rs", local_sm89, True, 8)[field]
+        return [vote] * 7 + [tuple(peer)]
+
+    monkeypatch.setattr(dispatch, "_broadcast_gather_object", disagree)
+    monkeypatch.setattr(
+        dispatch.PCIeOneshotAllReducePool,
+        "from_exchange_group",
+        lambda **kwargs: pytest.fail("early IPC allocation"),
+    )
+    monkeypatch.setattr(
+        dispatch, "get_visible_sm_count", lambda _: pytest.fail("late capability probe")
+    )
+    with pytest.raises(RuntimeError, match="provisioning policy differs across ranks"):
+        dispatch.PCIeAllReduce.from_exchange_group(
+            exchange_group=object(), device="cuda:0", max_size=4096
+        )
+
+
+@pytest.mark.parametrize("single", (False, True))
+def test_sm89_tp8_zero_caps_agree_before_pool_and_skip_twoshot(monkeypatch, single):
+    monkeypatch.setattr(dispatch.dist, "get_world_size", lambda group: 8)
+    monkeypatch.setattr(dispatch, "_is_sm89_cuda_device", lambda _: True)
+    monkeypatch.setattr(oneshot, "_is_sm89_cuda_device", lambda _: True)
+    for key in (
+        "B12X_PCIE_HIER4X2_2STAGE_MAX_BYTES",
+        "B12X_ONESHOT_HIER4X2_QUANT",
+        "B12X_PCIE_HIER4X2_W12D_QUANT_MIN_BYTES",
+        "B12X_PCIE_HIER4X2_FP32_QUANT_MIN_BYTES",
+    ):
+        monkeypatch.setenv(key, "0")
+    monkeypatch.setattr(oneshot, "_exchange_setup_failures", lambda *a, **kw: ((),) * 8)
+    votes = []
+
+    def agree(policy, group):
+        votes.append(policy)
+        return [policy] * 8
+
+    def create(**kwargs):
+        assert votes == [("auto", False, single, 4096)]
+        policy = oneshot._transport_policy_contract(
+            world_size=8, device=kwargs["device"]
+        )
+        assert oneshot._eager_storage_shards(8, policy, sentinel=True) == 1
+        return SimpleNamespace(world_size=8, rank=0, device=torch.device("cuda:0"))
+
+    monkeypatch.setattr(dispatch, "_broadcast_gather_object", agree)
+    monkeypatch.setattr(
+        dispatch.PCIeOneshotAllReducePool, "from_exchange_group", create
+    )
+    monkeypatch.setattr(
+        dispatch,
+        "_bf16_twoshot_supported",
+        lambda **kw: pytest.fail("two-shot SM exchange"),
+    )
+    manager = dispatch.PCIeAllReduce.from_exchange_group(
+        exchange_group=object(), device="cuda:0", single_channel=single, max_size=4096
+    )
+    assert manager._bf16_twoshot is None
+
+
+@pytest.mark.parametrize("peer_failure", (False, True))
+@pytest.mark.parametrize(
+    "name,value",
+    [
+        ("B12X_PCIE_SM89_ALLOW_TWOSHOT", "1"),
+        ("B12X_PCIE_HIER4X2_2STAGE_MAX_BYTES", "40960"),
+        ("B12X_ONESHOT_HIER4X2_QUANT", "auto"),
+        ("B12X_PCIE_HIER4X2_W12D_QUANT_MIN_BYTES", "40960"),
+        ("B12X_PCIE_HIER4X2_FP32_QUANT_MIN_BYTES", "65536"),
+        ("B12X_SM89_W13C_ONESHOT", "1"),
+        ("B12X_PCIE_ONESHOT_W11B", "1"),
+        ("B12X_PCIE_HIER4X2_SYNC_MIN_BYTES", "65536"),
+        ("B12X_PCIE_HIER4X2_THREADS", "512"),
+        ("B12X_PCIE_TP8_OWNER_REDUCE", "1"),
+    ],
+)
+def test_tp8_unsupported_override_aborts_all_ranks_before_ipc(
+    monkeypatch, name, value, peer_failure
+):
+    monkeypatch.setattr(oneshot, "_is_sm89_cuda_device", lambda _: True)
+    monkeypatch.setattr(oneshot.dist, "get_rank", lambda group: 0)
+    monkeypatch.setattr(oneshot.dist, "get_world_size", lambda group: 8)
+    if peer_failure:
+        monkeypatch.delenv(name, raising=False)
+    else:
+        monkeypatch.setenv(name, value)
+
+    def exchange(error, **kwargs):
+        if peer_failure:
+            assert error is None
+            return ((),) * 7 + ((name,),)
+        assert isinstance(error, ValueError) and name in str(error)
+        return ((str(error),),) + ((),) * 7
+
+    monkeypatch.setattr(oneshot, "_exchange_setup_failures", exchange)
+    monkeypatch.setattr(
+        oneshot,
+        "_require_full_grid_residency",
+        lambda **kwargs: pytest.fail("late residency probe"),
+    )
+    with pytest.raises(RuntimeError, match=name):
+        oneshot.PCIeOneshotAllReducePool(
+            rank=0,
+            world_size=8,
+            device="cuda:0",
+            exchange_group=object(),
+            ipc=object(),
+            ext_module=object(),
+            single_channel=True,
+        )
+
+
 @pytest.mark.parametrize("world", (2, 3, 4, 6, 8, 10))
 @pytest.mark.parametrize("capacity", (16, 65552, (2 << 20) + 16))
 def test_direct_manager_provisions_twoshot_for_full_capacity(
@@ -197,6 +356,12 @@ def test_direct_manager_provisions_twoshot_for_full_capacity(
     runtime = SimpleNamespace(rank=0, world_size=world, device=torch.device("cpu"))
     provisioned = []
     monkeypatch.setattr(dispatch.dist, "get_world_size", lambda group: world)
+    monkeypatch.setattr(
+        oneshot, "_exchange_setup_failures", lambda *args, **kwargs: ((),) * world
+    )
+    monkeypatch.setattr(
+        dispatch, "_broadcast_gather_object", lambda vote, group: [vote] * world
+    )
     monkeypatch.setattr(
         dispatch.PCIeOneshotAllReducePool,
         "from_exchange_group",

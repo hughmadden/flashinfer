@@ -14,6 +14,7 @@ from .api import (
     _validate_tensor_storage_bounds,
 )
 from .compressed_config import (
+    _v41_decode_maps_in_grid,
     compressed_sparse_mla_split_chunks_for_contract,
 )
 from .compressed_reference import (
@@ -53,6 +54,8 @@ def _supports_sm121_single_pass_decode(
             return False
         compute_capability = tuple(torch.cuda.get_device_capability())
     if compute_capability != (12, 1):
+        # SM89 (e.g. 114-SM RTX 4090 D) and SM120 use split-K decode rather
+        # than the 48-SM Spark single-pass decode heuristic.
         return False
     rows_i = int(rows)
     heads_i = int(heads)
@@ -259,8 +262,7 @@ def compressed_sparse_mla_decode_forward(
         )
     if not _use_sm120_sparse_mla(backend=backend, device=q3.device):
         raise RuntimeError(
-            "compressed sparse MLA requires the active SM120 sparse MLA kernel path; "
-            "legacy compressed sparse MLA kernels have been retired"
+            "compressed sparse MLA requires SM89, SM120 or SM121"
         )
     swa_indices_2d = _normalize_index_matrix(swa_indices, name="swa_indices")
     swa_k_cache = _compressed_sparse_mla_cache_byte_view(
@@ -293,6 +295,7 @@ def compressed_sparse_mla_decode_forward(
         or indexed_indices is not None
         or indexed_topk_lengths is not None
     )
+    map_in_grid = False
     if has_indexed:
         if (
             indexed_k_cache is None
@@ -331,14 +334,18 @@ def compressed_sparse_mla_decode_forward(
         )
         if indexed_topk_lengths.device != q3.device:
             raise ValueError("indexed_topk_lengths must be on the same device as q_all")
-        if (
-            not indexed_indices_already_mapped
-            and indexed_page_table is not None
-            and (
-                isinstance(prepared, tuple)
-                or scratch.execution_config.v41_compute_mode != "bf16"
+        needs_mapping = (
+            indexed_page_table is not None and not indexed_indices_already_mapped
+        )
+        map_in_grid = (
+            needs_mapping
+            and cache_format == "deepseek_v41"
+            and not isinstance(prepared, tuple)
+            and _v41_decode_maps_in_grid(
+                q3.device, fp8=scratch.execution_config.v41_compute_mode == "fp8"
             )
-        ):
+        )
+        if needs_mapping and not map_in_grid:
             if cache_format != "deepseek_v41":
                 raise ValueError(
                     "mapped indexed_page_table is only supported for deepseek_v41"
@@ -504,13 +511,7 @@ def compressed_sparse_mla_decode_forward(
         indexed_indices=indexed_indices_2d,
         indexed_topk_lengths=indexed_topk_lengths if has_indexed else None,
         indexed_page_size=indexed_page_size if has_indexed else None,
-        indexed_page_table=indexed_page_table
-        if (
-            has_indexed
-            and not indexed_indices_already_mapped
-            and scratch.execution_config.v41_compute_mode == "bf16"
-        )
-        else None,
+        indexed_page_table=indexed_page_table if map_in_grid else None,
         attn_sink=attn_sink,
         return_lse=return_lse,
         lse_scale=lse_scale,
@@ -805,6 +806,7 @@ def _stage_fixed_compressed_sparse_mla_inputs(
         rows=rows,
         cap_rows=cap_rows,
         name="indexed_page_table",
+        allow_grouped=True,
     )
     swa_lengths_view = swa_lengths_stage[:cap_rows]
     indexed_lengths_view = indexed_lengths_stage[:cap_rows]
@@ -831,16 +833,30 @@ def _stage_fixed_int_matrix(
     rows: int,
     cap_rows: int,
     name: str,
+    allow_grouped: bool = False,
 ) -> torch.Tensor:
+    src_rows = int(source.shape[0])
     width = int(source.shape[1])
     if int(stage.shape[0]) < cap_rows or int(stage.shape[1]) < width:
         raise ValueError(
             f"{name} staging buffer is too small: stage={tuple(stage.shape)} "
             f"required=({cap_rows}, {width})"
         )
+    if allow_grouped:
+        if src_rows > cap_rows:
+            raise ValueError(
+                f"{name} rows {src_rows} exceed fixed compressed MLA staging capacity {cap_rows}"
+            )
+        copied_rows = rows if src_rows == 1 else src_rows
+    else:
+        if src_rows != rows:
+            raise ValueError(f"{name} rows {src_rows} do not match q rows {rows}")
+        copied_rows = rows
     view = stage.reshape(-1)[: cap_rows * width].view(cap_rows, width)
-    if rows:
-        view[:rows].copy_(source.detach())
+    if copied_rows:
+        view[:copied_rows].copy_(source.detach())
+    if copied_rows < cap_rows:
+        view[copied_rows:].fill_(-1)
     return view
 
 

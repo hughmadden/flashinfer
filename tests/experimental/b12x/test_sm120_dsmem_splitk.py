@@ -1274,7 +1274,7 @@ def test_dsmem_real_green_ctx_occupancy_and_zero_scratch_bloat(
         p.required_nbytes for p in bs_mem_l2.persistent
     )
 
-    # Also verify wo_projection A16 TC-GEMV preparation skips split-K scratch & flags VRAM.
+    # Reserve for a post-load fallback, but slice only tmp on an actual DSMEM launch.
     from b12x.gemm.wo_projection import _preparation as wo_prep
     from b12x.gemm.wo_projection._tc_gemv import (
         wo_a16_tc_gemv_scratch_bytes,
@@ -1308,8 +1308,9 @@ def test_dsmem_real_green_ctx_occupancy_and_zero_scratch_bloat(
     wo_state_ds = wo_plan._materialize(wo_sel, detected)
 
     assert wo_mem_l2.scratch_nbytes == wo_a16_tc_gemv_scratch_bytes(8, 2, 512, 4)
-    assert wo_mem_ds.scratch_nbytes == wo_a16_tc_gemv_tmp_bytes(8, 2, 512)
-    assert wo_mem_ds.scratch_nbytes < wo_mem_l2.scratch_nbytes
+    assert wo_mem_ds.scratch_nbytes == wo_mem_l2.scratch_nbytes
+    assert wo_state_ds.scratch_specs()[0].nbytes == wo_a16_tc_gemv_tmp_bytes(8, 2, 512)
+    assert wo_state_ds.scratch_specs()[0].nbytes < wo_mem_ds.scratch_nbytes
     assert len(wo_mem_l2.persistent) == 0 and len(wo_mem_ds.persistent) == 0
     assert (
         wo_state_l2._scratch_state.use_dsmem is False

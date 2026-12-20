@@ -74,8 +74,9 @@ def workspace_size(plan: Plan) -> int:
 
 
 def is_supported(device=None) -> bool:
-    """True on SM120/SM121 with nvidia-cutlass-dsl >= 4.6.0 and triton."""
-    return default_is_supported(device, requires=META.requires)
+    """True on SM89/SM120/SM121 with nvidia-cutlass-dsl >= 4.6.0 and triton."""
+
+    return default_is_supported(device, requires=META.requires, allow_sm89=True)
 
 
 def _output_dtype_name(dtype: torch.dtype) -> str:

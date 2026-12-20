@@ -213,17 +213,40 @@ _W4A16_SCALE_FORMATS = {
 _DEVICE_CAPABILITY_CACHE: dict[int, tuple[int, int]] = {}
 
 
-def _current_compute_capability() -> tuple[int, int] | None:
-    """Return the active CUDA device capability without repeated driver queries."""
+def _device_compute_capability(
+    device: torch.device | int | None = None,
+) -> tuple[int, int] | None:
+    """Return the CUDA device capability without repeated driver queries."""
 
     if not torch.cuda.is_available():
         return None
-    device_index = torch.cuda.current_device()
+    if device is None:
+        device_index = torch.cuda.current_device()
+    elif isinstance(device, int):
+        device_index = device
+    elif isinstance(device, torch.device):
+        if device.type != "cuda":
+            return None
+        device_index = (
+            device.index if device.index is not None else torch.cuda.current_device()
+        )
+    else:
+        return None
     capability = _DEVICE_CAPABILITY_CACHE.get(device_index)
     if capability is None:
         capability = tuple(torch.cuda.get_device_capability(device_index))
         _DEVICE_CAPABILITY_CACHE[device_index] = capability
     return capability
+
+
+def _is_sm89_device(device: torch.device | int | None = None) -> bool:
+    return _device_compute_capability(device) == (8, 9)
+
+
+def _current_compute_capability() -> tuple[int, int] | None:
+    """Return the active CUDA device capability without repeated driver queries."""
+
+    return _device_compute_capability(None)
 
 
 @dataclass(kw_only=True)
@@ -451,6 +474,7 @@ class _PreparedW4A8Weights:
     w13_layout: str = "w13"
     n64_repack: bool = False
     weight_pack: str = W4A8_DEFAULT_WEIGHT_PACK
+    sm89_unpadded: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -995,6 +1019,8 @@ class TPMoEPlan:
     dynamic_task_capacity: int | None = None
     reserve_sms: int = 0
     skip_zero_scatter: bool = False
+    apply_router_weight_on_input: bool = False
+    collect_activation_amax: bool = False
     trellis_bits: int | float | None = None
     trellis_codebook: str | None = None
     trellis_tile_config: tuple[int, int, int, int] | None = None
@@ -1279,6 +1305,7 @@ class TPMoEScratchPlan:
         pre_phase2_event: torch.cuda.Event | None = None,
         pre_phase2_stream: int = 0,
         precomputed_cta_counts: bool = False,
+        pre_phase2_event_slot: int = 0,
         _w4a16_launches: object | None = None,
     ) -> "TPMoEFP4Binding":
         """Bind live tensors to this scratch plan.
@@ -1590,6 +1617,11 @@ class TPMoEScratchPlan:
             if skip_zero_scatter is None
             else bool(skip_zero_scatter)
         )
+        resolved_pre_phase2_event_slot = int(pre_phase2_event_slot or 0)
+        if pre_phase2_event is not None and resolved_pre_phase2_event_slot != 0:
+            raise ValueError(
+                "pre_phase2_event cannot be combined with a non-zero pre_phase2_event_slot"
+            )
         bound = replace(
             binding,
             scales_expanded=bool(scales_expanded),
@@ -1597,6 +1629,7 @@ class TPMoEScratchPlan:
             skip_zero_scatter=resolved_skip_zero_scatter,
             pre_phase2_event=pre_phase2_event,
             pre_phase2_stream=int(pre_phase2_stream),
+            pre_phase2_event_slot=resolved_pre_phase2_event_slot,
             trellismx_smallm_tokens=smallm_tokens,
             trellismx_smallm_plan=smallm_plan,
             trellismx_smallm_scratch=smallm_scratch,
@@ -1645,6 +1678,7 @@ class TPMoEFP4Binding:
     input_scales_static: bool = False
     compact_launches: object | None = None
     nvfp4_decode_tc_launches: object | None = None
+    sm89_launches: object | None = None
     weight_views_cache: dict | None = None
     fast_math: bool | None = None
     quant_mode: str | None = None
@@ -1742,6 +1776,7 @@ class TPMoEFP4Binding:
     pre_phase2_event: torch.cuda.Event | None = None
     pre_phase2_stream: int = 0
     precomputed_cta_counts: bool = False
+    pre_phase2_event_slot: int = 0
     router_logits: torch.Tensor | None = None
     selected_logits: torch.Tensor | None = None
     correction_bias: torch.Tensor | None = None
@@ -3816,6 +3851,23 @@ def _w4a8_asym_csf_phase2_core_eligible(
     return True
 
 
+_SM89_SUPPORTED_ACTIVATIONS = frozenset({"silu", SITU, "relu2"})
+
+
+def _uses_sm89_w4a8_launch(plan, source_format) -> bool:
+    # The native launcher consumes both planes together. It has neither
+    # a split-phase handoff for sharing SFB nor a phase-2-only inline ABI.
+    return (
+        plan.quant_mode == "w4a8_mx"
+        and source_format == "fp4_e8m0_k32"
+        and getattr(plan, "activation", "silu") in _SM89_SUPPORTED_ACTIVATIONS
+        and getattr(plan, "dtype", torch.bfloat16) in (torch.bfloat16, torch.float16)
+        and plan.k % 32 == 0
+        and plan.n % 32 == 0
+        and _is_sm89_device(plan.device)
+    )
+
+
 def _binding_uses_asym_csf_phase2(binding) -> bool:
     """Return True when a dynamic W4A8 binding uses Phase-2 inline CSF + external w1_blockscale."""
     if not hasattr(binding, "experts"):
@@ -3830,6 +3882,8 @@ def _binding_uses_asym_csf_phase2(binding) -> bool:
     if plan is None or plan.decode_config.csf_inline_scales:
         return False
     if not getattr(plan.decode_config, "csf_inline_phase2", False):
+        return False
+    if _uses_sm89_w4a8_launch(plan, experts.source_format):
         return False
     if (
         binding.csf_route_pack
@@ -3946,6 +4000,8 @@ def _binding_supports_split_csf_sfb(
         return False
     plan = binding.execution_plan
     if plan is None or plan.decode_config.csf_inline_scales:
+        return False
+    if _uses_sm89_w4a8_launch(plan, experts.source_format):
         return False
     if _binding_uses_asym_csf_phase2(binding):
         return False
@@ -6524,6 +6580,135 @@ def _plan_core_workspace(
             ),
         )
 
+    # SM89 W4A8 MXFP4 and W8A8 MXFP8 use their own native kernels and compact
+    # scratch arena; avoid allocating SM120 dynamic workspace buffers on top.
+    sm89_common_ok = (
+        implementation == "dynamic"
+        and _is_sm89_device(device)
+        and activation_spec.activation in _SM89_SUPPORTED_ACTIVATIONS
+        and dtype in (torch.bfloat16, torch.float16)
+        and not apply_router_weight_on_input
+        and not collect_activation_amax
+    )
+    sm89_w4a8_ok = (
+        sm89_common_ok
+        and quant_mode == "w4a8_mx"
+        and source_format == "fp4_e8m0_k32"
+        and k % 32 == 0
+        and n % 32 == 0
+    )
+    sm89_w8a8_ok = (
+        sm89_common_ok
+        and quant_mode == "w8a8_mx"
+        and source_format == "mxfp8_e8m0_k32"
+        and k % 128 == 0
+        and n % 32 == 0
+    )
+    if sm89_w4a8_ok or sm89_w8a8_ok:
+        max_tokens_cap = max(1, routed_rows // max(1, num_topk))
+        sm_count = (
+            get_num_sm(device) if device is not None and device.type == "cuda" else None
+        )
+        if sm89_w8a8_ok:
+            from b12x.moe._shared.kernels.w8a8_sm89 import sm89_w8a8_scratch_nbytes
+
+            sm89_bytes = sm89_w8a8_scratch_nbytes(
+                max_tokens=max_tokens_cap,
+                num_topk=num_topk,
+                num_experts=weight_E,
+                hidden_size=k,
+                intermediate_size=n,
+                deterministic_output=bool(deterministic_output),
+                raw_routes=raw_routes,
+                prequantized_input=False,
+                sm_count=sm_count,
+            )
+            tile_m_choice = int(dynamic_tile_m) if dynamic_tile_m is not None else 128
+        else:
+            from b12x.moe._shared.kernels.w4a8_sm89 import sm89_w4a8_scratch_nbytes
+
+            sm89_bytes = sm89_w4a8_scratch_nbytes(
+                max_tokens=max_tokens_cap,
+                num_topk=num_topk,
+                num_experts=weight_E,
+                hidden_size=k,
+                intermediate_size=n,
+                deterministic_output=bool(deterministic_output),
+                raw_routes=raw_routes,
+                prequantized_input=False,
+                sm_count=sm_count,
+            )
+            tile_m_choice = int(dynamic_tile_m) if dynamic_tile_m is not None else 32
+        sm89_rows = max(
+            1,
+            (sm89_bytes + int(k) * int(dtype.itemsize) - 1)
+            // (int(k) * int(dtype.itemsize)),
+        )
+        return _TPCoreWorkspacePlan(
+            implementation=implementation,
+            quant_mode=quant_mode,
+            activation=activation_spec.activation,
+            swiglu_limit=swiglu_limit,
+            swiglu_clamp_after_silu=swiglu_clamp_after_silu,
+            swiglu_alpha=swiglu_alpha,
+            swiglu_beta=swiglu_beta,
+            state_E=state_E,
+            weight_E=weight_E,
+            route_E=weight_E,
+            routed_rows=routed_rows,
+            max_rows=max_rows,
+            k=k,
+            n=n,
+            num_topk=num_topk,
+            device=device,
+            dtype=dtype,
+            deterministic_output=bool(deterministic_output),
+            dynamic_physical_tiles=1,
+            dynamic_task_capacity=1,
+            dynamic_tile_m=tile_m_choice,
+            dynamic_tile_n=128,
+            dynamic_route_mode=dynamic_route_mode or "grouped",
+            tensor_specs=common_specs
+            + (
+                _TensorAllocSpec("token_map", (1,), torch.int32, init="zeros"),
+                _TensorAllocSpec("token_weights", (1,), torch.float32, init="zeros"),
+                _TensorAllocSpec(
+                    "route_output",
+                    (1, 16),
+                    torch.float32 if raw_routes else dtype,
+                ),
+                _TensorAllocSpec(
+                    "materialized_intermediate",
+                    (sm89_rows, int(k)),
+                    dtype,
+                ),
+                _TensorAllocSpec("packed_input", (1, 1, 16), torch.uint8),
+                _TensorAllocSpec("packed_input_scale", (1, 16), torch.uint8),
+                _TensorAllocSpec(
+                    "expert_write_rows", (state_E,), torch.int32, init="zeros"
+                ),
+                _TensorAllocSpec(
+                    "expert_tile_base", (state_E + 1,), torch.int32, init="zeros"
+                ),
+                _TensorAllocSpec("input_gs", (weight_E,), torch.float32),
+                _TensorAllocSpec("down_input_scale", (weight_E,), torch.float32),
+                _TensorAllocSpec("pair_head", (1,), torch.int32, init="zeros"),
+                _TensorAllocSpec(
+                    "producers_done_count", (1,), torch.int32, init="zeros"
+                ),
+                _TensorAllocSpec("all_work_published", (1,), torch.int32, init="zeros"),
+                _TensorAllocSpec("task_head", (1,), torch.int32, init="zeros"),
+                _TensorAllocSpec("task_tail", (1,), torch.int32, init="zeros"),
+                _TensorAllocSpec("task_ready", (1,), torch.int32, init="zeros"),
+                _TensorAllocSpec("task_expert", (1,), torch.int32, init="zeros"),
+                _TensorAllocSpec("task_m_tile", (1,), torch.int32, init="zeros"),
+                _TensorAllocSpec("task_slice_begin", (1,), torch.int32, init="zeros"),
+                _TensorAllocSpec("task_slice_count", (1,), torch.int32, init="zeros"),
+                _TensorAllocSpec("task_valid_rows", (1,), torch.int32, init="zeros"),
+                _TensorAllocSpec("tile_write_count", (1,), torch.int32, init="zeros"),
+            ),
+        )
+
     # Tile planner: must match the kernel's choice (keyed identically on the
     # workspace capacity) so the grouped task/scale scratch is sized correctly.
     dynamic_kernel_n = _dynamic_kernel_intermediate_size(n, quant_mode)
@@ -8038,17 +8223,25 @@ def _logical_weight_to_w4a8_n64_inplace(
     row_rotation: int | None = None,
     group_rows: int | None = None,
     weight_pack: str = W4A8_DEFAULT_WEIGHT_PACK,
+    align: int = 64,
 ) -> torch.Tensor:
-    """Repack exact N128 tiles with compact N64/K64 boundary tiles."""
+    """Repack exact N128 tiles with compact boundary tiles (align 64 or 32)."""
 
     resolved_pack = normalize_w4a8_weight_pack(weight_pack)
     use_canonical_presplit = resolved_pack == W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT
     size_k = int(size_k)
     size_n = int(size_n)
+    align = int(align)
     group_rows = size_n if group_rows is None else int(group_rows)
-    if size_n % 64 or size_k % 64 or group_rows % 64 or size_n % group_rows:
+    if (
+        align not in (32, 64)
+        or size_n % align
+        or size_k % align
+        or group_rows % align
+        or size_n % group_rows
+    ):
         raise ValueError(
-            "exact W4A8 repack requires N, K, and group rows divisible by 64 "
+            f"exact W4A8 repack requires N, K, and group rows divisible by {align} "
             f"with whole row groups; got N={size_n}, K={size_k}, "
             f"group_rows={group_rows}"
         )
@@ -8422,17 +8615,25 @@ def _e8m0_scale_to_w4a8_n64_sfb_inplace(
     k_dim: int,
     row_rotation: int | None = None,
     group_rows: int | None = None,
+    align: int = 64,
 ) -> torch.Tensor:
     """Repack E8M0 scales into exact N128 tiles with compact boundaries."""
 
     weight_E = int(weight_E)
     rows = int(rows)
     k_dim = int(k_dim)
+    align = int(align)
     group_rows = rows if group_rows is None else int(group_rows)
-    if rows % 64 or k_dim % 64 or group_rows % 64 or rows % group_rows:
+    if (
+        align not in (32, 64)
+        or rows % align
+        or k_dim % align
+        or group_rows % align
+        or rows % group_rows
+    ):
         raise ValueError(
-            "exact W4A8 scale repack requires N, K, and group rows divisible "
-            f"by 64 with whole row groups; got N={rows}, K={k_dim}, "
+            f"exact W4A8 scale repack requires N, K, and group rows divisible "
+            f"by {align} with whole row groups; got N={rows}, K={k_dim}, "
             f"group_rows={group_rows}"
         )
     scale_cols = k_dim // 32
@@ -9224,6 +9425,7 @@ def _prepare_w4a8_from_e8m0_source(
     w13_layout: str,
     n64_repack: bool = False,
     weight_pack: str = W4A8_DEFAULT_WEIGHT_PACK,
+    sm89_unpadded: bool = False,
     allocate=None,
     scale_allocate=None,
 ) -> _PreparedW4A8Weights:
@@ -9278,12 +9480,26 @@ def _prepare_w4a8_from_e8m0_source(
             "W4A8 preparation requires w2 logical shape "
             f"{expected_w2_shape}; got {tuple(w2_fp4.shape)}"
         )
-    _as_e8m0_k32_grid(w1_blockscale, w1_rows, k, name="w1_blockscale")
-    _as_e8m0_k32_grid(w2_blockscale, k, n, name="w2_blockscale")
+    for name, scales, rows, width in (
+        ("w1_blockscale", w1_blockscale, w1_rows, k),
+        ("w2_blockscale", w2_blockscale, k, n),
+    ):
+        grid = _as_e8m0_k32_grid(scales, rows, width, name=name)
+        if sm89_unpadded:
+            # This is the last common preparation point for native and expanded
+            # CSF bytes, before either the in-place repack or the CSF lookup table
+            # can saturate them. Padding is not part of the checkpoint scale grid.
+            maximum = int(grid[:, :rows, : width // 32].amax().item())
+            if maximum > 247:
+                raise ValueError(
+                    f"SM89 W4A8 {name} contains E8M0 byte {maximum} > 247; "
+                    "refusing lossy scale conversion"
+                )
 
     is_gated = is_gated_moe_activation(activation)
     row_rotation = n if w13_layout == "w31" and is_gated else None
-    if n64_repack:
+    if sm89_unpadded or n64_repack:
+        repack_align = 32 if sm89_unpadded else 64
         w13_rp = _logical_weight_to_w4a8_n64_inplace(
             w1_fp4,
             size_k=k,
@@ -9291,12 +9507,14 @@ def _prepare_w4a8_from_e8m0_source(
             row_rotation=row_rotation,
             group_rows=n if is_gated else None,
             weight_pack=resolved_pack,
+            align=repack_align,
         )
         w2_rp = _logical_weight_to_w4a8_n64_inplace(
             w2_fp4,
             size_k=n,
             size_n=k,
             weight_pack=resolved_pack,
+            align=repack_align,
         )
         w13_sfb = _e8m0_scale_to_w4a8_n64_sfb_inplace(
             w1_blockscale,
@@ -9305,12 +9523,14 @@ def _prepare_w4a8_from_e8m0_source(
             k_dim=k,
             row_rotation=row_rotation,
             group_rows=n if is_gated else None,
+            align=repack_align,
         )
         w2_sfb = _e8m0_scale_to_w4a8_n64_sfb_inplace(
             w2_blockscale,
             weight_E=weight_E,
             rows=k,
             k_dim=n,
+            align=repack_align,
         )
     else:
         w13_rp = _logical_weight_to_w4a8_rp_inplace(
@@ -9356,8 +9576,9 @@ def _prepare_w4a8_from_e8m0_source(
         params_dtype=params_dtype,
         source_format=source_format,
         w13_layout=w13_layout,
-        n64_repack=n64_repack,
+        n64_repack=n64_repack and not sm89_unpadded,
         weight_pack=resolved_pack,
+        sm89_unpadded=sm89_unpadded,
     )
 
 
@@ -9885,6 +10106,7 @@ def prepare_b12x_fp4_moe_weights(
     if WeightPreparationTransform.W4A8_QMMA in plan.transforms:
         if representation is not None:
             raise AssertionError("weight plan selected multiple prepared layouts")
+        sm89_unpadded = _is_sm89_device(w1_fp4.device)
         value = _prepare_w4a8_from_e8m0_source(
             w1_fp4=w1_fp4,
             w1_blockscale=w1_blockscale,
@@ -9901,6 +10123,7 @@ def prepare_b12x_fp4_moe_weights(
                 and is_gated_moe_activation(plan.activation)
             ),
             weight_pack=resolved_w4a8_weight_pack,
+            sm89_unpadded=sm89_unpadded,
             allocate=allocate,
             scale_allocate=scale_allocate,
         )
@@ -11002,6 +11225,7 @@ def plan_tp_moe_execution(
     swiglu_beta: float | None = None,
     relu2_clamp_scale: float | None = None,
     apply_router_weight_on_input: bool = False,
+    collect_activation_amax: bool = False,
     deterministic_output: bool | None = None,
     decode_config: MoeDecodeConfig,
     reserve_sms: int = 0,
@@ -11085,53 +11309,88 @@ def plan_tp_moe_execution(
     dynamic_tile_n = None
     max_tokens_per_launch = num_tokens
     if implementation == "dynamic":
-        # Tile planner (same routed_rows/n as _plan_core_workspace and the kernel
-        # build) -> the task/row geometry sized here matches what the kernel
-        # indexes. Must NOT use the bare _dynamic_tile_m (would size for 128 while
-        # the kernel runs the planner's tile -> scratch under-size).
-        dynamic_tile_m, dynamic_tile_n = _select_dynamic_tile_mn(
-            routed_rows,
-            dynamic_kernel_n,
-            quant_mode,
-            num_experts=state_E,
-            activation=activation,
-            planned_tile_m=decode_config.dynamic_tile_m,
-            separate_w13_halves=separate_w13_halves,
-        )
-        dynamic_physical_tiles, gate_tile_cnt, dynamic_task_capacity = (
-            _dynamic_task_geometry(
-                state_E,
-                dynamic_kernel_n,
-                routed_rows,
-                tile_m=dynamic_tile_m,
-                tile_n=dynamic_tile_n,
+        if (
+            _is_sm89_device(device)
+            and activation in _SM89_SUPPORTED_ACTIVATIONS
+            and dtype in (torch.bfloat16, torch.float16)
+            and not apply_router_weight_on_input
+            and not collect_activation_amax
+            and (
+                (
+                    quant_mode == "w4a8_mx"
+                    and source_format == "fp4_e8m0_k32"
+                    and k % 32 == 0
+                    and n % 32 == 0
+                )
+                or (
+                    quant_mode == "w8a8_mx"
+                    and source_format == "mxfp8_e8m0_k32"
+                    and k % 128 == 0
+                    and n % 32 == 0
+                )
             )
-        )
-        if _dynamic_direct_routing_selected(
-            route_mode=decode_config.dynamic_route_mode or "",
-            quant_mode=quant_mode,
-            activation=activation,
-            routed_rows=routed_rows,
-            num_experts=state_E,
-            n=dynamic_kernel_n,
-            deterministic_output=deterministic_output,
-            planned_tile_m=dynamic_tile_m,
         ):
-            direct_groups = max(
-                1,
-                (gate_tile_cnt + _DYNAMIC_SLICE_CHUNK - 1) // _DYNAMIC_SLICE_CHUNK,
+            dynamic_tile_m = (
+                int(decode_config.dynamic_tile_m)
+                if decode_config.dynamic_tile_m is not None
+                else (
+                    128
+                    if quant_mode == "w8a8_mx"
+                    else (64 if routed_rows > 128 else 32)
+                )
             )
-            dynamic_physical_tiles = max(dynamic_physical_tiles, routed_rows)
-            dynamic_task_capacity = max(
-                dynamic_task_capacity, routed_rows * direct_groups
+            dynamic_tile_n = 128
+            dynamic_physical_tiles = 1
+            dynamic_task_capacity = 1
+            max_tokens_per_launch = num_tokens
+        else:
+            # Tile planner (same routed_rows/n as _plan_core_workspace and the kernel
+            # build) -> the task/row geometry sized here matches what the kernel
+            # indexes. Must NOT use the bare _dynamic_tile_m (would size for 128 while
+            # the kernel runs the planner's tile -> scratch under-size).
+            dynamic_tile_m, dynamic_tile_n = _select_dynamic_tile_mn(
+                routed_rows,
+                dynamic_kernel_n,
+                quant_mode,
+                num_experts=state_E,
+                activation=activation,
+                planned_tile_m=decode_config.dynamic_tile_m,
+                separate_w13_halves=separate_w13_halves,
             )
-        max_tokens_per_launch = _dynamic_token_chunk_limit(
-            weight_E,
-            k,
-            n,
-            num_topk,
-            quant_mode,
-        )
+            dynamic_physical_tiles, gate_tile_cnt, dynamic_task_capacity = (
+                _dynamic_task_geometry(
+                    state_E,
+                    dynamic_kernel_n,
+                    routed_rows,
+                    tile_m=dynamic_tile_m,
+                    tile_n=dynamic_tile_n,
+                )
+            )
+            if _dynamic_direct_routing_selected(
+                route_mode=decode_config.dynamic_route_mode or "",
+                quant_mode=quant_mode,
+                activation=activation,
+                routed_rows=routed_rows,
+                num_experts=state_E,
+                n=dynamic_kernel_n,
+                deterministic_output=deterministic_output,
+                planned_tile_m=dynamic_tile_m,
+            ):
+                direct_groups = max(
+                    1,
+                    (gate_tile_cnt + _DYNAMIC_SLICE_CHUNK - 1) // _DYNAMIC_SLICE_CHUNK,
+                )
+                dynamic_physical_tiles = max(dynamic_physical_tiles, routed_rows)
+                dynamic_task_capacity = max(
+                    dynamic_task_capacity, routed_rows * direct_groups
+                )
+            max_tokens_per_launch = _dynamic_token_chunk_limit(
+                weight_E,
+                k,
+                n,
+                num_topk,
+                quant_mode,
+            )
     spec = make_moe_spec(
         quant_mode=quant_mode,
         source_format=source_format,
@@ -11233,6 +11492,8 @@ def plan_tp_moe_execution(
         decode_config=decode_config,
         reserve_sms=reserve_sms,
         skip_zero_scatter=bool(skip_zero_scatter),
+        apply_router_weight_on_input=bool(apply_router_weight_on_input),
+        collect_activation_amax=bool(collect_activation_amax),
         trellis_bits=weight_plan.trellis_bits,
         trellis_codebook=_derive_trellis_codebook(
             weight_plan.source_format, weight_plan.trellis_codebook
@@ -11243,6 +11504,95 @@ def plan_tp_moe_execution(
             and decode_config.w4a16_tile_config is not None
             else weight_plan.trellis_tile_config
         ),
+    )
+
+
+def _uses_sm89_native_dynamic_moe(
+    plan: TPMoEPlan,
+    *,
+    apply_router_weight_on_input: bool = False,
+    collect_activation_amax: bool = False,
+) -> bool:
+    """Return True iff ``plan`` routes to the native SM89 W4A8/W8A8 MoE path.
+
+    Must match the exact allocation/launch predicate in ``_plan_core_workspace``,
+    ``plan_tp_moe_execution``, and ``run_tp_moe_fp4_binding``.
+    """
+    if plan.implementation != "dynamic":
+        return False
+    if not _is_sm89_device(plan.device):
+        return False
+    if plan.activation not in _SM89_SUPPORTED_ACTIVATIONS:
+        return False
+    if plan.dtype not in (torch.bfloat16, torch.float16):
+        return False
+    if (
+        apply_router_weight_on_input
+        or bool(getattr(plan, "apply_router_weight_on_input", False))
+        or bool(
+            getattr(getattr(plan, "spec", None), "apply_router_weight_on_input", False)
+        )
+    ):
+        return False
+    if collect_activation_amax or bool(getattr(plan, "collect_activation_amax", False)):
+        return False
+    if plan.n % 32 != 0:
+        return False
+    source_format = plan.spec.source_format
+    if (
+        plan.quant_mode == "w4a8_mx"
+        and source_format == "fp4_e8m0_k32"
+        and plan.k % 32 == 0
+    ):
+        return True
+    if (
+        plan.quant_mode == "w8a8_mx"
+        and source_format == "mxfp8_e8m0_k32"
+        and plan.k % 128 == 0
+    ):
+        return True
+    return False
+
+
+def _sm89_native_dynamic_moe_scratch_nbytes(
+    plan: TPMoEPlan, *, raw_routes: bool = False
+) -> int:
+    max_tokens_cap = max(1, plan.routed_rows // max(1, plan.num_topk))
+    sm_count = (
+        get_num_sm(plan.device)
+        if plan.device is not None and plan.device.type == "cuda"
+        else None
+    )
+    if plan.quant_mode == "w8a8_mx":
+        from b12x.moe._shared.kernels.w8a8_sm89 import sm89_w8a8_scratch_nbytes
+
+        return int(
+            sm89_w8a8_scratch_nbytes(
+                max_tokens=max_tokens_cap,
+                num_topk=plan.num_topk,
+                num_experts=plan.weight_E,
+                hidden_size=plan.k,
+                intermediate_size=plan.n,
+                deterministic_output=bool(plan.deterministic_output),
+                raw_routes=raw_routes,
+                prequantized_input=False,
+                sm_count=sm_count,
+            )
+        )
+    from b12x.moe._shared.kernels.w4a8_sm89 import sm89_w4a8_scratch_nbytes
+
+    return int(
+        sm89_w4a8_scratch_nbytes(
+            max_tokens=max_tokens_cap,
+            num_topk=plan.num_topk,
+            num_experts=plan.weight_E,
+            hidden_size=plan.k,
+            intermediate_size=plan.n,
+            deterministic_output=bool(plan.deterministic_output),
+            raw_routes=raw_routes,
+            prequantized_input=False,
+            sm_count=sm_count,
+        )
     )
 
 
@@ -11396,9 +11746,22 @@ def _validate_workspace(
             "workspace task capacity mismatch: "
             f"expected at least {plan.dynamic_task_capacity}, got {workspace.task_capacity}"
         )
+    sm89_native = _uses_sm89_native_dynamic_moe(plan)
+    if (
+        isinstance(workspace, TPDynamicWorkspace)
+        and sm89_native
+    ):
+        req_sm89_bytes = _sm89_native_dynamic_moe_scratch_nbytes(plan)
+        if workspace.materialized_intermediate.nbytes < req_sm89_bytes:
+            raise ValueError(
+                "workspace SM89 scratch capacity mismatch: "
+                f"expected at least {req_sm89_bytes} bytes, got "
+                f"{workspace.materialized_intermediate.nbytes}"
+            )
     if (
         isinstance(workspace, TPDynamicWorkspace)
         and plan.deterministic_output
+        and not sm89_native
         and workspace.route_output.numel() < plan.routed_rows * plan.k
     ):
         raise ValueError(
@@ -11410,6 +11773,7 @@ def _validate_workspace(
         isinstance(workspace, TPDynamicWorkspace)
         and plan.dynamic_physical_tiles is not None
         and plan.execution.tile_m is not None
+        and not sm89_native
     ):
         req_packed_shape, req_scale_shape = _dynamic_packed_input_shapes(
             quant_mode=plan.quant_mode,
@@ -11904,12 +12268,24 @@ def _resolve_workspace(
             chunk_groups=plan.decode_config.nvfp4_decode_tc_chunk_groups,
             num_experts=plan.weight_E,
         )
+    sm89_native = _uses_sm89_native_dynamic_moe(
+        plan,
+        apply_router_weight_on_input=apply_router_weight_on_input,
+        collect_activation_amax=collect_activation_amax,
+    )
+    sm89_scratch_too_small = False
+    if isinstance(resolved, TPDynamicWorkspace) and sm89_native:
+        sm89_scratch_too_small = (
+            resolved.materialized_intermediate.nbytes
+            < _sm89_native_dynamic_moe_scratch_nbytes(plan)
+        )
     req_packed_numel = 0
     req_scale_numel = 0
     if (
         isinstance(resolved, TPDynamicWorkspace)
         and plan.dynamic_physical_tiles is not None
         and plan.execution.tile_m is not None
+        and not sm89_native
     ):
         req_packed_shape, req_scale_shape = _dynamic_packed_input_shapes(
             quant_mode=plan.quant_mode,
@@ -11932,6 +12308,7 @@ def _resolve_workspace(
         resolved.state_E < plan.state_E
         or resolved.max_rows < plan.max_rows
         or nvfp4_tc_too_small
+        or sm89_scratch_too_small
         or (
             isinstance(resolved, (TPDynamicWorkspace, TPMicroWorkspace))
             and resolved.routed_rows_capacity < plan.routed_rows
@@ -11953,10 +12330,12 @@ def _resolve_workspace(
         or (
             isinstance(resolved, TPDynamicWorkspace)
             and plan.deterministic_output
+            and not sm89_native
             and resolved.route_output.numel() < plan.routed_rows * plan.k
         )
         or (
             isinstance(resolved, TPDynamicWorkspace)
+            and not sm89_native
             and (
                 resolved.packed_input.numel() < req_packed_numel
                 or resolved.packed_input_scale.numel() < req_scale_numel
@@ -12149,6 +12528,7 @@ def plan_tp_moe_arena_layout(
             swiglu_beta=swiglu_beta,
             relu2_clamp_scale=relu2_clamp_scale,
             apply_router_weight_on_input=apply_router_weight_on_input,
+            collect_activation_amax=collect_activation_amax,
             deterministic_output=deterministic_output,
             decode_config=decode_config,
         )
@@ -13279,6 +13659,7 @@ def plan_tp_moe_scratch(
         swiglu_beta=caps.swiglu_beta,
         relu2_clamp_scale=caps.relu2_clamp_scale,
         apply_router_weight_on_input=caps.apply_router_weight_on_input,
+        collect_activation_amax=caps.collect_activation_amax,
         deterministic_output=deterministic_output,
         decode_config=caps.decode_config,
         reserve_sms=caps.reserve_sms,
@@ -13986,6 +14367,7 @@ def materialize_tp_moe_arena_workspaces(
             swiglu_beta=swiglu_beta,
             relu2_clamp_scale=relu2_clamp_scale,
             apply_router_weight_on_input=apply_router_weight_on_input,
+            collect_activation_amax=collect_activation_amax,
             deterministic_output=deterministic_output,
             decode_config=caps.decode_config,
             reserve_sms=caps.reserve_sms,
@@ -14335,6 +14717,7 @@ def build_tp_moe_fp4_binding(
         swiglu_beta=swiglu_beta,
         relu2_clamp_scale=relu2_clamp_scale,
         apply_router_weight_on_input=apply_router_weight_on_input,
+        collect_activation_amax=collect_activation_amax,
         deterministic_output=requested_deterministic_output,
         decode_config=decode_config,
     )
@@ -14376,7 +14759,22 @@ def build_tp_moe_fp4_binding(
         )
     elif isinstance(workspace, TPDynamicWorkspace):
         deterministic_output = requested_deterministic_output
-        if deterministic_output and workspace.route_output.numel() < m * num_topk * k:
+        if _uses_sm89_native_dynamic_moe(
+            plan,
+            apply_router_weight_on_input=apply_router_weight_on_input,
+            collect_activation_amax=collect_activation_amax,
+        ):
+            req_sm89_bytes = _sm89_native_dynamic_moe_scratch_nbytes(
+                plan, raw_routes=False
+            )
+            if workspace.materialized_intermediate.nbytes < req_sm89_bytes:
+                raise ValueError(
+                    "dynamic workspace was planned without enough SM89 native "
+                    "scratch capacity: "
+                    f"expected at least {req_sm89_bytes} bytes, got "
+                    f"{workspace.materialized_intermediate.nbytes}"
+                )
+        elif deterministic_output and workspace.route_output.numel() < m * num_topk * k:
             raise ValueError(
                 "dynamic workspace was planned without enough deterministic "
                 "route-output capacity: "
@@ -19582,6 +19980,30 @@ def _run_trellismx_fast_path(
     return output
 
 
+def _wait_pre_phase2_sync(binding: TPMoEFP4Binding, pre_phase2_event) -> None:
+    """Wait on any bound pre-phase2 CUDA event or external stream before launching."""
+    event = pre_phase2_event if pre_phase2_event is not None else binding.pre_phase2_event
+    stream = int(binding.pre_phase2_stream or 0)
+    if event is not None or stream:
+        device = binding.a.device
+        current = torch.cuda.current_stream(device)
+        if event is not None:
+            current.wait_event(event)
+        if stream:
+            current.wait_stream(torch.cuda.ExternalStream(stream, device=device))
+
+
+def _sm89_before_launch(binding: TPMoEFP4Binding, pre_phase2_event) -> None:
+    # The native kernels own their reduction and overwrite the destination.
+    # Without a split launch, honor producer fences before the whole operation.
+    if binding.skip_zero_scatter:
+        raise ValueError(
+            "skip_zero_scatter=True is not supported by the SM89 MoE launcher "
+            "because it overwrites output"
+        )
+    _wait_pre_phase2_sync(binding, pre_phase2_event)
+
+
 def b12x_moe_fp4(
     *,
     binding: TPMoEFP4Binding,
@@ -19622,6 +20044,7 @@ def b12x_moe_fp4(
             raise TypeError(
                 "projection-mixed Trellis binding is missing scratch buffers"
             )
+        _wait_pre_phase2_sync(binding, pre_phase2_event)
         result = run_bound_mixed_trellis3(
             binding.a,
             binding.topk_weights,
@@ -19643,6 +20066,7 @@ def b12x_moe_fp4(
             raise TypeError("EXL3 roofline binding is missing compiled launches")
         if not isinstance(exl3_buffers, Exl3RooflineBuffers):
             raise TypeError("EXL3 roofline binding is missing scratch buffers")
+        _wait_pre_phase2_sync(binding, pre_phase2_event)
         return run_exl3_roofline_moe(
             a=binding.a,
             topk_weights=binding.topk_weights,
@@ -20089,6 +20513,7 @@ def b12x_moe_fp4(
                 run_w4a16_a4_prefill,
             )
 
+            _wait_pre_phase2_sync(binding, pre_phase2_event)
             return run_w4a16_a4_prefill(
                 a,
                 prepared,
@@ -20103,6 +20528,7 @@ def b12x_moe_fp4(
                 prequant_x_q=binding.prequant_a4_x_q,
                 prequant_x_sf=binding.prequant_a4_x_sf,
             )
+        _wait_pre_phase2_sync(binding, pre_phase2_event)
         result = run_w4a16_moe(
             a,
             prepared,
@@ -20327,6 +20753,139 @@ def b12x_moe_fp4(
             f"output must be at least {required_output_align}-byte aligned"
         )
 
+    sm89_launches = binding.sm89_launches
+    if (
+        sm89_launches is None
+        and _is_sm89_device(device)
+        and activation in _SM89_SUPPORTED_ACTIVATIONS
+        and expected_output_dtype in (torch.bfloat16, torch.float16)
+        and not apply_router_weight_on_input
+        and activation_amax is None
+        and w1_alphas.ndim == 1
+    ):
+        if (
+            quant_mode == "w4a8_mx"
+            and source_format == "fp4_e8m0_k32"
+            and k % 32 == 0
+            and n % 32 == 0
+        ):
+            from b12x.moe._shared.kernels.w4a8_sm89 import compile_sm89_w4a8_moe
+
+            sm89_launches = compile_sm89_w4a8_moe(
+                ordinal=(
+                    device.index
+                    if device.index is not None
+                    else torch.cuda.current_device()
+                ),
+                max_tokens=max(m, plan.max_tokens_per_launch),
+                num_topk=num_topk,
+                num_experts=weight_E,
+                hidden_size=k,
+                intermediate_size=n,
+                io_dtype=expected_output_dtype,
+                activation=activation,
+                swiglu_limit=swiglu_limit,
+                swiglu_clamp_after_silu=swiglu_clamp_after_silu,
+                fast_math=fast_math,
+                deterministic_output=plan.deterministic_output,
+                raw_routes=raw_routes,
+                prequantized_input=prequantized_input,
+                csf_inline_scales=inline_scales is not None,
+            )
+        elif (
+            quant_mode == "w8a8_mx"
+            and source_format == "mxfp8_e8m0_k32"
+            and k % 128 == 0
+            and n % 32 == 0
+        ):
+            from b12x.moe._shared.kernels.w8a8_sm89 import compile_sm89_w8a8_moe
+
+            sm89_launches = compile_sm89_w8a8_moe(
+                ordinal=(
+                    device.index
+                    if device.index is not None
+                    else torch.cuda.current_device()
+                ),
+                max_tokens=max(m, plan.max_tokens_per_launch),
+                num_topk=num_topk,
+                num_experts=weight_E,
+                hidden_size=k,
+                intermediate_size=n,
+                io_dtype=expected_output_dtype,
+                activation=activation,
+                swiglu_limit=swiglu_limit,
+                swiglu_clamp_after_silu=swiglu_clamp_after_silu,
+                fast_math=fast_math,
+                deterministic_output=plan.deterministic_output,
+                raw_routes=raw_routes,
+                prequantized_input=prequantized_input,
+            )
+    if sm89_launches is not None:
+        _sm89_before_launch(binding, pre_phase2_event)
+        scratch_buf = (
+            s.materialized_intermediate
+            if isinstance(s, TPDynamicWorkspace)
+            else s.micro_intermediate
+        )
+        if quant_mode == "w8a8_mx":
+            from b12x.moe._shared.kernels.w8a8_sm89 import launch_sm89_w8a8_moe
+
+            return launch_sm89_w8a8_moe(
+                launches=sm89_launches,
+                scratch=scratch_buf,
+                a=a,
+                topk_ids=topk_ids,
+                topk_weights=topk_weights,
+                w13=wv.w1_storage,
+                w13_scales=wv.w1_scale_storage,
+                w13_gate_scales=wv.w13_gate_sf,
+                w2=wv.w2_storage,
+                w2_scales=wv.w2_scale_storage,
+                alpha1=wv.w1_alpha,
+                alpha2=wv.w2_alpha,
+                a1_gscale=input_gs,
+                a2_gscale=down_input_scale,
+                output=scatter_output,
+                num_experts=weight_E,
+                hidden_size=k,
+                intermediate_size=n,
+                route_expert_map=binding.route_expert_map,
+                prequant_a_values=binding.prequant_a_values,
+                prequant_a_scales=binding.prequant_a_scales,
+                a_scales=binding.a_scales,
+            )
+        from b12x.moe._shared.kernels.w4a8_sm89 import launch_sm89_w4a8_moe
+
+        return launch_sm89_w4a8_moe(
+            launches=sm89_launches,
+            scratch=scratch_buf,
+            a=a,
+            topk_ids=topk_ids,
+            topk_weights=topk_weights,
+            w13=wv.w1_storage,
+            w13_scales=(
+                wv.w1_scale_storage
+                if inline_scales is None
+                else inline_scales[0].storage
+            ),
+            w2=wv.w2_storage,
+            w2_scales=(
+                wv.w2_scale_storage
+                if inline_scales is None
+                else inline_scales[1].storage
+            ),
+            alpha1=wv.w1_alpha,
+            alpha2=wv.w2_alpha,
+            output=scatter_output,
+            num_experts=weight_E,
+            hidden_size=k,
+            intermediate_size=n,
+            route_expert_map=binding.route_expert_map,
+            prequant_a_values=binding.prequant_a_values,
+            prequant_a_scales=binding.prequant_a_scales,
+            a_scales=binding.a_scales,
+        )
+
     compact_w4a8_micro = bool(
         impl == "micro"
         and quant_mode == "w4a8_mx"
@@ -20342,6 +20901,7 @@ def b12x_moe_fp4(
             launch_w4a8_compact_micro,
         )
 
+        _wait_pre_phase2_sync(binding, pre_phase2_event)
         launch_w4a8_compact_micro(
             scratch=s.micro_intermediate,
             output=scatter_output,
@@ -20420,6 +20980,7 @@ def b12x_moe_fp4(
         compiled_tc = (
             nvfp4_tc.kernels.get(flat_ids.dtype) if nvfp4_tc is not None else None
         )
+        _wait_pre_phase2_sync(binding, pre_phase2_event)
         launch_nvfp4_decode_tc(
             a=a,
             topk_ids=flat_ids.view(m, num_topk),
@@ -20640,6 +21201,7 @@ def b12x_moe_fp4(
             )
     else:
         input_scale_count, intermediate_scale_count = experts._micro_scale_counts()
+        _wait_pre_phase2_sync(binding, pre_phase2_event)
         _launch_micro(
             workspace=s,
             weights=wv,
