@@ -701,7 +701,7 @@ def test_t071_b071_saturate_bf16_preserves_nan_source_and_model():
 
 
 def test_t071_b071_saturate_bf16_contract_rejects_selp_mutant():
-    """Negative controls: contract rejects PTX, operand and docstring mutants."""
+    """Negative controls: contract rejects PTX/operand/keyword/rebind/doc mutants."""
     from b12x.comm.pcie import _dma_kernels as dma
 
     path = Path(dma.__file__)
@@ -730,6 +730,48 @@ def test_t071_b071_saturate_bf16_contract_rejects_selp_mutant():
     assert mutant_setp != source
     with pytest.raises(AssertionError, match="setp.nan.f32 must test original"):
         assert_saturate_bf16_nan_contract(mutant_setp, source_name="mutant-setp")
+
+    # Reassigning v before the validated assembly discards NaN before it runs.
+    return_anchor = (
+        "    BF16 pack receives NaN instead of the negative maximum.\n"
+        "    \"\"\"\n"
+        "    return Float32(\n"
+    )
+    assert return_anchor in source
+    mutant_rebind = source.replace(
+        return_anchor,
+        "    BF16 pack receives NaN instead of the negative maximum.\n"
+        "    \"\"\"\n"
+        "    v = fmax_f32(v, Float32(-_BF16_MAX))\n"
+        "    return Float32(\n",
+        1,
+    )
+    assert mutant_rebind != source
+    with pytest.raises(AssertionError, match="single direct return"):
+        assert_saturate_bf16_nan_contract(
+            mutant_rebind, source_name="mutant-rebind-v"
+        )
+
+    # Swapped loc/ip keyword values (keyword names stay {loc, ip}).
+    mutant_keywords = (
+        source.replace(
+            "Float32(v).ir_value(loc=loc, ip=ip)",
+            "Float32(v).ir_value(loc=ip, ip=loc)",
+        )
+        .replace(
+            "Float32(-_BF16_MAX).ir_value(loc=loc, ip=ip)",
+            "Float32(-_BF16_MAX).ir_value(loc=ip, ip=loc)",
+        )
+        .replace(
+            "Float32(_BF16_MAX).ir_value(loc=loc, ip=ip)",
+            "Float32(_BF16_MAX).ir_value(loc=ip, ip=loc)",
+        )
+    )
+    assert mutant_keywords != source
+    with pytest.raises(AssertionError, match="keyword loc= must bind loc"):
+        assert_saturate_bf16_nan_contract(
+            mutant_keywords, source_name="mutant-swapped-keywords"
+        )
 
     # Swapped +/-BF16_MAX inline_asm operands (would clamp to -BF16_MAX).
     negative_operand = "                Float32(-_BF16_MAX).ir_value(loc=loc, ip=ip),"

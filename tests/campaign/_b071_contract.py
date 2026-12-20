@@ -6,6 +6,11 @@ instruction mnemonics present while silently discarding NaN.  Parse the real
 
 * the call's operand list is ordered ``[v, -_BF16_MAX, _BF16_MAX]`` and its
   constraint string is ``"=f,f,f,f"`` (no swapped-sign bypass);
+* each operand's ``ir_value`` keywords bind ``loc=loc`` and ``ip=ip`` by value,
+  not just by keyword name;
+* the helper's executable body is a single direct ``return`` of the validated
+  ``Float32(llvm.inline_asm(...))`` wrapper, with no prior statements or
+  reassignments that could discard or alter the original input;
 * the PTX instruction operands make the predicate test the original input
   ``$1`` and make ``selp`` select ``$1`` (not ``clamped``) when that predicate
   is true;
@@ -64,13 +69,73 @@ def _operand_expression(
             f"{function_name} ({source_name}): inline_asm operand {index} must be "
             f"Float32(<expr>).ir_value(...), got {ast.unparse(node)}"
         )
-    keyword_names = {kw.arg for kw in node.keywords}
-    if keyword_names != {"loc", "ip"}:
+    keyword_values: dict[str, str] = {}
+    for kw in node.keywords:
+        if kw.arg not in ("loc", "ip"):
+            raise AssertionError(
+                f"{function_name} ({source_name}): inline_asm operand {index} has "
+                f"unexpected keyword {ast.unparse(kw)}"
+            )
+        if kw.arg in keyword_values:
+            raise AssertionError(
+                f"{function_name} ({source_name}): inline_asm operand {index} "
+                f"duplicates keyword {kw.arg}"
+            )
+        if not (isinstance(kw.value, ast.Name) and kw.value.id == kw.arg):
+            raise AssertionError(
+                f"{function_name} ({source_name}): inline_asm operand {index} "
+                f"keyword {kw.arg}= must bind {kw.arg}, got {ast.unparse(kw.value)}"
+            )
+        keyword_values[kw.arg] = kw.value.id
+    if set(keyword_values) != {"loc", "ip"}:
         raise AssertionError(
             f"{function_name} ({source_name}): inline_asm operand {index} must "
-            f"pass loc=loc, ip=ip, got keywords {sorted(keyword_names)}"
+            f"pass loc=loc, ip=ip, got keywords {sorted(keyword_values)}"
         )
     return ast.unparse(node.func.value.args[0])
+
+
+def _assert_direct_asm_return(
+    function: ast.FunctionDef,
+    call: ast.Call,
+    function_name: str,
+    source_name: str,
+) -> None:
+    """Require ``function`` to be a docstring plus one direct wrapped return.
+
+    The validated ``llvm.inline_asm`` call must be the return expression itself,
+    wrapped directly in ``Float32(...)``.  Any earlier statement (for example a
+    reassignment of ``v``) could change or discard the original input before the
+    validated assembly sees it, so reject it explicitly.
+    """
+    body = list(function.body)
+    if (
+        body
+        and isinstance(body[0], ast.Expr)
+        and isinstance(body[0].value, ast.Constant)
+        and isinstance(body[0].value.value, str)
+    ):
+        body = body[1:]
+    if len(body) != 1 or not isinstance(body[0], ast.Return):
+        raise AssertionError(
+            f"{function_name} ({source_name}): body must be a single direct "
+            f"return with no prior statements or reassignments, got "
+            f"{[type(stmt).__name__ for stmt in function.body]}"
+        )
+    return_value = body[0].value
+    if not (
+        isinstance(return_value, ast.Call)
+        and not return_value.keywords
+        and len(return_value.args) == 1
+        and isinstance(return_value.func, ast.Name)
+        and return_value.func.id == "Float32"
+        and return_value.args[0] is call
+    ):
+        raise AssertionError(
+            f"{function_name} ({source_name}): return must directly wrap the "
+            f"validated llvm.inline_asm(...) call in Float32(...), got "
+            f"{ast.unparse(body[0])}"
+        )
 
 
 def _extract_saturate_ptx(
@@ -94,6 +159,7 @@ def _extract_saturate_ptx(
             f"({source_name}), found {len(inline_asm_calls)}"
         )
     call = inline_asm_calls[0]
+    _assert_direct_asm_return(function, call, function_name, source_name)
     if len(call.args) != 4:
         raise AssertionError(
             f"{function_name} ({source_name}): llvm.inline_asm must pass 4 "
