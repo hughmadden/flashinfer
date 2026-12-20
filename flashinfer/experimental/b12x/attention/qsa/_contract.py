@@ -4327,6 +4327,17 @@ def run(
                 main_k_scales=binding.main_k_scales,
                 main_v_scales=binding.main_v_scales,
             )
+        else:
+            _validate_attention_abi_op(
+                binding.plan.handle,
+                request_ids,
+                binding.main_k_cache,
+                binding.main_v_cache,
+                binding.main_block_table,
+                binding.main_k_scales,
+                binding.main_v_scales,
+                binding.scratch,
+            )
         from ._draft_selection import prepare_selection, validate_buffers
 
         validate_buffers(
@@ -4577,6 +4588,17 @@ def attend_reuse(
             main_k_scales=binding.main_k_scales,
             main_v_scales=binding.main_v_scales,
         )
+    else:
+        _validate_attention_abi_op(
+            binding.plan.handle,
+            request_ids,
+            binding.main_k_cache,
+            binding.main_v_cache,
+            binding.main_block_table,
+            binding.main_k_scales,
+            binding.main_v_scales,
+            binding.scratch,
+        )
     from ._draft_selection import prepare_selection, validate_buffers
 
     validate_buffers(
@@ -4621,6 +4643,58 @@ def _record_draft_anchors(binding: Binding, positions: torch.Tensor) -> None:
             state.plan.selection_width,
             binding._record_draft_enabled,
         )
+
+
+@torch.library.custom_op(
+    "b12x::qsa_validate_attention_abi", mutates_args=("scratch",)
+)
+def _validate_attention_abi_op(
+    plan_handle: int,
+    request_ids: torch.Tensor,
+    main_k_cache: torch.Tensor,
+    main_v_cache: torch.Tensor,
+    main_block_table: torch.Tensor,
+    main_k_scales: torch.Tensor | None,
+    main_v_scales: torch.Tensor | None,
+    scratch: torch.Tensor,
+) -> None:
+    """Validate prepared attention ABI at the compiled runtime boundary before scratch writes.
+
+    Declaring ``scratch`` as mutated preserves graph ordering ahead of
+    ``qsa_prepare_draft_selection``; this op validates dtype/stride metadata only
+    and never changes buffer contents or launches GPU work.
+    """
+    state = require_prepared(
+        plan_from_handle(plan_handle), "attention.qsa", scratch.device
+    )
+    if not isinstance(state, _MaterializedPlan):
+        raise RuntimeError(
+            "QSA attention ABI validation requires a retained native plan"
+        )
+    _require_attention_abi(
+        state.abi,
+        state.caps,
+        request_ids=request_ids,
+        main_k_cache=main_k_cache,
+        main_v_cache=main_v_cache,
+        main_block_table=main_block_table,
+        main_k_scales=main_k_scales,
+        main_v_scales=main_v_scales,
+    )
+
+
+@_validate_attention_abi_op.register_fake
+def _validate_attention_abi_fake(
+    plan_handle: int,
+    request_ids: torch.Tensor,
+    main_k_cache: torch.Tensor,
+    main_v_cache: torch.Tensor,
+    main_block_table: torch.Tensor,
+    main_k_scales: torch.Tensor | None,
+    main_v_scales: torch.Tensor | None,
+    scratch: torch.Tensor,
+) -> None:
+    return None
 
 
 @torch.library.custom_op("b12x::qsa_attention", mutates_args=("scratch", "output"))

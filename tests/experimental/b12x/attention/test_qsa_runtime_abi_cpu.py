@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import ast
+from dataclasses import fields
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -184,3 +186,186 @@ def test_qsa_runtime_call_sites_check_attention_abi() -> None:
             if name == next_call and line > abi_lines[0]
         ]
         assert next_lines, f"{function} does not check the ABI before {next_call}"
+        if function in ("run", "attend_reuse"):
+            compiled_checks = [
+                line for line, name in calls if name == "_validate_attention_abi_op"
+            ]
+            assert compiled_checks, (
+                f"{function} does not validate the ABI on the compiled path"
+            )
+            assert all(
+                any(line < next_line for next_line in next_lines)
+                for line in compiled_checks
+            ), f"{function} validates the ABI after {next_call}"
+
+
+def _attention_abi_state(caps, expected):
+    state = object.__new__(qsa_contract._MaterializedPlan)
+    object.__setattr__(state, "caps", caps)
+    object.__setattr__(state, "abi", expected)
+    return state
+
+
+def test_compiled_attention_abi_op_rejects_wrong_operands(monkeypatch) -> None:
+    caps = _caps()
+    expected = _expected(caps)
+    operands = _attention_operands(caps)
+    state = _attention_abi_state(caps, expected)
+    monkeypatch.setattr(qsa_contract, "plan_from_handle", lambda _handle: None)
+    monkeypatch.setattr(
+        qsa_contract, "require_prepared", lambda *_args, **_kwargs: state
+    )
+    scratch = torch.empty(16, dtype=torch.uint8)
+
+    bad_request_ids = operands["request_ids"].to(torch.int32)
+    with pytest.raises(ValueError, match="request_ids ABI"):
+        qsa_contract._validate_attention_abi_op._init_fn(
+            plan_handle=0,
+            request_ids=bad_request_ids,
+            main_k_cache=operands["main_k_cache"],
+            main_v_cache=operands["main_v_cache"],
+            main_block_table=operands["main_block_table"],
+            main_k_scales=None,
+            main_v_scales=None,
+            scratch=scratch,
+        )
+    with pytest.raises(ValueError, match="main_k_cache ABI"):
+        qsa_contract._validate_attention_abi_op._init_fn(
+            plan_handle=0,
+            request_ids=operands["request_ids"],
+            main_k_cache=operands["main_k_cache"].to(torch.float16),
+            main_v_cache=operands["main_v_cache"],
+            main_block_table=operands["main_block_table"],
+            main_k_scales=None,
+            main_v_scales=None,
+            scratch=scratch,
+        )
+    with pytest.raises(ValueError, match="main_block_table ABI"):
+        qsa_contract._validate_attention_abi_op._init_fn(
+            plan_handle=0,
+            request_ids=operands["request_ids"],
+            main_k_cache=operands["main_k_cache"],
+            main_v_cache=operands["main_v_cache"],
+            main_block_table=operands["main_block_table"].to(torch.int64),
+            main_k_scales=None,
+            main_v_scales=None,
+            scratch=scratch,
+        )
+
+
+def _compiled_draft_binding(*, dcp_size: int, abi):
+    caps = SimpleNamespace(
+        device=torch.device("cpu"),
+        max_batch=1,
+        max_q_rows=1,
+        q_heads=2,
+        head_dim=4,
+        kv_format="bf16",
+        dcp_size=dcp_size,
+        dcp_rank=0,
+        cp_kv_cache_interleave_size=1,
+        max_speculative_tokens=1,
+        selection_width=8,
+    )
+    values = {field.name: None for field in fields(qsa_contract.Binding)}
+    qsa_plan = object.__new__(qsa_contract.Plan)
+    object.__setattr__(qsa_plan, "_handle", 0)
+    output = torch.empty((1, 2, 4), dtype=torch.bfloat16)
+    values.update(
+        plan=qsa_plan,
+        state=SimpleNamespace(caps=caps, abi=abi),
+        output=output,
+        scratch=torch.full((32,), 173, dtype=torch.uint8),
+        main_k_cache=torch.empty((2, 2, 4), dtype=torch.bfloat16),
+        main_v_cache=torch.empty((2, 2, 4), dtype=torch.bfloat16),
+        main_block_table=torch.zeros((1, 2), dtype=torch.int32),
+        main_k_scales=None,
+        main_v_scales=None,
+        draft_selection=SimpleNamespace(
+            _storage=torch.empty(0, dtype=torch.uint8),
+            plan=SimpleNamespace(max_source_rows=1, selection_width=8),
+        ),
+    )
+    return qsa_contract.Binding(**values)
+
+
+@pytest.mark.parametrize("path", ["run_reuse", "attend_reuse"])
+def test_compiled_draft_paths_reject_abi_before_scratch_mutation(
+    monkeypatch, path: str
+) -> None:
+    import torch.compiler
+
+    from b12x.attention.qsa import _draft_selection
+
+    caps = SimpleNamespace(kv_format="bf16")
+    expected = qsa_contract.FrozenMapping(
+        {
+            "operands": qsa_contract.FrozenMapping(
+                {
+                    "request_ids": qsa_contract.FrozenMapping(
+                        {"dtype": "int64", "strides": (1,)}
+                    ),
+                    "main_k_cache": qsa_contract.FrozenMapping(
+                        {"dtype": "bfloat16", "strides": (8, 4, 1)}
+                    ),
+                    "main_v_cache": qsa_contract.FrozenMapping(
+                        {"dtype": "bfloat16", "strides": (8, 4, 1)}
+                    ),
+                    "main_block_table": qsa_contract.FrozenMapping(
+                        {"dtype": "int32", "strides": (2, 1)}
+                    ),
+                }
+            )
+        }
+    )
+    state = _attention_abi_state(caps, expected)
+    binding = _compiled_draft_binding(
+        dcp_size=2 if path == "attend_reuse" else 1, abi=expected
+    )
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+    monkeypatch.setattr(qsa_contract, "plan_from_handle", lambda _handle: None)
+    monkeypatch.setattr(
+        qsa_contract, "require_prepared", lambda *_args, **_kwargs: state
+    )
+    selection_calls = []
+    monkeypatch.setattr(
+        _draft_selection,
+        "validate_buffers",
+        lambda *args: selection_calls.append("validate_buffers"),
+    )
+    monkeypatch.setattr(
+        _draft_selection,
+        "prepare_selection",
+        lambda *args: selection_calls.append("prepare_selection"),
+    )
+    monkeypatch.setattr(
+        qsa_contract,
+        "_run_attention",
+        lambda active_binding, **_kwargs: active_binding.output[:1],
+    )
+    query = torch.empty((1, 2, 4), dtype=torch.bfloat16)
+    request_ids = torch.zeros((1,), dtype=torch.int32)
+    query_positions = torch.zeros((1,), dtype=torch.int64)
+    source_rows = torch.zeros((1,), dtype=torch.int64)
+    reuse = qsa_contract.DraftSelectionReuse(source_rows)
+    before = binding.scratch.clone()
+
+    with pytest.raises(ValueError, match="request_ids ABI"):
+        if path == "run_reuse":
+            qsa_contract.run(
+                binding,
+                query=query,
+                request_ids=request_ids,
+                query_positions=query_positions,
+                reuse=reuse,
+            )
+        else:
+            qsa_contract.attend_reuse(
+                binding,
+                query=query,
+                request_ids=request_ids,
+                query_positions=query_positions,
+                reuse=reuse,
+            )
+    assert selection_calls == []
+    assert torch.equal(binding.scratch, before)

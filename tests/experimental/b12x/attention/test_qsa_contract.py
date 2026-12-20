@@ -3952,6 +3952,54 @@ def test_qsa_draft_reuse_validates_live_input_contract_before_mutation():
     assert state.num_source_rows.item() == 0
 
 
+def test_qsa_compiled_draft_reuse_rejects_abi_before_scratch_mutation():
+    device = require_sm120()
+    binding = _allocate_binding(
+        _caps(
+            device,
+            q_heads=24,
+            head_dim=256,
+            index_heads=4,
+            index_head_dim=128,
+            index_rotary_dim=64,
+            max_speculative_tokens=3,
+        )
+    )
+    state = _draft_selection_state(binding)
+    binding = _rebind(binding, draft_selection=state)
+    caps = binding.state.caps
+    source_rows = torch.zeros(
+        caps.max_batch, dtype=torch.int64, device=device
+    )
+    query = torch.zeros(
+        (1, caps.q_heads, caps.head_dim), dtype=torch.bfloat16, device=device
+    )
+    positions = torch.zeros((1,), dtype=torch.int64, device=device)
+    abi_dtype = getattr(
+        torch, binding.state.abi["operands"]["request_ids"]["dtype"]
+    )
+    bad_dtype = torch.int32 if abi_dtype == torch.int64 else torch.int64
+
+    def invoke(request_ids):
+        return qsa.run(
+            binding,
+            query=query,
+            request_ids=request_ids,
+            query_positions=positions,
+            reuse=qsa.DraftSelectionReuse(source_rows),
+        )
+
+    compiled = torch.compile(invoke, fullgraph=True)
+    binding.scratch.fill_(173)
+    before = binding.scratch.clone()
+    with pytest.raises(ValueError, match="request_ids ABI"):
+        compiled(
+            torch.zeros((1,), dtype=bad_dtype, device=device)
+        )
+    assert torch.equal(binding.scratch, before)
+    assert state.num_source_rows.item() == 0
+
+
 @pytest.mark.parametrize("shared_pool", [False, True])
 @pytest.mark.parametrize("compiled", [False, True])
 def test_qsa_cache_only_replay_matches_cache_mutations(shared_pool, compiled):
