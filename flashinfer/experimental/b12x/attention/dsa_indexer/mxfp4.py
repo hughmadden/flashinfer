@@ -51,6 +51,7 @@ from b12x._lib.intrinsics.sync import threadfence
 from ..._lib.runtime_control import raise_if_kernel_resolution_frozen
 from b12x._lib.utils.device import current_cuda_stream, effective_cooperative_sms
 from b12x._lib.utils.pointers import make_ptr
+from ._mxfp4_tuning import k_pool_evict_predicate
 
 MXFP4_INDEX_PAGE_SIZE = 64
 MXFP4_INDEX_PAGE_BYTES = 64 * 68
@@ -5122,11 +5123,11 @@ class MultiQueryFusedMXFP4:
                         if shared_page_table
                         else Int64(cutlass.max(num_requests, Int32(1)))
                     )
-                    evict_k = (
-                        (num_groups <= Int32(2)) & (max_extent > Int32(16384))
-                    ) | (
-                        k_pool_groups * Int64(max_extent) * Int64(68)
-                        > Int64(self.k_pool_evict_threshold_bytes)
+                    evict_k = k_pool_evict_predicate(
+                        num_groups,
+                        Int64(max_extent),
+                        k_pool_groups,
+                        Int64(self.k_pool_evict_threshold_bytes),
                     )
                 total_tiles16 = (max_extent + Int32(15)) // Int32(16)
                 begin = Int32(

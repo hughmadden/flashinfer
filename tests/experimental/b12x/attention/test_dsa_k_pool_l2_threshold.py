@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import json
 import subprocess
 import sys
@@ -244,13 +245,76 @@ print(json.dumps({
     assert synthetic == {"threshold": 48 << 20, "l2": 64 << 20}
 
 
-def test_k_pool_evict_predicates_use_configured_threshold() -> None:
+def test_k_pool_evict_decision_uses_shared_kernel_predicate() -> None:
+    from b12x.attention.dsa_indexer._mxfp4_tuning import k_pool_evict_predicate
+
+    # Exercise the same predicate helper the CuTeDSL kernels call at trace time.
+    assert k_pool_evict_predicate(1, 100, 1, 6800) is False
+    assert k_pool_evict_predicate(1, 100, 1, 6799) is True
+    assert k_pool_evict_predicate(2, 16384, 2, 96 << 20) is False
+    assert k_pool_evict_predicate(2, 16385, 2, 96 << 20) is True
+    assert k_pool_evict_predicate(8, 50000, 8, 18 << 20) is True
+    assert k_pool_evict_predicate(8, 50000, 1, 18 << 20) is False
+
+    for family, pool_groups in (("dense", 8), ("hierarchical", 8)):
+        for threshold in (18 << 20, 96 << 20):
+            for extent in (16384, 16385, 50000, 300000):
+                expected = k_pool_evict_predicate(
+                    8, extent, pool_groups, threshold
+                )
+                assert (
+                    mxfp4_k_pool_evict_decision(
+                        family=family,
+                        threshold_bytes=threshold,
+                        num_groups=8,
+                        max_extent=extent,
+                        max_requests=8,
+                        shared_page_table=False,
+                    )
+                    is expected
+                )
+
+    # Dense q_tile >= 8 remains an explicit const_evict_false bypass.
+    assert (
+        mxfp4_k_pool_evict_decision(
+            family="dense",
+            threshold_bytes=18 << 20,
+            num_groups=8,
+            max_extent=300000,
+            max_requests=8,
+            const_evict_false=True,
+        )
+        is False
+    )
+
+
+def test_k_pool_evict_predicates_use_shared_kernel_helper() -> None:
     root = Path(_mxfp4_preparation.__file__).resolve().parent
     for filename in ("hierarchical_fused.py", "mxfp4.py"):
         source = (root / filename).read_text()
+        tree = ast.parse(source)
+        imports = {
+            alias.name
+            for node in ast.walk(tree)
+            if isinstance(node, ast.ImportFrom)
+            and node.module is not None
+            and node.module.endswith("_mxfp4_tuning")
+            for alias in node.names
+        }
+        assert "k_pool_evict_predicate" in imports, filename
+        calls = [
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "k_pool_evict_predicate"
+        ]
+        assert calls, filename
         assert "Int64(96 * 1024 * 1024)" not in source
         assert "Int64(self.k_pool_evict_threshold_bytes)" in source
         assert "experimental" in source.lower()
+        if filename == "mxfp4.py":
+            assert "const_evict_false" in source
 
     prep = Path(_mxfp4_preparation.__file__).read_text()
     assert "k_pool_evict_threshold_bytes" in prep

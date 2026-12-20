@@ -31,6 +31,7 @@ from b12x._lib.intrinsics.memory import (
 from b12x._lib.intrinsics.packed import f32_to_raw_bits
 from b12x._lib.intrinsics.sync import threadfence
 from .fused_indexer import _mxfp4_order_small_output, _mxfp4_radix_select
+from ._mxfp4_tuning import k_pool_evict_predicate
 from .mxfp4 import (
     _DSA_INDEXER_SMALL_GROUP_EFF_CTA_CAP,
     _DSA_INDEXER_SMALL_GROUP_LONG_CTX_CTA_CAP,
@@ -2085,9 +2086,11 @@ class MultiQueryHierarchicalMXFP4:
                     request_mode == Int32(0)
                 )
                 k_pool_groups = Int64(1) if shared_page_table else Int64(num_groups)
-                evict_k = ((num_groups <= Int32(2)) & (max_extent > Int32(16384))) | (
-                    k_pool_groups * Int64(max_extent) * Int64(68)
-                    > Int64(self.k_pool_evict_threshold_bytes)
+                evict_k = k_pool_evict_predicate(
+                    num_groups,
+                    Int64(max_extent),
+                    k_pool_groups,
+                    Int64(self.k_pool_evict_threshold_bytes),
                 )
                 # Align K-split boundaries to 64 keys (8 blocks = 128-bit store)
                 # whenever each partition covers >= 64 keys so all dynamic splits

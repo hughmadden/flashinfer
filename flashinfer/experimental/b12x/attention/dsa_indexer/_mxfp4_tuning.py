@@ -247,6 +247,24 @@ def mxfp4_k_pool_evict_threshold_bytes(
     return min(_DEFAULT_K_POOL_THRESHOLD_BYTES, threshold)
 
 
+def k_pool_evict_predicate(
+    num_groups,
+    max_extent,
+    k_pool_groups,
+    threshold_bytes,
+):
+    """Evaluate the experimental K-pool streaming predicate shared by both kernels.
+
+    Called by ``MultiQueryFusedMXFP4`` and ``MultiQueryHierarchicalMXFP4`` with
+    runtime CuTeDSL values during tracing, and by CPU boundary tests with Python
+    integers, so tested and executed decision logic stay identical. The policy
+    remains experimental pending GPU A/B qualification.
+    """
+    return ((num_groups <= 2) & (max_extent > 16384)) | (
+        k_pool_groups * max_extent * 68 > threshold_bytes
+    )
+
+
 def mxfp4_k_pool_evict_decision(
     *,
     family: str,
@@ -259,13 +277,14 @@ def mxfp4_k_pool_evict_decision(
 ) -> bool:
     """Model the per-launch DSA K-pool streaming decision for CPU boundary tests.
 
-    Mirrors the predicates in ``MultiQueryFusedMXFP4`` (``family="dense"``)
-    and ``MultiQueryHierarchicalMXFP4`` (``family="hierarchical"``). Dense
-    kernels with ``q_tile >= 8`` default to ``const_evict_false=True`` and
-    therefore skip the L2 threshold entirely. Dense footprint accounts for the
-    distinct request count (or one shared page-table pool); hierarchical
-    footprint accounts for packed query groups. This policy is experimental
-    pending GPU A/B qualification on both kernel families.
+    Delegates to :func:`k_pool_evict_predicate`, the predicate shared with
+    ``MultiQueryFusedMXFP4`` (``family="dense"``) and
+    ``MultiQueryHierarchicalMXFP4`` (``family="hierarchical"``). Dense kernels
+    with ``q_tile >= 8`` default to ``const_evict_false=True`` and therefore
+    skip the L2 threshold entirely. Dense footprint accounts for the distinct
+    request count (or one shared page-table pool); hierarchical footprint
+    accounts for packed query groups. This policy is experimental pending GPU
+    A/B qualification on both kernel families.
     """
     if family not in ("dense", "hierarchical"):
         raise ValueError(f"unsupported K-pool kernel family: {family!r}")
@@ -281,11 +300,14 @@ def mxfp4_k_pool_evict_decision(
         pool_groups = max(int(max_requests), 1)
     else:
         pool_groups = int(num_groups)
-    low_reuse = int(num_groups) <= 2 and int(max_extent) > 16384
-    exceeds_budget = (
-        pool_groups * int(max_extent) * 68 > int(threshold_bytes)
+    return bool(
+        k_pool_evict_predicate(
+            int(num_groups),
+            int(max_extent),
+            pool_groups,
+            int(threshold_bytes),
+        )
     )
-    return low_reuse or exceeds_budget
 
 
 def _sm121_multiwave_prefill_q_tile(rows: int, sms: int, width: int) -> int:
