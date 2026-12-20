@@ -312,6 +312,38 @@ def _sm121_multiwave_prefill_q_tile(rows: int, sms: int, width: int) -> int:
     )[0]
 
 
+def _target_device_ordinal(device) -> int | None:
+    """Resolve the CUDA ordinal identified by a device, detected device, or identity wrapper."""
+    if device is None:
+        return None
+    if isinstance(device, int) and not isinstance(device, bool):
+        return int(device) if device >= 0 else None
+    ordinal = getattr(device, "ordinal", None)
+    if ordinal is not None:
+        return int(ordinal) if int(ordinal) >= 0 else None
+    candidate = getattr(device, "device", None)
+    if candidate is not None:
+        device = candidate
+    device_type = getattr(device, "type", None)
+    if device_type is not None:
+        if device_type != "cuda":
+            return None
+        index = getattr(device, "index", None)
+        return int(index) if index is not None and int(index) >= 0 else None
+    if isinstance(device, str):
+        try:
+            import torch
+
+            resolved = torch.device(device)
+        except Exception:
+            return None
+        if resolved.type != "cuda":
+            return None
+        index = resolved.index
+        return int(index) if index is not None and int(index) >= 0 else None
+    return None
+
+
 def effective_device_sms(query, device) -> int:
     """Resolve the single authoritative cooperative SM budget for a DSA query."""
     identity = getattr(device, "identity", device)
@@ -326,7 +358,7 @@ def effective_device_sms(query, device) -> int:
     if available_sms is None:
         raise ValueError("effective SM count requires a device identity")
     return effective_cooperative_sms(
-        None,
+        _target_device_ordinal(device),
         int(getattr(query, "reserve_sms", 0)),
         available_sms=available_sms,
     )

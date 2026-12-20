@@ -182,8 +182,13 @@ def _available_sm_count(
     falling back to the physical device SM count.
     """
     if available_sms is not None:
+        green_sms = _stream_green_ctx_sm_count(device_or_ordinal, stream=stream)
         return clamp_sm_count(
-            device_or_ordinal, int(available_sms), query_green_ctx=False
+            device_or_ordinal,
+            int(available_sms),
+            stream=stream,
+            green_sms=green_sms,
+            query_green_ctx=False,
         )
     if device_or_ordinal is None or (
         isinstance(device_or_ordinal, torch.device) and device_or_ordinal.type != "cuda"

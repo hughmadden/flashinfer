@@ -209,6 +209,117 @@ def test_explicit_available_sms_clamps_under_active_sm_budget(
     assert _split_lagged._available_sm_count(0, available_sms=48) == 48
 
 
+def test_explicit_available_sms_clamps_against_green_context_and_process_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from b12x._lib.utils.device import (
+        effective_cooperative_sms,
+        get_active_sm_count,
+        limit_active_sm_count,
+    )
+    from b12x.norm.mhc import _split_lagged
+
+    monkeypatch.setattr(
+        device_utils, "_active_green_ctx_sm_count", lambda *_a, **_kw: 44
+    )
+    monkeypatch.setattr(
+        _split_lagged, "_stream_green_ctx_sm_count", lambda *_a, **_kw: 44
+    )
+    monkeypatch.setattr(_split_lagged, "_device_sm_count", lambda _dev: 48)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(
+        torch.cuda, "get_device_capability", lambda _dev=None: (12, 1)
+    )
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _dev=None: SimpleNamespace(multi_processor_count=48),
+    )
+
+    device = torch.device("cuda", 0)
+    with limit_active_sm_count(46, device=0):
+        # Explicit bounds must be clamped by both the process-scoped cap (46)
+        # and the smaller active CUDA Green Context partition (44).
+        assert get_active_sm_count(0, stream=4) == 44
+        assert get_active_sm_count(0, stream=4, available_sms=48) == 44
+        assert get_active_sm_count(0, stream=4, available_sms=40) == 40
+        assert effective_cooperative_sms(0, 0, 4, available_sms=48) == 44
+        assert effective_cooperative_sms(0, 4, 4, available_sms=48) == 40
+        assert _split_lagged._available_sm_count(0, stream=4) == 44
+        assert _split_lagged._available_sm_count(0, stream=4, available_sms=48) == 44
+        assert _split_lagged._available_sm_count(0, stream=4, available_sms=40) == 40
+
+        # A 46-row cluster must not be admitted by an explicit 48-SM bound when
+        # the 44-SM Green Context cannot co-reside it (Lamport deadlock risk).
+        assert not _split_lagged.supports_cluster_allreduce_post_y_norm(
+            device,
+            46,
+            5120,
+            torch.bfloat16,
+            4,
+            cluster_size=1,
+            available_sms=48,
+            stream=4,
+        )
+        assert not _split_lagged.supports_cluster_allreduce_post_y_norm(
+            device,
+            46,
+            5120,
+            torch.bfloat16,
+            4,
+            cluster_size=1,
+            available_sms=40,
+            stream=4,
+        )
+        # A grid inside the 44-SM Green Context remains admissible.
+        assert _split_lagged.supports_cluster_allreduce_post_y_norm(
+            device,
+            44,
+            5120,
+            torch.bfloat16,
+            4,
+            cluster_size=1,
+            available_sms=48,
+            stream=4,
+        )
+
+
+def test_effective_device_sms_preserves_target_ordinal_across_devices(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from b12x._lib.utils.device import limit_active_sm_count
+    from b12x.attention.dsa_indexer._mxfp4_tuning import effective_device_sms
+    from b12x.preparation.device import DetectedDevice
+    from b12x.preparation.types import DeviceIdentity
+
+    monkeypatch.setattr(
+        device_utils, "_active_green_ctx_sm_count", lambda *_a, **_kw: None
+    )
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(
+        torch.cuda, "get_device_capability", lambda _dev=None: (12, 1)
+    )
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _dev=None: SimpleNamespace(multi_processor_count=48),
+    )
+
+    identity = DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10")
+    dev0 = DetectedDevice(0, identity, physical_sm_count=48)
+    dev1 = DetectedDevice(1, identity, physical_sm_count=48)
+    query = SimpleNamespace(active_sm_count=0, reserve_sms=0)
+
+    with limit_active_sm_count(46, device=0):
+        # Current device 0 is capped at 46, but device 1 remains uncapped at 48.
+        assert effective_device_sms(query, dev0) == 46
+        assert effective_device_sms(query, dev1) == 48
+
+
 def test_dsmem_and_offline_worker_parity_under_limit_active_sm_count(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

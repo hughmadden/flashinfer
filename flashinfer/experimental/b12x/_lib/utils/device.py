@@ -392,7 +392,7 @@ def get_active_sm_count(
             raise ValueError(
                 f"available_sms must be a positive integer, got {available_sms!r}"
             )
-        return clamp_sm_count(device, int(available_sms), query_green_ctx=False)
+        return clamp_sm_count(device, int(available_sms), stream=stream)
     dev, ordinal = _normalize_cuda_device(device)
     if dev is None or ordinal is None:
         return 1
