@@ -2075,10 +2075,12 @@ class MultiQueryHierarchicalMXFP4:
 
                 cute.arch.sync_threads()
 
-                # P1 / DN29-4: Stream-evict K (.cs) when there is no cross-group
-                # L2 reuse (num_groups <= 2) OR the aggregate distinct-request K
-                # footprint exceeds 3/4 of this device's L2 budget (96 MiB on
-                # 128 MiB SM120; 18 MiB on 24 MiB SM121 GB10).
+                # P1 / DN29-4 (experimental): Stream-evict K (.cs) when there is
+                # no cross-group L2 reuse (num_groups <= 2) OR the aggregate
+                # packed-query-group K footprint exceeds the configured
+                # L2-derived budget (96 MiB on 128 MiB SM120; proposed 18 MiB on
+                # 24 MiB SM121 GB10). GPU A/B qualification against 96 MiB is
+                # still required.
                 shared_page_table = (page_row_stride == Int64(0)) & (
                     request_mode == Int32(0)
                 )

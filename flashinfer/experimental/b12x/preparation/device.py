@@ -15,12 +15,14 @@ class DetectedDevice:
     max_shared_memory_per_block: int | None = None
     max_shared_memory_per_multiprocessor: int | None = None
     physical_sm_count: int | None = None
+    l2_cache_bytes: int | None = None
 
 
 _DEVICE_CACHE: dict[int, DeviceIdentity] = {}
 _DEVICE_UUID_CACHE: dict[int, str] = {}
 _DEVICE_SHARED_MEMORY_CACHE: dict[int, int] = {}
 _DEVICE_MULTIPROCESSOR_SHARED_MEMORY_CACHE: dict[int, int] = {}
+_DEVICE_L2_CACHE: dict[int, int] = {}
 
 
 def detect_device(device: object | None = None) -> DetectedDevice:
@@ -49,6 +51,7 @@ def detect_device(device: object | None = None) -> DetectedDevice:
     max_multiprocessor_shared_memory = _DEVICE_MULTIPROCESSOR_SHARED_MEMORY_CACHE.get(
         ordinal
     )
+    l2_cache_bytes = _DEVICE_L2_CACHE.get(ordinal)
     if (
         identity is None
         or uuid is None
@@ -88,6 +91,13 @@ def detect_device(device: object | None = None) -> DetectedDevice:
             _DEVICE_MULTIPROCESSOR_SHARED_MEMORY_CACHE[ordinal] = (
                 max_multiprocessor_shared_memory
             )
+        if l2_cache_bytes is None:
+            for name in ("L2_cache_size", "l2_cache_size"):
+                candidate = getattr(properties, name, None)
+                if candidate is not None and int(candidate) > 0:
+                    l2_cache_bytes = int(candidate)
+                    _DEVICE_L2_CACHE[ordinal] = l2_cache_bytes
+                    break
     from .._lib.utils.device import clamp_sm_count
 
     physical_sms = int(identity.sm_count)
@@ -106,6 +116,7 @@ def detect_device(device: object | None = None) -> DetectedDevice:
         max_shared_memory_per_block=max_shared_memory,
         max_shared_memory_per_multiprocessor=max_multiprocessor_shared_memory,
         physical_sm_count=physical_sms,
+        l2_cache_bytes=l2_cache_bytes,
     )
 
 

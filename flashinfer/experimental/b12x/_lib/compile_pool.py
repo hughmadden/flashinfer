@@ -213,6 +213,7 @@ def _initialize_worker(
     activity: Any,
     extra_initializers: tuple[str, ...] = (),
     physical_sm_count: int | None = None,
+    l2_cache_bytes: int | None = None,
 ):
     # Compiler children receive a complete target description from the parent.
     # Hiding devices before importing CUDA-aware libraries prevents an
@@ -271,19 +272,24 @@ def _initialize_worker(
         def synchronize(self):
             raise RuntimeError("compiler workers cannot synchronize CUDA")
 
+    properties_attrs = {
+        "major": compute_capability[0],
+        "minor": compute_capability[1],
+        "multi_processor_count": resolved_physical_sm_count,
+        "shared_memory_per_block": max_shared_memory_per_block,
+        "shared_memory_per_block_optin": max_shared_memory_per_block,
+        "shared_memory_per_multiprocessor": max_shared_memory_per_multiprocessor,
+        "name": product_name,
+        "uuid": device_uuid,
+    }
+    if l2_cache_bytes is not None:
+        if type(l2_cache_bytes) is not int or l2_cache_bytes <= 0:
+            raise ValueError("offline compile target L2 capacity must be positive")
+        properties_attrs["L2_cache_size"] = l2_cache_bytes
     properties = type(
         "OfflineCudaDeviceProperties",
         (),
-        {
-            "major": compute_capability[0],
-            "minor": compute_capability[1],
-            "multi_processor_count": resolved_physical_sm_count,
-            "shared_memory_per_block": max_shared_memory_per_block,
-            "shared_memory_per_block_optin": max_shared_memory_per_block,
-            "shared_memory_per_multiprocessor": max_shared_memory_per_multiprocessor,
-            "name": product_name,
-            "uuid": device_uuid,
-        },
+        properties_attrs,
     )()
     offline_stream = OfflineStream()
 
@@ -562,6 +568,7 @@ class CompilePool:
         max_shared_memory_per_multiprocessor: int,
         workers: int,
         physical_sm_count: int | None = None,
+        l2_cache_bytes: int | None = None,
     ):
         if type(device_ordinal) is not int or device_ordinal < 0:
             raise ValueError("compiler pool needs a nonnegative visible device ordinal")
@@ -586,6 +593,10 @@ class CompilePool:
             raise ValueError(
                 "compiler pool physical_sm_count must be an integer >= sm_count"
             )
+        if l2_cache_bytes is not None and (
+            type(l2_cache_bytes) is not int or l2_cache_bytes <= 0
+        ):
+            raise ValueError("compiler pool l2_cache_bytes must be a positive integer")
         if (
             type(max_shared_memory_per_block) is not int
             or max_shared_memory_per_block <= 0
@@ -642,6 +653,7 @@ class CompilePool:
                         self._activity,
                         initializers,
                         physical_sm_count,
+                        l2_cache_bytes,
                     ),
                 )
             self._workers = tuple(self._pool._pool)

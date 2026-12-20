@@ -1196,6 +1196,7 @@ class PreparationSession:
                 ),
                 workers=self.compile_workers,
                 physical_sm_count=self.device.physical_sm_count,
+                l2_cache_bytes=self.device.l2_cache_bytes,
             )
         return self._pool
 

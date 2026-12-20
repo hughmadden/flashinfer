@@ -166,6 +166,12 @@ def is_sm121_device(device) -> bool:
     return device_compute_capability(device) == (12, 1)
 
 
+# Experimental DSA K-pool streaming policy. The L2-derived threshold is a
+# hypothetical cache-residency model until A/B measurements on target silicon
+# compare it with the historical 96 MiB bound; do not treat it as a
+# performance-qualified default.
+K_POOL_EVICT_POLICY_STATUS = "experimental"
+
 # Known L2 capacities for DSA streaming-eviction planning when a probe is
 # unavailable (for example inside an offline compile worker whose synthetic
 # device properties omit L2_cache_size).
@@ -216,12 +222,13 @@ def mxfp4_k_pool_evict_threshold_bytes(
     compute_capability: tuple[int, int] | None = None,
     l2_cache_bytes: int | None = None,
 ) -> int:
-    """Return the DSA K-pool (.cs) streaming threshold for a device's L2 budget.
+    """Return the experimental DSA K-pool (.cs) streaming threshold for a device's L2 budget.
 
-    The historical SM120 threshold was 96 MiB on a 128 MiB L2 (3/4 of L2).
-    Derive the same fraction for other architectures so 24 MiB SM121 GB10
-    uses 18 MiB instead of thrashing its L2 with a 96 MiB resident K pool.
-    Unknown devices retain the legacy 96 MiB bound.
+    The historical SM120 bound was 96 MiB on a 128 MiB L2 (3/4 of L2). This
+    policy derives the same fraction for other architectures (for example
+    24 MiB SM121 GB10 -> 18 MiB) and caps unknown architectures at the legacy
+    96 MiB bound. The threshold is experimental: no GPU A/B measurement has
+    established that 18 MiB outperforms 96 MiB on SM121.
     """
     if l2_cache_bytes is None or int(l2_cache_bytes) <= 0:
         l2_cache_bytes = _probe_l2_cache_bytes(device)
@@ -238,6 +245,47 @@ def mxfp4_k_pool_evict_threshold_bytes(
         return _DEFAULT_K_POOL_THRESHOLD_BYTES
     threshold = max(1, int(l2_cache_bytes) * 3 // 4)
     return min(_DEFAULT_K_POOL_THRESHOLD_BYTES, threshold)
+
+
+def mxfp4_k_pool_evict_decision(
+    *,
+    family: str,
+    threshold_bytes: int,
+    num_groups: int,
+    max_extent: int,
+    max_requests: int = 1,
+    shared_page_table: bool = False,
+    const_evict_false: bool = False,
+) -> bool:
+    """Model the per-launch DSA K-pool streaming decision for CPU boundary tests.
+
+    Mirrors the predicates in ``MultiQueryFusedMXFP4`` (``family="dense"``)
+    and ``MultiQueryHierarchicalMXFP4`` (``family="hierarchical"``). Dense
+    kernels with ``q_tile >= 8`` default to ``const_evict_false=True`` and
+    therefore skip the L2 threshold entirely. Dense footprint accounts for the
+    distinct request count (or one shared page-table pool); hierarchical
+    footprint accounts for packed query groups. This policy is experimental
+    pending GPU A/B qualification on both kernel families.
+    """
+    if family not in ("dense", "hierarchical"):
+        raise ValueError(f"unsupported K-pool kernel family: {family!r}")
+    if isinstance(threshold_bytes, bool) or int(threshold_bytes) <= 0:
+        raise ValueError("threshold_bytes must be positive")
+    if int(num_groups) < 0 or int(max_extent) < 0 or int(max_requests) < 0:
+        raise ValueError("K-pool decision counters must be nonnegative")
+    if family == "dense" and const_evict_false:
+        return False
+    if shared_page_table:
+        pool_groups = 1
+    elif family == "dense":
+        pool_groups = max(int(max_requests), 1)
+    else:
+        pool_groups = int(num_groups)
+    low_reuse = int(num_groups) <= 2 and int(max_extent) > 16384
+    exceeds_budget = (
+        pool_groups * int(max_extent) * 68 > int(threshold_bytes)
+    )
+    return low_reuse or exceeds_budget
 
 
 def _sm121_multiwave_prefill_q_tile(rows: int, sms: int, width: int) -> int:

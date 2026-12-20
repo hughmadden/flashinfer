@@ -1,14 +1,19 @@
-"""CPU tests for architecture-aware DSA K-pool streaming eviction thresholds."""
+"""CPU tests for the experimental architecture-aware DSA K-pool eviction policy."""
 
 from __future__ import annotations
 
+import json
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 import torch
 
-from b12x.attention.dsa_indexer import _mxfp4_preparation
+from b12x.attention.dsa_indexer import _mxfp4_preparation, _mxfp4_tuning
 from b12x.attention.dsa_indexer._mxfp4_tuning import (
+    K_POOL_EVICT_POLICY_STATUS,
+    mxfp4_k_pool_evict_decision,
     mxfp4_k_pool_evict_threshold_bytes,
 )
 from b12x.attention.dsa_indexer.hierarchical_fused import (
@@ -16,6 +21,13 @@ from b12x.attention.dsa_indexer.hierarchical_fused import (
 )
 from b12x.attention.dsa_indexer.mxfp4 import MultiQueryFusedMXFP4
 from b12x.preparation import DeviceIdentity
+
+
+def test_k_pool_evict_policy_is_marked_experimental() -> None:
+    assert K_POOL_EVICT_POLICY_STATUS == "experimental"
+    doc = mxfp4_k_pool_evict_threshold_bytes.__doc__ or ""
+    assert "experimental" in doc.lower()
+    assert "a/b" in doc.lower()
 
 
 def test_k_pool_evict_threshold_follows_device_l2(monkeypatch) -> None:
@@ -49,14 +61,21 @@ def test_k_pool_threshold_is_constructor_input_for_both_kernels() -> None:
         32, 64, ctas=4, q_tile=8, k_pool_evict_threshold_bytes=threshold
     )
     assert dense.k_pool_evict_threshold_bytes == threshold
+    assert dense.const_evict_false is True
     dense_default = MultiQueryFusedMXFP4(32, 64, ctas=4, q_tile=8)
     assert dense_default.k_pool_evict_threshold_bytes == (96 << 20)
     assert ("k_evict_bytes", threshold) in dense.local_compile_key()
+    dense_decode = MultiQueryFusedMXFP4(
+        32, 64, ctas=4, q_tile=6, k_pool_evict_threshold_bytes=threshold
+    )
+    assert dense_decode.const_evict_false is False
+    assert dense_decode.k_pool_evict_threshold_bytes == threshold
 
     hier = MultiQueryHierarchicalMXFP4(
         32, 64, ctas=4, q_tile=8, k_pool_evict_threshold_bytes=threshold
     )
     assert hier.k_pool_evict_threshold_bytes == threshold
+    assert not hasattr(hier, "const_evict_false")
     hier_default = MultiQueryHierarchicalMXFP4(32, 64, ctas=4, q_tile=8)
     assert hier_default.k_pool_evict_threshold_bytes == (96 << 20)
 
@@ -65,12 +84,173 @@ def test_k_pool_threshold_is_constructor_input_for_both_kernels() -> None:
             cls(32, 64, ctas=4, q_tile=8, k_pool_evict_threshold_bytes=0)
 
 
+def test_k_pool_evict_decisions_cover_both_kernel_families() -> None:
+    # Exact boundary: pool_bytes == threshold does not evict; one byte more does.
+    for family in ("dense", "hierarchical"):
+        base = dict(
+            family=family,
+            num_groups=1,
+            max_extent=100,
+            max_requests=1,
+        )
+        assert (
+            mxfp4_k_pool_evict_decision(threshold_bytes=6800, **base) is False
+        )
+        assert (
+            mxfp4_k_pool_evict_decision(threshold_bytes=6799, **base) is True
+        )
+
+    # Dense q_tile >= 8 defaults to const_evict_false and bypasses the threshold.
+    assert (
+        mxfp4_k_pool_evict_decision(
+            family="dense",
+            threshold_bytes=18 << 20,
+            num_groups=8,
+            max_extent=262144,
+            max_requests=8,
+            const_evict_false=True,
+        )
+        is False
+    )
+    assert (
+        mxfp4_k_pool_evict_decision(
+            family="dense",
+            threshold_bytes=18 << 20,
+            num_groups=8,
+            max_extent=262144,
+            max_requests=8,
+            const_evict_false=False,
+        )
+        is True
+    )
+
+    # q_tile <= 6 dense decode uses the distinct-request footprint: one packed
+    # request at 50k tokens stays below 18 MiB (3.4 MB) while 300k tokens
+    # crosses it (20.4 MB) and stays below 96 MiB.
+    dense_50k = dict(
+        family="dense",
+        threshold_bytes=18 << 20,
+        num_groups=8,
+        max_extent=50000,
+        max_requests=1,
+        const_evict_false=False,
+    )
+    dense_300k = dict(dense_50k, max_extent=300000)
+    assert mxfp4_k_pool_evict_decision(**dense_50k) is False
+    assert mxfp4_k_pool_evict_decision(**dense_300k) is True
+    assert mxfp4_k_pool_evict_decision(
+        **dict(dense_300k, threshold_bytes=96 << 20)
+    ) is False
+
+    # Hierarchical counts packed query groups: 8 groups * 50k tokens (27.2 MB)
+    # exceeds 18 MiB even though dense with one request does not.
+    hier_50k = dict(
+        family="hierarchical",
+        threshold_bytes=18 << 20,
+        num_groups=8,
+        max_extent=50000,
+        max_requests=1,
+    )
+    assert mxfp4_k_pool_evict_decision(**hier_50k) is True
+    assert mxfp4_k_pool_evict_decision(
+        **dict(dense_50k, max_extent=50000)
+    ) is False
+    assert mxfp4_k_pool_evict_decision(
+        **dict(hier_50k, threshold_bytes=96 << 20)
+    ) is False
+
+    # Shared page-table prefill collapses both families to one pool group.
+    assert mxfp4_k_pool_evict_decision(
+        **dict(hier_50k, shared_page_table=True)
+    ) is False
+    assert mxfp4_k_pool_evict_decision(
+        **dict(hier_50k, shared_page_table=True, threshold_bytes=3 << 20)
+    ) is True
+
+    # Low-reuse predicate (num_groups <= 2 and max_extent > 16384) fires for
+    # both families regardless of threshold.
+    for family in ("dense", "hierarchical"):
+        low = dict(
+            family=family,
+            threshold_bytes=96 << 20,
+            num_groups=2,
+            max_requests=1,
+            max_extent=16384,
+        )
+        assert mxfp4_k_pool_evict_decision(**low) is False
+        assert (
+            mxfp4_k_pool_evict_decision(**dict(low, max_extent=16385)) is True
+        )
+
+    with pytest.raises(ValueError, match="unsupported"):
+        mxfp4_k_pool_evict_decision(
+            family="unknown",
+            threshold_bytes=18 << 20,
+            num_groups=1,
+            max_extent=1,
+        )
+
+
+def test_offline_worker_receives_detected_l2_capacity(monkeypatch) -> None:
+    monkeypatch.setattr(
+        _mxfp4_tuning,
+        "_probe_l2_cache_bytes",
+        lambda _device: None,
+    )
+    assert mxfp4_k_pool_evict_threshold_bytes(
+        DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10")
+    ) == (18 << 20)
+    assert mxfp4_k_pool_evict_threshold_bytes(
+        DeviceIdentity("nvidia", (10, 3), 148, "B300")
+    ) == (96 << 20)
+
+    probe_code = """
+import json, multiprocessing, sys
+from b12x._lib import compile_pool
+from b12x.attention.dsa_indexer._mxfp4_tuning import mxfp4_k_pool_evict_threshold_bytes
+from b12x.preparation.device import detect_device
+
+cap = tuple(json.loads(sys.argv[1]))
+sms = int(sys.argv[2])
+l2 = None if sys.argv[3] == "none" else int(sys.argv[3])
+activity = multiprocessing.Array("q", (0, 0), lock=False)
+compile_pool._initialize_worker(
+    0, cap, "GPU-00000000-0000-0000-0000-000000000000", "offline-test",
+    sms, 101376, 101376, activity, (), sms, l2,
+)
+detected = detect_device(0)
+print(json.dumps({
+    "threshold": mxfp4_k_pool_evict_threshold_bytes(detected),
+    "l2": detected.l2_cache_bytes,
+}))
+"""
+    def _probe(cap, sms, l2):
+        proc = subprocess.run(
+            [sys.executable, "-c", probe_code, json.dumps(list(cap)), str(sms),
+             "none" if l2 is None else str(l2)],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        return json.loads(proc.stdout.strip().splitlines()[-1])
+
+    no_l2 = _probe((12, 1), 48, None)
+    assert no_l2 == {"threshold": 18 << 20, "l2": None}
+    with_l2 = _probe((12, 1), 48, 24 << 20)
+    assert with_l2 == {"threshold": 18 << 20, "l2": 24 << 20}
+    # A synthetic architecture without known-map coverage matches live probing
+    # only when the worker receives its device L2 capacity.
+    synthetic = _probe((10, 3), 148, 64 << 20)
+    assert synthetic == {"threshold": 48 << 20, "l2": 64 << 20}
+
+
 def test_k_pool_evict_predicates_use_configured_threshold() -> None:
     root = Path(_mxfp4_preparation.__file__).resolve().parent
     for filename in ("hierarchical_fused.py", "mxfp4.py"):
         source = (root / filename).read_text()
         assert "Int64(96 * 1024 * 1024)" not in source
         assert "Int64(self.k_pool_evict_threshold_bytes)" in source
+        assert "experimental" in source.lower()
 
     prep = Path(_mxfp4_preparation.__file__).read_text()
     assert "k_pool_evict_threshold_bytes" in prep
