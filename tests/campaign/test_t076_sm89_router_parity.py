@@ -140,7 +140,9 @@ def test_t076_gpu_router_cross_threshold_parity(monkeypatch):
     bank[4].fill_(0.0)
     bank[4, ::2] = 1e-4
     bank[5].fill_(-3.0)
-    bank[5, 100:112] = -2.9921875
+    # -2.984375 is the next BF16 value above -3.0; -2.9921875 would round
+    # back to -3.0 in BF16 and erase the intended near-tie fixture.
+    bank[5, 100:112] = -2.984375
     bank[6].fill_(-3.0)
     bank[6, 60:68] = torch.tensor(
         [0x3F81, 0x3F80, 0x3F80, 0x3F80, 0x3F80, 0x3F80, 0x3F7F, 0x3F7E],
@@ -149,10 +151,14 @@ def test_t076_gpu_router_cross_threshold_parity(monkeypatch):
     bank[7] = bank[1]
     bank = bank.to(device)
 
-    # Correction bias deliberately flips the near-tie cutoff when enabled.
+    # Correction bias deliberately flips the near-tie cutoffs when enabled:
+    # row 0's exact 1.0 tie at 10:18 uses the ramp, and +0.05 on expert 21
+    # swaps row 1's sixth/seventh cutoff (20 vs 21) while keeping the first
+    # five winners 0..4.  A tiny targeted bias avoids making fixed experts
+    # win every fixture row.
     bias = torch.zeros(E, dtype=torch.float32, device=device)
     bias[10:18] = torch.linspace(-0.5, 0.5, 8, device=device)
-    bias[200:206] = 4.0
+    bias[21] = 0.05
 
     def invocation(rows: int, has_correction_bias: bool):
         return fused_moe.RouteTopKInvocation(

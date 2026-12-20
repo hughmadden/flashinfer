@@ -177,3 +177,45 @@ def test_t076_cutoff_fixture_uses_distinct_bf16_values():
     assert int(hi.view(torch.int16).item()) == 0x3F81
     assert int(lo.view(torch.int16).item()) == 0x3F80
     assert hi.item() > lo.item()
+
+
+def test_t076_fixture_targeted_bias_and_bf16_negative_cutoff_contract():
+    """CPU check of the GPU fixture's bias swap and BF16-negative values."""
+    import pytest
+
+    torch = pytest.importorskip("torch")
+
+    # The old -2.9921875 assignment rounded back to -3.0 in BF16.
+    old = torch.tensor([-2.9921875], dtype=torch.float32).to(torch.bfloat16)
+    assert old.item() == -3.0
+    fixed = torch.tensor([-2.984375], dtype=torch.float32).to(torch.bfloat16)
+    assert fixed.item() == -2.984375
+    assert int(fixed.view(torch.uint16).item()) == 0xC03F
+
+    # Row 1 fixture: first five winners 0..4, near-tie sixth/seventh at 20/21.
+    logits = [-3.0] * 384
+    logits[0:5] = [2.5] * 5
+    logits[20] = 1.0078125
+    logits[21] = 1.0
+    logits[22] = 1.0
+    logits[23] = 0.99609375
+    logits[24] = 0.9921875
+    bias = [0.0] * 384
+    for offset, value in enumerate(torch.linspace(-0.5, 0.5, 8).tolist()):
+        bias[10 + offset] = value
+    bias[21] = 0.05
+
+    ids_no_bias, _ = _select(logits, topk=6)
+    ids_bias, _ = _select(logits, topk=6, bias=bias)
+    assert ids_no_bias[:5] == [4, 3, 2, 1, 0]
+    assert ids_no_bias[5] == 20
+    assert ids_bias[:5] == [4, 3, 2, 1, 0]
+    assert ids_bias[5] == 21  # sixth/seventh swap retained, first five win
+    assert all(idx < 200 for idx in ids_bias)
+    assert max(abs(value) for value in bias) <= 0.5
+
+    # Row 5 near-negative fixture now selects the 12 distinct -2.984375 entries.
+    row5 = [-3.0] * 384
+    row5[100:112] = [-2.984375] * 12
+    ids_row5, _ = _select(row5, topk=6)
+    assert ids_row5 == [111, 110, 109, 108, 107, 106]
