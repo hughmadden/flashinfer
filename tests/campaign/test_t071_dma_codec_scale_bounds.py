@@ -11,6 +11,7 @@ from __future__ import annotations
 import ast
 import os
 import re
+import struct
 import sys
 from pathlib import Path
 
@@ -103,6 +104,15 @@ def test_t071_dma_codec_scale_boundary_contract():
             "(Inf*inv_scale with inv_scale=0 produces NaN)"
         )
 
+    # NaN must survive the shared final saturation: plain PTX min/max would
+    # select the numeric binding and silently turn NaN into -BF16_MAX.
+    sat_src = _function_source(Path(dma.__file__), "_saturate_bf16_f32")
+    if "setp.nan.f32" not in sat_src or "selp.f32" not in sat_src:
+        failures.append(
+            "shared _saturate_bf16_f32 lacks NaN-propagating selection "
+            "(plain PTX min/max clips NaN to -BF16_MAX)"
+        )
+
     assert not failures, "\n".join(failures)
 
 
@@ -171,6 +181,30 @@ def test_t071_gpu_dma_codec_scale_bounds():
         out = round_trip(codec, src)
         assert not torch.isnan(out).any(), f"{codec}: Inf input produced NaN"
         assert torch.isfinite(out).all(), f"{codec}: Inf input produced non-finite"
+
+    # NaN wire scales (MX byte 255, or malformed FP32/BF16 scales) must
+    # propagate as NaN through every codec's final store, never as -BF16_MAX.
+    for codec, payload_bytes, scales_host in (
+        ("mx", 128, bytes([0xFF, 0xFF, 0xFF, 0xFF]) + bytes(4)),
+        ("i8", 128, struct.pack("<f", float("nan")) + bytes(4)),
+        ("e4m3", 128, struct.pack("<f", float("nan")) + bytes(4)),
+        ("i6", 96, b"\xC0\x7F" * 4),
+        ("i4", 64, b"\xC0\x7F" * 4),
+    ):
+        kernels = kernels_for(codec)
+        elems = 128
+        payload = torch.zeros(payload_bytes, dtype=torch.uint8, device=dev)
+        scales = torch.tensor(
+            list(scales_host), dtype=torch.uint8, device=dev
+        )
+        out = torch.empty(elems, dtype=torch.bfloat16, device=dev)
+        kernels._dequant_store(
+            codec, out.data_ptr(), payload.data_ptr(), scales.data_ptr(), elems
+        )
+        torch.cuda.synchronize(dev)
+        assert torch.isnan(out).all(), (
+            f"{codec}: NaN scale did not propagate (got {out[:4]})"
+        )
 
     # S20-03: small non-zero blocks must survive instead of being wiped to zero.
     for codec in ("i6", "i4"):

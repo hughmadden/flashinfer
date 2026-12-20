@@ -1516,10 +1516,44 @@ def _load_bf16x8(
     return v0, v1, v2, v3, v4, v5, v6, v7
 
 
-@cute.jit
-def _saturate_bf16_f32(v: Float32) -> Float32:
-    """Clamp an FP32 value to the finite BF16 representable range."""
-    return fmin_f32(fmax_f32(v, Float32(-_BF16_MAX)), Float32(_BF16_MAX))
+@dsl_user_op
+def _saturate_bf16_f32(
+    v: Float32, *, loc=None, ip=None
+) -> Float32:
+    """Clamp finite FP32 to +/-BF16 max while propagating NaN.
+
+    Plain PTX ``min.f32``/``max.f32`` (used by ``fmin_f32``/``fmax_f32``)
+    select the numeric operand when exactly one input is NaN, which would
+    silently turn the MX NaN scale (byte 255) and any other NaN into
+    ``-BF16_MAX``.  Select the original operand when it is NaN so the final
+    BF16 pack receives NaN instead of the negative maximum.
+    """
+    return Float32(
+        llvm.inline_asm(
+            T.f32(),
+            [
+                Float32(v).ir_value(loc=loc, ip=ip),
+                Float32(-_BF16_MAX).ir_value(loc=loc, ip=ip),
+                Float32(_BF16_MAX).ir_value(loc=loc, ip=ip),
+            ],
+            """
+            {
+                .reg .f32 clamped;
+                .reg .pred is_nan;
+                max.f32 clamped, $1, $2;
+                min.f32 clamped, clamped, $3;
+                setp.nan.f32 is_nan, $1, $1;
+                selp.f32 $0, $1, clamped, is_nan;
+            }
+            """,
+            "=f,f,f,f",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
 
 
 @cute.jit

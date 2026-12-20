@@ -106,13 +106,36 @@ def _wht32_inv_direct_h(x: torch.Tensor) -> torch.Tensor:
 
 
 def _bf16_store_saturated(x: torch.Tensor) -> torch.Tensor:
-    """Final BF16 storage boundary: clamp to +/-BF16 max, then round to BF16."""
+    """Final BF16 storage boundary: clamp to +/-BF16 max, then round to BF16.
+
+    NaN must propagate through the clamp; only finite values are saturated.
+    """
     bf16_max = _f32((2.0 - 2.0**-7) * (2.0**127))
     return x.clamp(-bf16_max, bf16_max).to(torch.bfloat16).to(torch.float32)
 
 
+def _saturate_bf16_f32_ptx_minmax(x: torch.Tensor) -> torch.Tensor:
+    """Model the pre-round-4 shared clamp (plain PTX max.f32/min.f32).
+
+    PTX max/min select the non-NaN operand when exactly one operand is NaN, so
+    ``fmin_f32(fmax_f32(v, -max), max)`` turns NaN into ``-BF16_MAX``.
+    """
+    bf16_max = _f32((2.0 - 2.0**-7) * (2.0**127))
+    clamped = x.clamp(-bf16_max, bf16_max)
+    neg_max = torch.full_like(x, -bf16_max)
+    return torch.where(torch.isnan(x), neg_max, clamped)
+
+
 def _rni(value: float) -> int:
     return int(torch.round(torch.tensor([value], dtype=torch.float32)).item())
+
+
+def _kernel_raw_scale(amax: float, codec: str) -> float:
+    """Kernel FP32 scale: amax * Float32(inv_max), not host amax / qmax."""
+    from b12x.comm.pcie import _dma_kernels as dma
+
+    inv_max = dma._INV_INT6_MAX if codec == "i6" else dma._INV_INT4_MAX
+    return _f32(_f32(amax) * _f32(inv_max))
 
 
 def _quantized_roundtrip_old(
@@ -122,7 +145,7 @@ def _quantized_roundtrip_old(
     qmax = 31 if codec == "i6" else 7
     v = _wht32_fwd(x)
     amax = float(v.abs().max())
-    raw = _f32(amax / qmax)
+    raw = _kernel_raw_scale(amax, codec)
     bf16_max = _f32((2.0 - 2.0**-7) * (2.0**127))
     raw = min(raw, _f32(bf16_max * 0.99 / qmax))
     raw = max(raw, _f32(2.0**-126))
@@ -142,17 +165,18 @@ def _quantized_roundtrip_kernel(x: torch.Tensor, codec: str) -> torch.Tensor:
     """CPU model matching K1r-3 _QuantLaunch/_DequantStore arithmetic.
 
     Models BF16 scale rounding, subnormal-scale boost, round-to-nearest-even
-    packing, the kernel butterfly order (inverse 32 * (H/32 x)), and BF16
-    saturation at the final storage boundary.  The production
-    rcp.approx.f32 can differ from exact FP32 reciprocal by up to ~1 ULP; exact
-    reciprocal is used here and is not claimed bit-exact to hardware rcp.
+    packing, the kernel FP32 scale arithmetic (amax * Float32(inv_max)), the
+    kernel butterfly order (inverse 32 * (H/32 x)), and BF16 saturation at the
+    final storage boundary.  The production rcp.approx.f32 can differ from
+    exact FP32 reciprocal by up to ~1 ULP; exact reciprocal is used here and is
+    not claimed bit-exact to hardware rcp.
     """
     from b12x.comm.pcie import _dma_kernels as dma
 
     qmax = 31 if codec == "i6" else 7
     v = _wht32_fwd(x)
     amax = float(v.abs().max())
-    raw = _f32(amax / qmax)
+    raw = _kernel_raw_scale(amax, codec)
     max_safe = (
         dma._MAX_SAFE_BF16_SCALE if codec == "i6" else dma._MAX_SAFE_I4_BF16_SCALE
     )
@@ -350,7 +374,7 @@ def test_t071_b071_wht32_prescaled_prevents_constant_1e38_overflow():
     assert "Float32(_WHT32_INV_SCALE)" in inv_src
     assert "fmin_f32" not in inv_src and "fmax_f32" not in inv_src
     sat_src = _function_source(path, "_saturate_bf16_f32")
-    assert "fmin_f32(fmax_f32(" in sat_src
+    assert "setp.nan.f32" in sat_src and "selp.f32" in sat_src
     for store_name in ("_store_bf16x8", "_store_bf16x4"):
         store_src = _function_source(path, store_name)
         assert "_saturate_bf16_f32(" in store_src, store_name
@@ -456,7 +480,7 @@ def _quantize_wht_domain(x: torch.Tensor, codec: str) -> tuple[torch.Tensor, flo
     qmax = 31 if codec == "i6" else 7
     v = _wht32_fwd(x)
     amax = float(v.abs().max())
-    raw = _f32(amax / qmax)
+    raw = _kernel_raw_scale(amax, codec)
     max_safe = (
         dma._MAX_SAFE_BF16_SCALE if codec == "i6" else dma._MAX_SAFE_I4_BF16_SCALE
     )
@@ -589,3 +613,170 @@ def test_t071_b071_wire_format_subnormal_scale_qualification():
     boosted_scale = _f32(decoded * _f32(dma._BF16_SUBNORMAL_BOOST))
     assert math.isfinite(boosted_scale) and boosted_scale > 0.0
     assert math.isfinite(_f32(1.0 / boosted_scale))
+
+
+def test_t071_b071_scale_oracle_uses_kernel_reciprocal_constant():
+    """Oracle scale must be ``amax * Float32(inv_max)``, not host ``amax / qmax``.
+
+    Astra's i4 counterexample group ``[336.0, 0.875, 0, ...]`` has WHT-domain
+    amax 10.52734375: division gives raw 1.50390625 -> BF16 1.5 -> lane 0 336,
+    while the kernel reciprocal-constant product gives 1.5039063692 -> BF16
+    1.5078125 -> lane 0 338.
+    """
+    from b12x.comm.pcie import _dma_kernels as dma
+
+    x = torch.zeros(32, dtype=torch.float32)
+    x[0] = _f32(336.0)
+    x[1] = _f32(0.875)
+    v = _wht32_fwd(x)
+    amax = float(v.abs().max())
+    host_raw = _f32(amax / 7)
+    kernel_raw = _kernel_raw_scale(amax, "i4")
+    assert host_raw == _f32(1.50390625)
+    assert kernel_raw == _f32(1.5039063692092896)
+    assert kernel_raw != host_raw
+    assert _bf16(host_raw) == _f32(1.5)
+    assert _bf16(kernel_raw) == _f32(1.5078125)
+
+    def reconstruct(raw):
+        scale = _bf16(raw)
+        inv = _f32(1.0 / scale)
+        q = torch.tensor(
+            [max(-7, min(7, _rni(_f32(float(vi) * inv)))) for vi in v],
+            dtype=torch.float32,
+        )
+        y = (q * _f32(scale)).to(torch.float32)
+        return float(_bf16_store_saturated(_wht32_inv_kernel(y))[0])
+
+    assert reconstruct(host_raw) == 336.0
+    assert reconstruct(kernel_raw) == 338.0
+
+    _, scale = _quantize_wht_domain(x, "i4")
+    assert scale == _f32(1.5078125)
+    fixed = _quantized_roundtrip_kernel(x, "i4")
+    assert float(fixed[0]) == 338.0
+
+    q_src = _function_source(Path(dma.__file__), "_quantize_and_store_x8")
+    assert "raw_scale = amax * Float32(inv_max)" in q_src
+
+
+def test_t071_b071_saturate_bf16_preserves_nan_source_and_model():
+    """Final saturation must propagate NaN instead of clipping it to -BF16_MAX."""
+    from b12x.comm.pcie import _dma_kernels as dma
+
+    bf16_max = _f32(dma._BF16_MAX)
+    x = torch.tensor(
+        [float("nan"), -float("nan"), 1.0, -1.0, -4.0e38, 4.0e38],
+        dtype=torch.float32,
+    )
+    old_clamped = _saturate_bf16_f32_ptx_minmax(x)
+    assert torch.all(old_clamped[:2] == -bf16_max)
+    old_stored = old_clamped.to(torch.bfloat16).to(torch.float32)
+    assert torch.all(old_stored[:2] == -bf16_max)
+
+    new_stored = _bf16_store_saturated(x)
+    assert torch.isnan(new_stored[:2]).all()
+    assert torch.isfinite(new_stored[2:]).all()
+    assert float(new_stored[2]) == 1.0
+    assert float(new_stored[3]) == -1.0
+    assert float(new_stored[4]) == -bf16_max
+    assert float(new_stored[5]) == bf16_max
+
+    path = Path(dma.__file__)
+    sat_src = _function_source(path, "_saturate_bf16_f32")
+    assert "setp.nan.f32" in sat_src
+    assert "selp.f32" in sat_src
+    assert "fmin_f32(fmax_f32(" not in sat_src
+    for store_name in ("_store_bf16x8", "_store_bf16x4"):
+        assert "_saturate_bf16_f32(" in _function_source(path, store_name)
+
+
+@pytest.mark.parametrize("codec", ("i4", "i6"))
+def test_t071_b071_nan_propagates_through_wht_codec_store(codec):
+    """Both WHT codecs must preserve a NaN decoded scale/result through storage."""
+    from b12x.comm.pcie import _dma_kernels as dma
+
+    bf16_max = _f32(dma._BF16_MAX)
+    # Packed BF16 scale word with two NaN scales; low/high extraction yields NaN.
+    nan_scale_word = 0x7FC07FC0
+    low_bits = (nan_scale_word << 16) & 0xFFFFFFFF
+    high_bits = nan_scale_word & 0xFFFF0000
+    for bits in (low_bits, high_bits):
+        scale = struct.unpack("f", struct.pack("I", bits))[0]
+        assert math.isnan(scale)
+
+    scale = struct.unpack("f", struct.pack("I", high_bits))[0]
+    decoded = torch.ones(32, dtype=torch.float32) * scale
+    assert torch.isnan(decoded).all()
+    inverted = _wht32_inv_kernel(decoded)
+    assert torch.isnan(inverted).all()
+    old_stored = (
+        _saturate_bf16_f32_ptx_minmax(inverted)
+        .to(torch.bfloat16)
+        .to(torch.float32)
+    )
+    assert torch.all(old_stored == -bf16_max)
+    new_stored = _bf16_store_saturated(inverted)
+    assert torch.isnan(new_stored).all()
+
+    path = Path(dma.__file__)
+    decode_src = _function_source(path, "_decode_payload_x8_raw")
+    assert decode_src.count("_extract_bf16_scale(") == 2
+    for store_name in ("_store_bf16x8", "_store_bf16x4"):
+        assert "_saturate_bf16_f32(" in _function_source(path, store_name)
+
+
+@pytest.mark.parametrize("codec", ("e4m3", "i8", "mx"))
+def test_t071_b071_nan_propagates_through_non_wht_codec_store(codec):
+    """Non-WHT codecs (e4m3/i8/mx) share the final store and must keep NaN."""
+    from b12x.comm.pcie import _dma_kernels as dma
+
+    bf16_max = _f32(dma._BF16_MAX)
+    path = Path(dma.__file__)
+    x8_decode = _function_source(path, "_decode_payload_x8_raw")
+    x4_decode = _function_source(path, "_decode_payload")
+    if codec == "mx":
+        mx_src = _function_source(path, "_mx_scale")
+        assert "setp.eq.u32 is_nan, $1, 255" in mx_src
+        assert "@is_nan mov.u32 bits, 0x7fffffff" in mx_src
+        assert "_mx_scale(" in x8_decode
+        assert "_mx_scale(" in x4_decode
+    else:
+        assert "_ld_global_f32(" in x8_decode
+        assert "_ld_global_f32(" in x4_decode
+
+    # Both malformed FP32 scales and MX byte 255 decode to NaN; q * NaN is NaN
+    # with no WHT inverse on the non-WHT path.
+    scale = float("nan")
+    values = torch.ones(128, dtype=torch.float32) * scale
+    assert torch.isnan(values).all()
+    old_stored = (
+        _saturate_bf16_f32_ptx_minmax(values).to(torch.bfloat16).to(torch.float32)
+    )
+    assert torch.all(old_stored == -bf16_max)
+    new_stored = _bf16_store_saturated(values)
+    assert torch.isnan(new_stored).all()
+
+    assert "_saturate_bf16_f32(" in _function_source(path, "_store_bf16x8")
+    assert "_saturate_bf16_f32(" in _function_source(path, "_store_bf16x4")
+    # The inverse is gated to the WHT codecs only; non-WHT path stores directly.
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    store_kernel = None
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef) and node.name == "_DequantStoreLaunch":
+            for item in node.body:
+                if isinstance(item, ast.FunctionDef) and item.name == "kernel":
+                    store_kernel = ast.unparse(item)
+    assert store_kernel is not None
+    guarded = [
+        line
+        for line in store_kernel.splitlines()
+        if "cutlass.const_expr(self._codec in" in line
+        and "'i6'" in line
+        and "'i4'" in line
+    ]
+    assert guarded
+    assert 0 <= store_kernel.index("self._codec in") < store_kernel.index(
+        "_wht32_inv_x8("
+    )
+    assert "_store_bf16x4(out, elem0, v0, v1, v2, v3)" in store_kernel
