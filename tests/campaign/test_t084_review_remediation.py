@@ -132,19 +132,25 @@ def test_t084_dsv41_masks_use_sanitized_tag_for_both_w13d_settings():
         ):
             valid_sites += 1
             cur = node
-            seen_upper = False
+            seen_strict_upper = False
+            seen_non_strict = False
             while cur in parents:
                 cur = parents[cur]
                 if isinstance(cur, (ast.If, ast.While)):
-                    text = ast.unparse(cur.test)
-                    if "slot_capacity" in text and (
-                        "< slot_capacity" in text or "<= slot_capacity" in text
-                    ):
-                        seen_upper = True
-                        break
-            assert seen_upper, (
-                f"valid source_tag assignment at line {node.lineno} lacks a "
-                "slot_capacity upper-bound guard"
+                    for cmp_node in ast.walk(cur.test):
+                        if not isinstance(cmp_node, ast.Compare):
+                            continue
+                        text = ast.unparse(cmp_node)
+                        if "slot_capacity" not in text:
+                            continue
+                        if any(isinstance(op, ast.Lt) for op in cmp_node.ops):
+                            seen_strict_upper = True
+                        if any(isinstance(op, ast.LtE) for op in cmp_node.ops):
+                            seen_non_strict = True
+            assert seen_strict_upper and not seen_non_strict, (
+                f"valid source_tag assignment at line {node.lineno} requires a "
+                "strict `< slot_capacity` upper-bound guard (`<=` would admit "
+                "the first invalid slot)"
             )
     assert valid_sites >= 3, (
         f"expected valid-tag assignments for non-W13D, W13D, and FP8 paths, "
@@ -152,22 +158,36 @@ def test_t084_dsv41_masks_use_sanitized_tag_for_both_w13d_settings():
     )
 
 def test_t084_sanitized_tag_masks_positive_oob_for_both_w13d_settings():
-    """Pure-Python semantic model of producer tag -> mask for both settings."""
+    """Semantic producer-tag -> mask model exercising both W13D branches."""
 
-    def producer_tag(idx, entry, g_start, g_end, slot_capacity):
-        # Mirrors _gather_dsv41_mg: invalid sentinel 2 for range/index/OOB.
+    def producer_tag(idx, entry, g_start, g_end, slot_capacity, w13d_enabled):
+        # Mirrors _gather_dsv41_mg: the W13D coalesced 64-thread IO branch
+        # pre-clamps my_idx against slot_capacity and initialises out-of-window
+        # lanes to -1; the standard branch tests each entry directly.  Both
+        # must emit invalid sentinel 2 for negative, OOB, and out-of-window
+        # entries, and a valid tag (0/1) otherwise.
+        if w13d_enabled:
+            tile_valid = max(0, min(g_end - g_start, 64))
+            my_idx = -1
+            if entry < tile_valid:
+                my_idx = idx
+                if my_idx >= slot_capacity:
+                    my_idx = -1
+            return 2 if my_idx < 0 else 1
         if g_start + entry >= g_end:
             return 2
         if idx < 0 or idx >= slot_capacity:
             return 2
-        return 1  # SWA/global valid marker (0 in indexed mode; both != 2)
+        return 1
 
     slot_capacity = 1024
     g_start, g_end = 0, 8
     candidates = [-1, 0, 1023, 1024, 1025, 2_147_483_647]
     for w13d_enabled in (True, False):
         for idx in candidates:
-            tag = producer_tag(idx, 0, g_start, g_end, slot_capacity)
+            tag = producer_tag(idx, 0, g_start, g_end, slot_capacity, w13d_enabled)
+            # Both W13D settings route through s3_mask_and_scale_smem_tag_mg2,
+            # which masks tag == 2 and keeps tag 0/1.
             masked = tag == 2
             if idx < 0 or idx >= slot_capacity:
                 assert masked, (
@@ -175,6 +195,19 @@ def test_t084_sanitized_tag_masks_positive_oob_for_both_w13d_settings():
                     "(positive OOB can enter softmax)"
                 )
             else:
-                assert not masked
-        # Out-of-window entries are masked even when their index is valid.
-        assert producer_tag(3, 8, g_start, g_end, slot_capacity) == 2
+                assert not masked, f"W13D={w13d_enabled}: valid index {idx} masked"
+        # Out-of-window entries are masked even when their index is valid; the
+        # W13D branch keys this off tile_valid, the standard branch off g_end.
+        assert (
+            producer_tag(3, 8, g_start, g_end, slot_capacity, w13d_enabled) == 2
+        )
+        assert (
+            producer_tag(3, 7, g_start, g_end, slot_capacity, w13d_enabled) != 2
+        )
+        # Boundary: slot_capacity-1 valid, slot_capacity invalid in both paths.
+        assert (
+            producer_tag(1023, 0, g_start, g_end, slot_capacity, w13d_enabled) != 2
+        )
+        assert (
+            producer_tag(1024, 0, g_start, g_end, slot_capacity, w13d_enabled) == 2
+        )
