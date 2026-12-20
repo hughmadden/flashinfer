@@ -17,6 +17,42 @@ class DetectedDevice:
     physical_sm_count: int | None = None
     l2_cache_bytes: int | None = None
 
+    # Tuning contracts historically accepted a portable ``DeviceIdentity`` but
+    # need target-device semantics (notably the CUDA ordinal for per-device SM
+    # caps) while planning.  Expose the identity fields on the detected-device
+    # wrapper so it can be passed through those contracts without dropping the
+    # ordinal.
+    @property
+    def vendor(self) -> str | None:
+        return None if self.identity is None else self.identity.vendor
+
+    @property
+    def compute_capability(self) -> tuple[int, int] | None:
+        return None if self.identity is None else self.identity.compute_capability
+
+    @property
+    def sm_count(self) -> int | None:
+        return None if self.identity is None else self.identity.sm_count
+
+    @property
+    def product_name(self) -> str | None:
+        return None if self.identity is None else self.identity.product_name
+
+
+def tuning_device(device: object | None) -> object | None:
+    """Return a target-aware device facade for tuning callbacks.
+
+    A detected device keeps its ordinal while still exposing the identity
+    attributes expected by tuning contracts.  An unidentified device maps to
+    ``None`` exactly like the previous ``DetectedDevice.identity`` handoff.
+    """
+    if device is None:
+        return None
+    identity = getattr(device, "identity", device)
+    if identity is None:
+        return None
+    return device
+
 
 _DEVICE_CACHE: dict[int, DeviceIdentity] = {}
 _DEVICE_UUID_CACHE: dict[int, str] = {}
@@ -120,4 +156,4 @@ def detect_device(device: object | None = None) -> DetectedDevice:
     )
 
 
-__all__ = ["DetectedDevice", "detect_device"]
+__all__ = ["DetectedDevice", "detect_device", "tuning_device"]

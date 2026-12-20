@@ -28,6 +28,7 @@ from b12x.preparation import (
     detect_device,
     require_prepared,
 )
+from b12x.preparation.device import tuning_device
 from b12x.preparation.types import _owned_tensor_nbytes
 
 from ._forward import (
@@ -351,7 +352,9 @@ def memory_requirements(caps, *, invocation, override=None):
     caps, invocation = _resolve_caps_and_invocation(caps, invocation)
     device = detect_device(caps.device)
     configured = TUNING.configure(
-        _query_from_caps(caps, invocation), device=device.identity, override=override
+        _query_from_caps(caps, invocation),
+        device=tuning_device(device),
+        override=override,
     )
     configs = (
         (configured.pinned,)

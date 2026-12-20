@@ -7,6 +7,7 @@ import torch
 from dataclasses import dataclass
 
 from b12x.preparation import detect_device
+from b12x.preparation.device import tuning_device
 from . import _impl
 from ._preparation import _codec_scalar, _control_snapshot
 from ._tuning import MoeDecodeConfig, MoeDecodeQuery, TUNING
@@ -88,7 +89,9 @@ class Caps(_impl.TPMoEScratchCaps):
                 intermediate_hadamard_blocks=weight.intermediate_hadamard_blocks,
             )
             configured = TUNING.configure(
-                query, device=detect_device(self.device).identity, search=False
+                query,
+                device=tuning_device(detect_device(self.device)),
+                search=False,
             )
             object.__setattr__(self, "decode_config", configured.default)
         super().__post_init__()

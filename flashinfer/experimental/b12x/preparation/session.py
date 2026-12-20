@@ -60,7 +60,7 @@ from ._measurement import (
 from ._ledger import RaceLedger
 from ._race_cache import RaceCache, RaceCheckpoint
 from ._timing import PreparationTiming
-from .device import DetectedDevice, detect_device
+from .device import DetectedDevice, detect_device, tuning_device
 from .types import (
     CandidateResourceIneligibleError,
     CollectiveRequirement,
@@ -1047,7 +1047,7 @@ class PreparationSession:
                     plan = item.plan
                     plan.contract.configure(
                         plan.query,
-                        device=self.device.identity,
+                        device=tuning_device(self.device),
                         override=config,
                         search=False,
                     )
@@ -1128,7 +1128,7 @@ class PreparationSession:
             plan = requests[0].plan
             configuration = plan.contract.configure(
                 plan.query,
-                device=self.device.identity,
+                device=tuning_device(self.device),
                 override=plan.override,
                 search=self._autotune_effort is not AutotuneEffort.OFF,
             )
@@ -1987,7 +1987,7 @@ class PreparationJob:
                     raise ValueError("declaration and session devices differ")
             configuration = plan.contract.configure(
                 plan.query,
-                device=self.session.device.identity,
+                device=tuning_device(self.session.device),
                 override=self._selected_configs.get(plan, plan.override),
                 search=not self._warmup_only,
             )

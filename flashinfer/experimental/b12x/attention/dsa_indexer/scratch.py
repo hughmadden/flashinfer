@@ -2431,7 +2431,7 @@ def plan_indexer_scratch(
         from ._mxfp4_preparation import workspace_layout
         from ._tuning import TUNING
         from b12x.preparation import FrozenMapping
-        from b12x.preparation.device import detect_device
+        from b12x.preparation.device import detect_device, tuning_device
 
         if (
             caps.source_layout != INDEXER_SOURCE_LAYOUT_PAGED
@@ -2455,8 +2455,9 @@ def plan_indexer_scratch(
         if caps.active_sm_count:
             query = replace(query, active_sm_count=caps.active_sm_count)
         device = detect_device(caps.device)
-        TUNING.validate_query(query, device.identity)
-        config = TUNING.default_config(query, device.identity)
+        target_device = tuning_device(device)
+        TUNING.validate_query(query, target_device)
+        config = TUNING.default_config(query, target_device)
         inner = workspace_layout(declaration, query, config, device)
     elif caps.source_layout == INDEXER_SOURCE_LAYOUT_PAGED:
         assert caps.max_page_table_width is not None

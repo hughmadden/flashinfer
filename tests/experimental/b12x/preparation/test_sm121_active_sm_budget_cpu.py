@@ -320,6 +320,88 @@ def test_effective_device_sms_preserves_target_ordinal_across_devices(
         assert effective_device_sms(query, dev1) == 48
 
 
+@pytest.mark.parametrize("planning_api", ["memory_requirements", "plan_indexer_scratch"])
+def test_dsa_planning_api_preserves_target_device_budget_across_devices(
+    monkeypatch: pytest.MonkeyPatch,
+    planning_api: str,
+) -> None:
+    from b12x._lib.utils.device import limit_active_sm_count
+    from b12x.attention.dsa_indexer import Caps, plan as plan_indexer
+    from b12x.attention.dsa_indexer.scratch import (
+        B12XIndexerScratchCaps,
+        plan_indexer_scratch,
+    )
+    from b12x.preparation import device as prep_device
+
+    props = SimpleNamespace(
+        major=12,
+        minor=1,
+        multi_processor_count=48,
+        name="NVIDIA GB10",
+        uuid="GPU-00000000-0000-0000-0000-000000000001",
+        shared_memory_per_block_optin=101376,
+        shared_memory_per_multiprocessor=101376,
+        L2_cache_size=24 << 20,
+    )
+    monkeypatch.setattr(
+        device_utils, "_active_green_ctx_sm_count", lambda *_a, **_kw: None
+    )
+    monkeypatch.setattr(device_utils, "_num_sm_cache", {})
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "device", lambda _d: nullcontext())
+    monkeypatch.setattr(
+        torch.cuda, "get_device_capability", lambda _dev=None: (12, 1)
+    )
+    monkeypatch.setattr(
+        torch.cuda, "get_device_properties", lambda _dev=None: props
+    )
+    monkeypatch.setattr(prep_device, "_DEVICE_CACHE", {})
+    monkeypatch.setattr(prep_device, "_DEVICE_UUID_CACHE", {})
+    monkeypatch.setattr(prep_device, "_DEVICE_SHARED_MEMORY_CACHE", {})
+    monkeypatch.setattr(prep_device, "_DEVICE_MULTIPROCESSOR_SHARED_MEMORY_CACHE", {})
+    monkeypatch.setattr(prep_device, "_DEVICE_L2_CACHE", {})
+
+    def planning_shape(device: object, reserve_sms: int) -> tuple[int, ...]:
+        common = dict(
+            device=device,
+            num_q_heads=32,
+            max_q_rows=1,
+            max_page_table_width=384,
+            topk=512,
+            mode="decode",
+            page_size=64,
+            cache_format="mxfp4",
+            reserve_sms=reserve_sms,
+        )
+        if planning_api == "memory_requirements":
+            plan = plan_indexer(Caps(**common))
+            (spec,) = plan.memory_requirements().scratch
+        else:
+            scratch = plan_indexer_scratch(
+                B12XIndexerScratchCaps(source_layout="paged", **common)
+            )
+            (spec,) = scratch.scratch_specs()
+        return tuple(spec.shape)
+
+    # 48-SM device-1 budget, and 48 - reserve_sms(46) = 2 SMs.
+    assert planning_shape("cuda:1", 0) == (234783,)
+    assert planning_shape("cuda:1", 46) == (46367,)
+
+    with limit_active_sm_count(46, device=0):
+        # Device 0's process cap must not leak into device-1 DSA planning,
+        # including when reserve_sms consumes all but two of device 1's SMs.
+        assert planning_shape("cuda:1", 46) == (46367,)
+        assert planning_shape("cuda:1", 0) == (234783,)
+        # The cap still applies to device 0 itself.
+        assert planning_shape(torch.device("cuda", 0), 0) == (136479,)
+        with pytest.raises(
+            ValueError, match=r"reserve_sms must be in \[0, 46\), got 46"
+        ):
+            planning_shape(torch.device("cuda", 0), 46)
+
+
 def test_dsmem_and_offline_worker_parity_under_limit_active_sm_count(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

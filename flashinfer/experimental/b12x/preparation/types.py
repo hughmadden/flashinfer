@@ -678,7 +678,7 @@ class Plan(_PreparedSlot, Generic[ConfigT]):
 
     def memory_requirements(self):
         """Memory of the prepared configuration, else of the default one."""
-        from .device import detect_device
+        from .device import detect_device, tuning_device
 
         prepared = self.prepared
         if prepared is not None:
@@ -690,7 +690,7 @@ class Plan(_PreparedSlot, Generic[ConfigT]):
                 else getattr(self.query, "device", None)
             )
             configuration = self.contract.configure(
-                self.query, device=device.identity, override=self.override
+                self.query, device=tuning_device(device), override=self.override
             )
             config = (
                 configuration.default
