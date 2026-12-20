@@ -20,10 +20,17 @@ from __future__ import annotations
 import ast
 import math
 import struct
+import sys
 from pathlib import Path
 
 import pytest
 import torch
+
+_CAMPAIGN_DIR = str(Path(__file__).resolve().parent)
+if _CAMPAIGN_DIR not in sys.path:
+    sys.path.insert(0, _CAMPAIGN_DIR)
+
+from _b071_contract import assert_saturate_bf16_nan_contract
 
 
 def _f32(value: float) -> float:
@@ -373,8 +380,9 @@ def test_t071_b071_wht32_prescaled_prevents_constant_1e38_overflow():
     assert "_wht32_fwd_x8(" in inv_src
     assert "Float32(_WHT32_INV_SCALE)" in inv_src
     assert "fmin_f32" not in inv_src and "fmax_f32" not in inv_src
-    sat_src = _function_source(path, "_saturate_bf16_f32")
-    assert "setp.nan.f32" in sat_src and "selp.f32" in sat_src
+    assert_saturate_bf16_nan_contract(
+        path.read_text(encoding="utf-8"), source_name=str(path)
+    )
     for store_name in ("_store_bf16x8", "_store_bf16x4"):
         store_src = _function_source(path, store_name)
         assert "_saturate_bf16_f32(" in store_src, store_name
@@ -684,11 +692,44 @@ def test_t071_b071_saturate_bf16_preserves_nan_source_and_model():
 
     path = Path(dma.__file__)
     sat_src = _function_source(path, "_saturate_bf16_f32")
-    assert "setp.nan.f32" in sat_src
-    assert "selp.f32" in sat_src
     assert "fmin_f32(fmax_f32(" not in sat_src
+    assert_saturate_bf16_nan_contract(
+        path.read_text(encoding="utf-8"), source_name=str(path)
+    )
     for store_name in ("_store_bf16x8", "_store_bf16x4"):
         assert "_saturate_bf16_f32(" in _function_source(path, store_name)
+
+
+def test_t071_b071_saturate_bf16_contract_rejects_selp_mutant():
+    """Negative control: the strengthened contract rejects the review mutant."""
+    from b12x.comm.pcie import _dma_kernels as dma
+
+    path = Path(dma.__file__)
+    source = path.read_text(encoding="utf-8")
+    assert_saturate_bf16_nan_contract(source, source_name=str(path))
+
+    selp_original = "selp.f32 $0, $1, clamped, is_nan;"
+    assert selp_original in source
+    mutant_selp = source.replace(
+        selp_original, "selp.f32 $0, clamped, clamped, is_nan;"
+    )
+    assert mutant_selp != source
+    with pytest.raises(AssertionError, match="selp.f32 must select original"):
+        assert_saturate_bf16_nan_contract(mutant_selp, source_name="mutant-selp")
+
+    mutant_swapped = source.replace(
+        selp_original, "selp.f32 $0, clamped, $1, is_nan;"
+    )
+    assert mutant_swapped != source
+    with pytest.raises(AssertionError, match="selp.f32 must select original"):
+        assert_saturate_bf16_nan_contract(mutant_swapped, source_name="mutant-swapped")
+
+    setp_original = "setp.nan.f32 is_nan, $1, $1;"
+    assert setp_original in source
+    mutant_setp = source.replace(setp_original, "setp.nan.f32 is_nan, $2, $2;")
+    assert mutant_setp != source
+    with pytest.raises(AssertionError, match="setp.nan.f32 must test original"):
+        assert_saturate_bf16_nan_contract(mutant_setp, source_name="mutant-setp")
 
 
 @pytest.mark.parametrize("codec", ("i4", "i6"))
@@ -722,6 +763,9 @@ def test_t071_b071_nan_propagates_through_wht_codec_store(codec):
     path = Path(dma.__file__)
     decode_src = _function_source(path, "_decode_payload_x8_raw")
     assert decode_src.count("_extract_bf16_scale(") == 2
+    assert_saturate_bf16_nan_contract(
+        path.read_text(encoding="utf-8"), source_name=str(path)
+    )
     for store_name in ("_store_bf16x8", "_store_bf16x4"):
         assert "_saturate_bf16_f32(" in _function_source(path, store_name)
 
@@ -757,6 +801,9 @@ def test_t071_b071_nan_propagates_through_non_wht_codec_store(codec):
     new_stored = _bf16_store_saturated(values)
     assert torch.isnan(new_stored).all()
 
+    assert_saturate_bf16_nan_contract(
+        path.read_text(encoding="utf-8"), source_name=str(path)
+    )
     assert "_saturate_bf16_f32(" in _function_source(path, "_store_bf16x8")
     assert "_saturate_bf16_f32(" in _function_source(path, "_store_bf16x4")
     # The inverse is gated to the WHT codecs only; non-WHT path stores directly.

@@ -192,7 +192,9 @@ def test_t076_fixture_targeted_bias_and_bf16_negative_cutoff_contract():
     assert fixed.item() == -2.984375
     assert int(fixed.view(torch.uint16).item()) == 0xC03F
 
-    # Row 1 fixture: first five winners 0..4, near-tie sixth/seventh at 20/21.
+    # Row 1 fixture: first five winners 0..4.  Unbiased order is 20 (sixth),
+    # 22 (seventh; larger expert ID wins the 1.0 tie), 21 (eighth).  With
+    # bias[21] = +0.05, expert 21 moves from eighth to sixth (21, 20, 22).
     logits = [-3.0] * 384
     logits[0:5] = [2.5] * 5
     logits[20] = 1.0078125
@@ -205,12 +207,12 @@ def test_t076_fixture_targeted_bias_and_bf16_negative_cutoff_contract():
         bias[10 + offset] = value
     bias[21] = 0.05
 
-    ids_no_bias, _ = _select(logits, topk=6)
-    ids_bias, _ = _select(logits, topk=6, bias=bias)
+    ids_no_bias, _ = _select(logits, topk=8)
+    ids_bias, _ = _select(logits, topk=8, bias=bias)
     assert ids_no_bias[:5] == [4, 3, 2, 1, 0]
-    assert ids_no_bias[5] == 20
+    assert ids_no_bias[5:8] == [20, 22, 21]
     assert ids_bias[:5] == [4, 3, 2, 1, 0]
-    assert ids_bias[5] == 21  # sixth/seventh swap retained, first five win
+    assert ids_bias[5:8] == [21, 20, 22]  # expert 21 moves eighth -> sixth
     assert all(idx < 200 for idx in ids_bias)
     assert max(abs(value) for value in bias) <= 0.5
 

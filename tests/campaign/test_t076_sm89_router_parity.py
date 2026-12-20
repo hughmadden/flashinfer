@@ -110,16 +110,16 @@ def test_t076_gpu_router_cross_threshold_parity(monkeypatch):
     # Deterministic fixture with controlled BF16 cutoffs.  Row 1's cutoff lies
     # between two representably distinct BF16 values (1.0 = 0x3F80 and its
     # next BF16 up 1.0078125 = 0x3F81) and has no stray logits above 1.0
-    # beyond the five deliberate high entries plus the cutoff winner.
+    # beyond the five deliberate high entries plus the unbiased cutoff winner.
     bank = torch.empty((8, E), dtype=torch.bfloat16)
     bank[0].fill_(-2.0)
     bank[0, 10:18] = 1.0  # exact top-6 cutoff ties -> larger expert ID wins
 
     bank[1].fill_(-3.0)
     bank[1, 0:5] = 2.5
-    bank[1, 20] = bf16_bits(0x3F81)  # 1.0078125 (6th, cutoff winner)
-    bank[1, 21] = bf16_bits(0x3F80)  # 1.0 (7th, first excluded)
-    bank[1, 22] = bf16_bits(0x3F80)  # 1.0 tie with 21
+    bank[1, 20] = bf16_bits(0x3F81)  # 1.0078125 (unbiased 6th)
+    bank[1, 21] = bf16_bits(0x3F80)  # 1.0 (unbiased 8th; lost larger-ID tie to 22)
+    bank[1, 22] = bf16_bits(0x3F80)  # 1.0 tie with 21; larger expert ID wins 7th
     bank[1, 23] = bf16_bits(0x3F7F)  # 0.99609375
     bank[1, 24] = bf16_bits(0x3F7E)  # 0.9921875
     assert int((bank[1].float() > 1.0).sum().item()) == 6
@@ -152,10 +152,11 @@ def test_t076_gpu_router_cross_threshold_parity(monkeypatch):
     bank = bank.to(device)
 
     # Correction bias deliberately flips the near-tie cutoffs when enabled:
-    # row 0's exact 1.0 tie at 10:18 uses the ramp, and +0.05 on expert 21
-    # swaps row 1's sixth/seventh cutoff (20 vs 21) while keeping the first
-    # five winners 0..4.  A tiny targeted bias avoids making fixed experts
-    # win every fixture row.
+    # row 0's exact 1.0 tie at 10:18 uses the ramp.  For row 1, unbiased order
+    # is 20 then 22 then 21 (larger-ID tie wins); +0.05 on expert 21 moves
+    # expert 21 from eighth to sixth (biased order 21, 20, 22) while keeping
+    # the first five winners 0..4.  A tiny targeted bias avoids making fixed
+    # experts win every fixture row.
     bias = torch.zeros(E, dtype=torch.float32, device=device)
     bias[10:18] = torch.linspace(-0.5, 0.5, 8, device=device)
     bias[21] = 0.05

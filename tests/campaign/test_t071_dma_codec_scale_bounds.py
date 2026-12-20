@@ -17,6 +17,12 @@ from pathlib import Path
 
 import pytest
 
+_CAMPAIGN_DIR = str(Path(__file__).resolve().parent)
+if _CAMPAIGN_DIR not in sys.path:
+    sys.path.insert(0, _CAMPAIGN_DIR)
+
+from _b071_contract import assert_saturate_bf16_nan_contract
+
 
 def _function_source(path: Path, name: str) -> str:
     tree = ast.parse(path.read_text(encoding="utf-8"))
@@ -106,11 +112,15 @@ def test_t071_dma_codec_scale_boundary_contract():
 
     # NaN must survive the shared final saturation: plain PTX min/max would
     # select the numeric binding and silently turn NaN into -BF16_MAX.
-    sat_src = _function_source(Path(dma.__file__), "_saturate_bf16_f32")
-    if "setp.nan.f32" not in sat_src or "selp.f32" not in sat_src:
+    sat_path = Path(dma.__file__)
+    try:
+        assert_saturate_bf16_nan_contract(
+            sat_path.read_text(encoding="utf-8"), source_name=str(sat_path)
+        )
+    except AssertionError as exc:
         failures.append(
             "shared _saturate_bf16_f32 lacks NaN-propagating selection "
-            "(plain PTX min/max clips NaN to -BF16_MAX)"
+            f"(plain PTX min/max clips NaN to -BF16_MAX): {exc}"
         )
 
     assert not failures, "\n".join(failures)
