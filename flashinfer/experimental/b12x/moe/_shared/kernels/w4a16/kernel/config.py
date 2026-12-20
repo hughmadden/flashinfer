@@ -11,6 +11,11 @@ from b12x.moe._shared.trellis_codebooks import PROCEDURAL_NPK
 from cutlass.cutlass_dsl import T
 from cutlass.cutlass_dsl import Uint32
 from b12x.moe._shared.kernels.w4a16.host import _W4A16_ALLOWED_ROUTED_SIZES
+from b12x.moe._shared.kernels.w4a16.kernel.launch_geometry import (
+    _W4A16_REGS_SM121,
+    _reduction_shared_bytes,
+    _w4a16_num_regs,
+)
 from b12x._lib.quant.block_codec import block_codec
 import cutlass
 from cutlass.cutlass_dsl import dsl_user_op
@@ -439,54 +444,6 @@ def _fake_m_for_specialization(size_m: int) -> int:
     return 1 if _m_specialization_key(size_m) == 1 else 2
 
 
-# The W4A16 launch model chooses blocks/SM from static resource usage
-# for each specialization. Most entries are measured from the local SM121 JIT
-# output; conservative caps keep supported intermediate route tiles launchable
-# when their exact count cannot change the resulting occupancy.
-_W4A16_REGS_SM121 = {
-    (256, 1, 8, 8, True): 118,
-    (256, 1, 16, 4, True): 118,
-    (256, 1, 16, 8, True): 118,
-    (256, 1, 32, 2, True): 118,
-    (128, 1, 4, 8, True): 118,
-    (128, 1, 8, 4, True): 120,
-    # K32 FC2 tile of intermediate sizes 32 mod 64 (2048/TP6 = 352): one warp
-    # row of four 64-column warps, the per-warp work of the N64/K128 tile.
-    (128, 1, 16, 2, True): 128,
-    (256, 1, 8, 8, False): 158,
-    # The wide-N single-route tile is already above the one-CTA/SM register
-    # threshold in the narrower N=128 schedule. The architectural cap keeps
-    # the same launch contract until this specialization is measured directly.
-    (256, 1, 16, 4, False): 255,
-    (128, 1, 4, 8, False): 154,
-    (128, 1, 8, 4, False): 143,
-    (128, 1, 16, 2, False): 160,
-    (128, 2, 16, 2, False): 220,
-    (128, 3, 16, 2, False): 255,
-    (128, 4, 16, 2, False): 255,
-    (256, 2, 16, 4, False): 212,
-    (128, 2, 4, 8, False): 215,
-    (128, 2, 8, 4, False): 214,
-    # Measured from the spill-free mixed-Trellis block-32 prefill kernel.
-    # FC2 keeps the paired-M8 schedule qualified by mixed_trellis.py.
-    (256, 2, 8, 8, False): 175,
-    (256, 3, 16, 4, False): 249,
-    # Block-48 is already above the one-CTA/SM register threshold at block-32.
-    # Use the architectural cap until it has its own measured resource entry;
-    # both values produce the same one-CTA/SM launch contract.
-    (256, 3, 8, 8, False): 255,
-    (128, 3, 4, 8, False): 249,
-    (128, 3, 8, 4, False): 250,
-    (256, 4, 16, 4, False): 255,
-    # Measured by the mixed-Trellis block-64 qualification gate. This is the
-    # stock one-grid prefill tile geometry (N=128, K=128) with four 16-row
-    # route blocks per CTA. Keeping the measured entry permits block-64
-    # routing without changing the K3/K4 accumulation geometry.
-    (256, 4, 8, 8, False): 255,
-    (128, 4, 4, 8, False): 255,
-    (128, 4, 8, 4, False): 255,
-}
-
 # Unmeasured specializations fall back to the packed table (a conservative
 # upper bound).
 _SMALL_BATCH_TILE_CONFIGS = (
@@ -536,36 +493,6 @@ def _normalize_activation_swiglu_params(
     )
 
 
-def _w4a16_num_regs(
-    *,
-    cta_threads: int,
-    cta_m_blocks: int,
-    cta_n_blocks: int,
-    cta_k_blocks: int,
-    uses_m_block_8: bool,
-    weight_layout: str = "packed",
-) -> int:
-    key = (
-        int(cta_threads),
-        int(cta_m_blocks),
-        int(cta_n_blocks),
-        int(cta_k_blocks),
-        bool(uses_m_block_8),
-    )
-    if weight_layout in BLOCK_CODECS:
-        if uses_m_block_8 and (
-            cta_threads == 256 or (cta_n_blocks == 4 and cta_k_blocks == 8)
-        ):
-            return 128
-        return 255
-    try:
-        return _W4A16_REGS_SM121[key]
-    except KeyError as exc:
-        raise ValueError(
-            f"missing W4A16 register count for NVFP4 BF16 specialization {key}"
-        ) from exc
-
-
 def _iq2_xs_stage_bytes(tile_k: int, tile_n: int, codec: str = "iq2_xs") -> int:
     return (
         tile_k * tile_n // block_codec(codec).pack_factor
@@ -606,22 +533,6 @@ def _w4a16_pipeline_stages(
         # Three stages leave room for two resident CTAs per SM.
         return 3
     return _STAGES
-
-
-def _reduction_shared_bytes(tile_n: int, tile_k: int, uses_m_block_8: bool) -> int:
-    """Extent of the FP32 stores in the CTA partial reduction.
-
-    M8 uses four vec4 stores with a two-vector stride; larger M uses eight
-    contiguous vec4 stores. The K128 first pass also uses a second row eight
-    strides away. This is larger than the dense BF16 output tile and may
-    extend into the dead activation staging region.
-    It must never overlap a codec LUT appended after the GEMM's shared region.
-    """
-    reduction_rows = int(tile_k) // 64
-    if reduction_rows == 0:
-        return 0
-    vectors = (7 if uses_m_block_8 else 8) + (8 if reduction_rows == 2 else 0)
-    return (int(tile_n) // 2) * vectors * 16
 
 
 def _shared_memory_footprint(

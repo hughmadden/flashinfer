@@ -298,12 +298,12 @@ def test_trellis_dense_cuda_graph_replay_is_stable() -> None:
     x = torch.randn((m, features), dtype=torch.float16, device=device)
     output = torch.empty_like(x)
     gemm_output = torch.empty_like(x)
-    rotated_f16 = torch.empty_like(x)
+    rotated_compute = torch.empty_like(x)
     c_tmp = torch.empty((1 << 20,), dtype=torch.float32, device=device)
     kwargs = {
         "output": output,
         "gemm_output": gemm_output,
-        "rotated_f16": rotated_f16,
+        "rotated_compute": rotated_compute,
     }
     with _prepared_trellis(x, weight, c_tmp=c_tmp, **kwargs) as (plan, session, result):
         expected = trellis_linear.run(x, plan=plan, **kwargs).clone()

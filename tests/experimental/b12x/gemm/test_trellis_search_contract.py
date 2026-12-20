@@ -10,6 +10,7 @@ from b12x.gemm.trellis_linear._tuning import (
     TrellisConfig,
     TrellisQuery,
     _shared_memory_bytes,
+    _sm120_underfill_streamk_default,
 )
 from b12x.moe._shared.kernels.w4a16.kernel.gemm import W4A16GemmKernel
 from b12x.preparation import DeviceIdentity
@@ -258,12 +259,12 @@ def test_sm121_wide_multiwave_defaults_valid_and_in_choices_across_rates(
                 assert choices == {default}
 
 
-@pytest.mark.parametrize("non_sm121", (DEVICE, SM120_84_DEVICE, SM103_DEVICE))
+@pytest.mark.parametrize("non_sm120", (SM103_DEVICE,))
 @pytest.mark.parametrize("out_features", (1024, 2048, 4096, 6144, 8192, 14336, 18432))
 @pytest.mark.parametrize("rows", (1, 16, 64, 128))
-def test_non_sm121_defaults_preserved(non_sm121, out_features, rows):
+def test_non_sm121_defaults_preserved(non_sm120, out_features, rows):
     q = query(max_rows=rows, in_features=4096, out_features=out_features, bits=4)
-    default = TUNING.default_config(q, non_sm121)
+    default = TUNING.default_config(q, non_sm120)
     assert (default.block_rows, default.tile_k, default.tile_n) == (64, 64, 256)
     assert TUNING.candidate_contract_version == 5
 
@@ -434,9 +435,7 @@ def test_sm121_defensive_sm_count_guard(bad_sm_count):
     assert _sm121_wave_filling_default(q, bad_device) is None
 
 
-@pytest.mark.parametrize(
-    "non_sm121", (DEVICE, SM120_84_DEVICE, SM103_DEVICE, SM89_DEVICE)
-)
+@pytest.mark.parametrize("non_sm120", (SM103_DEVICE, SM89_DEVICE))
 @pytest.mark.parametrize(
     ("max_rows", "in_features", "out_features", "bits", "expected"),
     [
@@ -450,8 +449,8 @@ def test_sm121_defensive_sm_count_guard(bad_sm_count):
         (128, 4096, 3968, 4, (64, 64, 128)),
     ],
 )
-def test_non_sm121_prefill_and_midbatch_defaults_unchanged(
-    non_sm121, max_rows, in_features, out_features, bits, expected
+def test_non_sm120_prefill_and_midbatch_defaults_unchanged(
+    non_sm120, max_rows, in_features, out_features, bits, expected
 ):
     q = query(
         max_rows=max_rows,
@@ -459,7 +458,40 @@ def test_non_sm121_prefill_and_midbatch_defaults_unchanged(
         out_features=out_features,
         bits=bits,
     )
-    default = TUNING.default_config(q, non_sm121)
+    default = TUNING.default_config(q, non_sm120)
+    assert (default.block_rows, default.tile_k, default.tile_n) == expected
+
+
+@pytest.mark.parametrize("sm120", (DEVICE, SM120_84_DEVICE))
+@pytest.mark.parametrize(
+    ("max_rows", "in_features", "out_features", "bits", "expected_120", "expected_84"),
+    [
+        (192, 5120, 256, 4, (64, 128, 64), (64, 128, 64)),
+        (192, 5120, 1536, 4, (64, 128, 64), (64, 128, 64)),
+        (256, 7168, 7168, 4, (64, 64, 256), (64, 64, 256)),
+        (96, 4096, 9216, 4, (64, 64, 256), (64, 64, 256)),
+        (128, 4096, 9216, 4, (64, 64, 256), (64, 64, 256)),
+        (96, 4096, 3968, 4, (64, 128, 64), (64, 64, 128)),
+        (128, 4096, 3968, 4, (64, 128, 64), (64, 64, 128)),
+    ],
+)
+def test_sm120_prefill_and_midbatch_defaults(
+    sm120,
+    max_rows,
+    in_features,
+    out_features,
+    bits,
+    expected_120,
+    expected_84,
+):
+    q = query(
+        max_rows=max_rows,
+        in_features=in_features,
+        out_features=out_features,
+        bits=bits,
+    )
+    default = TUNING.default_config(q, sm120)
+    expected = expected_120 if sm120 is DEVICE else expected_84
     assert (default.block_rows, default.tile_k, default.tile_n) == expected
 
 
@@ -516,13 +548,34 @@ def test_sm121_and_non_sm121_fuzz_sweep_validity_and_reachability():
                     replace(q, autotune_effort="default"), SM121_DEVICE
                 )
                 assert sm121_default in {cfg for _, cfg in default_plan.candidates}
-                for non_sm121 in (DEVICE, SM103_DEVICE, SM89_DEVICE):
+                for non_sm120 in (SM103_DEVICE, SM89_DEVICE):
                     br, (tk, tn) = _trellis256_dense_launch_geometry(
                         size_m=max_rows,
                         size_k=in_features,
                         size_n=out_features,
-                        sms=non_sm121.sm_count,
+                        sms=non_sm120.sm_count,
                     )
-                    assert TUNING.default_config(q, non_sm121) == TrellisConfig(
+                    assert TUNING.default_config(q, non_sm120) == TrellisConfig(
                         backend="cutedsl", block_rows=br, tile_k=tk, tile_n=tn
                     )
+                sm120_default = TUNING.default_config(q, DEVICE)
+                TUNING.validate_config(q, sm120_default, DEVICE)
+                if max_rows > 64:
+                    underfill = _sm120_underfill_streamk_default(q, DEVICE)
+                    if underfill is not None:
+                        assert sm120_default == underfill
+                    else:
+                        br, (tk, tn) = _trellis256_dense_launch_geometry(
+                            size_m=max_rows,
+                            size_k=in_features,
+                            size_n=out_features,
+                            sms=DEVICE.sm_count,
+                        )
+                        assert sm120_default == TrellisConfig(
+                            backend="cutedsl", block_rows=br, tile_k=tk, tile_n=tn
+                        )
+                else:
+                    expected_rows = next(
+                        rows for rows in (16, 32, 48, 64) if max_rows <= rows
+                    )
+                    assert sm120_default.block_rows == expected_rows

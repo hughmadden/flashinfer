@@ -199,6 +199,7 @@ class W4A16GemmKernel:
         skip_empty_m_blocks: bool | None = None,
         small_m_occupancy: int | None = None,
         csf_inline_scales: bool = False,
+        multi_a_n_bounds: tuple[int, ...] = (),
     ):
         if element_dtype not in {"bf16", "fp16"}:
             raise ValueError(f"unsupported element_dtype {element_dtype!r}")
@@ -529,6 +530,41 @@ class W4A16GemmKernel:
         self.route_major_a = bool(route_major_a)
         if self.route_major_a and not self.dual_a:
             raise ValueError("route_major_a requires the exact dual-A FC1 path")
+        if isinstance(multi_a_n_bounds, (tuple, list)):
+            if any(type(b) is not int for b in multi_a_n_bounds):
+                raise TypeError("multi_a_n_bounds must contain only integers")
+            multi_a_n_bounds = tuple(multi_a_n_bounds)
+        else:
+            raise TypeError("multi_a_n_bounds must be a tuple of integers")
+        if multi_a_n_bounds:
+            if (
+                not self.dense_route_fast_path
+                or not self.weight_layout_trellis256
+                or self.w13_layout != "packed"
+                or self.dual_a
+            ):
+                raise ValueError(
+                    "multi_a_n_bounds requires dense_route_fast_path=True, "
+                    "weight_layout='trellis_t256', w13_layout='packed', and not dual_a"
+                )
+            prev_bound = 0
+            for bound in multi_a_n_bounds:
+                if bound <= prev_bound or bound >= self.size_n:
+                    raise ValueError(
+                        "multi_a_n_bounds must be strictly increasing with "
+                        f"0 < b < size_n ({self.size_n}), got {multi_a_n_bounds}"
+                    )
+                if bound % self.tile_n != 0:
+                    raise ValueError(
+                        "multi_a_n_bounds entries must be divisible by tile_n "
+                        f"({self.tile_n}), got {multi_a_n_bounds}"
+                    )
+                prev_bound = bound
+        self.multi_a_n_bounds: tuple[int, ...] = multi_a_n_bounds
+        self.multi_a_tile_bounds: tuple[int, ...] = tuple(
+            bound // self.tile_n for bound in multi_a_n_bounds
+        )
+        self.multi_a_count: int = len(self.multi_a_tile_bounds) + 1
         self.fused_topk_sum = bool(fused_topk_sum)
         self.fused_sum_fp32 = bool(fused_sum_fp32)
         self.fused_sum_router_weights_fp32 = bool(fused_sum_fp32 and _FP32_TOPK_WEIGHTS)
@@ -793,6 +829,7 @@ class W4A16GemmKernel:
             self.trellis_direct_lut,
             self.small_m_splitk,
             self.skip_empty_m_blocks,
+            self.multi_a_tile_bounds,
         )
 
     @cute.jit
@@ -959,7 +996,9 @@ class W4A16GemmKernel:
     ):
         a_bf16_flat = cute.make_tensor(
             a_bf16_ptr,
-            layout=cute.make_layout((active_m * Int32(self.size_k),), stride=(1,)),
+            layout=cute.make_layout(
+                (active_m * Int32(self.multi_a_count * self.size_k),), stride=(1,)
+            ),
         )
         a_alt_bf16_flat = cute.make_tensor(
             a_alt_bf16_ptr,
@@ -1431,6 +1470,7 @@ class W4A16GemmKernel:
         smem_base: Int32,
         tid: Int32,
         route_block_idx: Int32,
+        output_n_tile: Int32,
         global_scale_f32: cutlass.Float32,
         active_size_m: Int32,
     ) -> Int32:
@@ -1447,9 +1487,20 @@ class W4A16GemmKernel:
                     smem_base + Int32(self.sh_route_off * 16) + tid * Int32(4),
                     row,
                 )
+                rd_row = row
+                if cutlass.const_expr(len(self.multi_a_tile_bounds) > 0):
+                    a_slice = Int32(0)
+                    for bound_idx in cutlass.range_constexpr(
+                        len(self.multi_a_tile_bounds)
+                    ):
+                        if output_n_tile >= Int32(
+                            self.multi_a_tile_bounds[bound_idx]
+                        ):
+                            a_slice += Int32(1)
+                    rd_row = row + a_slice * active_size_m
                 st_shared_i32(
                     smem_base + Int32(self.sh_rd_route_off * 16) + tid * Int32(4),
-                    row,
+                    rd_row,
                 )
             cute.arch.sync_threads()
             return valid_rows
@@ -1800,6 +1851,7 @@ class W4A16GemmKernel:
             smem_base,
             tid,
             route_block_idx,
+            output_n_tile,
             global_scale_f32,
             active_size_m,
         )

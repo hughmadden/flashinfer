@@ -7,19 +7,45 @@ from typing import Optional
 import torch
 
 from ..._lib.gating import default_is_supported
-from b12x.moe._shared.kernels.w4a16.kernel.execution import clear_w4a16_kernel_cache
-from ...moe._shared.kernels.w4a16.prepare import (
-    PreparedTrellis256DenseWeight,
-    prepare_trellis256_dense_weight,
-    prepare_trellis256_pair_dense_weight,
-)
 from ...preparation import Plan
 from ...preparation.types import require_prepared
 from . import META
-from ._preparation import plan, query_from_weight
+from ._hadamard import (
+    hadamard_128,
+    hadamard_128_multi_pre,
+    hadamard_128_multi_pre_ref,
+    hadamard_128_post_split,
+    hadamard_128_post_split_ref,
+    hadamard_128_ref,
+    hadamard_128_swiglu_pre,
+    hadamard_128_swiglu_pre_ref,
+)
 from ._tuning import TrellisQuery
 
-PreparedWeight = PreparedTrellis256DenseWeight
+
+def __getattr__(name):
+    if name == "PreparedWeight":
+        from ...moe._shared.kernels.w4a16.prepare import (
+            PreparedTrellis256DenseWeight,
+        )
+
+        globals()["PreparedWeight"] = PreparedTrellis256DenseWeight
+        return PreparedTrellis256DenseWeight
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def query_from_weight(*args, **kwargs):
+    """Describe every fixed dense-Trellis execution semantic before preparation."""
+    from ._preparation import query_from_weight as _impl
+
+    return _impl(*args, **kwargs)
+
+
+def plan(*args, **kwargs):
+    """Declare an exact-M Trellis plan; all code is loaded by the session."""
+    from ._preparation import plan as _impl
+
+    return _impl(*args, **kwargs)
 
 
 def prepare_weight(
@@ -33,8 +59,11 @@ def prepare_weight(
     codebook: Optional[str | int] = None,
     params_dtype: torch.dtype = torch.float16,
     dummy_scale: Optional[torch.Tensor] = None,
+    suh_down: Optional[torch.Tensor] = None,
 ) -> PreparedWeight:
     """Validate one native EXL3 dense weight and retain zero-copy views."""
+    from ...moe._shared.kernels.w4a16.prepare import prepare_trellis256_dense_weight
+
     return prepare_trellis256_dense_weight(
         trellis,
         suh,
@@ -45,6 +74,7 @@ def prepare_weight(
         codebook=codebook,
         params_dtype=params_dtype,
         dummy_scale=dummy_scale,
+        suh_down=suh_down,
     )
 
 
@@ -63,6 +93,10 @@ def prepare_pair_weight(
     dummy_scale: Optional[torch.Tensor] = None,
 ) -> PreparedWeight:
     """Prepare one compact TP12 P24/P33 pair for the SM12x decoder."""
+    from ...moe._shared.kernels.w4a16.prepare import (
+        prepare_trellis256_pair_dense_weight,
+    )
+
     return prepare_trellis256_pair_dense_weight(
         payload,
         suh,
@@ -82,14 +116,14 @@ def run(
     x: torch.Tensor,
     *,
     plan: Plan,
-    output: Optional[torch.Tensor] = None,
+    output: Optional[torch.Tensor | tuple[torch.Tensor, ...]] = None,
     gemm_output: Optional[torch.Tensor] = None,
     input_f16: Optional[torch.Tensor] = None,
     rotated_f16: Optional[torch.Tensor] = None,
     rotated_compute: Optional[torch.Tensor] = None,
     gemm_output_f16: Optional[torch.Tensor] = None,
     output_f16: Optional[torch.Tensor] = None,
-) -> torch.Tensor:
+) -> torch.Tensor | tuple[torch.Tensor, ...]:
     """Run a session-prepared exact-M Trellis declaration."""
     state = require_prepared(plan, "gemm.trellis_linear", x.device)
     return state.run(
@@ -111,6 +145,10 @@ def is_supported(device=None) -> bool:
 
 def clear_caches() -> None:
     """Clear unretained compiled W4A16 specializations."""
+    from b12x.moe._shared.kernels.w4a16.kernel.execution import (
+        clear_w4a16_kernel_cache,
+    )
+
     clear_w4a16_kernel_cache()
 
 

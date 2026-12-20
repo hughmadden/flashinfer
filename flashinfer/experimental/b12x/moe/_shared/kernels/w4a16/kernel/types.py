@@ -24,6 +24,8 @@ class W4A16GemmCompileResult:
     trellis_codebook: str = LUT_E4M3
     trellis_pair_kind: str | None = None
     trellis_rate_axis: str | None = None
+    schedule_whole_tiles: bool = False
+    multi_a_n_bounds: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)

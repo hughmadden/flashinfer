@@ -57,6 +57,10 @@ from b12x.moe._shared.kernels.w4a16.kernel.fused_launch import (
     compile_w4a16_fused_moe,
 )
 from b12x.moe._shared.kernels.w4a16.kernel.gemm_launch import _CACHE
+from b12x.moe._shared.kernels.w4a16.kernel.launch_geometry import (
+    _trellis256_dense_launch_geometry,
+    trellis256_dense_streamk_grid_x,
+)
 from b12x.moe._shared.kernels.w4a16.kernel.sum_launch import (
     _SUM_CACHE,
     _w4a16_topk_sum_launch_flat,
@@ -188,65 +192,25 @@ def _trellis256_dense_tile_config(size_k: int, size_n: int) -> tuple[int, int]:
     )
 
 
-def _trellis256_dense_launch_geometry(
-    *,
-    size_m: int,
-    size_k: int,
-    size_n: int,
-    sms: int,
-) -> tuple[int, tuple[int, int]]:
-    """Avoid short spill waves in the persistent dense-Trellis schedule.
-
-    A default M64/N256 launch can leave only a handful of CTAs in a second or
-    third SM wave. Narrow projections benefit from a smaller M tile, while wide
-    projections already expose enough N parallelism and only need N128 for a
-    two-wave spill. Past three waves the smaller tile's scheduler overhead costs
-    more than the remaining imbalance.
-    """
-    default = (64, (64, 256 if size_n % 256 == 0 else 128))
-    if size_n % 256 != 0 or sms <= 0:
-        return default
-    tasks = _covering_count(int(size_m), 64) * (int(size_n) // 256)
-    waves = _covering_count(tasks, int(sms))
-    if waves not in (2, 3):
-        return default
-    spill = tasks - (waves - 1) * int(sms)
-    if spill > max(16, int(sms) // 10):
-        return default
-    n_tiles_256 = int(size_n) // 256
-    if n_tiles_256 <= 32:
-        return (48, (64, 128 if waves == 2 else 256))
-    if waves == 2:
-        return (64, (64, 128))
-    if int(size_k) <= 4096:
-        return (48, (64, 256))
-    return default
-
-
 def _resolve_exl3_hadamard_128(hadamard_128):
-    if hadamard_128 is None:
-        try:
-            import exllamav3_ext
-        except ImportError as exc:
-            raise RuntimeError(
-                "run_trellis256_dense requires exllamav3_ext.had_r_128 for the "
-                "EXL3 input/output rotations"
-            ) from exc
-        hadamard_128 = exllamav3_ext.had_r_128
-    elif not callable(hadamard_128):
-        hadamard_128 = getattr(hadamard_128, "had_r_128", None)
-    if not callable(hadamard_128):
-        raise TypeError("hadamard_128 must be callable or expose had_r_128")
-    return hadamard_128
+    """Resolve an explicit rotation callable or default to native b12x.
+
+    No ``exllamav3_ext`` import is attempted unless callers pass that module or
+    its ``had_r_128`` explicitly.
+    """
+    from b12x.gemm.trellis_linear._hadamard import resolve_hadamard_128
+
+    return resolve_hadamard_128(hadamard_128)
 
 
 def _trellis_dense_buffer(
     name: str,
     buffer: torch.Tensor | None,
     *,
-    shape: tuple[int, int],
+    shape: tuple[int, ...],
     dtype: torch.dtype,
     device: torch.device,
+    accepted_shapes: tuple[tuple[int, ...], ...] | None = None,
 ) -> torch.Tensor:
     """Validate caller-owned dense scratch or allocate it before capture."""
     if buffer is None:
@@ -256,8 +220,9 @@ def _trellis_dense_buffer(
                 "provide caller-owned storage"
             )
         return torch.empty(shape, dtype=dtype, device=device)
+    valid_shapes = (shape,) if accepted_shapes is None else accepted_shapes
     if (
-        tuple(buffer.shape) != shape
+        tuple(buffer.shape) not in valid_shapes
         or buffer.dtype != dtype
         or buffer.device != device
         or not buffer.is_contiguous()
@@ -270,6 +235,13 @@ def _trellis_dense_buffer(
     return buffer
 
 
+def _trellis_split_widths(
+    size_n: int, multi_a_n_bounds: tuple[int, ...]
+) -> tuple[int, ...]:
+    edges = (0, *(int(b) for b in multi_a_n_bounds), int(size_n))
+    return tuple(edges[i + 1] - edges[i] for i in range(len(edges) - 1))
+
+
 def _run_trellis256_dense_current_device(
     x: torch.Tensor,
     prepared_dense,
@@ -277,7 +249,7 @@ def _run_trellis256_dense_current_device(
     launch: _W4A16GemmLaunch,
     execution_lut: torch.Tensor | None,
     grid_cap: int,
-    output: torch.Tensor | None = None,
+    output: torch.Tensor | tuple[torch.Tensor, ...] | None = None,
     gemm_output: torch.Tensor | None = None,
     input_f16: torch.Tensor | None = None,
     rotated_f16: torch.Tensor | None = None,
@@ -285,8 +257,12 @@ def _run_trellis256_dense_current_device(
     gemm_output_f16: torch.Tensor | None = None,
     output_f16: torch.Tensor | None = None,
     hadamard_128,
+    multi_a_n_bounds: tuple[int, ...] = (),
+    skip_input_hadamard: bool = False,
+    post_mode: str = "flat",
+    output_dtype: torch.dtype | None = None,
     stream: cuda.CUstream | None = None,
-) -> torch.Tensor:
+) -> torch.Tensor | tuple[torch.Tensor, ...]:
     """Run one native EXL3 linear on the already-selected CUDA device.
 
     This is a true dense entry: E=1 and contiguous row identities are synthesized
@@ -321,6 +297,13 @@ def _run_trellis256_dense_current_device(
     cutlass_dtype = (
         cutlass.Float16 if compute_dtype == torch.float16 else cutlass.BFloat16
     )
+    if post_mode not in ("flat", "split", "swiglu_pre"):
+        raise ValueError(
+            f"run_trellis256_dense post_mode must be 'flat', 'split', or 'swiglu_pre', got {post_mode!r}"
+        )
+    multi_a_n_bounds = tuple(int(b) for b in multi_a_n_bounds)
+    skip_input_hadamard = bool(skip_input_hadamard)
+    multi_a_count = len(multi_a_n_bounds) + 1
     if x.ndim != 2 or int(x.shape[0]) <= 0:
         raise ValueError(f"x must be a non-empty rank-2 tensor, got {tuple(x.shape)}")
     if x.dtype not in (torch.float16, torch.bfloat16):
@@ -335,15 +318,129 @@ def _run_trellis256_dense_current_device(
         )
     if prepared_dense.trellis.device != x.device:
         raise ValueError("x and prepared dense weight must be on the same CUDA device")
-    output = _trellis_dense_buffer(
-        "output",
-        output,
-        shape=(m, size_n),
-        dtype=x.dtype,
-        device=x.device,
-    )
+    if skip_input_hadamard:
+        if multi_a_n_bounds:
+            raise ValueError("skip_input_hadamard cannot be combined with multi_a_n_bounds")
+        if post_mode != "flat":
+            raise ValueError("skip_input_hadamard requires post_mode='flat'")
+        if x.dtype != compute_dtype:
+            raise TypeError(
+                f"skip_input_hadamard requires x.dtype ({x.dtype}) to match "
+                f"compute_dtype ({compute_dtype})"
+            )
+        if int(x.data_ptr()) % 16 != 0:
+            raise ValueError("skip_input_hadamard requires 16-byte-aligned x")
+    else:
+        if multi_a_count > 1:
+            if (
+                prepared_dense.suh.ndim != 2
+                or tuple(prepared_dense.suh.shape) != (multi_a_count, size_k)
+            ):
+                raise ValueError(
+                    f"multi-A Trellis requires suh shape {(multi_a_count, size_k)}, "
+                    f"got {tuple(prepared_dense.suh.shape)}"
+                )
+        elif (
+            prepared_dense.suh.ndim != 1
+            or tuple(prepared_dense.suh.shape) != (size_k,)
+        ):
+            raise ValueError(
+                f"single-A Trellis requires suh shape {(size_k,)}, "
+                f"got {tuple(prepared_dense.suh.shape)}"
+            )
+
+    if output_dtype is None:
+        resolved_output_dtype = (
+            compute_dtype if post_mode == "swiglu_pre" else x.dtype
+        )
+    else:
+        if output_dtype not in (torch.float16, torch.bfloat16):
+            raise TypeError(f"output_dtype must be fp16 or bf16, got {output_dtype}")
+        resolved_output_dtype = output_dtype
+
+    if post_mode == "flat":
+        output = _trellis_dense_buffer(
+            "output",
+            output,
+            shape=(m, size_n),
+            dtype=resolved_output_dtype,
+            device=x.device,
+        )
+    elif post_mode == "split":
+        if not multi_a_n_bounds:
+            raise ValueError("post_mode='split' requires non-empty multi_a_n_bounds")
+        split_widths = _trellis_split_widths(size_n, multi_a_n_bounds)
+        if len(split_widths) not in (2, 3) or any(
+            w <= 0 or w % 128 != 0 for w in split_widths
+        ):
+            raise ValueError(
+                f"post_mode='split' requires 2 or 3 positive 128-aligned widths, got {split_widths}"
+            )
+        if output is None:
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError(
+                    "Trellis dense split outputs are not initialized for CUDA graph "
+                    "capture; provide caller-owned storage"
+                )
+            output = tuple(
+                torch.empty((m, w), dtype=resolved_output_dtype, device=x.device)
+                for w in split_widths
+            )
+        else:
+            if not isinstance(output, (tuple, list)) or len(output) != len(
+                split_widths
+            ):
+                raise ValueError(
+                    f"post_mode='split' requires {len(split_widths)} output tensors"
+                )
+            output = tuple(
+                _trellis_dense_buffer(
+                    f"output[{idx}]",
+                    out_tensor,
+                    shape=(m, w),
+                    dtype=resolved_output_dtype,
+                    device=x.device,
+                )
+                for idx, (out_tensor, w) in enumerate(zip(output, split_widths))
+            )
+            spans = [
+                (int(t.data_ptr()), int(t.data_ptr()) + t.numel() * t.element_size())
+                for t in output
+                if t.numel() > 0
+            ]
+            for i in range(len(spans)):
+                s0, e0 = spans[i]
+                for j in range(i + 1, len(spans)):
+                    s1, e1 = spans[j]
+                    if s0 < e1 and s1 < e0:
+                        raise ValueError(
+                            f"post_mode='split' outputs {i} and {j} must not overlap in storage"
+                        )
+    else:  # post_mode == "swiglu_pre"
+        if size_n % 256 != 0:
+            raise ValueError(
+                f"post_mode='swiglu_pre' requires out_features divisible by 256, got {size_n}"
+            )
+        intermediate = size_n // 2
+        suh_down = getattr(prepared_dense, "suh_down", None)
+        if suh_down is None or tuple(suh_down.shape) != (intermediate,):
+            raise ValueError(
+                "post_mode='swiglu_pre' requires prepared_dense.suh_down with shape "
+                f"{(intermediate,)}"
+            )
+        output = _trellis_dense_buffer(
+            "output",
+            output,
+            shape=(m, intermediate),
+            dtype=resolved_output_dtype,
+            device=x.device,
+        )
+
     if not callable(hadamard_128):
         raise TypeError("prepared Trellis transform must be callable")
+    supports_mixed_dtype = bool(
+        getattr(hadamard_128, "supports_mixed_dtype", False)
+    )
 
     gemm_output = _trellis_dense_buffer(
         "gemm_output",
@@ -352,37 +449,101 @@ def _run_trellis256_dense_current_device(
         dtype=compute_dtype,
         device=x.device,
     )
-    if x.dtype == torch.float16:
-        x_f16 = x
-    else:
-        input_f16 = _trellis_dense_buffer(
-            "input_f16",
-            input_f16,
-            shape=(m, size_k),
-            dtype=torch.float16,
+    if skip_input_hadamard:
+        gemm_a = x
+    elif multi_a_count > 1:
+        rotated_compute = _trellis_dense_buffer(
+            "rotated_compute",
+            rotated_compute,
+            shape=(multi_a_count * m, size_k),
+            dtype=compute_dtype,
             device=x.device,
+            accepted_shapes=(
+                (multi_a_count * m, size_k),
+                (multi_a_count, m, size_k),
+            ),
         )
-        input_f16.copy_(x)
-        x_f16 = input_f16
-    rotated_f16 = _trellis_dense_buffer(
-        "rotated_f16",
-        rotated_f16,
-        shape=(m, size_k),
-        dtype=torch.float16,
-        device=x.device,
-    )
-    hadamard_128(x_f16, rotated_f16, prepared_dense.suh, None, 1.0)
-    if compute_dtype == torch.float16:
-        rotated_compute = rotated_f16
-    else:
+        multi_pre_fn = getattr(hadamard_128, "multi_pre", None)
+        if callable(multi_pre_fn):
+            multi_pre_fn(x, rotated_compute, prepared_dense.suh, 1.0)
+        elif getattr(hadamard_128, "__b12x_native_hadamard__", False):
+            from b12x.gemm.trellis_linear._hadamard import hadamard_128_multi_pre
+
+            hadamard_128_multi_pre(x, rotated_compute, prepared_dense.suh, 1.0)
+        elif supports_mixed_dtype:
+            rot_view = rotated_compute.view(multi_a_count, m, size_k)
+            for s in range(multi_a_count):
+                hadamard_128(x, rot_view[s], prepared_dense.suh[s], None, 1.0)
+        else:
+            if x.dtype == torch.float16:
+                x_f16 = x
+            else:
+                input_f16 = _trellis_dense_buffer(
+                    "input_f16",
+                    input_f16,
+                    shape=(m, size_k),
+                    dtype=torch.float16,
+                    device=x.device,
+                )
+                input_f16.copy_(x)
+                x_f16 = input_f16
+            rotated_f16 = _trellis_dense_buffer(
+                "rotated_f16",
+                rotated_f16,
+                shape=(m, size_k),
+                dtype=torch.float16,
+                device=x.device,
+            )
+            rot_view = rotated_compute.view(multi_a_count, m, size_k)
+            for s in range(multi_a_count):
+                hadamard_128(x_f16, rotated_f16, prepared_dense.suh[s], None, 1.0)
+                rot_view[s].copy_(rotated_f16)
+        gemm_a = rotated_compute
+    elif supports_mixed_dtype:
+        # Native fused transform: read x directly in its input dtype and write
+        # the compute dtype, skipping input_f16/rotated_f16 entirely.
         rotated_compute = _trellis_dense_buffer(
             "rotated_compute",
             rotated_compute,
             shape=(m, size_k),
-            dtype=torch.bfloat16,
+            dtype=compute_dtype,
             device=x.device,
         )
-        rotated_compute.copy_(rotated_f16)
+        hadamard_128(x, rotated_compute, prepared_dense.suh, None, 1.0)
+        gemm_a = rotated_compute
+    else:
+        if x.dtype == torch.float16:
+            x_f16 = x
+        else:
+            input_f16 = _trellis_dense_buffer(
+                "input_f16",
+                input_f16,
+                shape=(m, size_k),
+                dtype=torch.float16,
+                device=x.device,
+            )
+            input_f16.copy_(x)
+            x_f16 = input_f16
+        rotated_f16 = _trellis_dense_buffer(
+            "rotated_f16",
+            rotated_f16,
+            shape=(m, size_k),
+            dtype=torch.float16,
+            device=x.device,
+        )
+        hadamard_128(x_f16, rotated_f16, prepared_dense.suh, None, 1.0)
+        if compute_dtype == torch.float16:
+            rotated_compute = rotated_f16
+        else:
+            rotated_compute = _trellis_dense_buffer(
+                "rotated_compute",
+                rotated_compute,
+                shape=(m, size_k),
+                dtype=torch.bfloat16,
+                device=x.device,
+            )
+            rotated_compute.copy_(rotated_f16)
+        gemm_a = rotated_compute
 
     if int(launch.kernel.moe_block_size) <= 0:
         raise ValueError("prepared Trellis launch has invalid block-row geometry")
@@ -395,16 +556,33 @@ def _run_trellis256_dense_current_device(
         launch.kernel.trellis_codebook,
         launch.kernel.trellis_pair_kind,
         launch.kernel.trellis_rate_axis,
+        getattr(launch.kernel, "multi_a_n_bounds", ()),
     ) != (
         trellis_bits,
         trellis_codebook,
         trellis_pair_kind,
         trellis_rate_axis,
+        multi_a_n_bounds,
     ):
         raise ValueError("prepared Trellis launcher metadata differs from the weight")
     tile_n = int(launch.kernel.tile_n)
+    tile_k = int(launch.kernel.tile_k)
     n_tiles = size_n // tile_n
-    grid_x = min(int(grid_cap), max(route_blocks * n_tiles, 1))
+    k_tiles = (size_k + tile_k - 1) // tile_k
+    grid_x = trellis256_dense_streamk_grid_x(
+        route_blocks=route_blocks,
+        n_tiles=n_tiles,
+        k_tiles=k_tiles,
+        grid_cap=int(grid_cap),
+        schedule_whole_tiles=bool(
+            getattr(launch.kernel, "schedule_whole_tiles", True)
+        ),
+        moe_block_size=moe_block_size,
+        tile_n=tile_n,
+        trellis_pair_kind=trellis_pair_kind,
+        lock_capacity=int(prepared_dense.workspace.numel()),
+        c_tmp_elements=int(launch.c_tmp.numel()),
+    )
     if codebook_requires_lut(trellis_codebook) and execution_lut is None:
         raise ValueError("prepared Trellis decoder is missing its execution LUT")
     stream = current_cuda_stream() if stream is None else stream
@@ -412,13 +590,13 @@ def _run_trellis256_dense_current_device(
     launch.kernel.compiled(
         make_ptr(
             cutlass_dtype,
-            rotated_compute.data_ptr(),
+            gemm_a.data_ptr(),
             cute.AddressSpace.gmem,
             assumed_align=16,
         ),
         make_ptr(
             cutlass_dtype,
-            rotated_compute.data_ptr(),
+            gemm_a.data_ptr(),
             cute.AddressSpace.gmem,
             assumed_align=16,
         ),
@@ -444,30 +622,126 @@ def _run_trellis256_dense_current_device(
         stream,
     )
 
-    if compute_dtype == torch.float16:
-        gemm_f16 = gemm_output
+    if post_mode == "split":
+        post_split_fn = getattr(hadamard_128, "post_split", None)
+        if callable(post_split_fn):
+            post_split_fn(gemm_output, output, prepared_dense.svh, 1.0)
+        elif getattr(hadamard_128, "__b12x_native_hadamard__", False):
+            from b12x.gemm.trellis_linear._hadamard import hadamard_128_post_split
+
+            hadamard_128_post_split(gemm_output, output, prepared_dense.svh, 1.0)
+        else:
+            offset = 0
+            for out_s in output:
+                width_s = int(out_s.shape[1])
+                gemm_slice = gemm_output[:, offset : offset + width_s].contiguous()
+                svh_slice = prepared_dense.svh[offset : offset + width_s]
+                if supports_mixed_dtype:
+                    hadamard_128(gemm_slice, out_s, None, svh_slice, 1.0)
+                else:
+                    gemm_f16 = (
+                        gemm_slice
+                        if compute_dtype == torch.float16
+                        else gemm_slice.to(torch.float16)
+                    )
+                    if out_s.dtype == torch.float16:
+                        hadamard_128(gemm_f16, out_s, None, svh_slice, 1.0)
+                    else:
+                        tmp_f16 = torch.empty_like(gemm_f16)
+                        hadamard_128(gemm_f16, tmp_f16, None, svh_slice, 1.0)
+                        out_s.copy_(tmp_f16)
+                offset += width_s
+    elif post_mode == "swiglu_pre":
+        intermediate = size_n // 2
+        svh_gate = prepared_dense.svh[:intermediate]
+        svh_up = prepared_dense.svh[intermediate:]
+        suh_down = prepared_dense.suh_down
+        swiglu_pre_fn = getattr(hadamard_128, "swiglu_pre", None)
+        if callable(swiglu_pre_fn):
+            swiglu_pre_fn(
+                gemm_output,
+                output,
+                svh_gate,
+                svh_up,
+                suh_down,
+                act_dtype=x.dtype,
+                scale=1.0,
+            )
+        elif getattr(hadamard_128, "__b12x_native_hadamard__", False):
+            from b12x.gemm.trellis_linear._hadamard import hadamard_128_swiglu_pre
+
+            hadamard_128_swiglu_pre(
+                gemm_output,
+                output,
+                svh_gate,
+                svh_up,
+                suh_down,
+                act_dtype=x.dtype,
+                scale=1.0,
+            )
+        else:
+            g_buf = torch.empty((m, intermediate), dtype=x.dtype, device=x.device)
+            u_buf = torch.empty((m, intermediate), dtype=x.dtype, device=x.device)
+            if supports_mixed_dtype:
+                hadamard_128(
+                    gemm_output[:, :intermediate].contiguous(),
+                    g_buf,
+                    None,
+                    svh_gate,
+                    1.0,
+                )
+                hadamard_128(
+                    gemm_output[:, intermediate:].contiguous(),
+                    u_buf,
+                    None,
+                    svh_up,
+                    1.0,
+                )
+                act = torch.nn.functional.silu(g_buf) * u_buf
+                hadamard_128(act, output, suh_down, None, 1.0)
+            else:
+                g_in = gemm_output[:, :intermediate].contiguous().to(torch.float16)
+                u_in = gemm_output[:, intermediate:].contiguous().to(torch.float16)
+                g_f16 = torch.empty_like(g_in)
+                u_f16 = torch.empty_like(u_in)
+                hadamard_128(g_in, g_f16, None, svh_gate, 1.0)
+                hadamard_128(u_in, u_f16, None, svh_up, 1.0)
+                act = (
+                    torch.nn.functional.silu(g_f16.to(x.dtype))
+                    * u_f16.to(x.dtype)
+                ).to(torch.float16)
+                rot_f16 = torch.empty_like(act)
+                hadamard_128(act, rot_f16, suh_down, None, 1.0)
+                output.copy_(rot_f16)
+    elif supports_mixed_dtype:
+        # Native fused transform: consume gemm_output in the compute dtype and
+        # emit output directly in output.dtype, skipping gemm_output_f16/output_f16.
+        hadamard_128(gemm_output, output, None, prepared_dense.svh, 1.0)
     else:
-        gemm_output_f16 = _trellis_dense_buffer(
-            "gemm_output_f16",
-            gemm_output_f16,
-            shape=(m, size_n),
-            dtype=torch.float16,
-            device=x.device,
-        )
-        gemm_output_f16.copy_(gemm_output)
-        gemm_f16 = gemm_output_f16
-    if output.dtype == torch.float16:
-        hadamard_128(gemm_f16, output, None, prepared_dense.svh, 1.0)
-    else:
-        output_f16 = _trellis_dense_buffer(
-            "output_f16",
-            output_f16,
-            shape=(m, size_n),
-            dtype=torch.float16,
-            device=x.device,
-        )
-        hadamard_128(gemm_f16, output_f16, None, prepared_dense.svh, 1.0)
-        output.copy_(output_f16)
+        if compute_dtype == torch.float16:
+            gemm_f16 = gemm_output
+        else:
+            gemm_output_f16 = _trellis_dense_buffer(
+                "gemm_output_f16",
+                gemm_output_f16,
+                shape=(m, size_n),
+                dtype=torch.float16,
+                device=x.device,
+            )
+            gemm_output_f16.copy_(gemm_output)
+            gemm_f16 = gemm_output_f16
+        if output.dtype == torch.float16:
+            hadamard_128(gemm_f16, output, None, prepared_dense.svh, 1.0)
+        else:
+            output_f16 = _trellis_dense_buffer(
+                "output_f16",
+                output_f16,
+                shape=(m, size_n),
+                dtype=torch.float16,
+                device=x.device,
+            )
+            hadamard_128(gemm_f16, output_f16, None, prepared_dense.svh, 1.0)
+            output.copy_(output_f16)
     return output
 
 
@@ -478,7 +752,7 @@ def run_trellis256_dense(
     launch: _W4A16GemmLaunch,
     execution_lut: torch.Tensor | None,
     grid_cap: int,
-    output: torch.Tensor | None = None,
+    output: torch.Tensor | tuple[torch.Tensor, ...] | None = None,
     gemm_output: torch.Tensor | None = None,
     input_f16: torch.Tensor | None = None,
     rotated_f16: torch.Tensor | None = None,
@@ -486,7 +760,11 @@ def run_trellis256_dense(
     gemm_output_f16: torch.Tensor | None = None,
     output_f16: torch.Tensor | None = None,
     hadamard_128,
-) -> torch.Tensor:
+    multi_a_n_bounds: tuple[int, ...] = (),
+    skip_input_hadamard: bool = False,
+    post_mode: str = "flat",
+    output_dtype: torch.dtype | None = None,
+) -> torch.Tensor | tuple[torch.Tensor, ...]:
     """Run a session-materialized native or compact P24/P33 EXL3 linear."""
     if not isinstance(x, torch.Tensor) or not x.is_cuda:
         raise ValueError("x must be a CUDA tensor")
@@ -505,6 +783,10 @@ def run_trellis256_dense(
             gemm_output_f16=gemm_output_f16,
             output_f16=output_f16,
             hadamard_128=hadamard_128,
+            multi_a_n_bounds=multi_a_n_bounds,
+            skip_input_hadamard=skip_input_hadamard,
+            post_mode=post_mode,
+            output_dtype=output_dtype,
             stream=None,
         )
 

@@ -15,6 +15,9 @@ from b12x.moe._shared.kernels.activations import (
     is_gated_moe_activation,
     normalize_moe_activation,
 )
+from b12x.moe._shared.kernels.w4a16.kernel.launch_geometry import (
+    packed_gemm_scratch_elements,
+)
 
 
 _W4A16_ALLOWED_ROUTED_SIZES = (8, 16, 32, 48, 64)
@@ -307,31 +310,6 @@ def max_w4a16_route_capacity(routed_rows: int, num_experts: int) -> tuple[int, i
             route_blocks, (slots + int(block_size) - 1) // int(block_size)
         )
     return max(route_slots, 1), max(route_blocks, 1)
-
-
-def packed_gemm_scratch_elements(
-    *,
-    size_n: int,
-    route_slots: int,
-    moe_block_size: int,
-    sms: int,
-    weight_layout: str = "packed",
-) -> int:
-    scratch_n = int(size_n)
-    if weight_layout == "modelopt":
-        # Native partials include masked columns; M8 also admits the N512 FC2 tile.
-        max_tile_n = 512 if int(moe_block_size) == 8 else 256
-        scratch_n = ((scratch_n + max_tile_n - 1) // max_tile_n) * max_tile_n
-    elements = min(
-        scratch_n * int(route_slots),
-        int(sms) * 4 * int(moe_block_size) * 256,
-    )
-    if moe_block_size == 8:
-        elements *= 2
-        if weight_layout in BLOCK_CODECS:
-            # Parallel split-K retains one M8 partial per resident CTA.
-            elements = max(elements, int(sms) * 2 * 8 * 256)
-    return max(elements, 1)
 
 
 def plan_w4a16_buffers(

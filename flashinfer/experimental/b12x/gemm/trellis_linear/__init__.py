@@ -27,6 +27,14 @@ META = OpMeta(
         "query_from_weight",
         "plan",
         "run",
+        "hadamard_128",
+        "hadamard_128_ref",
+        "hadamard_128_multi_pre",
+        "hadamard_128_multi_pre_ref",
+        "hadamard_128_post_split",
+        "hadamard_128_post_split_ref",
+        "hadamard_128_swiglu_pre",
+        "hadamard_128_swiglu_pre_ref",
         "is_supported",
         "clear_caches",
     ),
@@ -46,7 +54,10 @@ META = OpMeta(
     ),
     test_path="tests/experimental/b12x/gemm/test_trellis_linear.py",
     since="1.0.1",
-    notes="Trellis-coded dense W4A16 and direct E4M3-W4A8 linear.",
+    notes=(
+        "Trellis-coded dense W4A16 and direct E4M3-W4A8 linear with a native "
+        "mixed-dtype 128-point Hadamard rotation (no exllamav3_ext dependency)."
+    ),
 )
 
 if TYPE_CHECKING:
@@ -54,6 +65,14 @@ if TYPE_CHECKING:
         PreparedWeight,
         TrellisQuery,
         clear_caches,
+        hadamard_128,
+        hadamard_128_multi_pre,
+        hadamard_128_multi_pre_ref,
+        hadamard_128_post_split,
+        hadamard_128_post_split_ref,
+        hadamard_128_ref,
+        hadamard_128_swiglu_pre,
+        hadamard_128_swiglu_pre_ref,
         is_supported,
         plan,
         prepare_weight,

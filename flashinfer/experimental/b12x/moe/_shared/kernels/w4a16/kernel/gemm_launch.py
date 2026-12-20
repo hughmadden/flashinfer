@@ -60,6 +60,8 @@ def compile_w4a16_gemm(
     trellis_pair_kind: str | None = None,
     trellis_rate_axis: str | None = None,
     dense_route_fast_path: bool = False,
+    schedule_whole_tiles: bool | None = None,
+    multi_a_n_bounds: tuple[int, ...] = (),
 ) -> W4A16GemmCompileResult:
     scale_format = _normalize_scale_format(scale_format)
     cutlass_dtype = _cutlass_element_dtype(element_dtype)
@@ -67,6 +69,11 @@ def compile_w4a16_gemm(
         device = int(torch.cuda.current_device())
     else:
         device = None
+    resolved_schedule_whole_tiles = (
+        weight_layout == "trellis_t256"
+        if schedule_whole_tiles is None
+        else bool(schedule_whole_tiles)
+    )
     kernel = W4A16GemmKernel(
         size_m=size_m,
         size_n=size_n,
@@ -87,7 +94,8 @@ def compile_w4a16_gemm(
         trellis_pair_kind=trellis_pair_kind,
         trellis_rate_axis=trellis_rate_axis,
         dense_route_fast_path=bool(dense_route_fast_path),
-        schedule_whole_tiles=weight_layout == "trellis_t256",
+        schedule_whole_tiles=resolved_schedule_whole_tiles,
+        multi_a_n_bounds=multi_a_n_bounds,
     )
     compile_key = ("w4a16_gemm", kernel.__cache_key__)
     cache_key = (device, compile_key)
@@ -216,6 +224,8 @@ def compile_w4a16_gemm(
         trellis_codebook=str(trellis_codebook).lower(),
         trellis_pair_kind=trellis_pair_kind,
         trellis_rate_axis=trellis_rate_axis,
+        schedule_whole_tiles=resolved_schedule_whole_tiles,
+        multi_a_n_bounds=kernel.multi_a_n_bounds,
     )
     attach_programs(result, compiled)
     _CACHE[cache_key] = result
@@ -246,6 +256,7 @@ def _compile_w4a16_gemm_launch(
     trellis_pair_kind: str | None = None,
     trellis_rate_axis: str | None = None,
     dense_route_fast_path: bool = False,
+    multi_a_n_bounds: tuple[int, ...] = (),
     route_slots: int | None = None,
     force_tile_config: tuple[int, int] | None = None,
 ) -> _W4A16GemmLaunch:
@@ -304,6 +315,7 @@ def _compile_w4a16_gemm_launch(
         trellis_pair_kind=trellis_pair_kind,
         trellis_rate_axis=trellis_rate_axis,
         dense_route_fast_path=bool(dense_route_fast_path),
+        multi_a_n_bounds=multi_a_n_bounds,
     )
     if route_slots is None:
         if packed_route_indices is None:

@@ -23,6 +23,9 @@ from b12x.moe._shared.kernels.w4a16.host import (
     validate_activation,
     validate_w4a16_packed_inputs,
 )
+from b12x.moe._shared.kernels.w4a16.kernel.launch_geometry import (
+    w4a16_workspace_elements,
+)
 
 
 _PACKED_TILE_SIZE = 16
@@ -296,6 +299,11 @@ class PreparedTrellis256DenseWeight:
     trellis_pair_kind: str | None = None
     trellis_rate_axis: str | None = None
     mul1: torch.Tensor | None = None
+    suh_down: torch.Tensor | None = None
+
+    @property
+    def multi_a_count(self) -> int:
+        return int(self.suh.shape[0]) if self.suh.ndim == 2 else 1
 
 
 def _make_workspace(
@@ -307,7 +315,13 @@ def _make_workspace(
     props = torch.cuda.get_device_properties(device)
     sms = int(props.multi_processor_count)
     return torch.zeros(
-        (max(sms * int(max_blocks_per_sm) + 2, int(min_elements)),),
+        (
+            w4a16_workspace_elements(
+                sms,
+                max_blocks_per_sm=max_blocks_per_sm,
+                min_elements=min_elements,
+            ),
+        ),
         dtype=torch.int32,
         device=device,
     )
@@ -2107,6 +2121,7 @@ def prepare_trellis256_dense_weight(
     codebook: str | None = None,
     params_dtype: torch.dtype = torch.float16,
     dummy_scale: torch.Tensor | None = None,
+    suh_down: torch.Tensor | None = None,
 ) -> PreparedTrellis256DenseWeight:
     """Prepare one native trellis linear for the dense trellis256 entry point.
 
@@ -2154,23 +2169,65 @@ def prepare_trellis256_dense_weight(
         trellis_bits=trellis_bits,
         device=device,
     )
-    for name, scale, width in (
-        ("suh", suh, in_features),
-        ("svh", svh, out_features),
-    ):
-        if scale.device != device:
-            raise ValueError(f"trellis_t256 dense {name} must be on {device}")
-        if scale.dtype != torch.float16:
-            raise TypeError(
-                f"trellis_t256 dense {name} must be torch.float16, got {scale.dtype}"
-            )
-        if tuple(scale.shape) != (width,):
+    if suh.device != device:
+        raise ValueError(f"trellis_t256 dense suh must be on {device}")
+    if suh.dtype != torch.float16:
+        raise TypeError(
+            f"trellis_t256 dense suh must be torch.float16, got {suh.dtype}"
+        )
+    if suh.ndim == 1:
+        if tuple(suh.shape) != (in_features,):
             raise ValueError(
-                f"trellis_t256 dense {name} must have shape {(width,)}, "
-                f"got {tuple(scale.shape)}"
+                f"trellis_t256 dense suh must have shape {(in_features,)}, "
+                f"got {tuple(suh.shape)}"
             )
-        if not scale.is_contiguous():
-            raise ValueError(f"trellis_t256 dense {name} must be contiguous")
+    elif suh.ndim == 2:
+        if int(suh.shape[0]) not in (2, 3) or int(suh.shape[1]) != in_features:
+            raise ValueError(
+                "trellis_t256 dense multi-A suh must have shape "
+                f"(S, {in_features}) with S in (2, 3), got {tuple(suh.shape)}"
+            )
+    else:
+        raise ValueError(
+            f"trellis_t256 dense suh must have shape {(in_features,)} or "
+            f"(S, {in_features}) with S in (2, 3), got {tuple(suh.shape)}"
+        )
+    if not suh.is_contiguous():
+        raise ValueError("trellis_t256 dense suh must be contiguous")
+
+    if svh.device != device:
+        raise ValueError(f"trellis_t256 dense svh must be on {device}")
+    if svh.dtype != torch.float16:
+        raise TypeError(
+            f"trellis_t256 dense svh must be torch.float16, got {svh.dtype}"
+        )
+    if tuple(svh.shape) != (out_features,):
+        raise ValueError(
+            f"trellis_t256 dense svh must have shape {(out_features,)}, "
+            f"got {tuple(svh.shape)}"
+        )
+    if not svh.is_contiguous():
+        raise ValueError("trellis_t256 dense svh must be contiguous")
+
+    if suh_down is not None:
+        if out_features % 256 != 0:
+            raise ValueError(
+                "trellis_t256 dense suh_down requires out_features = 2 * I with "
+                f"I divisible by 128, got out_features={out_features}"
+            )
+        if suh_down.device != device:
+            raise ValueError(f"trellis_t256 dense suh_down must be on {device}")
+        if suh_down.dtype != torch.float16:
+            raise TypeError(
+                f"trellis_t256 dense suh_down must be torch.float16, got {suh_down.dtype}"
+            )
+        if tuple(suh_down.shape) != (out_features // 2,):
+            raise ValueError(
+                f"trellis_t256 dense suh_down must have shape {(out_features // 2,)}, "
+                f"got {tuple(suh_down.shape)}"
+            )
+        if not suh_down.is_contiguous():
+            raise ValueError("trellis_t256 dense suh_down must be contiguous")
     normalized_codebook = _trellis256_marker_codebook(
         mcg=mcg,
         mul1=mul1,
@@ -2211,6 +2268,7 @@ def prepare_trellis256_dense_weight(
         mcg=mcg,
         mul1=mul1,
         mul1_e4m3=mul1_e4m3,
+        suh_down=suh_down,
     )
 
 

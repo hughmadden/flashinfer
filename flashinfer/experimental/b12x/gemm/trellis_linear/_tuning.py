@@ -4,6 +4,16 @@ from dataclasses import asdict, dataclass, field, fields
 
 from b12x.preparation import Knob, ParameterBinding, ParameterSpace, TuningContract
 from b12x.preparation._efficiency import AutotuneEffort, capture_autotune_effort
+from b12x.moe._shared.kernels.w4a16.kernel.launch_geometry import (
+    _reduction_shared_bytes,
+    _trellis256_dense_launch_geometry,
+    _w4a16_num_regs,
+    packed_gemm_scratch_elements,
+    w4a16_workspace_elements,
+)
+
+
+_POST_MODES = ("flat", "split", "swiglu_pre")
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -28,12 +38,22 @@ class TrellisQuery:
     rotated_compute_provided: bool = False
     gemm_output_f16_provided: bool = False
     output_f16_provided: bool = False
+    multi_a_n_bounds: tuple[int, ...] = ()
+    skip_input_hadamard: bool = False
+    post_mode: str = "flat"
     autotune_effort: str = field(default_factory=capture_autotune_effort)
 
     def __post_init__(self):
         object.__setattr__(
             self, "autotune_effort", AutotuneEffort(self.autotune_effort).value
         )
+        bounds = self.multi_a_n_bounds
+        if isinstance(bounds, (list, tuple)):
+            if any(type(v) is not int for v in bounds):
+                raise TypeError("multi_a_n_bounds must contain only integers")
+            object.__setattr__(self, "multi_a_n_bounds", tuple(bounds))
+        else:
+            raise TypeError("multi_a_n_bounds must be a tuple of integers")
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -48,6 +68,10 @@ class TrellisConfig:
         return cls(**dict(payload))
 
 
+def _tile_n_divides_bounds(query: TrellisQuery, tile_n: int) -> bool:
+    return all(bound % tile_n == 0 for bound in query.multi_a_n_bounds)
+
+
 def validate_query(query):
     if (
         query.max_rows <= 0
@@ -56,10 +80,12 @@ def validate_query(query):
         or query.out_features % 128
         or query.input_dtype not in ("float16", "bfloat16")
         or query.compute_dtype not in ("float16", "bfloat16")
-        or query.output_dtype != query.input_dtype
+        or query.output_dtype not in ("float16", "bfloat16")
         or query.output_mode not in ("functional", "provided")
         or query.c_tmp_mode not in ("internal", "provided")
         or query.transform_mode not in ("extension", "supplied")
+        or query.post_mode not in _POST_MODES
+        or type(query.skip_input_hadamard) is not bool
         or any(
             type(value) is not bool
             for value in (
@@ -77,6 +103,72 @@ def validate_query(query):
             "Trellis plan requires positive BF16/FP16 rows, matching output dtype, "
             "128-aligned N/K, and supported output/workspace/transform semantics"
         )
+    if query.skip_input_hadamard:
+        if query.input_dtype != query.compute_dtype:
+            raise ValueError(
+                "skip_input_hadamard requires input_dtype to match compute_dtype"
+            )
+        if query.rotated_compute_provided:
+            raise ValueError(
+                "skip_input_hadamard=True cannot be combined with rotated_compute_provided=True"
+            )
+        if query.multi_a_n_bounds:
+            raise ValueError(
+                "skip_input_hadamard cannot be combined with multi_a_n_bounds"
+            )
+        if query.post_mode != "flat":
+            raise ValueError(
+                "skip_input_hadamard requires post_mode='flat'"
+            )
+    elif query.post_mode != "swiglu_pre" and query.output_dtype != query.input_dtype:
+        raise ValueError(
+            "Trellis plan requires output_dtype to match input_dtype unless "
+            "skip_input_hadamard=True or post_mode='swiglu_pre'"
+        )
+    if query.multi_a_n_bounds:
+        if query.weight_layout != "native":
+            raise ValueError(
+                "multi_a_n_bounds requires weight_layout='native'"
+            )
+        if len(query.multi_a_n_bounds) not in (1, 2):
+            raise ValueError(
+                "multi_a_n_bounds supports 2 or 3 slices (1 or 2 boundaries), "
+                f"got {query.multi_a_n_bounds}"
+            )
+        prev_bound = 0
+        for bound in query.multi_a_n_bounds:
+            if bound <= prev_bound or bound >= query.out_features:
+                raise ValueError(
+                    "multi_a_n_bounds must be strictly increasing with "
+                    f"0 < b < out_features ({query.out_features}), "
+                    f"got {query.multi_a_n_bounds}"
+                )
+            if bound % 128 != 0:
+                raise ValueError(
+                    "multi_a_n_bounds entries must be multiples of 128, "
+                    f"got {query.multi_a_n_bounds}"
+                )
+            prev_bound = bound
+    if query.post_mode == "split":
+        if not query.multi_a_n_bounds:
+            raise ValueError(
+                "post_mode='split' requires non-empty multi_a_n_bounds"
+            )
+    elif query.post_mode == "swiglu_pre":
+        if query.weight_layout != "native":
+            raise ValueError(
+                "post_mode='swiglu_pre' requires weight_layout='native'"
+            )
+        if query.out_features % 256 != 0:
+            raise ValueError(
+                "post_mode='swiglu_pre' requires out_features = 2 * I with I "
+                f"divisible by 128, got out_features={query.out_features}"
+            )
+        if query.multi_a_n_bounds not in ((), (query.out_features // 2,)):
+            raise ValueError(
+                "post_mode='swiglu_pre' requires multi_a_n_bounds to be () or "
+                f"({query.out_features // 2},), got {query.multi_a_n_bounds}"
+            )
     from b12x.moe._shared.trellis_codebooks import (
         normalize_codebook,
         validate_codebook_bits,
@@ -114,8 +206,6 @@ def validate_query(query):
 
 def _shared_memory_bytes(query, config):
     """Size the native dense allocation used by W4A16GemmKernel."""
-    from b12x.moe._shared.kernels.w4a16.kernel.config import _reduction_shared_bytes
-
     stages = 4
     rows = ((config.block_rows + 15) // 16) * 16
     bits = 4 if query.rate_axis == "k" else query.bits
@@ -134,10 +224,6 @@ def _shared_memory_bytes(query, config):
 
 
 def validate_config(query, config, device):
-    from b12x.moe._shared.kernels.w4a16.kernel.config import (
-        _w4a16_num_regs,
-    )
-
     if (
         not isinstance(config, TrellisConfig)
         or config.backend != "cutedsl"
@@ -154,6 +240,7 @@ def validate_config(query, config, device):
     if (
         query.out_features % config.tile_n
         or query.in_features % config.tile_k
+        or not _tile_n_divides_bounds(query, config.tile_n)
         or _shared_memory_bytes(query, config) > 101_376 - 512
     ):
         raise ValueError("native Trellis tile exceeds shape or shared-memory limits")
@@ -214,7 +301,10 @@ def _sm121_prefill_default(
     """
     base_tile_n = (
         256
-        if query.out_features % 256 == 0 or query.weight_layout.endswith("_n")
+        if (
+            (query.out_features % 256 == 0 and _tile_n_divides_bounds(query, 256))
+            or query.weight_layout.endswith("_n")
+        )
         else 128
     )
     base_tasks = ((query.max_rows + 63) // 64) * (query.out_features // base_tile_n)
@@ -250,6 +340,7 @@ def _sm121_prefill_default(
             return best[1]
     if (
         query.out_features % 256 == 0
+        and _tile_n_divides_bounds(query, 256)
         and 2 * sms < base_tasks <= 2 * sms + max(16, sms // 10)
         and ((query.max_rows + 47) // 48) * (query.out_features // 256) > 3 * sms
     ):
@@ -322,10 +413,14 @@ def _sm121_wave_filling_default(query: TrellisQuery, device) -> TrellisConfig | 
 
     # Paired N-axis layouts require out_features == 256 and already return via
     # the single-wave path above, so only unrestricted tile_n layouts reach here.
-    prefer_n128 = query.out_features % 256 != 0 or _better_wave_utilization(
-        wide_m_tiles * (query.out_features // 128),
-        wide_m_tiles * (query.out_features // 256),
-        sms,
+    prefer_n128 = (
+        query.out_features % 256 != 0
+        or not _tile_n_divides_bounds(query, 256)
+        or _better_wave_utilization(
+            wide_m_tiles * (query.out_features // 128),
+            wide_m_tiles * (query.out_features // 256),
+            sms,
+        )
     )
     if prefer_n128:
         # At 97..128 rows on narrow-to-medium N (3 * (N // 128) <= 4 * sms,
@@ -366,16 +461,208 @@ def _sm121_wave_filling_default(query: TrellisQuery, device) -> TrellisConfig | 
     return _first_valid_trellis_config(query, device, wide_block_rows, wide_tiles)
 
 
-def default_config(query, device):
-    from b12x.moe._shared.kernels.w4a16.kernel.execution import (
-        _trellis256_dense_launch_geometry,
+def _sm120_decode_default(query: TrellisQuery, device) -> TrellisConfig | None:
+    """Select the SM120 (188-SM) decode launch tile.
+
+    SM120 decode is weight-bandwidth bound. Use the smallest legal row tile
+    covering ``max_rows`` (never M8, so Stream-K uses the native M16 row path)
+    and narrow N tiles to expose enough mn-tiles across the full SM grid before
+    splitting K. Wide prefill keeps the high-throughput generic geometry.
+    """
+    sm_count = getattr(device, "sm_count", None)
+    if (
+        getattr(device, "compute_capability", None) != (12, 0)
+        or not isinstance(sm_count, int)
+        or isinstance(sm_count, bool)
+        or sm_count <= 0
+    ):
+        return None
+    if (
+        query.weight_layout != "native"
+        or query.pair_kind is not None
+        or query.rate_axis is not None
+        or query.max_rows > 64
+    ):
+        return None
+    block_rows = next(
+        rows for rows in (16, 32, 48, 64) if query.max_rows <= rows
+    )
+    sms = sm_count
+    out_features = query.out_features
+    if out_features % 64 == 0 and out_features // 64 <= 2 * sms:
+        tile_candidates: tuple[tuple[int, int], ...] = (
+            (128, 64),
+            (64, 128),
+            (64, 256),
+        )
+    elif out_features % 128 == 0 and out_features // 128 <= 2 * sms:
+        tile_candidates = ((64, 128), (64, 256), (128, 64))
+    else:
+        tile_candidates = ((64, 256), (64, 128), (128, 64))
+    return _first_valid_trellis_config(
+        query, device, block_rows, tile_candidates
     )
 
+
+def _sm120_midrow_streamk_geometry(
+    query: TrellisQuery, config, sm_count: int
+) -> tuple[int, int, int, int] | None:
+    """Return the expanding SM120 mid-row Stream-K geometry, if eligible.
+
+    The dedicated mid-row candidate covers native unpaired queries with
+    ``64 < max_rows <= 256`` using ``block_rows=64`` (route blocks 2..4),
+    ``tile_k=128`` and ``tile_n in {64, 128}``. Stream-K splits K only when
+    the candidate's whole-tile grid underfills the device, the K axis has
+    more than one tile, and both lock and c_tmp capacity cover every
+    ``global_mn_tiles`` slot. Otherwise the historical whole-tile schedule
+    remains in force.
+    """
+    if (
+        not isinstance(sm_count, int)
+        or isinstance(sm_count, bool)
+        or sm_count <= 0
+        or not (64 < query.max_rows <= 256)
+        or query.weight_layout != "native"
+        or query.pair_kind is not None
+        or query.rate_axis is not None
+    ):
+        return None
+    if (
+        int(config.block_rows) != 64
+        or int(config.tile_k) != 128
+        or int(config.tile_n) not in (64, 128)
+    ):
+        return None
+    if (
+        query.out_features % int(config.tile_n) != 0
+        or query.in_features % int(config.tile_k) != 0
+    ):
+        return None
+    route_blocks = (query.max_rows + config.block_rows - 1) // config.block_rows
+    if route_blocks not in (2, 3, 4):
+        return None
+    n_tiles = query.out_features // int(config.tile_n)
+    k_tiles = query.in_features // int(config.tile_k)
+    global_mn_tiles = route_blocks * n_tiles
+    if k_tiles <= 1 or global_mn_tiles >= sm_count:
+        return None
+    required_scratch = global_mn_tiles * int(config.block_rows) * int(config.tile_n)
+    c_tmp_elements = _c_tmp_elements(query, config, sm_count)
+    if c_tmp_elements < required_scratch:
+        return None
+    lock_capacity = w4a16_workspace_elements(
+        sm_count,
+        max_blocks_per_sm=4,
+        min_elements=query.out_features // 16,
+    )
+    if lock_capacity <= global_mn_tiles:
+        return None
+    return route_blocks, n_tiles, k_tiles, global_mn_tiles
+
+
+def _sm120_underfill_streamk_default(
+    query: TrellisQuery, device
+) -> TrellisConfig | None:
+    """Select an SM120 mid-row tile only when its whole-tile grid underfills.
+
+    ``64 < max_rows <= 256`` otherwise drops back to whole-tile scheduling
+    with only a handful of CTAs on a 188-SM GPU. Try the narrow N64 tile
+    first (it exposes the most mn-tiles and is legal for every rate), then
+    N128 (legal at lower bitrates where its larger shared-memory footprint
+    fits). Return ``None`` when neither candidate expands Stream-K or when
+    the shape is outside the mid-row native/unpaired contract.
+    """
+    sm_count = getattr(device, "sm_count", None)
+    if (
+        getattr(device, "compute_capability", None) != (12, 0)
+        or not isinstance(sm_count, int)
+        or isinstance(sm_count, bool)
+        or sm_count <= 0
+        or not (64 < query.max_rows <= 256)
+        or query.weight_layout != "native"
+        or query.pair_kind is not None
+        or query.rate_axis is not None
+    ):
+        return None
+    if query.in_features % 128 != 0 or query.out_features % 128 != 0:
+        return None
+    for tile_n in (64, 128):
+        if query.out_features % tile_n != 0:
+            continue
+        candidate = TrellisConfig(
+            backend="cutedsl",
+            block_rows=64,
+            tile_k=128,
+            tile_n=tile_n,
+        )
+        try:
+            validate_config(query, candidate, device)
+        except ValueError:
+            continue
+        if (
+            _sm120_midrow_streamk_geometry(query, candidate, sm_count)
+            is not None
+        ):
+            return candidate
+    return None
+
+
+def _sm120_streamk_schedule(
+    query: TrellisQuery,
+    config,
+    compute_capability,
+    sm_count: int = 188,
+) -> bool:
+    """Whether dense Trellis compiles an unpaird SM120 Stream-K schedule.
+
+    Decode (``max_rows <= 64``) keeps its existing M16+ Stream-K contract.
+    Mid-row queries (``64 < max_rows <= 256``) enable the split-K schedule
+    only for the dedicated underfilled-grid N64/N128 candidate, and only when
+    the candidate's whole-tile grid underfills ``sm_count`` with adequate
+    lock and c_tmp capacity. Pair-rate layouts, M8 configs, SM121 and prefill
+    retain their existing schedule exactly.
+    """
+    if (
+        compute_capability is None
+        or tuple(compute_capability) != (12, 0)
+        or query.weight_layout != "native"
+        or query.pair_kind is not None
+        or query.rate_axis is not None
+    ):
+        return False
+    if query.max_rows <= 64:
+        return int(config.block_rows) >= 16
+    if query.max_rows > 256:
+        return False
+    return (
+        _sm120_midrow_streamk_geometry(query, config, sm_count) is not None
+    )
+
+
+def _c_tmp_elements(query: TrellisQuery, config: TrellisConfig, sm_count: int) -> int:
+    route_slots = (
+        (query.max_rows + config.block_rows - 1) // config.block_rows
+    ) * config.block_rows
+    return packed_gemm_scratch_elements(
+        size_n=query.out_features,
+        route_slots=route_slots,
+        moe_block_size=config.block_rows,
+        sms=sm_count,
+    )
+
+
+def default_config(query, device):
     if device is None:
         raise ValueError("Trellis launch selection requires the device SM count")
     sm121_default = _sm121_wave_filling_default(query, device)
     if sm121_default is not None:
         return sm121_default
+    sm120_default = _sm120_decode_default(query, device)
+    if sm120_default is not None:
+        return sm120_default
+    sm120_underfill = _sm120_underfill_streamk_default(query, device)
+    if sm120_underfill is not None:
+        return sm120_underfill
     block_rows, (tile_k, tile_n) = _trellis256_dense_launch_geometry(
         size_m=query.max_rows,
         size_k=query.in_features,
@@ -384,9 +671,19 @@ def default_config(query, device):
     )
     if query.rate_axis == "n":
         tile_n = 256
-    return TrellisConfig(
+    candidate = TrellisConfig(
         backend="cutedsl", block_rows=block_rows, tile_k=tile_k, tile_n=tile_n
     )
+    if query.multi_a_n_bounds and not _tile_n_divides_bounds(query, tile_n):
+        fallback = _first_valid_trellis_config(
+            query,
+            device,
+            block_rows,
+            ((64, 128), (128, 64), (128, 128)),
+        )
+        if fallback is not None:
+            return fallback
+    return candidate
 
 
 def _validate_query(query, device) -> None:
@@ -405,10 +702,16 @@ def launch_options(query, config):
 def _tuning_parameters(query, device):
     # These axes are the native override domain; validate_config checks the
     # interdependent CTA-thread, register, shared-memory and packed-layout constraints.
+    base_tile_ns = (256,) if query.weight_layout.endswith("_n") else (64, 128, 256)
+    legal_tile_ns = (
+        tuple(tn for tn in base_tile_ns if _tile_n_divides_bounds(query, tn))
+        if query.multi_a_n_bounds
+        else base_tile_ns
+    )
     return ParameterSpace.create(
         TUNING.knobs,
         values={
-            "tile_n": (256,) if query.weight_layout.endswith("_n") else (64, 128, 256),
+            "tile_n": legal_tile_ns,
         },
         autotune_effort=query.autotune_effort,
     )
@@ -416,7 +719,7 @@ def _tuning_parameters(query, device):
 
 TUNING = TuningContract(
     component_id="gemm.trellis_linear",
-    query_schema_version=23,
+    query_schema_version=24,
     config_schema_version=22,
     semantic_version=1,
     query_fields=frozenset(field.name for field in fields(TrellisQuery)),
