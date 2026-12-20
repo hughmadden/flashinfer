@@ -85,65 +85,124 @@ def test_t076_sm89_router_threshold_sqrtsoftplus_parity(monkeypatch):
     os.environ.get("FLARE_RUN_CUDA_TESTS") != "1",
     reason="GPU-only cross-threshold router test; set FLARE_RUN_CUDA_TESTS=1 on an SM89 host",
 )
-def test_t076_gpu_router_cross_threshold_parity():
+def test_t076_gpu_router_cross_threshold_parity(monkeypatch):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available():
         pytest.skip("CUDA GPU required")
     if tuple(torch.cuda.get_device_capability()) != (8, 9):
         pytest.skip(f"SM89 required, found {torch.cuda.get_device_capability()}")
 
+    monkeypatch.delenv("B12X_SM89_W13C_ROUTE_TOPK_MIN_M", raising=False)
+    monkeypatch.delenv("B12X_SM89_W13C_ROUTE_TOPK", raising=False)
+    monkeypatch.delenv("B12X_MOE_SM89_W12C", raising=False)
+
     from b12x.moe import fused_moe
+    from b12x.moe._shared.kernels.route_topk_sm89 import Sm89RouteTopkLauncher
+    from b12x.moe.fused_moe import _preparation as prep
     from b12x.preparation import PreparationSession, PreparedCall
 
     device = torch.device("cuda", torch.cuda.current_device())
     E, K = 384, 6
-    gen = torch.Generator().manual_seed(1234)
-    bank = torch.randn((8, E), generator=gen, dtype=torch.float32).bfloat16().to(device)
-    # Row 0: exact near-ties at the top-6 cutoff (larger expert ID wins ties).
-    bank[0].fill_(-2.0)
-    bank[0, 10:18] = 1.0
-    # Row 1: one-ULP near-ties around the cutoff.
-    bank[1, 20] = torch.tensor(1.0, dtype=torch.bfloat16, device=device)
-    bank[1, 21] = torch.nextafter(
-        bank[1, 20].float(),
-        torch.tensor(float("inf"), dtype=torch.float32, device=device),
-    ).to(torch.bfloat16)
-    bank[1, 22] = bank[1, 20]
-    # Row 2: a single NaN logit must be excluded without poisoning other slots.
-    bank[2, 5] = float("nan")
-    # Row 3: a block of NaNs leaves valid slots among the remaining experts.
-    bank[3, :32] = float("nan")
-    # Rows 4..7: near-zero / negative / large-logit tie stress around threshold.
-    bank[4] = 0.0
-    bank[4, ::2] = 1e-4
-    bank[5] = -3.0
-    bank[5, 100:112] = -2.9921875
 
-    # Correction bias deliberately flips a near-tie cutoff when enabled.
+    def bf16_bits(bits: int) -> torch.Tensor:
+        return torch.tensor(bits, dtype=torch.int16).view(torch.bfloat16)
+
+    # Deterministic fixture with controlled BF16 cutoffs.  Row 1's cutoff lies
+    # between two representably distinct BF16 values (1.0 = 0x3F80 and its
+    # next BF16 up 1.0078125 = 0x3F81) and has no stray logits above 1.0
+    # beyond the five deliberate high entries plus the cutoff winner.
+    bank = torch.empty((8, E), dtype=torch.bfloat16)
+    bank[0].fill_(-2.0)
+    bank[0, 10:18] = 1.0  # exact top-6 cutoff ties -> larger expert ID wins
+
+    bank[1].fill_(-3.0)
+    bank[1, 0:5] = 2.5
+    bank[1, 20] = bf16_bits(0x3F81)  # 1.0078125 (6th, cutoff winner)
+    bank[1, 21] = bf16_bits(0x3F80)  # 1.0 (7th, first excluded)
+    bank[1, 22] = bf16_bits(0x3F80)  # 1.0 tie with 21
+    bank[1, 23] = bf16_bits(0x3F7F)  # 0.99609375
+    bank[1, 24] = bf16_bits(0x3F7E)  # 0.9921875
+    assert int((bank[1].float() > 1.0).sum().item()) == 6
+
+    bank[2].fill_(-3.0)
+    bank[2, 0:5] = 2.0
+    bank[2, 5] = float("nan")
+    bank[2, 6] = bf16_bits(0x3F81)
+    bank[2, 7] = bf16_bits(0x3F80)
+    bank[2, 8] = bf16_bits(0x3F7F)
+
+    bank[3].fill_(-3.0)
+    bank[3, :32] = float("nan")
+    bank[3, 40:46] = torch.tensor(
+        [0x3F81, 0x3F80, 0x3F7F, 0x3F7E, 0x3F7D, 0x3F7C], dtype=torch.int16
+    ).view(torch.bfloat16)
+
+    bank[4].fill_(0.0)
+    bank[4, ::2] = 1e-4
+    bank[5].fill_(-3.0)
+    bank[5, 100:112] = -2.9921875
+    bank[6].fill_(-3.0)
+    bank[6, 60:68] = torch.tensor(
+        [0x3F81, 0x3F80, 0x3F80, 0x3F80, 0x3F80, 0x3F80, 0x3F7F, 0x3F7E],
+        dtype=torch.int16,
+    ).view(torch.bfloat16)
+    bank[7] = bank[1]
+    bank = bank.to(device)
+
+    # Correction bias deliberately flips the near-tie cutoff when enabled.
     bias = torch.zeros(E, dtype=torch.float32, device=device)
     bias[10:18] = torch.linspace(-0.5, 0.5, 8, device=device)
     bias[200:206] = 4.0
 
-    def run_pair(rows_small, rows_large, has_correction_bias):
-        def make_logits(rows):
-            return bank[torch.arange(rows, device=device) % bank.shape[0]].contiguous()
+    def invocation(rows: int, has_correction_bias: bool):
+        return fused_moe.RouteTopKInvocation(
+            num_tokens=rows,
+            num_experts=E,
+            top_k=K,
+            logits_dtype="bfloat16",
+            score_func="sqrtsoftplus",
+            renormalize=True,
+            has_correction_bias=has_correction_bias,
+            has_valid_tokens=False,
+            routed_scaling_factor=1.0,
+        )
 
-        def plan(rows):
-            return fused_moe.plan_route_topk(
-                fused_moe.RouteTopKInvocation(
-                    num_tokens=rows,
-                    num_experts=E,
-                    top_k=K,
-                    logits_dtype="bfloat16",
-                    score_func="sqrtsoftplus",
-                    renormalize=True,
-                    has_correction_bias=has_correction_bias,
-                    has_valid_tokens=False,
-                    routed_scaling_factor=1.0,
-                )
+    def assert_literal_bitwise_equal(a: torch.Tensor, b: torch.Tensor, label: str):
+        assert a.shape == b.shape and a.dtype == b.dtype, label
+        if a.dtype == torch.float32:
+            # Literal bit equality (including any NaN payload), not a tolerance
+            # comparison with equal_nan.
+            assert torch.equal(
+                a.contiguous().view(torch.int32),
+                b.contiguous().view(torch.int32),
+            ), label
+        else:
+            assert torch.equal(a, b), label
+
+    def run_pair(rows_small: int, rows_large: int, has_correction_bias: bool):
+        inv_small = invocation(rows_small, has_correction_bias)
+        inv_large = invocation(rows_large, has_correction_bias)
+        plan_small = fused_moe.plan_route_topk(inv_small)
+        plan_large = fused_moe.plan_route_topk(inv_large)
+
+        # Verify the prepared plans really select Triton below 1024 rows and
+        # native SM89 CuTe at/above the threshold.
+        for inv, rows, expect_native in (
+            (inv_small, rows_small, False),
+            (inv_large, rows_large, True),
+        ):
+            launcher = prep.compile_route_topk(
+                prep.ROUTE_TUNING.encode_query(inv.query()), device.index
+            )
+            assert isinstance(launcher, Sm89RouteTopkLauncher) is expect_native, (
+                f"num_tokens={rows}: expected native={expect_native}, "
+                f"got {type(launcher).__name__}"
             )
 
-        def out_buffers(rows):
+        def make_logits(rows: int) -> torch.Tensor:
+            return bank[torch.arange(rows, device=device) % bank.shape[0]].contiguous()
+
+        def out_buffers(rows: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
             return (
                 torch.empty((rows, K), dtype=torch.float32, device=device),
                 torch.empty((rows, K), dtype=torch.int32, device=device),
@@ -154,20 +213,19 @@ def test_t076_gpu_router_cross_threshold_parity():
         logits_large = make_logits(rows_large)
         bufs_small = out_buffers(rows_small)
         bufs_large = out_buffers(rows_large)
-        plans = (plan(rows_small), plan(rows_large))
         options = {"correction_bias": bias} if has_correction_bias else {}
         with PreparationSession(
             device=device, autotune=False, compile_workers=0
         ) as session:
             session.prepare(
                 (
-                    plans[0].request(
+                    plan_small.request(
                         name=f"small-{has_correction_bias}",
                         prepare_call=lambda state: PreparedCall(
                             run=lambda: state.run(logits_small, *bufs_small, **options)
                         ),
                     ),
-                    plans[1].request(
+                    plan_large.request(
                         name=f"large-{has_correction_bias}",
                         prepare_call=lambda state: PreparedCall(
                             run=lambda: state.run(logits_large, *bufs_large, **options)
@@ -175,22 +233,19 @@ def test_t076_gpu_router_cross_threshold_parity():
                     ),
                 )
             )
-            fused_moe.route_topk(plans[0], logits_small, *bufs_small, **options)
-            fused_moe.route_topk(plans[1], logits_large, *bufs_large, **options)
+            fused_moe.route_topk(plan_small, logits_small, *bufs_small, **options)
+            fused_moe.route_topk(plan_large, logits_large, *bufs_large, **options)
             torch.cuda.synchronize(device)
 
-        # Compare the shared prefix rows: all output tensors must agree bitwise
-        # (with NaN positions identical) across the threshold-adjacent heights.
+        # Compare all shared-prefix rows literally bit-for-bit across the
+        # threshold-adjacent heights (logits, expert ids, weights).
         n = rows_small
-        torch.testing.assert_close(
-            bufs_small[0][:n], bufs_large[0][:n], rtol=0, atol=0, equal_nan=True
-        )
-        assert torch.equal(bufs_small[1][:n], bufs_large[1][:n])
-        torch.testing.assert_close(
-            bufs_small[2][:n], bufs_large[2][:n], rtol=0, atol=0, equal_nan=True
-        )
+        label = f"{rows_small} vs {rows_large} bias={has_correction_bias}"
+        assert_literal_bitwise_equal(bufs_small[0][:n], bufs_large[0][:n], f"logits {label}")
+        assert_literal_bitwise_equal(bufs_small[1][:n], bufs_large[1][:n], f"ids {label}")
+        assert_literal_bitwise_equal(bufs_small[2][:n], bufs_large[2][:n], f"weights {label}")
 
-    # Threshold-adjacent pair 1023 (Triton) vs 1024 (native CuTe), including
-    # correction bias, near-ties and NaN rows.
-    run_pair(1023, 1024, False)
-    run_pair(1023, 1024, True)
+    # Restore the previous 65/2048-row comparison alongside 1023/1024.
+    for rows_small, rows_large in ((65, 2048), (1023, 1024)):
+        for has_correction_bias in (False, True):
+            run_pair(rows_small, rows_large, has_correction_bias)

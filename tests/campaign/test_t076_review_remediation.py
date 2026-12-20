@@ -108,3 +108,72 @@ def test_t076_near_tie_correction_bias_and_nan_selection_contract():
     assert "larger `expert_id`" in native_src
     assert "breaks ties by larger expert ID" in routing_src
     assert "selectable = eligible & ((bits & 0x7FFFFFFF) <= 0x7F800000)" in routing_src
+
+
+def test_t076_prepared_route_backend_selection_at_threshold(monkeypatch):
+    """Verify 65/1023 prepare Triton and 1024/2048 prepare native SM89 CuTe."""
+    from contextlib import nullcontext
+
+    import pytest
+    import torch
+
+    from b12x._lib.program_cache import PreparationProgramCache
+    from b12x._lib.utils import pdl
+    from b12x.moe._shared import routing
+    from b12x.moe._shared.kernels import route_topk_sm89 as route
+    from b12x.moe.fused_moe import _preparation as prep
+
+    monkeypatch.setattr(torch.cuda, "_lazy_init", lambda: pytest.fail("CUDA init"))
+    monkeypatch.setattr(torch.cuda, "device", lambda _: nullcontext())
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _: (8, 9))
+    monkeypatch.setattr(prep, "get_sm_version", lambda _: 89)
+    monkeypatch.setattr(pdl, "get_sm_version", lambda _: 89)
+    monkeypatch.setattr(route, "current_cuda_stream", lambda: None)
+    monkeypatch.setattr(
+        route, "b12x_compile", lambda *args, compile_spec: compile_spec.hash_key
+    )
+    monkeypatch.setattr(
+        routing._route_topk_kernel,
+        "warmup",
+        lambda *args, num_warps, **kwargs: ("triton", num_warps),
+    )
+    monkeypatch.delenv("B12X_SM89_W13C_ROUTE_TOPK_MIN_M", raising=False)
+    monkeypatch.delenv("B12X_SM89_W13C_ROUTE_TOPK", raising=False)
+    monkeypatch.delenv("B12X_MOE_SM89_W12C", raising=False)
+    monkeypatch.delenv("B12X_ROUTE_TOPK_NUM_WARPS", raising=False)
+
+    with PreparationProgramCache().activate():
+        for rows, expect_native in ((65, False), (1023, False), (1024, True), (2048, True)):
+            query = prep.RouteTopKInvocation(
+                num_tokens=rows,
+                num_experts=384,
+                top_k=6,
+                logits_dtype="bfloat16",
+                score_func="sqrtsoftplus",
+                renormalize=True,
+                has_correction_bias=False,
+                has_valid_tokens=False,
+                routed_scaling_factor=1.0,
+            ).query()
+            launcher = prep.compile_route_topk(
+                prep.ROUTE_TUNING.encode_query(query), 0
+            )
+            is_native = isinstance(launcher, route.Sm89RouteTopkLauncher)
+            assert is_native is expect_native, (
+                f"num_tokens={rows}: native={is_native}, expected {expect_native} "
+                f"(threshold={route.sm89_route_topk_min_tokens()})"
+            )
+
+
+def test_t076_cutoff_fixture_uses_distinct_bf16_values():
+    """The GPU fixture cutoff pair must differ in BF16 representation."""
+    import pytest
+
+    torch = pytest.importorskip("torch")
+    hi = torch.tensor(0x3F81, dtype=torch.int16).view(torch.bfloat16)
+    lo = torch.tensor(0x3F80, dtype=torch.int16).view(torch.bfloat16)
+    assert hi.item() == 1.0078125
+    assert lo.item() == 1.0
+    assert int(hi.view(torch.int16).item()) == 0x3F81
+    assert int(lo.view(torch.int16).item()) == 0x3F80
+    assert hi.item() > lo.item()
