@@ -789,7 +789,10 @@ def test_fused_router_topk_dsmem_gating_and_fallback(monkeypatch) -> None:
     assert fused_moe.fused_router_topk_split_k(5120, 384, 170, allow_dsmem=True) == 4
     assert fused_moe.fused_router_topk_split_k(5120, 384, 170, allow_dsmem=False) == 5
     assert fused_moe.fused_router_topk_split_k(5120, 384, 84, allow_dsmem=True) == 2
-    assert fused_moe.fused_router_topk_split_k(5120, 384, 48, allow_dsmem=True) == 1
+    assert fused_moe.fused_router_topk_split_k(5120, 384, 48, allow_dsmem=True) == 2
+    assert fused_moe.fused_router_topk_split_k(5120, 384, 48, allow_dsmem=False) == 1
+    assert fused_moe.fused_router_topk_split_k(5120, 384, 46, allow_dsmem=True) == 1
+    assert fused_moe.fused_router_topk_split_k(5120, 384, 46, allow_dsmem=False) == 1
     assert fused_moe.fused_router_topk_split_k(5120, 128, 48, allow_dsmem=True) == 4
     assert fused_moe.fused_router_topk_split_k(5120, 128, 48, allow_dsmem=False) == 5
 
@@ -818,12 +821,12 @@ def test_fused_router_topk_dsmem_gating_and_fallback(monkeypatch) -> None:
     assert r_sk8.use_dsmem is False
     assert r_sk8.split_k == 8
 
-    # Auto mode enables DSMEM only on SM120 when cluster launch is feasible,
+    # Auto mode enables DSMEM on SM120/SM121 when cluster launch is feasible,
     # and B12X_SM120_DSMEM_SPLIT=0 must bypass the DSMEM cache entry cleanly.
     r_auto = fused_moe.compile_fused_router_topk(
         device.index, 5120, 128, 8, max_rows=32
     )
-    want_auto = sm_ver == 120 and sm120_dsmem_cluster_feasible(
+    want_auto = sm_ver in (120, 121) and sm120_dsmem_cluster_feasible(
         device.index, num_splits=expected_sk_dsmem_128
     )
     assert r_auto.use_dsmem is want_auto
@@ -922,14 +925,49 @@ def test_fused_router_topk_dsmem_feasibility_validation_and_sm121_isolation(
     monkeypatch.setattr(mod, "_compile_fused_router_topk_cached", _fake_cached)
     monkeypatch.setattr(mod, "get_active_sm_count", lambda _ord: 188)
 
-    # 4. SM121 (48-SM GB10) does not auto-enable DSMEM, keeping default behavior unchanged until measured.
+    # 4. SM121 (48-SM GB10) enables auto DSMEM (E=384 -> split_k=2 across
+    #    24 2-CTA clusters, E=128 -> split_k=4), honors B12X_SM120_DSMEM_SPLIT=0,
+    #    and falls back to global split_k=1 on a partitioned 46-SM green context.
+    from b12x._lib.utils import dsmem as dsmem_mod
+
     monkeypatch.setattr(mod, "get_sm_version", lambda _ord: 121)
     monkeypatch.setattr(mod, "get_active_sm_count", lambda _ord: 48)
+    monkeypatch.setattr(
+        mod, "sm120_dsmem_auto_enabled", dsmem_mod.sm120_dsmem_auto_enabled
+    )
+    monkeypatch.setattr(
+        mod, "sm120_dsmem_cluster_feasible", dsmem_mod.sm120_dsmem_cluster_feasible
+    )
+    monkeypatch.setattr(dsmem_mod, "get_sm_version", lambda _ord: 121)
+    monkeypatch.setattr(dsmem_mod, "get_active_sm_count", lambda _ord, stream=None: 48)
+    monkeypatch.setattr(dsmem_mod, "device_cluster_launch_supported", lambda _ord: True)
+    monkeypatch.setattr(dsmem_mod, "device_sm_limits", lambda _ord: (102400, 65536))
+    monkeypatch.setattr(dsmem_mod, "_cuda_device_ordinal", lambda _ord: 0)
+    monkeypatch.setenv("B12X_SM120_DSMEM_SPLIT", "1")
     calls.clear()
-    r_sm121 = mod.compile_fused_router_topk(0, 5120, 128, 8, max_rows=32)
-    assert r_sm121.use_dsmem is False
-    assert r_sm121.split_k == 5
-    assert calls == [(5, False)]
+    r_sm121_384 = mod.compile_fused_router_topk(0, 5120, 384, 6, max_rows=16)
+    assert r_sm121_384.use_dsmem is True
+    assert r_sm121_384.split_k == 2
+    assert calls == [(2, True)]
+    calls.clear()
+    r_sm121_128 = mod.compile_fused_router_topk(0, 5120, 128, 8, max_rows=32)
+    assert r_sm121_128.use_dsmem is True
+    assert r_sm121_128.split_k == 4
+    assert calls == [(4, True)]
+    monkeypatch.setenv("B12X_SM120_DSMEM_SPLIT", "0")
+    calls.clear()
+    r_sm121_env_off = mod.compile_fused_router_topk(0, 5120, 384, 6, max_rows=16)
+    assert r_sm121_env_off.use_dsmem is False
+    assert r_sm121_env_off.split_k == 1
+    assert calls == [(1, False)]
+    monkeypatch.delenv("B12X_SM120_DSMEM_SPLIT", raising=False)
+    monkeypatch.setattr(mod, "get_active_sm_count", lambda _ord: 46)
+    monkeypatch.setattr(dsmem_mod, "get_active_sm_count", lambda _ord, stream=None: 46)
+    calls.clear()
+    r_sm121_46 = mod.compile_fused_router_topk(0, 5120, 384, 6, max_rows=16)
+    assert r_sm121_46.use_dsmem is False
+    assert r_sm121_46.split_k == 1
+    assert calls == [(1, False)]
     monkeypatch.setattr(mod, "get_active_sm_count", lambda _ord: 188)
 
     # 5. Explicit use_dsmem=True enforces sm120_dsmem_cluster_feasible (both split_k=None and explicit).
@@ -989,3 +1027,802 @@ def test_fused_router_topk_dsmem_feasibility_validation_and_sm121_isolation(
     assert mod._fused_router_auto_dsmem(0, 5120, 384, 32, 2) is False
     monkeypatch.setattr(dsmem_mod, "get_active_sm_count", lambda _ord, stream=None: 24)
     assert mod._fused_router_auto_dsmem(0, 5120, 384, 32, 2) is True
+
+
+class _FakeRouterCudaTensor(torch.Tensor):
+    _reported_device = torch.device("cuda", 0)
+
+    @property
+    def device(self) -> torch.device:
+        return type(self)._reported_device
+
+    @property
+    def is_cuda(self) -> bool:
+        return True
+
+
+class _FakeRouterCuda0Tensor(_FakeRouterCudaTensor):
+    _reported_device = torch.device("cuda", 0)
+
+
+class _FakeRouterCuda1Tensor(_FakeRouterCudaTensor):
+    _reported_device = torch.device("cuda", 1)
+
+
+def _as_router_cuda(tensor: torch.Tensor, device_index: int = 0) -> torch.Tensor:
+    cls = (
+        _FakeRouterCuda0Tensor
+        if int(device_index) == 0
+        else _FakeRouterCuda1Tensor
+    )
+    return torch.Tensor._make_subclass(cls, tensor)
+
+
+def test_fused_router_capability_allowlist_and_entrypoint_gates(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    import contextlib
+
+    from b12x.moe import _fused_router_topk as mod
+
+    assert mod.FUSED_ROUTER_TOPK_SUPPORTED_CAPABILITIES == ((12, 0), (12, 1))
+    supported = {(12, 0), (12, 1)}
+    real_cached = mod._compile_fused_router_topk_cached
+    for major, minor in (
+        (8, 9),
+        (9, 0),
+        (10, 0),
+        (12, 0),
+        (12, 1),
+        (12, 2),
+        (13, 0),
+    ):
+        cap = (major, minor)
+        sm_ver = major * 10 + minor
+        assert mod._capability_supports_fused_router_topk(cap) is (
+            cap in supported
+        )
+
+        monkeypatch.setattr(
+            torch.cuda,
+            "get_device_capability",
+            lambda _device, cap=cap: cap,
+        )
+        device = torch.device("cuda", 0)
+        assert mod.supports_fused_router_topk(
+            device, 16, 5120, 384, 6
+        ) is (cap in supported)
+        assert mod.supports_fused_router_topk(
+            torch.device("cpu"), 16, 5120, 384, 6
+        ) is False
+
+        monkeypatch.setattr(mod, "get_sm_version", lambda _ord, sm_ver=sm_ver: sm_ver)
+        auto_probe = []
+        monkeypatch.setattr(
+            mod,
+            "sm120_dsmem_auto_enabled",
+            lambda *_a, **_k: auto_probe.append("auto") or True,
+        )
+        assert mod._fused_router_auto_dsmem(0, 5120, 384, 16, 2) is (
+            cap in supported
+        )
+        assert (len(auto_probe) == 1) if (cap in supported) else (auto_probe == [])
+
+        probe = []
+        monkeypatch.setattr(
+            mod,
+            "get_active_sm_count",
+            lambda _ord: probe.append("sm") or 48,
+        )
+        cached_calls = []
+
+        def fake_cached(*args, **kwargs):
+            cached_calls.append((args, kwargs))
+            return SimpleNamespace(split_k=2, use_dsmem=False)
+
+        monkeypatch.setattr(mod, "_compile_fused_router_topk_cached", fake_cached)
+        if cap in supported:
+            result = mod.compile_fused_router_topk(
+                0, 5120, 384, 6, max_rows=16, split_k=2, use_dsmem=False
+            )
+            assert result.split_k == 2
+            assert len(cached_calls) == 1
+            assert probe == []
+        else:
+            with pytest.raises(ValueError):
+                mod.compile_fused_router_topk(
+                    0, 5120, 384, 6, max_rows=16, split_k=2, use_dsmem=False
+                )
+            with pytest.raises(ValueError):
+                mod.compile_fused_router_topk(
+                    0, 5120, 384, 6, max_rows=16
+                )
+            assert cached_calls == []
+            assert probe == []
+
+        compile_calls = []
+        monkeypatch.setattr(
+            mod,
+            "b12x_compile",
+            lambda *a, **k: compile_calls.append((a, k)) or "fake-prog",
+        )
+        monkeypatch.setattr(torch.cuda, "device", lambda _ord: contextlib.nullcontext())
+        monkeypatch.setattr(mod, "current_cuda_stream", lambda: 0)
+        real_cached.cache_clear()
+        if cap in supported:
+            runner = real_cached(
+                0,
+                5120,
+                384,
+                6,
+                16,
+                2,
+                "sigmoid",
+                True,
+                True,
+                False,
+                False,
+                torch.float32,
+                False,
+                False,
+            )
+            assert callable(runner)
+            assert len(compile_calls) == 1
+        else:
+            with pytest.raises(ValueError):
+                real_cached(
+                    0,
+                    5120,
+                    384,
+                    6,
+                    16,
+                    2,
+                    "sigmoid",
+                    True,
+                    True,
+                    False,
+                    False,
+                    torch.float32,
+                    False,
+                    False,
+                )
+            assert compile_calls == []
+
+
+def test_fused_router_run_device_and_stream_locality_rejected_before_ptrs(
+    monkeypatch,
+) -> None:
+    from types import SimpleNamespace
+
+    import contextlib
+
+    from b12x.moe import _fused_router_topk as mod
+
+    monkeypatch.setattr(mod, "get_sm_version", lambda _ord: 121)
+    monkeypatch.setattr(
+        mod,
+        "b12x_compile",
+        lambda fn, *args, compile_spec=None, **kwargs: "fake-prog",
+    )
+    monkeypatch.setattr(mod, "current_cuda_stream", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "device", lambda _ord: contextlib.nullcontext())
+    monkeypatch.setattr(mod, "cuda_stream_from_int_or_current", lambda _s: 0)
+    mod._compile_fused_router_topk_cached.cache_clear()
+    runner = mod._compile_fused_router_topk_cached(
+        0,
+        5120,
+        384,
+        6,
+        4,
+        1,
+        "sigmoid",
+        True,
+        True,
+        True,
+        True,
+        torch.float32,
+        False,
+        False,
+    )
+
+    rows, hidden, experts, top_k = 2, 5120, 384, 6
+    make_ptr_calls = []
+    run_calls = []
+
+    def spy_make_ptr(*args, **kwargs):
+        make_ptr_calls.append((args, kwargs))
+        return "ptr"
+
+    monkeypatch.setattr(mod, "make_ptr", spy_make_ptr)
+    monkeypatch.setattr(
+        mod, "run_compiled", lambda prog, args: run_calls.append((prog, args))
+    )
+
+    def _operands(device_index: int = 0, rows_: int = rows):
+        return {
+            "x": _as_router_cuda(
+                torch.zeros((rows_, hidden), dtype=torch.bfloat16), device_index
+            ),
+            "weight": _as_router_cuda(
+                torch.zeros((experts, hidden), dtype=torch.bfloat16), device_index
+            ),
+            "partials": _as_router_cuda(
+                torch.zeros(1, dtype=torch.float32), device_index
+            ),
+            "arrive_counter": _as_router_cuda(
+                torch.zeros(25, dtype=torch.int32), device_index
+            ),
+            "router_logits": _as_router_cuda(
+                torch.zeros((rows_, experts), dtype=torch.float32), device_index
+            ),
+            "topk_logits": _as_router_cuda(
+                torch.zeros((rows_, top_k), dtype=torch.float32), device_index
+            ),
+            "topk_ids": _as_router_cuda(
+                torch.zeros((rows_, top_k), dtype=torch.int32), device_index
+            ),
+            "topk_weights": _as_router_cuda(
+                torch.zeros((rows_, top_k), dtype=torch.float32), device_index
+            ),
+            "correction_bias": _as_router_cuda(
+                torch.zeros((experts,), dtype=torch.float32), device_index
+            ),
+            "image_correction_bias": _as_router_cuda(
+                torch.zeros((experts,), dtype=torch.float32), device_index
+            ),
+            "image_mask": _as_router_cuda(
+                torch.zeros((rows_,), dtype=torch.uint8), device_index
+            ),
+            "num_valid_tokens": _as_router_cuda(
+                torch.tensor([rows_], dtype=torch.int32), device_index
+            ),
+        }
+
+    def invoke(ops, stream=None):
+        runner(
+            ops["x"],
+            ops["weight"],
+            ops["partials"],
+            ops["arrive_counter"],
+            ops["topk_logits"],
+            ops["topk_ids"],
+            ops["topk_weights"],
+            router_logits=ops["router_logits"],
+            correction_bias=ops["correction_bias"],
+            image_correction_bias=ops["image_correction_bias"],
+            image_mask=ops["image_mask"],
+            num_valid_tokens=ops["num_valid_tokens"],
+            routed_scaling_factor=1.0,
+            stream=stream,
+        )
+
+    valid = _operands()
+    make_ptr_calls.clear()
+    run_calls.clear()
+    invoke(valid)
+    assert len(run_calls) == 1
+    assert len(make_ptr_calls) == 12
+
+    def assert_rejected(ops, *, stream=None, match=None):
+        make_ptr_calls.clear()
+        run_calls.clear()
+        with pytest.raises(ValueError, match=match):
+            invoke(ops, stream=stream)
+        assert make_ptr_calls == []
+        assert run_calls == []
+
+    bad_cpu_mask = _operands()
+    bad_cpu_mask["image_mask"] = torch.zeros((rows,), dtype=torch.uint8)
+    assert_rejected(
+        bad_cpu_mask,
+        match=r"image_mask must reside on cuda:0, got cpu",
+    )
+
+    foreign_templates = {
+        "correction_bias": torch.zeros((experts,), dtype=torch.float32),
+        "image_correction_bias": torch.zeros((experts,), dtype=torch.float32),
+        "arrive_counter": torch.zeros(25, dtype=torch.int32),
+        "partials": torch.zeros(1, dtype=torch.float32),
+        "num_valid_tokens": torch.tensor([rows], dtype=torch.int32),
+        "router_logits": torch.zeros((rows, experts), dtype=torch.float32),
+        "topk_logits": torch.zeros((rows, top_k), dtype=torch.float32),
+        "topk_ids": torch.zeros((rows, top_k), dtype=torch.int32),
+        "topk_weights": torch.zeros((rows, top_k), dtype=torch.float32),
+    }
+    for name, template in foreign_templates.items():
+        ops = _operands()
+        ops[name] = _as_router_cuda(template, 1)
+        assert_rejected(
+            ops,
+            match=rf"{name} must reside on cuda:0, got cuda:1",
+        )
+
+    assert_rejected(
+        _operands(),
+        stream=SimpleNamespace(device=torch.device("cuda", 1)),
+        match=r"stream must reside on cuda:0, got cuda:1",
+    )
+
+    zero_rows = _operands(rows_=0)
+    make_ptr_calls.clear()
+    run_calls.clear()
+    invoke(zero_rows)
+    assert make_ptr_calls == [] and run_calls == []
+
+    zero_foreign_stream = _operands(rows_=0)
+    assert_rejected(
+        zero_foreign_stream,
+        stream=SimpleNamespace(device=torch.device("cuda", 1)),
+        match=r"stream must reside on cuda:0",
+    )
+    zero_foreign_x = _operands(rows_=0)
+    zero_foreign_x["x"] = _as_router_cuda(
+        torch.zeros((0, hidden), dtype=torch.bfloat16), 1
+    )
+    assert_rejected(zero_foreign_x, match=r"x must reside on cuda:0")
+    zero_cpu_weight = _operands(rows_=0)
+    zero_cpu_weight["weight"] = torch.zeros(
+        (experts, hidden), dtype=torch.bfloat16
+    )
+    assert_rejected(zero_cpu_weight, match=r"weight must reside on cuda:0")
+
+
+def test_fused_router_run_w1_07_stream_locality_fails_closed(monkeypatch) -> None:
+    import contextlib
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    import cuda.bindings.driver as cu
+
+    from b12x.moe import _fused_router_topk as mod
+
+    monkeypatch.setattr(mod, "get_sm_version", lambda _ord: 121)
+    monkeypatch.setattr(
+        mod,
+        "b12x_compile",
+        lambda fn, *args, compile_spec=None, **kwargs: "fake-prog",
+    )
+    monkeypatch.setattr(mod, "current_cuda_stream", lambda: 0)
+    device_contexts: list[int] = []
+
+    @contextlib.contextmanager
+    def fake_cuda_device(ordinal):
+        device_contexts.append(int(ordinal))
+        yield
+
+    monkeypatch.setattr(torch.cuda, "device", fake_cuda_device)
+    converted_streams: list[int | None] = []
+
+    def fake_stream_from_int_or_current(stream_int):
+        converted_streams.append(stream_int)
+        return stream_int if stream_int is not None else 0
+
+    monkeypatch.setattr(
+        mod, "cuda_stream_from_int_or_current", fake_stream_from_int_or_current
+    )
+    mod._compile_fused_router_topk_cached.cache_clear()
+    runner = mod._compile_fused_router_topk_cached(
+        0,
+        5120,
+        384,
+        6,
+        4,
+        1,
+        "sigmoid",
+        True,
+        True,
+        False,
+        False,
+        torch.float32,
+        False,
+        False,
+    )
+
+    rows, hidden, experts, top_k = 2, 5120, 384, 6
+    ops = {
+        "x": _as_router_cuda(
+            torch.zeros((rows, hidden), dtype=torch.bfloat16)
+        ),
+        "weight": _as_router_cuda(
+            torch.zeros((experts, hidden), dtype=torch.bfloat16)
+        ),
+        "partials": _as_router_cuda(torch.zeros(1, dtype=torch.float32)),
+        "arrive_counter": _as_router_cuda(torch.zeros(25, dtype=torch.int32)),
+        "router_logits": _as_router_cuda(
+            torch.zeros((rows, experts), dtype=torch.float32)
+        ),
+        "topk_logits": _as_router_cuda(
+            torch.zeros((rows, top_k), dtype=torch.float32)
+        ),
+        "topk_ids": _as_router_cuda(
+            torch.zeros((rows, top_k), dtype=torch.int32)
+        ),
+        "topk_weights": _as_router_cuda(
+            torch.zeros((rows, top_k), dtype=torch.float32)
+        ),
+        "correction_bias": _as_router_cuda(
+            torch.zeros((experts,), dtype=torch.float32)
+        ),
+    }
+    make_ptr_calls = []
+    run_calls = []
+
+    def spy_make_ptr(*args, **kwargs):
+        make_ptr_calls.append((args, kwargs))
+        return "ptr"
+
+    monkeypatch.setattr(mod, "make_ptr", spy_make_ptr)
+    monkeypatch.setattr(
+        mod, "run_compiled", lambda prog, args: run_calls.append((prog, args))
+    )
+
+    def invoke(stream):
+        runner(
+            ops["x"],
+            ops["weight"],
+            ops["partials"],
+            ops["arrive_counter"],
+            ops["topk_logits"],
+            ops["topk_ids"],
+            ops["topk_weights"],
+            router_logits=ops["router_logits"],
+            correction_bias=ops["correction_bias"],
+            routed_scaling_factor=1.0,
+            stream=stream,
+        )
+
+    cuda_initialized = [True]
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: cuda_initialized[0])
+    query_calls: list[int] = []
+
+    def set_query(result):
+        def fake_query(handle):
+            query_calls.append(int(handle))
+            return result
+
+        monkeypatch.setattr(mod.cuda, "cuStreamGetDevice", fake_query)
+
+    def clear_spies():
+        make_ptr_calls.clear()
+        run_calls.clear()
+        query_calls.clear()
+        converted_streams.clear()
+        device_contexts.clear()
+
+    def assert_rejected(stream, match):
+        clear_spies()
+        with pytest.raises(ValueError, match=match):
+            invoke(stream)
+        assert make_ptr_calls == []
+        assert run_calls == []
+        assert converted_streams == []
+        assert device_contexts == []
+
+    def assert_accepted(stream, *, expected_stream_int):
+        clear_spies()
+        invoke(stream)
+        assert len(make_ptr_calls) == 12
+        assert len(run_calls) == 1
+        assert converted_streams == [expected_stream_int]
+        assert device_contexts == [0]
+
+    success_0 = (cu.CUresult.CUDA_SUCCESS, cu.CUdevice(0))
+    foreign_1 = (cu.CUresult.CUDA_SUCCESS, cu.CUdevice(1))
+    error_result = (cu.CUresult.CUDA_ERROR_INVALID_HANDLE, cu.CUdevice(0))
+
+    # 1. Wrapper exposing only cuda_stream (no device metadata).
+    stream_only_wrapper = SimpleNamespace(cuda_stream=0x1234)
+
+    cuda_initialized[0] = False
+    set_query(success_0)
+    assert_rejected(stream_only_wrapper, "CUDA is not initialized")
+    assert query_calls == []
+
+    cuda_initialized[0] = True
+    monkeypatch.setattr(mod.cuda, "cuStreamGetDevice", None)
+    assert_rejected(stream_only_wrapper, "cuStreamGetDevice is unavailable")
+
+    set_query(error_result)
+    assert_rejected(stream_only_wrapper, "cuStreamGetDevice returned")
+
+    set_query(foreign_1)
+    assert_rejected(
+        stream_only_wrapper, "stream must reside on cuda:0, got cuda:1"
+    )
+    assert query_calls == [0x1234]
+
+    set_query(success_0)
+    assert_accepted(stream_only_wrapper, expected_stream_int=0x1234)
+    assert query_calls == [0x1234]
+
+    # 2. Wrapper with spoofed matching device metadata still requires driver
+    # confirmation of the raw handle's locality.
+    spoofed_wrapper = SimpleNamespace(
+        device=torch.device("cuda", 0), cuda_stream=0x1234
+    )
+    cuda_initialized[0] = True
+    set_query(foreign_1)
+    assert_rejected(
+        spoofed_wrapper, "stream must reside on cuda:0, got cuda:1"
+    )
+    assert query_calls == [0x1234]
+
+    # 3. Raw int and CUstream handles.
+    for raw_stream in (0x1234, cu.CUstream(0x1234)):
+        cuda_initialized[0] = False
+        set_query(success_0)
+        assert_rejected(raw_stream, "CUDA is not initialized")
+        assert query_calls == []
+
+        cuda_initialized[0] = True
+        monkeypatch.setattr(mod.cuda, "cuStreamGetDevice", None)
+        assert_rejected(raw_stream, "cuStreamGetDevice is unavailable")
+
+        set_query(error_result)
+        assert_rejected(raw_stream, "cuStreamGetDevice returned")
+
+        set_query(foreign_1)
+        assert_rejected(
+            raw_stream, "stream must reside on cuda:0, got cuda:1"
+        )
+        assert query_calls == [0x1234]
+
+        set_query(success_0)
+        assert_accepted(raw_stream, expected_stream_int=0x1234)
+        assert query_calls == [0x1234]
+
+    # Default null stream (raw 0 / CUstream(0)) is bound to expected_device via
+    # torch.cuda.device(ordinal) and never queries the driver.
+    cuda_initialized[0] = False
+    zero_query_calls: list[int] = []
+
+    def fake_zero_query(handle):
+        zero_query_calls.append(int(handle))
+        return success_0
+
+    monkeypatch.setattr(mod.cuda, "cuStreamGetDevice", fake_zero_query)
+    for zero_stream in (0, cu.CUstream(0)):
+        assert_accepted(zero_stream, expected_stream_int=0)
+    assert zero_query_calls == []
+
+    # Invalid handle types and unrecognized stream objects fail closed.
+    cuda_initialized[0] = True
+    set_query(success_0)
+    assert_rejected(-1, "invalid CUDA stream handle -1")
+    for bool_stream in (True, False):
+        assert_rejected(
+            bool_stream,
+            "stream must be None, a torch.cuda.Stream, CUstream, or non-negative int",
+        )
+    assert_rejected("cuda:0", "unsupported stream object of type str")
+    assert_rejected(object(), "unsupported stream object of type object")
+    assert_rejected(
+        SimpleNamespace(device=torch.device("cuda", 0)),
+        "unsupported stream object of type SimpleNamespace",
+    )
+    assert_rejected(
+        SimpleNamespace(cuda_stream=True),
+        "invalid cuda_stream=True",
+    )
+    assert_rejected(
+        SimpleNamespace(cuda_stream=-1),
+        "invalid CUDA stream handle -1",
+    )
+
+    # 4. torch.cuda.Stream validates .device metadata before any driver query,
+    # and explicit nonzero handles still require driver confirmation.
+    valid_stream = MagicMock(spec=torch.cuda.Stream)
+    valid_stream.device = torch.device("cuda", 0)
+    valid_stream.cuda_stream = 0x5678
+
+    cuda_initialized[0] = False
+    set_query(success_0)
+    assert_rejected(valid_stream, "CUDA is not initialized")
+    assert query_calls == []
+
+    cuda_initialized[0] = True
+    monkeypatch.setattr(mod.cuda, "cuStreamGetDevice", None)
+    assert_rejected(valid_stream, "cuStreamGetDevice is unavailable")
+
+    set_query(error_result)
+    assert_rejected(valid_stream, "cuStreamGetDevice returned")
+    assert query_calls == [0x5678]
+
+    set_query(foreign_1)
+    assert_rejected(
+        valid_stream, "stream must reside on cuda:0, got cuda:1"
+    )
+    assert query_calls == [0x5678]
+
+    set_query(success_0)
+    assert_accepted(valid_stream, expected_stream_int=0x5678)
+    assert query_calls == [0x5678]
+
+    zero_handle_stream = MagicMock(spec=torch.cuda.Stream)
+    zero_handle_stream.device = torch.device("cuda", 0)
+    zero_handle_stream.cuda_stream = 0
+    cuda_initialized[0] = False
+    set_query(foreign_1)
+    assert_accepted(zero_handle_stream, expected_stream_int=0)
+    assert query_calls == []
+
+    foreign_stream = MagicMock(spec=torch.cuda.Stream)
+    foreign_stream.device = torch.device("cuda", 1)
+    foreign_stream.cuda_stream = 0x5678
+    cuda_initialized[0] = True
+    set_query(success_0)
+    assert_rejected(
+        foreign_stream, "stream must reside on cuda:0, got cuda:1"
+    )
+    assert query_calls == []
+
+    foreign_zero_stream = MagicMock(spec=torch.cuda.Stream)
+    foreign_zero_stream.device = torch.device("cuda", 1)
+    foreign_zero_stream.cuda_stream = 0
+    assert_rejected(
+        foreign_zero_stream, "stream must reside on cuda:0, got cuda:1"
+    )
+    assert query_calls == []
+
+    missing_device_stream = MagicMock(spec=torch.cuda.Stream)
+    missing_device_stream.device = None
+    missing_device_stream.cuda_stream = 0x5678
+    assert_rejected(
+        missing_device_stream,
+        "stream must expose a CUDA device matching cuda:0",
+    )
+    assert query_calls == []
+
+
+def test_fused_router_sm121_48sm_kernel_geometry() -> None:
+    from b12x.moe import _fused_router_topk as mod
+
+    for m in (1, 8, 10, 11, 16):
+        kernel = mod.FusedRouterTopKKernel(
+            5120,
+            384,
+            6,
+            max_rows=m,
+            split_k=2,
+            use_dsmem=True,
+            has_image_bias=True,
+        )
+        assert kernel.n_blocks == 24
+        assert kernel.total_ctas == 48
+        assert kernel.total_ctas == kernel.n_blocks * kernel.split_k
+        assert kernel.total_ctas % kernel.split_k == 0
+        assert kernel.warps == 10
+        assert kernel.chunks_per_warp == 4
+        assert kernel.multi_cta_final == (m > 10)
+        assert (
+            mod._fused_router_dsmem_smem_bytes(kernel.warps, m)
+            == kernel._shared_storage_cls().size_in_bytes()
+        )
+
+
+def test_fused_router_run_require_min_compute_sms_contract(monkeypatch) -> None:
+    import contextlib
+
+    from b12x._lib.utils import device as device_mod
+    from b12x.moe import _fused_router_topk as mod
+
+    monkeypatch.setattr(mod, "get_sm_version", lambda _ord: 121)
+    monkeypatch.setattr(
+        mod,
+        "b12x_compile",
+        lambda fn, *args, compile_spec=None, **kwargs: "fake-prog",
+    )
+    monkeypatch.setattr(mod, "current_cuda_stream", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "device", lambda _ord: contextlib.nullcontext())
+    run_calls = []
+    monkeypatch.setattr(
+        mod, "run_compiled", lambda prog, args: run_calls.append((prog, args))
+    )
+    monkeypatch.setattr(mod, "cuda_stream_from_int_or_current", lambda _stream: 0)
+
+    rows, hidden, experts, top_k = 2, 5120, 384, 6
+    x = _as_router_cuda(torch.zeros((rows, hidden), dtype=torch.bfloat16))
+    weight = _as_router_cuda(torch.zeros((experts, hidden), dtype=torch.bfloat16))
+    partials = _as_router_cuda(torch.zeros(1, dtype=torch.float32))
+    counter = _as_router_cuda(torch.zeros(25, dtype=torch.int32))
+    router_logits = _as_router_cuda(torch.zeros((rows, experts), dtype=torch.float32))
+    topk_logits = _as_router_cuda(torch.zeros((rows, top_k), dtype=torch.float32))
+    topk_ids = _as_router_cuda(torch.zeros((rows, top_k), dtype=torch.int32))
+    topk_weights = _as_router_cuda(torch.zeros((rows, top_k), dtype=torch.float32))
+    correction_bias = _as_router_cuda(torch.zeros((experts,), dtype=torch.float32))
+
+    def _run(runner):
+        runner(
+            x,
+            weight,
+            partials,
+            counter,
+            topk_logits,
+            topk_ids,
+            topk_weights,
+            router_logits=router_logits,
+            correction_bias=correction_bias,
+            routed_scaling_factor=1.0,
+            stream=None,
+        )
+
+    active_sms = [48]
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(device_mod, "_compile_only_launches_active", lambda: False)
+    monkeypatch.setattr(device_mod, "_offline_compile_active", lambda: False)
+    monkeypatch.setattr(
+        device_mod,
+        "_normalize_cuda_device",
+        lambda _device: (torch.device("cuda", 0), 0),
+    )
+    monkeypatch.setattr(
+        device_mod,
+        "get_active_sm_count",
+        lambda *_a, **_k: active_sms[0],
+    )
+    real_require = mod.require_min_compute_sms
+    require_calls = []
+
+    def recording_require(required_sms, **kwargs):
+        require_calls.append((required_sms, kwargs))
+        return real_require(required_sms, **kwargs)
+
+    monkeypatch.setattr(mod, "require_min_compute_sms", recording_require)
+
+    mod._compile_fused_router_topk_cached.cache_clear()
+    dsmem_runner = mod._compile_fused_router_topk_cached(
+        0,
+        hidden,
+        experts,
+        top_k,
+        16,
+        2,
+        "sigmoid",
+        True,
+        True,
+        False,
+        False,
+        torch.float32,
+        True,
+        True,
+    )
+    with device_mod.track_capture_min_compute_sms() as box:
+        _run(dsmem_runner)
+    assert require_calls[-1][0] == 2
+    assert require_calls[-1][1]["owner"] == "FusedRouterTopK(dsmem)"
+    assert require_calls[-1][1]["device"] == x.device
+    assert require_calls[-1][1]["stream"] is None
+    assert box["min_compute_sms"] == 2
+    assert len(run_calls) == 1
+
+    # Fail closed when the active SM partition is smaller than eff_split_k.
+    active_sms[0] = 1
+    run_calls.clear()
+    with pytest.raises(ValueError, match=r"FusedRouterTopK\(dsmem\) requires 2"):
+        _run(dsmem_runner)
+    assert run_calls == []
+
+    # Non-DSMEM runner never invokes require_min_compute_sms.
+    calls_before = len(require_calls)
+    mod._compile_fused_router_topk_cached.cache_clear()
+    nodsmem_runner = mod._compile_fused_router_topk_cached(
+        0,
+        hidden,
+        experts,
+        top_k,
+        16,
+        1,
+        "sigmoid",
+        True,
+        True,
+        False,
+        False,
+        torch.float32,
+        True,
+        False,
+    )
+    with device_mod.track_capture_min_compute_sms() as box_plain:
+        _run(nodsmem_runner)
+    assert len(require_calls) == calls_before
+    assert box_plain["min_compute_sms"] == 0
+    assert len(run_calls) == 1
