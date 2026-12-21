@@ -31,7 +31,7 @@ _CUBIN_CACHE: dict[tuple[int, int], bytes] = {}
 _MODULES: dict[int, tuple[object, dict[str, object]]] = {}
 
 _ALIGN = 256
-_DEFAULT_SM_COUNT_SM89 = 114  # RTX 4090 D (AD102)
+_DEFAULT_SM_COUNT_SM89 = 114  # RTX 4090 D (AD102) fallback
 _MAX_MOE_EXPERTS = 1024
 _DEFAULT_MOE_PREFILL_THRESHOLD = 128
 _DEFAULT_MOE_PREFILL_THRESHOLD_I128 = 256
@@ -173,14 +173,19 @@ def _cubin_arch_for_capability(capability: tuple[int, int]) -> str:
     return f"sm_{major}{minor}"
 
 
-def _sm_count_for(device: torch.device | int | None) -> int:
-    if device is not None and torch.cuda.is_available():
-        if isinstance(device, torch.device):
-            if device.type == "cuda":
-                ordinal = torch.cuda.current_device() if device.index is None else int(device.index)
-                return int(torch.cuda.get_device_properties(ordinal).multi_processor_count)
-        elif isinstance(device, int) and not isinstance(device, bool):
-            return int(torch.cuda.get_device_properties(int(device)).multi_processor_count)
+def _sm_count_for(device: torch.device | int | None = None) -> int:
+    if torch.cuda.is_available():
+        try:
+            if isinstance(device, torch.device):
+                if device.type == "cuda":
+                    ordinal = torch.cuda.current_device() if device.index is None else int(device.index)
+                    return int(torch.cuda.get_device_properties(ordinal).multi_processor_count)
+            elif isinstance(device, int) and not isinstance(device, bool):
+                return int(torch.cuda.get_device_properties(int(device)).multi_processor_count)
+            else:
+                return int(torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count)
+        except Exception:
+            pass
     return _DEFAULT_SM_COUNT_SM89
 
 
@@ -541,26 +546,32 @@ def _hx8_use_fused_m8(k: int, n: int) -> bool:
     return num_kb <= 4
 
 
-def _hx8_decode_split_k(m: int, k: int, n: int) -> int:
+def _hx8_decode_split_k(
+    m: int, k: int, n: int, *, sm_count: int | None = None
+) -> int:
     n16 = n // 16
     num_kb = k // 128
     if num_kb <= 2 or n16 >= 32:
         return 1
-    target = _cdiv(2 * _DEFAULT_SM_COUNT_SM89, max(1, n16))
+    sm = max(1, int(_sm_count_for() if sm_count is None else sm_count))
+    target = _cdiv(2 * sm, max(1, n16))
     sk = 1
     while sk * 2 <= min(16, num_kb) and sk < target:
         sk *= 2
     return sk
 
 
-def _hx8_bf16_n32_split_k(m: int, k: int, n: int) -> int:
+def _hx8_bf16_n32_split_k(
+    m: int, k: int, n: int, *, sm_count: int | None = None
+) -> int:
     num_kt = k // 64
     if num_kt <= 2:
         return 1
     tiles = _cdiv(m, 32) * _cdiv(n, 32)
-    if tiles >= 2 * _DEFAULT_SM_COUNT_SM89:
+    sm = max(1, int(_sm_count_for() if sm_count is None else sm_count))
+    if tiles >= 2 * sm:
         return 1
-    target = _cdiv(2 * _DEFAULT_SM_COUNT_SM89, max(1, tiles))
+    target = _cdiv(2 * sm, max(1, tiles))
     sk = 1
     while sk * 2 <= min(16, num_kt) and sk < target:
         sk *= 2
@@ -587,7 +598,7 @@ def _hx8_prefill_kernel_spec(
     m: int,
     n: int,
     *,
-    sm_count: int = _DEFAULT_SM_COUNT_SM89,
+    sm_count: int | None = None,
     allow_bm128: bool | None = None,
 ) -> tuple[str, int, int, int]:
     """Return ``(kernel_name, bm, bn, threads)`` for Regime 4 W8A8 HX8 prefill.
@@ -601,7 +612,7 @@ def _hx8_prefill_kernel_spec(
         would under-fill SMs.
     """
     m_int, n_int = int(m), int(n)
-    sm = max(1, int(sm_count))
+    sm = max(1, int(_sm_count_for() if sm_count is None else sm_count))
     use_bm128 = _hx8_prefill_bm128_enabled() if allow_bm128 is None else bool(allow_bm128)
     if use_bm128 and m_int >= 256:
         grid_m128 = _cdiv(m_int, 128)
@@ -633,36 +644,43 @@ def _hx8_use_m32n64(m: int, n: int) -> bool:
     return False
 
 
-def _hx8_mid_split_k(m: int, k: int, n: int) -> int:
+def _hx8_mid_split_k(
+    m: int, k: int, n: int, *, sm_count: int | None = None
+) -> int:
     num_kb = k // 128
     if num_kb <= 2:
         return 1
     tiles = _cdiv(m, 32) * _cdiv(n, 64)
-    if tiles >= _DEFAULT_SM_COUNT_SM89:
+    sm = max(1, int(_sm_count_for() if sm_count is None else sm_count))
+    if tiles >= sm:
         return 1
     max_sk = 8
     if num_kb <= 16 and tiles > 16:
         max_sk = int(os.environ.get("B12X_HX8_M32N64_MAX_SK", "4"))
-    target = _cdiv(2 * _DEFAULT_SM_COUNT_SM89, max(1, tiles))
+    target = _cdiv(2 * sm, max(1, tiles))
     sk = 1
     while sk * 2 <= min(max_sk, num_kb) and sk < target:
         sk *= 2
     return sk
 
 
-def _hx8_decode_bytes(m: int, k: int, n: int) -> int:
+def _hx8_decode_bytes(
+    m: int, k: int, n: int, *, sm_count: int | None = None
+) -> int:
     x_rot = _align_up(m * k * 2)
     x_s = _align_up(m * (k // 128) * 4)
-    sk = _hx8_decode_split_k(m, k, n)
+    sk = _hx8_decode_split_k(m, k, n, sm_count=sm_count)
     n16 = n // 16
     partials = _align_up(n16 * sk * m * 16 * 4) if sk > 1 else 0
     flags = _align_up(n16 * 4) if sk > 1 else 0
     return x_rot + x_s + partials + flags
 
 
-def _hx8_bf16_n32_bytes(m: int, k: int, n: int) -> int:
+def _hx8_bf16_n32_bytes(
+    m: int, k: int, n: int, *, sm_count: int | None = None
+) -> int:
     w_bf16 = _align_up(n * k * 2)
-    sk = _hx8_bf16_n32_split_k(m, k, n)
+    sk = _hx8_bf16_n32_split_k(m, k, n, sm_count=sm_count)
     if sk <= 1:
         return w_bf16
     tiles = _cdiv(m, 32) * _cdiv(n, 32)
@@ -671,10 +689,12 @@ def _hx8_bf16_n32_bytes(m: int, k: int, n: int) -> int:
     return w_bf16 + partials + flags
 
 
-def _hx8_mid_bytes(m: int, k: int, n: int) -> int:
+def _hx8_mid_bytes(
+    m: int, k: int, n: int, *, sm_count: int | None = None
+) -> int:
     x_q = _align_up(m * k)
     x_s = _align_up(m * (k // 128) * 4)
-    sk = _hx8_mid_split_k(m, k, n)
+    sk = _hx8_mid_split_k(m, k, n, sm_count=sm_count)
     tiles = _cdiv(m, 32) * _cdiv(n, 64)
     partials = _align_up(tiles * sk * 32 * 64 * 4) if sk > 1 else 0
     flags = _align_up(tiles * 4) if sk > 1 else 0
@@ -688,7 +708,12 @@ def _hx8_prefill_bytes(m: int, k: int, n: int) -> int:
 
 
 def hx8_linear_workspace_bytes(
-    max_tokens: int, in_features: int, out_features: int
+    max_tokens: int,
+    in_features: int,
+    out_features: int,
+    *,
+    device: torch.device | int | None = None,
+    sm_count: int | None = None,
 ) -> int:
     """Return monotonic caller-owned scratch bytes covering all ``1 <= M <= max_tokens``."""
     mt = max(1, int(max_tokens))
@@ -697,23 +722,25 @@ def hx8_linear_workspace_bytes(
     if (k % 128) != 0 or (n % 16) != 0:
         raise ValueError(f"HX8 requires K % 128 == 0 and N % 16 == 0, got K={k}, N={n}")
 
+    sm = max(1, int(_sm_count_for(device) if sm_count is None else sm_count))
+
     # Monotonic max over all regimes reachable for 1 <= M <= max_tokens.
     m_dec = min(mt, _DEFAULT_HX8_W8A16_MAX_M)
-    req = _hx8_decode_bytes(m_dec, k, n)
+    req = _hx8_decode_bytes(m_dec, k, n, sm_count=sm)
     if mt > _DEFAULT_HX8_W8A16_MAX_M:
         if n <= 64:
-            max_gm = min(2 * _DEFAULT_SM_COUNT_SM89, _cdiv(mt, 32))
+            max_gm = min(2 * sm, _cdiv(mt, 32))
             for gm in range(1, max_gm + 1):
                 cand_m = min(mt, gm * 32)
                 if cand_m > _DEFAULT_HX8_W8A16_MAX_M:
-                    req = max(req, _hx8_bf16_n32_bytes(cand_m, k, n))
-            req = max(req, _hx8_bf16_n32_bytes(mt, k, n))
+                    req = max(req, _hx8_bf16_n32_bytes(cand_m, k, n, sm_count=sm))
+            req = max(req, _hx8_bf16_n32_bytes(mt, k, n, sm_count=sm))
         else:
             max_mid_gm = _cdiv(min(mt, _DEFAULT_HX8_MID_MAX_M), 32)
             for gm in range(1, max_mid_gm + 1):
                 cand_m = min(mt, gm * 32)
                 if cand_m > _DEFAULT_HX8_W8A16_MAX_M and _hx8_use_m32n64(cand_m, n):
-                    req = max(req, _hx8_mid_bytes(cand_m, k, n))
+                    req = max(req, _hx8_mid_bytes(cand_m, k, n, sm_count=sm))
             req = max(req, _hx8_prefill_bytes(mt, k, n))
     return _align_up(max(req, _ALIGN))
 
@@ -807,7 +834,7 @@ def hx8_linear_out(
                 )
                 return
 
-            sk = _hx8_decode_split_k(m, k, n)
+            sk = _hx8_decode_split_k(m, k, n, sm_count=_sm_count_for(source.device))
             x_rot_ptr = take(m * k * 2)
             x_s_ptr = take(m * num_kb * 4)
             part_ptr = take(n16 * sk * m * 16 * 4) if sk > 1 else 0
@@ -855,7 +882,7 @@ def hx8_linear_out(
         # Regime 2: Narrow-N <= 64 Dual-Side Inverse-RHT + Native BF16 TC GEMM (exact W8A16!)
         # Un-rotates tiny W [N, K] ONCE (128x less FWHT work than rotating X [4096, K]!)
         if n <= 64:
-            sk = _hx8_bf16_n32_split_k(m, k, n)
+            sk = _hx8_bf16_n32_split_k(m, k, n, sm_count=_sm_count_for(source.device))
             grid_m = _cdiv(m, 32)
             grid_n = _cdiv(n, 32)
             tiles = grid_m * grid_n
@@ -903,7 +930,7 @@ def hx8_linear_out(
         if _hx8_use_m32n64(m, n):
             x_q_ptr = take(m * k)
             x_s_ptr = take(m * num_kb * 4)
-            sk = _hx8_mid_split_k(m, k, n)
+            sk = _hx8_mid_split_k(m, k, n, sm_count=_sm_count_for(source.device))
             grid_n = _cdiv(n, 64)
             grid_m = _cdiv(m, 32)
             tiles = grid_m * grid_n
@@ -1148,7 +1175,7 @@ def hx8_linear_prequant_out(
                     )
                 return ptr
 
-            sk = _hx8_mid_split_k(m, k, n)
+            sk = _hx8_mid_split_k(m, k, n, sm_count=_sm_count_for(x_q.device))
             grid_n = _cdiv(n, 64)
             grid_m = _cdiv(m, 32)
             tiles = grid_m * grid_n
@@ -1259,7 +1286,7 @@ def hx8_swiglu_down_out(
     with torch.cuda.device(gate_up.device):
         stream_ptr = int(torch.cuda.current_stream(gate_up.device).cuda_stream)
         if _hx8_use_m32n64(m, n):
-            sk = _hx8_mid_split_k(m, k, n)
+            sk = _hx8_mid_split_k(m, k, n, sm_count=_sm_count_for(gate_up.device))
             grid_n = _cdiv(n, 64)
             grid_m = _cdiv(m, 32)
             tiles = grid_m * grid_n
@@ -1359,6 +1386,8 @@ def _hx6_decode_fc1_ksplit(
     intermediate_size: int,
     num_experts: int,
     top_k: int,
+    *,
+    sm_count: int | None = None,
 ) -> int:
     num_kb = int(hidden_size) // 128
     blocks_i128 = int(intermediate_size) // 128
@@ -1370,7 +1399,8 @@ def _hx6_decode_fc1_ksplit(
     else:
         est_groups = min(e_int, max(1, t_int * tk_int))
     base_ctas = est_groups * blocks_i128
-    if base_ctas >= _DEFAULT_SM_COUNT_SM89:
+    sm = max(1, int(_sm_count_for() if sm_count is None else sm_count))
+    if base_ctas >= sm:
         return 1
     if base_ctas <= 32 and num_kb >= 8:
         return 8
@@ -1382,24 +1412,30 @@ def _hx6_decode_fc1_ksplit(
 
 
 def _hx6_decode_fc2_config(
-    num_tokens: int, hidden_size: int, num_experts: int, top_k: int
+    num_tokens: int,
+    hidden_size: int,
+    num_experts: int,
+    top_k: int,
+    *,
+    sm_count: int | None = None,
 ) -> tuple[int, bool]:
     # Returns (bn, fused_reduce)
-    est_groups = min(int(num_experts), max(1, int(num_tokens) * int(top_k)))
-    bn = 128 if (est_groups * (hidden_size // 128) >= 4 * _DEFAULT_SM_COUNT_SM89) else 64
     fused_reduce = int(num_tokens) <= 32
     if not fused_reduce:
-        bn = 128
+        return 128, False
+    est_groups = min(int(num_experts), max(1, int(num_tokens) * int(top_k)))
+    sm = max(1, int(_sm_count_for() if sm_count is None else sm_count))
+    bn = 128 if (est_groups * (hidden_size // 128) >= 4 * sm) else 64
     return bn, fused_reduce
 
 
 def _hx6_decode_workspace_for_t(
-    t: int, h: int, i: int, e: int, top_k: int
+    t: int, h: int, i: int, e: int, top_k: int, *, sm_count: int | None = None
 ) -> int:
     routes = t * top_k
     max_g = _hx6_max_groups(t, top_k, e, 8)
-    ks = _hx6_decode_fc1_ksplit(t, h, i, e, top_k)
-    bn, _ = _hx6_decode_fc2_config(t, h, e, top_k)
+    ks = _hx6_decode_fc1_ksplit(t, h, i, e, top_k, sm_count=sm_count)
+    bn, _ = _hx6_decode_fc2_config(t, h, e, top_k, sm_count=sm_count)
 
     total = 0
     total += _align_up(t * h * 2)                          # x_rot_bf16
@@ -1464,6 +1500,9 @@ def hx6_moe_workspace_bytes(
     intermediate_size: int,
     num_experts: int,
     top_k: int,
+    *,
+    device: torch.device | int | None = None,
+    sm_count: int | None = None,
 ) -> int:
     """Return monotonic caller-owned scratch bytes covering all ``1 <= T <= max_tokens``."""
     mt = max(1, int(max_tokens))
@@ -1480,6 +1519,7 @@ def hx6_moe_workspace_bytes(
             f"HX6 MoE supports 1 <= num_experts <= {_MAX_MOE_EXPERTS}, got {e}"
         )
 
+    sm = max(1, int(_sm_count_for(device) if sm_count is None else sm_count))
     prefill_thresh = _moe_prefill_threshold(i)
     verify_min = _moe_w6a8_verify_min_m(i)
     verify_capable = (verify_min is not None) and ((i // 128) <= 4)
@@ -1489,9 +1529,9 @@ def hx6_moe_workspace_bytes(
     if t_dec > 0:
         scan_hi = min(t_dec, 512)
         for cand in range(1, scan_hi + 1):
-            req = max(req, _hx6_decode_workspace_for_t(cand, h, i, e, tk))
+            req = max(req, _hx6_decode_workspace_for_t(cand, h, i, e, tk, sm_count=sm))
         if t_dec > scan_hi:
-            req = max(req, _hx6_decode_workspace_for_t(t_dec, h, i, e, tk))
+            req = max(req, _hx6_decode_workspace_for_t(t_dec, h, i, e, tk, sm_count=sm))
     if verify_capable:
         t_ver_hi = min(mt, prefill_thresh)
         if t_ver_hi >= verify_min:
@@ -1597,8 +1637,9 @@ def hx6_moe_out(
             # ---------------------- DECODE (W6A16) ----------------------
             group_m = 8
             max_g = _hx6_max_groups(t_tok, top_k, e, group_m)
-            ks = _hx6_decode_fc1_ksplit(t_tok, h, i_size, e, top_k)
-            bn, fused_reduce = _hx6_decode_fc2_config(t_tok, h, e, top_k)
+            sm = _sm_count_for(source.device)
+            ks = _hx6_decode_fc1_ksplit(t_tok, h, i_size, e, top_k, sm_count=sm)
+            bn, fused_reduce = _hx6_decode_fc2_config(t_tok, h, e, top_k, sm_count=sm)
 
             x_rot_ptr = take(t_tok * h * 2)
             x_bias_ptr = take(t_tok * num_kb_h * 4)
