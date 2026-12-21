@@ -11,7 +11,7 @@ from __future__ import annotations
 import importlib
 from typing import Any
 
-_OP_MODULES = ("mxfp8", "mla_norm_mxfp8", "nvfp4")
+_OP_MODULES = ("mxfp8", "mla_norm_mxfp8", "nvfp4", "hexint")
 _LAZY_HELPERS: dict[str, tuple[str, str]] = {
     "swizzle_block_scale": (".._lib.intrinsics.reference", "swizzle_block_scale"),
     "block_codec": (".._lib.quant.block_codec", "block_codec"),
