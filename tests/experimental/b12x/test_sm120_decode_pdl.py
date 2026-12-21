@@ -690,6 +690,66 @@ def test_pdl_producer_launch_dependents_contract() -> None:
                 )
 
 
+def test_paged_kv_write_griddepcontrol_guarded_for_pre_hopper() -> None:
+    """PagedKVWriteKernel guards sync_threads and PDL launch_dependents behind not target_is_pre_hopper()."""
+    kv_write_path = (
+        Path(__file__).resolve().parents[3]
+        / "flashinfer"
+        / "experimental"
+        / "b12x"
+        / "attention"
+        / "paged_decode"
+        / "_kv_write.py"
+    )
+    tree = ast.parse(kv_write_path.read_text(encoding="utf-8"))
+    cls_node = next(
+        n
+        for n in tree.body
+        if isinstance(n, ast.ClassDef) and n.name == "PagedKVWriteKernel"
+    )
+    kernel_fn = next(
+        n
+        for n in cls_node.body
+        if isinstance(n, ast.FunctionDef) and n.name == "kernel"
+    )
+
+    def _is_not_target_is_pre_hopper(node: ast.AST) -> bool:
+        return (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "const_expr"
+            and len(node.args) == 1
+            and isinstance(node.args[0], ast.UnaryOp)
+            and isinstance(node.args[0].op, ast.Not)
+            and isinstance(node.args[0].operand, ast.Call)
+            and isinstance(node.args[0].operand.func, ast.Name)
+            and node.args[0].operand.func.id == "target_is_pre_hopper"
+            and not node.args[0].operand.args
+        )
+
+    def _guarded_attrs(target_attr: str) -> list[int]:
+        guarded_lines: list[int] = []
+        for stmt in ast.walk(kernel_fn):
+            if isinstance(stmt, ast.If) and _is_not_target_is_pre_hopper(stmt.test):
+                for inner in ast.walk(ast.Module(body=stmt.body, type_ignores=[])):
+                    if isinstance(inner, ast.Attribute) and inner.attr == target_attr:
+                        guarded_lines.append(inner.lineno)
+        return guarded_lines
+
+    for attr in ("sync_threads", "griddepcontrol_launch_dependents"):
+        all_lines = [
+            n.lineno
+            for n in ast.walk(kernel_fn)
+            if isinstance(n, ast.Attribute) and n.attr == attr
+        ]
+        assert all_lines, f"PagedKVWriteKernel.kernel: missing {attr}()"
+        guarded_lines = _guarded_attrs(attr)
+        assert set(all_lines) == set(guarded_lines), (
+            f"PagedKVWriteKernel.kernel: {attr}() at {all_lines} must all be inside "
+            f"`if const_expr(not target_is_pre_hopper()):`, guarded={guarded_lines}"
+        )
+
+
 @torch.inference_mode()
 def test_pdl_0ulp_parity_decode_gemm_kernels() -> None:
     """Every consumer-PDL decode GEMM kernel is 0-ULP bit-exact with use_pdl=True vs False."""
