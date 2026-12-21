@@ -1607,3 +1607,39 @@ def test_dynamic_sm_count_helpers_and_workspace_sizing_cpu(monkeypatch: pytest.M
         raise AssertionError("should not query device properties for num_tokens > 32")
     monkeypatch.setattr(torch.cuda, "get_device_properties", _boom)
     assert _hx6_decode_fc2_config(64, 2048, 64, 8) == (128, False)
+
+
+def test_workspace_sizing_ignores_active_sm_cap_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Workspaces prepared under an active SM cap must still cover uncapped physical-SM execution."""
+    from types import SimpleNamespace
+    import b12x._lib.utils.device as device_utils
+    from b12x._lib.utils.device import limit_active_sm_count
+    from b12x.quantization.hexint._sm89_cubin import (
+        _physical_sm_count_for,
+        _sm_count_for,
+    )
+
+    props_by_idx = {0: SimpleNamespace(multi_processor_count=114)}
+    monkeypatch.setattr(device_utils, "_active_green_ctx_sm_count", lambda *a, **kw: None)
+    monkeypatch.setattr(device_utils, "_num_sm_cache", {})
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda idx: props_by_idx[int(idx)])
+
+    device = torch.device("cuda:0")
+    assert _physical_sm_count_for(device) == 114
+    assert _sm_count_for(device) == 114
+
+    uncapped_hx8 = hx8_linear_workspace_bytes(8, 2048, 384, device=device)
+    uncapped_hx6 = hx6_linear_workspace_bytes(8, 2048, 384, device=device)
+    uncapped_moe = hx6_moe_workspace_bytes(4, 512, 512, 64, 8, device=device)
+
+    with limit_active_sm_count(96, device=device):
+        assert _sm_count_for(device) == 96
+        assert _physical_sm_count_for(device) == 114
+        assert hx8_linear_workspace_bytes(8, 2048, 384, device=device) >= uncapped_hx8
+        assert hx6_linear_workspace_bytes(8, 2048, 384, device=device) >= uncapped_hx6
+        assert hx6_moe_workspace_bytes(4, 512, 512, 64, 8, device=device) >= uncapped_moe
+        assert hx8_linear_workspace_bytes(8, 2048, 384, device=device, sm_count=96) < uncapped_hx8
+        assert hx6_linear_workspace_bytes(8, 2048, 384, device=device, sm_count=96) < uncapped_hx6
+        assert hx6_moe_workspace_bytes(4, 512, 512, 64, 8, device=device, sm_count=96) < uncapped_moe

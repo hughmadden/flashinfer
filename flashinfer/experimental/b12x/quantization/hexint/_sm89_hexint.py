@@ -24,6 +24,7 @@ from b12x._lib.compile_plan import planning
 from b12x.quantization.hexint._sm89_cubin import (
     Sm89CubinProgram,
     _DEFAULT_SM_COUNT_SM89,
+    _physical_sm_count_for,
     _sm_count_for,
     target_sm89_capability,
 )
@@ -40,6 +41,13 @@ _DEFAULT_MOE_W6A8_VERIFY_MIN_M = 64
 _DEFAULT_MOE_W6A8_VERIFY_MIN_M_I128 = 96
 _DEFAULT_HX8_W8A16_MAX_M = 8
 _DEFAULT_HX8_MID_MAX_M = 256
+
+def _workspace_sm_count(device: torch.device | int | str | None, sm_count: int | None) -> int:
+    """Size workspaces for the uncapped physical SM count when no explicit count is given."""
+    if sm_count is not None:
+        return max(1, int(sm_count))
+    return max(1, int(max(_sm_count_for(device), _physical_sm_count_for(device))))
+
 
 _KERNELS = (
     "hx8_repack_sm89",
@@ -715,7 +723,7 @@ def hx8_linear_workspace_bytes(
     if (k % 128) != 0 or (n % 16) != 0:
         raise ValueError(f"HX8 requires K % 128 == 0 and N % 16 == 0, got K={k}, N={n}")
 
-    sm = max(1, int(_sm_count_for(device) if sm_count is None else sm_count))
+    sm = _workspace_sm_count(device, sm_count)
     # Monotonic max over all regimes reachable for 1 <= M <= max_tokens.
     m_dec = min(mt, _DEFAULT_HX8_W8A16_MAX_M)
     req = _hx8_decode_bytes(m_dec, k, n, sm_count=sm)
@@ -1538,7 +1546,7 @@ def hx6_moe_workspace_bytes(
             f"HX6 MoE supports 1 <= num_experts <= {_MAX_MOE_EXPERTS}, got {e}"
         )
 
-    sm = max(1, int(_sm_count_for(device) if sm_count is None else sm_count))
+    sm = _workspace_sm_count(device, sm_count)
     prefill_thresh = _moe_prefill_threshold(i)
     verify_min = _moe_w6a8_verify_min_m(i)
     verify_capable = (verify_min is not None) and ((i // 128) <= 4)
@@ -2447,7 +2455,7 @@ def hx6_linear_workspace_bytes(
     if (k % 128) != 0 or (n % 16) != 0:
         raise ValueError(f"HX6 requires K % 128 == 0 and N % 16 == 0, got K={k}, N={n}")
 
-    sm = max(1, int(_sm_count_for(device) if sm_count is None else sm_count))
+    sm = _workspace_sm_count(device, sm_count)
     m_dec = min(mt, _DEFAULT_HX8_W8A16_MAX_M)
     req = _hx8_decode_bytes(m_dec, k, n, sm_count=sm)
     if mt > _DEFAULT_HX8_W8A16_MAX_M:
@@ -2456,7 +2464,8 @@ def hx6_linear_workspace_bytes(
         if m_mid_lo <= m_mid_hi:
             for gm in range(_cdiv(m_mid_lo, 32), _cdiv(m_mid_hi, 32) + 1):
                 cand_m = min(m_mid_hi, gm * 32)
-                req = max(req, _hx8_mid_bytes(cand_m, k, n, sm_count=sm))
+                if _hx8_use_m32n64(cand_m, n):
+                    req = max(req, _hx8_mid_bytes(cand_m, k, n, sm_count=sm))
         req = max(req, _hx8_prefill_bytes(mt, k, n))
     return _align_up(max(req, _ALIGN))
 

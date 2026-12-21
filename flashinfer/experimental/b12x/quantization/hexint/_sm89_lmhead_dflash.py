@@ -25,6 +25,8 @@ import torch
 from b12x._lib.compile_plan import planning
 from b12x.quantization.hexint._sm89_cubin import (
     Sm89CubinProgram,
+    _physical_sm_count_for,
+    _sm_count_for,
     target_sm89_capability,
 )
 
@@ -34,7 +36,6 @@ _CUBIN_CACHE: dict[tuple[int, int], bytes] = {}
 _MODULES: dict[int, tuple[object, dict[str, object]]] = {}
 
 _ALIGN = 256
-_DEFAULT_SM_COUNT_SM89 = 114  # RTX 4090 D (AD102)
 _DEFAULT_PLAIN8_W8A16_MAX_M = 8
 _DEFAULT_PLAIN8_MID_MAX_M = 256
 _FP16_MIN_SUBNORMAL = float(2.0**-24)
@@ -617,12 +618,15 @@ def quantize_bf16_to_plain8_weight(
 # ---------------------------------------------------------------------------
 
 
-def _plain8_decode_split_k(m: int, k: int, n: int) -> int:
+def _plain8_decode_split_k(
+    m: int, k: int, n: int, *, sm_count: int | None = None
+) -> int:
     n16 = n // 16
     num_kb = k // 128
     if num_kb <= 2 or n16 >= 64:
         return 1
-    target = _cdiv(2 * _DEFAULT_SM_COUNT_SM89, max(1, n16))
+    sm = max(1, int(_sm_count_for() if sm_count is None else sm_count))
+    target = _cdiv(2 * sm, max(1, n16))
     sk = 1
     while sk * 2 <= min(16, num_kb) and sk < target:
         sk *= 2
@@ -637,37 +641,44 @@ def _plain8_use_m32n64(m: int, n: int) -> bool:
     return False
 
 
-def _plain8_mid_split_k(m: int, k: int, n: int) -> int:
+def _plain8_mid_split_k(
+    m: int, k: int, n: int, *, sm_count: int | None = None
+) -> int:
     num_kb = k // 128
     if num_kb <= 2:
         return 1
+    sm = max(1, int(_sm_count_for() if sm_count is None else sm_count))
     tiles = _cdiv(m, 32) * _cdiv(n, 64)
-    if tiles >= _DEFAULT_SM_COUNT_SM89:
+    if tiles >= sm:
         return 1
     max_sk = 8
     if num_kb <= 16 and tiles > 16:
         max_sk = 4
-    target = _cdiv(2 * _DEFAULT_SM_COUNT_SM89, max(1, tiles))
+    target = _cdiv(2 * sm, max(1, tiles))
     sk = 1
     while sk * 2 <= min(max_sk, num_kb) and sk < target:
         sk *= 2
     return sk
 
 
-def _plain8_decode_bytes(m: int, k: int, n: int) -> int:
+def _plain8_decode_bytes(
+    m: int, k: int, n: int, *, sm_count: int | None = None
+) -> int:
     x_f16 = _align_up(m * k * 2)
     x_s = _align_up(m * (k // 128) * 4)
-    sk = _plain8_decode_split_k(m, k, n)
+    sk = _plain8_decode_split_k(m, k, n, sm_count=sm_count)
     n16 = n // 16
     partials = _align_up(n16 * sk * m * 16 * 4) if sk > 1 else 0
     flags = _align_up(n16 * 4) if sk > 1 else 0
     return x_f16 + x_s + partials + flags
 
 
-def _plain8_mid_bytes(m: int, k: int, n: int) -> int:
+def _plain8_mid_bytes(
+    m: int, k: int, n: int, *, sm_count: int | None = None
+) -> int:
     x_q = _align_up(m * k)
     x_s = _align_up(m * (k // 128) * 4)
-    sk = _plain8_mid_split_k(m, k, n)
+    sk = _plain8_mid_split_k(m, k, n, sm_count=sm_count)
     tiles = _cdiv(m, 32) * _cdiv(n, 64)
     partials = _align_up(tiles * sk * 32 * 64 * 4) if sk > 1 else 0
     flags = _align_up(tiles * 4) if sk > 1 else 0
@@ -688,14 +699,15 @@ def plain8_linear_workspace_bytes(
     n = int(out_features)
     if (k % 128) != 0 or (n % 16) != 0:
         raise ValueError(f"Plain8 requires K % 128 == 0 and N % 16 == 0, got K={k}, N={n}")
+    sm = max(1, int(max(_sm_count_for(), _physical_sm_count_for())))
     m_dec = min(mt, _DEFAULT_PLAIN8_W8A16_MAX_M)
-    req = _plain8_decode_bytes(m_dec, k, n)
+    req = _plain8_decode_bytes(m_dec, k, n, sm_count=sm)
     if mt > _DEFAULT_PLAIN8_W8A16_MAX_M:
         max_mid_gm = _cdiv(min(mt, _DEFAULT_PLAIN8_MID_MAX_M), 32)
         for gm in range(1, max_mid_gm + 1):
             cand_m = min(mt, gm * 32)
             if cand_m > _DEFAULT_PLAIN8_W8A16_MAX_M and _plain8_use_m32n64(cand_m, n):
-                req = max(req, _plain8_mid_bytes(cand_m, k, n))
+                req = max(req, _plain8_mid_bytes(cand_m, k, n, sm_count=sm))
         req = max(req, _plain8_prefill_bytes(mt, k, n))
     return _align_up(max(req, _ALIGN))
 
@@ -745,6 +757,7 @@ def plain8_linear_out(
         return ptr
 
     fns = load_sm89_lmhead_dflash_functions(source.device)
+    sm = _sm_count_for(source.device)
     n16 = n // 16
 
     with torch.cuda.device(source.device):
@@ -752,7 +765,7 @@ def plain8_linear_out(
 
         # Regime 1: Decode / C=1 W8A16 Swap-AB FP16 Tensor-Core GEMV (M <= 8)
         if m <= _DEFAULT_PLAIN8_W8A16_MAX_M:
-            sk = _plain8_decode_split_k(m, k, n)
+            sk = _plain8_decode_split_k(m, k, n, sm_count=sm)
             x_f16_ptr = take(m * k * 2)
             x_s_ptr = take(m * num_kb * 4)
             part_ptr = take(n16 * sk * m * 16 * 4) if sk > 1 else 0
@@ -801,7 +814,7 @@ def plain8_linear_out(
         if _plain8_use_m32n64(m, n):
             x_q_ptr = take(m * k)
             x_s_ptr = take(m * num_kb * 4)
-            sk = _plain8_mid_split_k(m, k, n)
+            sk = _plain8_mid_split_k(m, k, n, sm_count=sm)
             grid_n = _cdiv(n, 64)
             grid_m = _cdiv(m, 32)
             tiles = grid_m * grid_n
@@ -868,7 +881,7 @@ def plain8_linear_out(
         )
         grid_m = _cdiv(m, 64)
         grid_n128 = _cdiv(n, 128)
-        if n < 128 or (grid_m * grid_n128 < 2 * _DEFAULT_SM_COUNT_SM89):
+        if n < 128 or (grid_m * grid_n128 < 2 * sm):
             grid_n = _cdiv(n, 64)
             _launch(
                 fns["plain8_gemm_w8a8_m64n64_sm89"],
@@ -912,20 +925,23 @@ def plain8_linear_out(
 # ---------------------------------------------------------------------------
 
 
-def _topk16_num_n_blocks(m: int, n: int) -> int:
+def _topk16_num_n_blocks(m: int, n: int, *, sm_count: int | None = None) -> int:
+    sm = max(1, int(_sm_count_for() if sm_count is None else sm_count))
     if m <= _DEFAULT_PLAIN8_W8A16_MAX_M:
-        # 2 waves on 114-SM RTX 4090 D = 228 CTAs (each loops persistently over N16 tiles)
-        return max(1, min(2 * _DEFAULT_SM_COUNT_SM89, n // 16))
+        # 2 waves of persistent N16 tiles across the active SM partition.
+        return max(1, min(2 * sm, n // 16))
     grid_m = _cdiv(m, 32)
     grid_n = _cdiv(n, 64)
-    # Target ~2 waves (228 CTAs total) while bounding partial buffer to ~1 MiB at M=128
-    target_n = max(1, _cdiv(2 * _DEFAULT_SM_COUNT_SM89, max(1, grid_m)))
+    # Target ~2 waves while bounding the partial buffer to ~1 MiB at M=128.
+    target_n = max(1, _cdiv(2 * sm, max(1, grid_m)))
     return max(1, min(grid_n, target_n, 128))
 
 
-def _topk16_bytes_for_m(m: int, k: int, n: int) -> int:
+def _topk16_bytes_for_m(
+    m: int, k: int, n: int, *, sm_count: int | None = None
+) -> int:
     num_kb = k // 128
-    num_n_blocks = _topk16_num_n_blocks(m, n)
+    num_n_blocks = _topk16_num_n_blocks(m, n, sm_count=sm_count)
     if m <= _DEFAULT_PLAIN8_W8A16_MAX_M:
         act_bytes = _align_up(m * k * 2) + _align_up(m * num_kb * 4)
     else:
@@ -944,13 +960,16 @@ def hx_plain8_lmhead_topk16_workspace_bytes(
     n = int(out_features)
     if (k % 128) != 0 or (n % 16) != 0:
         raise ValueError(f"Plain8 topk16 requires K % 128 == 0 and N % 16 == 0, got K={k}, N={n}")
-    req = _topk16_bytes_for_m(min(mt, _DEFAULT_PLAIN8_W8A16_MAX_M), k, n)
+    sm = max(1, int(max(_sm_count_for(), _physical_sm_count_for())))
+    req = _topk16_bytes_for_m(
+        min(mt, _DEFAULT_PLAIN8_W8A16_MAX_M), k, n, sm_count=sm
+    )
     if mt > _DEFAULT_PLAIN8_W8A16_MAX_M:
         for gm in range(1, _cdiv(mt, 32) + 1):
             cand_m = min(mt, gm * 32)
             if cand_m > _DEFAULT_PLAIN8_W8A16_MAX_M:
-                req = max(req, _topk16_bytes_for_m(cand_m, k, n))
-        req = max(req, _topk16_bytes_for_m(mt, k, n))
+                req = max(req, _topk16_bytes_for_m(cand_m, k, n, sm_count=sm))
+        req = max(req, _topk16_bytes_for_m(mt, k, n, sm_count=sm))
     return _align_up(max(req, _ALIGN))
 
 
@@ -1021,7 +1040,7 @@ def hx_plain8_lmhead_topk16_sm89(
     if softcap is not None and float(softcap) <= 0.0:
         raise ValueError(f"softcap must be positive or None, got {softcap!r}")
     fns = load_sm89_lmhead_dflash_functions(source.device)
-    num_n_blocks = _topk16_num_n_blocks(m, n)
+    num_n_blocks = _topk16_num_n_blocks(m, n, sm_count=_sm_count_for(source.device))
     cap_f32 = 0.0 if softcap is None else float(softcap)
     mult_f32 = float(multiplier)
 

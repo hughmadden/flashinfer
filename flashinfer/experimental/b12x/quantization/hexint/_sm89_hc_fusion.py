@@ -43,6 +43,9 @@ import torch.nn.functional as F
 from b12x._lib.compile_plan import planning
 from b12x.quantization.hexint._sm89_cubin import (
     Sm89CubinProgram,
+    _DEFAULT_SM_COUNT_SM89,
+    _physical_sm_count_for,
+    _sm_count_for,
     target_sm89_capability,
 )
 
@@ -51,7 +54,6 @@ _CUBIN_CACHE: dict[tuple[int, int], bytes] = {}
 _MODULES: dict[int, tuple[object, dict[str, object]]] = {}
 _FALLBACK_FLAGS: dict[tuple[int, int], torch.Tensor] = {}
 
-_DEFAULT_SM_COUNT_SM89 = 114  # RTX 4090 D (AD102)
 _MAX_REGTC_TOKENS = 64
 _MAX_PREFILL_TOKENS = 16384
 _MAX_COMBINE_HIDDEN = 4096
@@ -259,13 +261,6 @@ def _is_sm89_cuda_device(device: torch.device) -> bool:
         raw = os.environ.get("FLARE_SM121_HC_FUSION", "").strip().lower()
         return raw in ("1", "true", "on", "yes")
     return False
-
-
-def _sm_count_for(device: torch.device) -> int:
-    if device.type == "cuda" and torch.cuda.is_available():
-        ordinal = torch.cuda.current_device() if device.index is None else int(device.index)
-        return int(torch.cuda.get_device_properties(ordinal).multi_processor_count)
-    return _DEFAULT_SM_COUNT_SM89
 
 
 def supports_sm89_combine_norm(
@@ -1221,7 +1216,7 @@ def launch_sm89_hc_down_act(
         k,
         int(lowrank),
         has_injection=has_injection,
-        sm_count=_sm_count_for(normalized.device),
+        sm_count=max(_sm_count_for(normalized.device), _physical_sm_count_for(normalized.device)),
     )
     workspace = torch.empty((max(16, ws_bytes),), dtype=torch.uint8, device=normalized.device)
     bottleneck = torch.empty((m, int(lowrank)), dtype=torch.bfloat16, device=normalized.device)
@@ -1266,7 +1261,7 @@ def launch_sm89_hc_norm_down_act(
         k,
         int(lowrank),
         has_injection=has_injection,
-        sm_count=_sm_count_for(residual.device),
+        sm_count=max(_sm_count_for(residual.device), _physical_sm_count_for(residual.device)),
         fuse_norm=True,
         streams=streams,
     )

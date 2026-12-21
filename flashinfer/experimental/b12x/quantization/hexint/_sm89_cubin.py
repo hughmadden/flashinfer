@@ -7,7 +7,7 @@ from dataclasses import dataclass
 import torch
 
 from b12x._lib.sm80_pipeline import target_arch_major_minor
-from b12x._lib.utils.device import active_sm_count_limit, get_visible_sm_count
+from b12x._lib.utils.device import active_sm_count_limit, get_num_sm, get_visible_sm_count
 
 _DEFAULT_SM_COUNT_SM89 = 114  # RTX 4090 D (AD102)
 
@@ -79,9 +79,42 @@ def _sm_count_for(device: torch.device | int | str | None = None) -> int:
     return _fallback_sm_count()
 
 
+def _physical_sm_count_for(device: torch.device | int | str | None = None) -> int:
+    """Return the physical SM count for ``device``, ignoring Green Contexts / SM caps."""
+    if not torch.cuda.is_available():
+        return _DEFAULT_SM_COUNT_SM89
+    if device is None:
+        ordinal = int(torch.cuda.current_device())
+    elif isinstance(device, str):
+        resolved = torch.device(device)
+        if resolved.type != "cuda":
+            return _DEFAULT_SM_COUNT_SM89
+        ordinal = (
+            int(torch.cuda.current_device())
+            if resolved.index is None
+            else int(resolved.index)
+        )
+    elif isinstance(device, torch.device):
+        if device.type != "cuda":
+            return _DEFAULT_SM_COUNT_SM89
+        ordinal = (
+            int(torch.cuda.current_device())
+            if device.index is None
+            else int(device.index)
+        )
+    elif isinstance(device, int) and not isinstance(device, bool):
+        if device < 0:
+            return _DEFAULT_SM_COUNT_SM89
+        ordinal = int(device)
+    else:
+        return _DEFAULT_SM_COUNT_SM89
+    return max(1, int(get_num_sm(torch.device("cuda", ordinal))))
+
+
 __all__ = [
     "Sm89CubinProgram",
     "_DEFAULT_SM_COUNT_SM89",
     "_sm_count_for",
+    "_physical_sm_count_for",
     "target_sm89_capability",
 ]

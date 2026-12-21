@@ -2419,14 +2419,21 @@ class _SelectedPositionPagedForwardKernel:
                             Float32(score_mn[m, 0]), Float32(score_mn[m, 1])
                         )
                     else:
-                        # Avoid 3-arg nvvm.fmax (SM100+ only; fails libNVVM on SM89).
-                        warp_max = fmax(
-                            Float32(softmax.row_max[m]),
-                            fmax(
+                        if const_expr(target_arch < 100):
+                            # SM89 libNVVM lacks the 3-arg nvvm.fmax intrinsic.
+                            warp_max = fmax(
+                                Float32(softmax.row_max[m]),
+                                fmax(
+                                    Float32(score_mn[m, 0]),
+                                    Float32(score_mn[m, 1]),
+                                ),
+                            )
+                        else:
+                            warp_max = fmax(
+                                Float32(softmax.row_max[m]),
                                 Float32(score_mn[m, 0]),
                                 Float32(score_mn[m, 1]),
-                            ),
-                        )
+                            )
                 else:
                     acc_row = score_mn[m, None].load()
                     warp_max = cute_ops.fmax_reduce(
