@@ -4762,8 +4762,15 @@ def sm89_mhc_split_w11b_enabled() -> bool:
 
     Set ``B12X_MHC_SPLIT_W11B=0`` to fall back to the Wave 10 SM89 kernels for A/B testing.
     """
-    raw = os.environ.get("B12X_MHC_SPLIT_W11B", "1").strip().lower()
-    return raw not in ("", "0", "false", "no", "off")
+    raw = os.environ.get("B12X_MHC_SPLIT_W11B", "").strip().lower()
+    if raw in ("", "1", "true", "on", "yes"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(
+        "B12X_MHC_SPLIT_W11B must be one of 1/0/true/false/on/off/yes/no, "
+        f"got {raw!r}"
+    )
 
 
 @dsl_user_op
@@ -7398,6 +7405,12 @@ class Sm89ReadOnlyFnPartial:
         self.hidden = int(hidden)
         self.total_k = 4 * self.hidden
         self.total_k_tiles = self.total_k // 128
+        k_splits = _sm89_partial_count(1, self.hidden, adaptive=True)
+        if self.total_k % 128 or self.total_k_tiles != 2 * k_splits:
+            raise ValueError(
+                f"Sm89ReadOnlyFnPartial requires exactly two 128-wide K-tiles per adaptive CTA; "
+                f"hidden={self.hidden} gives total_k_tiles={self.total_k_tiles} for k_splits={k_splits}"
+            )
 
     @cute.jit
     def _reduce_pair_bfly_f32(
