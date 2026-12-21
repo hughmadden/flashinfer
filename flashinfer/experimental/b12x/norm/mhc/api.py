@@ -75,6 +75,7 @@ from ._split_lagged import (
     compile_cluster_allreduce_post_y_norm,
     compile_cluster_post_y_norm,
     compile_readonly_fn_sinkhorn,
+    max_fused_allreduce_mhc_tokens,
     mhc_posty_early_pdl_enabled,
     mhc_ro_k_steps,
     oneshot_channel_sentinel_params,
@@ -129,8 +130,8 @@ def clear_caches() -> None:
 
 
 def is_supported(device=None) -> bool:
-    """True on SM120/SM121 with nvidia-cutlass-dsl >= 4.6.0."""
-    return default_is_supported(device, requires=META.requires)
+    """True on SM89/SM120/SM121 with nvidia-cutlass-dsl >= 4.6.0."""
+    return default_is_supported(device, requires=META.requires, allow_sm89=True)
 
 
 __all__ = list(META.entry_points)

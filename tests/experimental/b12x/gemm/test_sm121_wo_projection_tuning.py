@@ -386,9 +386,15 @@ def test_non_sm121_devices_unchanged():
         max_tokens=8,
         operation="plain",
     )
-    for dev in (SM120_PRO, SM120_5080, SM120_LOW_SM, SM103, SM89, None):
+    for dev in (SM120_PRO, SM120_5080, SM120_LOW_SM, SM103, None):
         assert TUNING.default_config(q_plain, dev) == WoProjectionConfig()
         assert all(c.backend == "mxfp8" for _, c in TUNING.choices(q_plain, dev))
+    sm89_plain = TUNING.default_config(q_plain, SM89)
+    assert sm89_plain.backend == "a16_tc_gemv"
+    TUNING.validate_config(q_plain, sm89_plain, SM89)
+    sm89_plain_choices = [c for _, c in TUNING.choices(q_plain, SM89)]
+    assert sm89_plain in sm89_plain_choices
+    assert any(c.backend == "mxfp8" for c in sm89_plain_choices)
 
     q_pf = _query(
         groups=8,
@@ -410,9 +416,11 @@ def test_non_sm121_devices_unchanged():
         c.wo_a_mma_tiler_mn == (128, 256) or c.wo_b_mma_tiler_mn == (128, 256)
         for _, c in TUNING.choices(q_pf, SM120_LOW_SM)
     )
-    for dev in (SM103, SM89, None):
+    for dev in (SM103, None):
         assert TUNING.default_config(q_pf, dev) == WoProjectionConfig()
         assert {c for _, c in TUNING.choices(q_pf, dev)} == {WoProjectionConfig()}
+    sm89_pf = TUNING.default_config(q_pf, SM89)
+    assert sm89_pf.wo_a_mxfp8_tile != "" and sm89_pf.wo_b_mxfp8_tile != ""
 
 
 @pytest.mark.parametrize(
@@ -673,14 +681,15 @@ def test_run_inv_rope_wo_a_rejects_invalid_positions_and_cos_sin_cache_cpu(monke
     a16_scratch = torch.empty(
         a16_scratch_state.scratch_specs()[0].shape, dtype=torch.uint8
     )
-    weights = SimpleNamespace(
-        groups=2,
-        group_width=4096,
-        rank=1024,
-        hidden=5120,
-        sfb_k_replicated=False,
-        wo_a=wo_a,
-        wo_b=None,
+    monkeypatch.setattr(wo_mxfp8, "_check_gpu_tensor", lambda *_: None)
+    rows = wo_mxfp8.empty_mxfp8_rows_for_dense_gemm
+    weights = wo_mxfp8.WOProjectionMXFP8Weights(
+        rows(1024, 4096, num_groups=2, device="cpu"),
+        rows(5120, 2048, num_groups=1, device="cpu"),
+        2,
+        4096,
+        1024,
+        5120,
     )
     st_a16_bind = _PreparedWO(
         _scratch_state=a16_scratch_state,

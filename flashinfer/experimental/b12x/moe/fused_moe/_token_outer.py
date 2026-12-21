@@ -442,13 +442,21 @@ def _validate_query(q, device):
     if q.output_layout not in ("token", "routes"):
         raise ValueError("MoE output layout must be token or routes")
     if q.route_experts:
+        if q.route_experts != q.experts:
+            raise ValueError(
+                "integrated routing requires one logit per prepared expert"
+            )
         ROUTE_TUNING.validate_query(_route_query(q), device)
     if min(q.tokens, q.top_k, q.experts, q.hidden, q.intermediate) <= 0:
         raise ValueError("MoE geometry must be positive")
     if q.hidden % 128 or q.intermediate % 128:
         raise ValueError("token-scaled NVFP4 dimensions must be multiples of 128")
-    if device is not None and device.compute_capability not in ((12, 0), (12, 1)):
-        raise ValueError("token-scaled NVFP4 MoE requires SM120 or SM121")
+    if device is not None and device.compute_capability not in (
+        (8, 9),
+        (12, 0),
+        (12, 1),
+    ):
+        raise ValueError("token-scaled NVFP4 MoE requires SM89, SM120, or SM121")
 
 
 def _validate_config(q, c, device):
@@ -559,6 +567,8 @@ def _layout(q, c):
 @program_cache(scope="preparation")
 def compile_programs(query, config, ordinal):
     q, c = Query(**query), Config(**config)
+    if q.route_experts and q.route_experts != q.experts:
+        raise ValueError("integrated routing requires one logit per prepared expert")
     rows = q.tokens * q.top_k
     tasks = triton.cdiv(rows, c.block_m) + q.experts
     mock = lambda dtype: MockTensor(dtype, (1,))

@@ -24,7 +24,7 @@ from ._reduce_norm import (
 
 
 def is_supported(device=None):
-    return default_is_supported(device, requires=META.requires)
+    return default_is_supported(device, requires=META.requires, allow_sm89=True)
 
 
 __all__ = [

@@ -22,10 +22,12 @@ from b12x._lib.scratch_layout import (
     wo_mxfp8_row_views_from_bases,
 )
 from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
+from b12x.attention._shared.mla.compressed_config import _v41_decode_maps_in_grid
 from b12x.attention._shared.mla.compressed_reference import (
     COMPRESSED_SPARSE_MLA_HEAD_DIM,
 )
 from b12x.preparation import FrozenMapping, MemoryRequirements, Plan
+from b12x.preparation import device as preparation_device
 from b12x.preparation.types import require_prepared
 
 from ._scratch import (
@@ -810,7 +812,9 @@ def _lower_indexed_mapper(
 ) -> object | None:
     if query.cache_format != "deepseek_v41" or not query.indexed_cache_present:
         return None
-    if not config.single_pass and config.v41_compute_mode == "bf16":
+    if not config.single_pass and _v41_decode_maps_in_grid(
+        torch.device("cuda", ordinal), fp8=config.v41_compute_mode == "fp8"
+    ):
         return None
     from b12x.attention.compressed_sparse_mla._metadata import map_indexed_pages
 
@@ -910,12 +914,10 @@ def compile_compressed_sparse_mla(
     """Compile and retain the selected native decode or MG prefill launchers."""
     query = SparseMlaQuery(**dict(query_payload))
     config = SparseMlaConfig.from_config(FrozenMapping(config_payload))
-    TUNING.validate_query(query, None)
+    identity = preparation_device.detect_device(torch.device("cuda", ordinal)).identity
+    TUNING.validate_query(query, identity)
     if query.compute_mode != "auto" or query.swa_history_present:
-        from b12x.preparation.device import detect_device
-
-        device_identity = detect_device(torch.device("cuda", ordinal)).identity
-        TUNING.validate_config(query, config, device_identity)
+        TUNING.validate_config(query, config, identity)
     launch = (
         _lower_launch(query, config, ordinal)
         if sm_count is None

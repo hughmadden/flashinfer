@@ -750,6 +750,67 @@ def mma_m16n8k32_f32_e4m3(
 
 
 @dsl_user_op
+def mma_m16n8k32_f16_e4m3(
+    a0: Uint32,
+    a1: Uint32,
+    a2: Uint32,
+    a3: Uint32,
+    b0: Uint32,
+    b1: Uint32,
+    *,
+    loc=None,
+    ip=None,
+) -> Tuple[Float32, Float32, Float32, Float32]:
+    """Full-rate FP8 E4M3 warp MMA `m16n8k32` with zero-initialized FP16x2 accumulators.
+
+    Executes ``mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16`` (2x Tensor Core
+    throughput on SM89/Ada vs FP32 accumulation) with zero C-operand and unpacks
+    the two FP16x2 outputs into four FP32 registers ``(p0, p1, p2, p3)`` with the
+    exact same thread/element mapping as ``mma_m16n8k32_f32_e4m3``."""
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.f32(), T.f32(), T.f32(), T.f32()]),
+        [
+            Uint32(a0).ir_value(loc=loc, ip=ip),
+            Uint32(a1).ir_value(loc=loc, ip=ip),
+            Uint32(a2).ir_value(loc=loc, ip=ip),
+            Uint32(a3).ir_value(loc=loc, ip=ip),
+            Uint32(b0).ir_value(loc=loc, ip=ip),
+            Uint32(b1).ir_value(loc=loc, ip=ip),
+        ],
+        """
+        {
+            .reg .b32 z0, z1, d0, d1;
+            .reg .b16 h0, h1, h2, h3;
+            mov.b32 z0, 0;
+            mov.b32 z1, 0;
+            mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16
+            {d0, d1},
+            {$4, $5, $6, $7},
+            {$8, $9},
+            {z0, z1};
+            mov.b32 {h0, h1}, d0;
+            mov.b32 {h2, h3}, d1;
+            cvt.f32.f16 $0, h0;
+            cvt.f32.f16 $1, h1;
+            cvt.f32.f16 $2, h2;
+            cvt.f32.f16 $3, h3;
+        }
+        """,
+        "=f,=f,=f,=f,r,r,r,r,r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    r0 = llvm.extractvalue(T.f32(), result, [0], loc=loc, ip=ip)
+    r1 = llvm.extractvalue(T.f32(), result, [1], loc=loc, ip=ip)
+    r2 = llvm.extractvalue(T.f32(), result, [2], loc=loc, ip=ip)
+    r3 = llvm.extractvalue(T.f32(), result, [3], loc=loc, ip=ip)
+    return Float32(r0), Float32(r1), Float32(r2), Float32(r3)
+
+
+@dsl_user_op
 def e2m1x8_to_qmma_e2m1x8(
     packed_u32: Uint32, *, loc=None, ip=None
 ) -> Tuple[Uint32, Uint32]:

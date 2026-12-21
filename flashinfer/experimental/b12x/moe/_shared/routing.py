@@ -1450,6 +1450,8 @@ class _RouteTopKKernelDispatch:
                 not bool(kwargs.get("HAS_CORRECTION_BIAS", False)) or int(args[11]) == 1
             )
             and (not bool(kwargs.get("HAS_IMAGE_BIAS", False)) or int(args[12]) == 1)
+            # Keep SM89 on its native launcher or its Triton fallback, as in eager.
+            and get_sm_version(torch.cuda.current_device()) >= 120
         ):
             is_bf16 = args[0] == torch.bfloat16
             ordinal = torch.cuda.current_device()
@@ -1796,7 +1798,8 @@ def route_topk(
         num_experts,
         num_valid_tokens,
     )
-    use_pdl = get_sm_version(router_logits.device) >= 120
+    sm_version = get_sm_version(router_logits.device)
+    use_pdl = sm_version >= 120
     if out_cta_counts is not None:
         if (
             out_cta_counts.ndim != 2
@@ -1896,6 +1899,25 @@ def route_topk(
             return
         _launcher = None
     if _launcher is not None:
+        from b12x.moe._shared.kernels.route_topk_sm89 import (
+            Sm89RouteTopkLauncher,
+            launch_sm89_route_topk,
+        )
+
+        if isinstance(_launcher, Sm89RouteTopkLauncher):
+            launch_sm89_route_topk(
+                _launcher,
+                router_logits,
+                topk_logits,
+                topk_ids,
+                topk_weights,
+                correction_bias=correction_bias,
+                image_correction_bias=image_correction_bias,
+                image_mask=image_mask,
+                num_valid_tokens=num_valid_tokens,
+                routed_scaling_factor=routed_scaling_factor,
+            )
+            return
         # Compiled Triton launchers take the full positional source signature.
         _launcher[(num_tokens, 1, 1)](
             *args,
@@ -1910,7 +1932,55 @@ def route_topk(
             use_pdl,
         )
         return
-    if _can_use_cute_route_topk(
+    if sm_version == 89:
+        from b12x.moe._shared.kernels.route_topk_sm89 import (
+            compile_sm89_route_topk,
+            launch_sm89_route_topk,
+            sm89_route_topk_supported,
+            sm89_route_topk_w12c_enabled,
+        )
+
+        logits_dtype_name = str(router_logits.dtype).removeprefix("torch.")
+        if sm89_route_topk_w12c_enabled() and sm89_route_topk_supported(
+            num_experts=num_experts,
+            top_k=top_k,
+            logits_dtype=logits_dtype_name,
+            score_func=score_func,
+            num_tokens=num_tokens,
+        ):
+            ordinal = (
+                router_logits.device.index
+                if router_logits.device.index is not None
+                else torch.cuda.current_device()
+            )
+            sm89_launcher = compile_sm89_route_topk(
+                ordinal=ordinal,
+                num_tokens=num_tokens,
+                num_experts=num_experts,
+                top_k=top_k,
+                logits_dtype=logits_dtype_name,
+                score_func=score_func,
+                renormalize=renormalize,
+                has_correction_bias=correction_bias is not None,
+                has_image_bias=(
+                    image_correction_bias is not None and image_mask is not None
+                ),
+                has_valid_tokens=num_valid_tokens is not None,
+            )
+            launch_sm89_route_topk(
+                sm89_launcher,
+                router_logits,
+                topk_logits,
+                topk_ids,
+                topk_weights,
+                correction_bias=correction_bias,
+                image_correction_bias=image_correction_bias,
+                image_mask=image_mask,
+                num_valid_tokens=num_valid_tokens,
+                routed_scaling_factor=routed_scaling_factor,
+            )
+            return
+    elif sm_version >= 120 and _can_use_cute_route_topk(
         router_logits,
         num_tokens=num_tokens,
         num_experts=num_experts,
@@ -1970,8 +2040,36 @@ def route_topk(
         HAS_IMAGE_BIAS=image_correction_bias is not None and image_mask is not None,
         HAS_VALID_TOKENS=num_valid_tokens is not None,
         USE_PDL=use_pdl,
-        num_warps=4 if block_e <= 512 else 8,
+        num_warps=route_topk_num_warps(block_e, num_tokens, sm_version=sm_version),
     )
+
+
+def route_topk_num_warps(
+    block_e: int, num_tokens: int, *, sm_version: int | None = None
+) -> int:
+    """Choose Triton `num_warps` for `_route_topk_kernel`.
+
+    Uses 4 warps when `block_e <= 512` (8 warps above 512), except on SM89
+    batches with `num_tokens > 256` and `block_e <= 512`, where 1 warp avoids
+    shared-memory synchronization barriers across the top-k loop.
+    Env ``B12X_ROUTE_TOPK_NUM_WARPS`` accepts ``auto`` or an explicit
+    integer in ``{1, 2, 4, 8}`` for A/B benchmarking.
+    """
+    import os
+
+    raw = os.environ.get("B12X_ROUTE_TOPK_NUM_WARPS", "").strip().lower()
+    if raw in ("", "auto"):
+        if block_e > 512:
+            return 8
+        if sm_version == 89 and num_tokens > 256:
+            return 1
+        return 4
+    val = int(raw)
+    if val not in (1, 2, 4, 8):
+        raise ValueError(
+            f"B12X_ROUTE_TOPK_NUM_WARPS must be 'auto' or in (1, 2, 4, 8), got {raw!r}"
+        )
+    return val
 
 
 def _validate_score_options(

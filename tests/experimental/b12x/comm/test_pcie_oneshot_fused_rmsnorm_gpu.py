@@ -17,15 +17,13 @@ from b12x.comm.pcie._oneshot_preparation import (
     query_from_runtime,
 )
 from b12x.preparation import CollectiveRequirement, PreparationSession
+from b12x.preparation.types import require_prepared
 
-from b12x.comm.pcie.pcie_oneshot import (
-    PCIeOneshotAllReducePool,
-    _CuTeOneshotBackend,
-)
-from b12x.comm.pcie._oneshot_cute import _PLAIN_GRAPH_EPOCH_OFFSET
+from b12x.comm.pcie.pcie_oneshot import PCIeOneshotAllReducePool
+from tests.experimental.b12x.comm.test_pcie_twoshot_bf16 import _lamport_epochs
 
 
-pytestmark = pytest.mark.skipif(
+_requires_rms_gpu = pytest.mark.skipif(
     os.getenv("B12X_RUN_PCIE_ONESHOT_RMS_TEST") != "1",
     reason=(
         "set B12X_RUN_PCIE_ONESHOT_RMS_TEST=1 to run PCIe oneshot fused "
@@ -85,33 +83,55 @@ def _assert_close(
         torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
 
 
-def _local_eager_words(
-    channel, stream: torch.cuda.Stream, *, offset: int = 0
-) -> tuple[int, int]:
-    assert channel._ipc is not None
-    assert channel._eager_ptrs is not None
-    words = (ctypes.c_uint64(), ctypes.c_uint64())
-    for word, slot_ptrs in zip(words, channel._eager_ptrs, strict=True):
-        channel._ipc.cudaMemcpyAsync(
-            ctypes.addressof(word),
-            slot_ptrs[channel.rank] + offset,
-            ctypes.sizeof(word),
-            int(stream.cuda_stream),
+def _fused_query(plan, channel):
+    state = require_prepared(plan, "comm.pcie", channel.device)
+    assert state.runtime is channel
+    return state.query
+
+
+def _local_eager_words(pool, channel, stream, query) -> tuple[int, int]:
+    """Probe the materialized worker, not the environment's preferred mode."""
+    capacity = pool.eager_buffer_bytes
+    assert capacity == channel.eager_buffer_bytes
+    mode = query.call["mode"]
+    if (
+        pool.world_size == 8
+        and pool._eager_storage_shards == 1
+        and mode != "stage_pull"
+    ):
+        raise ValueError(f"{mode} invalid for a single-shard TP8 eager slot")
+    if mode == "stage_tp8_owner":
+        offsets = [(0 if channel.rank < 4 else 4) * capacity]
+    elif mode in ("stage_push", "stage_remote_push"):
+        offsets = [((channel.rank + 1) % pool.world_size) * capacity]
+    elif mode == "stage_pull":
+        offsets = [0]
+    elif mode == "stage_bf16_sentinel":
+        region = int(query.call["payload_ready_region_packs"])
+        assert (
+            region == channel._ext._state(channel._ptr).plain_payload_ready_region_packs
         )
-    stream.synchronize()
-    return words[0].value, words[1].value
+        offsets = [0] + [region * 16 + src * capacity for src in range(pool.world_size)]
+    else:
+        raise ValueError(f"unexpected staged RMS mode: {mode}")
 
-
-def _payload_epoch(channel, stream):
-    value = ctypes.c_uint32()
-    channel._ipc.cudaMemcpyAsync(
-        ctypes.addressof(value),
-        channel.signal_ptrs[channel.rank] + _PLAIN_GRAPH_EPOCH_OFFSET,
-        ctypes.sizeof(value),
-        int(stream.cuda_stream),
-    )
+    # Check the entire read set against each physical slot before the first copy.
+    limit = capacity * pool._eager_storage_shards
+    size = ctypes.sizeof(ctypes.c_uint64)
+    if any(offset < 0 or offset + size > limit for offset in offsets):
+        raise ValueError(f"{mode} probe exceeds {limit}-byte eager slot: {offsets}")
+    words = [(ctypes.c_uint64(), ctypes.c_uint64()) for _ in offsets]
+    for offset, pair in zip(offsets, words, strict=True):
+        for word, slot_ptrs in zip(pair, channel._eager_ptrs, strict=True):
+            channel._ipc.cudaMemcpyAsync(
+                ctypes.addressof(word),
+                slot_ptrs[channel.rank] + offset,
+                size,
+                int(stream.cuda_stream),
+            )
     stream.synchronize()
-    return value.value
+    assert all(word.value == 0 for pair in words[1:] for word in pair)
+    return words[0][0].value, words[0][1].value
 
 
 def _dim3_tuple(value) -> tuple[int, int, int]:
@@ -531,33 +551,11 @@ def _run_graph(
     # preserves the one-kernel production topology.
     _cuda_graph_kernel_chain(graph)
     stream = torch.cuda.current_stream(device)
-    world_size = dist.get_world_size()
-    topology_remote = (
-        (
-            world_size == 2
-            and os.getenv("B12X_PCIE_TP2_REMOTE_PUSH", "0") not in ("", "0")
-        )
-        or (
-            world_size == 4
-            and os.getenv("B12X_PCIE_TP4_REMOTE_PUSH", "1") not in ("", "0")
-        )
-        or (
-            world_size == 8
-            and os.getenv("B12X_PCIE_TP8_OWNER_REDUCE", "1") not in ("", "0")
-        )
-    )
-    offset = 0
-    if os.getenv("B12X_PCIE_ONESHOT_PUSH", "0") not in ("", "0") or topology_remote:
-        if world_size == 8 and topology_remote:
-            # TP8 owner mode publishes owner data into each rank's staging
-            # slot, so probe the island owner rather than a neighboring rank.
-            remote_source = 0 if rank < 4 else 4
-        else:
-            remote_source = (rank + 1) % world_size
-        offset = remote_source * channel.eager_buffer_bytes
-    snapshots = [_local_eager_words(channel, stream, offset=offset)]
-    payload_ready = plan.query.call["mode"] == "stage_bf16_sentinel"
-    epochs = [_payload_epoch(channel, stream)] if payload_ready else []
+    query = _fused_query(plan, channel)
+    snapshots = [_local_eager_words(pool, channel, stream, query)]
+    payload_ready = query.call["mode"] == "stage_bf16_sentinel"
+    if payload_ready:
+        epochs = _lamport_epochs(channel, stream)
 
     for iteration in range(3):
         next_inp, next_residual, _ = _make_inputs(
@@ -580,19 +578,9 @@ def _run_graph(
         torch.cuda.synchronize(device)
         _assert_close(out, expected_out, dtype)
         _assert_close(residual, expected_residual, dtype)
-        snapshots.append(_local_eager_words(channel, stream, offset=offset))
+        snapshots.append(_local_eager_words(pool, channel, stream, query))
         if payload_ready:
-            epochs.append(_payload_epoch(channel, stream))
-            payload_offset = int(plan.query.call["payload_ready_region_packs"]) * 16
-            assert payload_offset == (
-                channel._ext._state(channel._ptr).plain_payload_ready_region_packs * 16
-            )
-            for source in range(world_size):
-                incoming_offset = payload_offset + source * channel.eager_buffer_bytes
-                assert _local_eager_words(channel, stream, offset=incoming_offset) == (
-                    0,
-                    0,
-                )
+            epochs = _lamport_epochs(channel, stream, epochs)
 
     changed_slots = [
         {
@@ -605,7 +593,6 @@ def _run_graph(
         for index in range(3)
     ]
     if payload_ready:
-        assert epochs == list(range(epochs[0], epochs[0] + 4))
         assert snapshots == [snapshots[0]] * 4
     else:
         assert all(len(changed) == 1 for changed in changed_slots)
@@ -617,17 +604,21 @@ def _run_graph(
     session.close()
 
 
+def _tp8_transition_modes(pool):
+    # SM89 provisions pull only, even when the environment omits the override.
+    push, _, _, _, owner = pool._transport_policy
+    fallback = "stage_push" if push else "stage_pull"
+    return [fallback, "stage_tp8_owner" if owner else fallback]
+
+
 def _run_tp8_graph_mode_transition(
     pool: PCIeOneshotAllReducePool,
     device: torch.device,
     rank: int,
 ) -> None:
-    """Replay C1 fallback followed by C4 owner reduction on one channel."""
+    """Replay C1 and C4 on one channel using its provisioned transports."""
 
-    if dist.get_world_size() != 8 or os.getenv("B12X_PCIE_TP8_OWNER_REDUCE", "1") in (
-        "",
-        "0",
-    ):
+    if pool.world_size != 8:
         return
 
     hidden_size = 6144
@@ -640,7 +631,6 @@ def _run_tp8_graph_mode_transition(
     calls = []
     resources = []
     modes = []
-    state = channel._ext._state(channel._ptr)
     for rows, iteration in ((1, 41), (4, 43)):
         inp, residual, weight = _make_inputs(
             rows,
@@ -650,7 +640,7 @@ def _run_tp8_graph_mode_transition(
             rank,
             iteration=iteration,
         )
-        modes.append(_CuTeOneshotBackend._fused_launch_config(state, inp)[0])
+        stream.wait_stream(torch.cuda.current_stream(device))
         with torch.cuda.stream(stream):
             session, result, plan, out = _prepare_fused_execution(
                 channel,
@@ -660,9 +650,12 @@ def _run_tp8_graph_mode_transition(
                 epsilon,
                 name=f"transition:{rows}",
             )
+        modes.append(_fused_query(plan, channel).call["mode"])
         resources.append((session, result))
         calls.append((inp, residual, weight, out, plan))
-    assert modes == ["stage_pull", "stage_tp8_owner"]
+    assert modes == _tp8_transition_modes(pool)
+    if torch.cuda.get_device_capability(device) == (8, 9):
+        assert modes == ["stage_pull", "stage_pull"]
 
     graph = torch.cuda.CUDAGraph(keep_graph=True)
     with (
@@ -755,6 +748,70 @@ def _worker(rank: int, world_size: int, port: int, mixed: bool) -> None:
         dist.destroy_process_group()
 
 
+@pytest.mark.parametrize("rank", range(8))
+def test_tp8_ada_probe_uses_materialized_pull(rank):
+    from unittest.mock import Mock, patch
+
+    pool = Mock(
+        world_size=8,
+        eager_buffer_bytes=131072,
+        _eager_storage_shards=1,
+        _transport_policy=(False,) * 5,
+    )
+    channel = Mock(
+        rank=rank,
+        eager_buffer_bytes=pool.eager_buffer_bytes,
+        _eager_ptrs=((1024,) * 8, (132096,) * 8),
+    )
+    plan = Mock(query=Mock(call={"mode": "stage_tp8_owner"}))
+    native = Mock(runtime=channel, query=Mock(call={"mode": "stage_pull"}))
+    with patch(f"{__name__}.require_prepared", return_value=native):
+        query = _fused_query(plan, channel)
+    assert _tp8_transition_modes(pool) == ["stage_pull", "stage_pull"]
+    _local_eager_words(pool, channel, Mock(cuda_stream=0), query)
+    copies = channel._ipc.cudaMemcpyAsync.call_args_list
+    assert [call.args[1:] for call in copies] == [(1024, 8, 0), (132096, 8, 0)]
+
+    # Owner mode is still exercised when provisioned, including ranks 4-7.
+    pool._transport_policy = (False,) * 4 + (True,)
+    pool._eager_storage_shards = 8
+    assert _tp8_transition_modes(pool) == ["stage_pull", "stage_tp8_owner"]
+    channel._eager_ptrs = ((1024,) * 8, (1049600,) * 8)
+    _local_eager_words(pool, channel, Mock(cuda_stream=0), plan.query)
+    offset = (rank // 4) * 4 * pool.eager_buffer_bytes
+    assert [call.args[1] for call in copies[2:]] == [1024 + offset, 1049600 + offset]
+
+
+@pytest.mark.parametrize(
+    "mode,world,shards,capacity,region",
+    [
+        ("stage_tp8_owner", 8, 1, 131072, 0),  # stale island owner on Ada
+        ("stage_pull", 8, 1, 7, 0),  # final byte outside slot
+        ("stage_bf16_sentinel", 4, 7, 16, 4),  # only last incoming shard missing
+        ("stage_bf16_sentinel", 4, 8, 16, -1),
+    ],
+)
+def test_eager_probe_rejects_bad_offsets_before_copy(
+    mode, world, shards, capacity, region
+):
+    from unittest.mock import Mock
+
+    pool = Mock(
+        world_size=world, eager_buffer_bytes=capacity, _eager_storage_shards=shards
+    )
+    channel = Mock(
+        rank=world - 1,
+        eager_buffer_bytes=capacity,
+        _eager_ptrs=((1024,) * world, (1024 + capacity * shards,) * world),
+    )
+    channel._ext._state.return_value.plain_payload_ready_region_packs = region
+    query = Mock(call={"mode": mode, "payload_ready_region_packs": region})
+    with pytest.raises(ValueError, match="eager slot"):
+        _local_eager_words(pool, channel, Mock(cuda_stream=0), query)
+    channel._ipc.cudaMemcpyAsync.assert_not_called()
+
+
+@_requires_rms_gpu
 @pytest.mark.parametrize("mixed", [False, True], ids=["same-dtype", "fp32-residual"])
 def test_pcie_oneshot_fused_add_rms_norm_eager_and_graph(mixed) -> None:
     if not torch.cuda.is_available():
@@ -772,6 +829,10 @@ def test_pcie_oneshot_fused_add_rms_norm_eager_and_graph(mixed) -> None:
         nprocs=world_size,
         join=False,
     )
+    _join_oneshot_workers(context, "fused RMSNorm")
+
+
+def _join_oneshot_workers(context, operation):
     deadline = time.monotonic() + TEST_TIMEOUT_SECONDS
     while time.monotonic() < deadline:
         remaining = deadline - time.monotonic()
@@ -785,8 +846,8 @@ def test_pcie_oneshot_fused_add_rms_norm_eager_and_graph(mixed) -> None:
     for process in context.processes:
         if process.is_alive():
             process.kill()
-        process.join()
+        process.join(timeout=5)
     pytest.fail(
-        "PCIe oneshot fused RMSNorm test exceeded "
+        f"PCIe oneshot {operation} test exceeded "
         f"{TEST_TIMEOUT_SECONDS:.0f}s; probable collective deadlock"
     )

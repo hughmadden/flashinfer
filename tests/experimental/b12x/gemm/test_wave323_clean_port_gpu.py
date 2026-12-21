@@ -779,7 +779,8 @@ def test_wo_projection_split_wo_a_wo_b_streamk_opcheck_gpu():
         torch.library.opcheck(
             torch.ops.b12x.wo_projection_wo_b.default,
             (
-                dep,
+                dep.tokens,
+                dep.generation,
                 weights.wo_b.values,
                 weights.wo_b.scale_mma.view(torch.uint8),
                 weights.wo_b.scale_rows.view(torch.uint8),
@@ -860,7 +861,8 @@ def test_wo_projection_split_wo_a_wo_b_streamk_opcheck_gpu():
         torch.library.opcheck(
             torch.ops.b12x.wo_projection_prequantized_wo_b.default,
             (
-                dep_p,
+                dep_p.tokens,
+                dep_p.generation,
                 weights.wo_b.values,
                 weights.wo_b.scale_mma.view(torch.uint8),
                 weights.wo_b.scale_rows.view(torch.uint8),

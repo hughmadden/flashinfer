@@ -383,8 +383,11 @@ class FusedMlaNormMxfp8Kernel:
         self.min_amax = float(min_amax)
         self.qw_is_bf16 = bool(qw_is_bf16)
         self.kw_is_bf16 = bool(kw_is_bf16)
-        self.incoming_pdl = bool(incoming_pdl)
-        self.release_dependents = bool(release_dependents)
+        from b12x._lib.sm80_pipeline import target_is_pre_hopper
+
+        pre_hopper = target_is_pre_hopper()
+        self.incoming_pdl = bool(incoming_pdl) and not pre_hopper
+        self.release_dependents = bool(release_dependents) and not pre_hopper
         self.fuse_kv_rope = bool(fuse_kv_rope)
         self.split_angles = bool(split_angles)
         self.write_qbf = bool(write_qbf)
@@ -872,6 +875,11 @@ def compile_fused_mla_norm_mxfp8(
     rows: int = 1,
 ) -> object:
     """Compile ``FusedMlaNormMxfp8Kernel`` from metadata only (offline-worker safe)."""
+    from b12x._lib.sm80_pipeline import target_is_pre_hopper
+
+    pre_hopper = target_is_pre_hopper()
+    incoming_pdl = bool(incoming_pdl) and not pre_hopper
+    release_dependents = bool(release_dependents) and not pre_hopper
     spec_key = _fused_mla_norm_spec_key(
         q_features=q_features,
         kv_features=kv_features,
@@ -1053,6 +1061,9 @@ def mla_norm_mxfp8_fused_grid(
         device_index = torch.cuda.current_device()
     qw_is_bf16 = qw.dtype == torch.bfloat16
     kw_is_bf16 = kw.dtype == torch.bfloat16
+    has_pdl_hw = torch.cuda.get_device_capability(device_index)[0] >= 9
+    incoming_pdl = bool(incoming_pdl) and has_pdl_hw
+    release_dependents = bool(release_dependents) and has_pdl_hw
     spec_key = _fused_mla_norm_spec_key(
         q_features=q_features,
         kv_features=kv_features,

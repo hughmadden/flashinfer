@@ -42,6 +42,7 @@ from b12x._lib.compile_plan import attach_programs
 from b12x._lib.compiler import compile as b12x_compile
 from b12x._lib.quant.block_codec import dense_block_codec
 import cuda.bindings.driver as cuda
+from b12x._lib.sm80_pipeline import target_is_pre_hopper, target_smem_arch
 from b12x._lib.utils.device import cuda_stream_from_int_or_current
 from b12x._lib.utils.device import cuda_stream_to_int
 from b12x._lib.utils.device import current_cuda_stream
@@ -1994,7 +1995,7 @@ def _get_compiled_dense_gemm_fused_quant_a(
         cluster_shape_mn=(1, 1),
         policy=policy,
         sm_count=sm_count,
-        sm_version="sm_120",
+        sm_version=target_smem_arch(),
         load_path="tma",
         swap_ab=False,
         sfb_k_reuse=sfb_k_reuse,
@@ -2295,7 +2296,7 @@ def _get_compiled_dense_gemm_fused_quant_a_grouped(
         cluster_shape_mn=(1, 1),
         policy=policy,
         sm_count=sm_count,
-        sm_version="sm_120",
+        sm_version=target_smem_arch(),
         load_path="tma",
         swap_ab=False,
         sfb_k_reuse=sfb_k_reuse,
@@ -2673,7 +2674,32 @@ def _dense_gemm_pdl_context_key(*args, **kwargs):
     return (prefill_128x256_pdl_enabled(device_ordinal),)
 
 
-@program_cache(context_key=_dense_gemm_pdl_context_key)
+def _sm89_dense_context_key(*args, **kwargs):
+    del args, kwargs
+    if not target_is_pre_hopper():
+        return ()
+    from b12x._lib.sm89_fp8 import (
+        sm89_dense_mma_mode,
+        sm89_dense_w11c_enabled,
+        sm89_dense_w13d_enabled,
+        sm89_dense_w13d_splitk_mode,
+    )
+
+    return (
+        sm89_dense_mma_mode(),
+        sm89_dense_w11c_enabled(),
+        sm89_dense_w13d_enabled(),
+        sm89_dense_w13d_splitk_mode(),
+    )
+
+
+def _dense_gemm_context_key(*args, **kwargs):
+    return _dense_gemm_pdl_context_key(*args, **kwargs) + _sm89_dense_context_key(
+        *args, **kwargs
+    )
+
+
+@program_cache(context_key=_dense_gemm_context_key)
 def _get_compiled_dense_gemm(
     n: int,
     k: int,
@@ -2726,6 +2752,45 @@ def _get_compiled_dense_gemm(
     prefill_atom_241: Optional[bool] = None,
     prefill_streamk: Optional[bool] = None,
 ) -> Callable:
+    if (
+        target_is_pre_hopper()
+        and ab_dtype == cutlass.Float8E4M3FN
+        and sf_vec_size == 32
+        and not block_fp8
+        and weight_only is None
+    ):
+        from b12x._lib.sm89_fp8 import compile_sm89_mxfp8_dense
+
+        if strided_a or b_tile_major:
+            raise ValueError("SM89 dense GEMM requires compact group-major A and B")
+        if prefill_streamk:
+            raise ValueError("SM89 dense GEMM does not implement Stream-K")
+        if policy.split_k_slices > 1 and policy.split_k_atomic_bf16:
+            raise ValueError("SM89 split-K requires FP32 partials, not atomic BF16")
+        return compile_sm89_mxfp8_dense(
+            n=n,
+            k=k,
+            l=l,
+            c_l=c_l,
+            ab_dtype=ab_dtype,
+            sf_dtype=sf_dtype,
+            c_dtype=c_dtype,
+            alpha_dtype=alpha_dtype,
+            mma_tiler_mn=mma_tiler_mn,
+            split_k_slices=policy.split_k_slices,
+            sm_count=sm_count,
+            alpha_is_one=alpha_is_one,
+            plain_fp8=plain_fp8,
+            cached_alpha_one_fn=_cached_alpha_one,
+            quantize_c_write_scale_rows=quantize_c_write_scale_rows,
+            quantize_c=quantize_c,
+            has_residual=has_residual,
+            rope_head_dim=rope_head_dim,
+            rope_dim=rope_dim,
+            rope_split=rope_split,
+            rope_inverse=rope_inverse,
+        )
+
     def _make_runtime_pointers(
         input_tensors: Optional[List[torch.Tensor]],
         quant_c_tensors: Optional[List[torch.Tensor]] = None,

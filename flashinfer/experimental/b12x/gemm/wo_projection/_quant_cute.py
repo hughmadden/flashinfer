@@ -14,6 +14,7 @@ from b12x._lib.compiler import (
     compile as b12x_compile,
 )
 from b12x._lib.program_cache import program_cache
+from b12x._lib.sm80_pipeline import target_is_pre_hopper
 from b12x._lib.intrinsics.constants import FLOAT8_E4M3_MAX
 from b12x._lib.intrinsics.packed import bfloat2_to_float2_scaled
 from b12x._lib.intrinsics.conversion import (
@@ -26,6 +27,7 @@ from b12x._lib.intrinsics.memory import get_ptr_as_int64, ld_global_nc_u32
 from b12x._lib.runtime_control import (
     raise_if_kernel_resolution_frozen,
 )
+from b12x._lib.sm80_pipeline import target_is_pre_hopper
 from b12x._lib.utils.device import current_cuda_stream
 from b12x._lib.utils.pointers import make_ptr
 
@@ -123,14 +125,23 @@ class _WOQuantCuTeLaunch:
             scale_mma_ptr,
             cute.make_layout((max(512, ((self._groups_k + 3) // 4) * 512),)),
         )
-        self.kernel(
-            source, positions, cos_sin, values_u32, scale_rows, scale_mma, m
-        ).launch(
-            grid=(grid_x, 1, 1),
-            block=[self._threads, 1, 1],
-            cluster=(1, 1, 1),
-            stream=stream,
-        )
+        if cutlass.const_expr(target_is_pre_hopper()):
+            self.kernel(
+                source, positions, cos_sin, values_u32, scale_rows, scale_mma, m
+            ).launch(
+                grid=(grid_x, 1, 1),
+                block=[self._threads, 1, 1],
+                stream=stream,
+            )
+        else:
+            self.kernel(
+                source, positions, cos_sin, values_u32, scale_rows, scale_mma, m
+            ).launch(
+                grid=(grid_x, 1, 1),
+                block=[self._threads, 1, 1],
+                cluster=None if target_is_pre_hopper() else (1, 1, 1),
+                stream=stream,
+            )
 
     @cute.kernel
     def kernel(
@@ -402,8 +413,8 @@ def _get_compiled_wo_quant(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "gemm.wo_quant_cute",
-            2,
-            cache_key,
+            3,
+            (*cache_key, target_is_pre_hopper()),
         ),
     )
 
@@ -419,9 +430,12 @@ def _get_compiled_wo_quant(
         groups_per_warp_tile = 4
         total_tasks = m * (total_k // 32 // groups_per_warp_tile)
         warps_per_cta = _THREADS // 32
+        from b12x._lib.utils.device import get_active_sm_count
+
         natural_grid = max(1, (total_tasks + warps_per_cta - 1) // warps_per_cta)
-        sm_count = torch.cuda.get_device_properties(source.device).multi_processor_count
+        sm_count = get_active_sm_count(source.device)
         grid_x = min(natural_grid, sm_count * _GRID_CTAS_PER_SM)
+
         raw(
             make_ptr(
                 source_type,

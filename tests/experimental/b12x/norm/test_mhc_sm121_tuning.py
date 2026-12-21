@@ -262,20 +262,27 @@ def test_non_sm121_defaults_and_choices_unchanged(device):
         assert "tf32_fused" not in {c.backend for _, c in TUNING.choices(q, device)}
 
     # Non-lagged M=64 keeps tile_m=16, k_splits=total_steps and does not expose tile_m=64 or g4 k_splits.
+    # On SM89 (Ada), non-lagged mHC excludes tf32_fused and uses tf32_tma instead.
     q64 = _query(tokens=64, hidden=5120, lagged_mix=False)
-    assert TUNING.default_config(q64, device) == MhcConfig(
-        backend="tf32_fused",
-        projection_tile_m=16,
-        projection_tile_n=24,
-        projection_tile_k=128,
-        projection_num_stages=1,
-        projection_num_m_warps=1,
-        projection_num_n_warps=3,
-        projection_k_splits=160,
-    )
-    fused_64 = [c for _, c in TUNING.choices(q64, device) if c.backend == "tf32_fused"]
-    assert {c.projection_tile_m for c in fused_64} == {16}
-    assert {c.projection_k_splits for c in fused_64} == {160}
+    if device is not None and device.compute_capability == (8, 9):
+        assert TUNING.default_config(q64, device).backend == "tf32_tma"
+        assert "tf32_fused" not in {c.backend for _, c in TUNING.choices(q64, device)}
+    else:
+        assert TUNING.default_config(q64, device) == MhcConfig(
+            backend="tf32_fused",
+            projection_tile_m=16,
+            projection_tile_n=24,
+            projection_tile_k=128,
+            projection_num_stages=1,
+            projection_num_m_warps=1,
+            projection_num_n_warps=3,
+            projection_k_splits=160,
+        )
+        fused_64 = [
+            c for _, c in TUNING.choices(q64, device) if c.backend == "tf32_fused"
+        ]
+        assert {c.projection_tile_m for c in fused_64} == {16}
+        assert {c.projection_k_splits for c in fused_64} == {160}
 
     # Lagged M=512 keeps tf32_tma on non-SM121 targets.
     q512_lag = _query(tokens=512, hidden=5120, lagged_mix=True)

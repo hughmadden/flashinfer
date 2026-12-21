@@ -78,6 +78,14 @@ def _reduction_reference(query, shape, dtype, device, fused):
         torch.randint(-16, 17, (query.world_size, *shape), generator=generator).float()
         / 32
     )
+    if not fused and dtype == torch.bfloat16 and query.world_size in (4, 8):
+        # A BF16 partial sum erases 1/256 at 1.0. Include this cancellation
+        # case even when the caller requests the local BF16 pre-add.
+        lane = values.flatten(1)[:, 0]
+        lane.zero_()
+        lane[0], lane[1], lane[query.world_size // 2] = 1.0, 1 / 256, -1.0
+        if has_addend:
+            lane.sub_(0.125)
     sources = (values, torch.zeros_like(values), -values)
     seeds = tuple(value[query.rank].to(device=device, dtype=dtype) for value in sources)
     expected_outputs, expected_residuals = [], []
@@ -343,7 +351,57 @@ class _ReductionInputs:
 
     def validate(self):
         if not self.fused:
-            _assert_output(self.out, self.reference.expected[self.step])
+            expected = self.reference.expected[self.step]
+            transport = self.state.query.call.get("transport")
+            if (
+                self.out.dtype == torch.bfloat16
+                and self.state.query.world_size == 8
+                and transport == "hier4x2_sentinel_rsag"
+            ):
+                nbytes = self.out.numel() * self.out.element_size()
+                from ._allreduce_policy import tp8_hier4x2_quant_min_bytes
+                from .pcie_oneshot import sm89_w12d_hier4x2_quant_min_bytes
+
+                setup_q_packs = int(
+                    self.state.query.setup.get("hier4x2_quant_min_packs", 0)
+                )
+                q_min = (
+                    setup_q_packs * 16
+                    if setup_q_packs > 0
+                    else (
+                        sm89_w12d_hier4x2_quant_min_bytes()
+                        or tp8_hier4x2_quant_min_bytes()
+                    )
+                )
+                if q_min > 0 and nbytes >= q_min:
+                    _assert_output(self.out, expected, rtol=0.0, atol=0.125)
+                    if float(expected.float().abs().max().item()) > 0.0:
+                        cos = float(
+                            torch.nn.functional.cosine_similarity(
+                                self.out.float().flatten(),
+                                expected.float().flatten(),
+                                dim=0,
+                            ).item()
+                        )
+                        if cos < 0.995:
+                            raise AssertionError(
+                                f"hier4x2 INT7 cosine similarity {cos:.6f} < 0.995"
+                            )
+                else:
+                    # Verify no negative-zero sentinel leakage and 1-ULP socket partial bound.
+                    if bool((self.out.view(torch.int16) == -32768).any().item()):
+                        raise AssertionError(
+                            "hier4x2 BF16 output leaked negative-zero sentinel bits"
+                        )
+                    _assert_output(self.out, expected, rtol=0.0, atol=1.0 / 128.0)
+            elif self.out.dtype == torch.bfloat16 and self.state.query.world_size in (
+                4,
+                8,
+            ):
+                # Numerical comparison cannot distinguish sentinel -0 from +0.
+                _assert_output(self.out.view(torch.int16), expected.view(torch.int16))
+            else:
+                _assert_output(self.out, expected)
             return
         _assert_output(self.residual, self.reference.residual[self.step])
         if self.out is not None:

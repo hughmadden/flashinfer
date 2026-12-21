@@ -1,5 +1,6 @@
 """Logical PCIe operations with native transport and launch candidates."""
 
+import os
 from dataclasses import asdict, dataclass, replace
 from functools import lru_cache
 
@@ -41,6 +42,7 @@ _PAYLOAD_READY_TRANSPORTS = frozenset(
     (
         "remote_push_full",
         "remote_push_rsag",
+        "hier4x2_sentinel_rsag",
         "tp8_island2_oneshot",
         "tp8_island2_rsag",
         "tp8_topo224_rsag",
@@ -195,9 +197,18 @@ def _configs(query, device=None):
             "dcp_recursive_outer_first",
             "dcp_recursive_pix_last",
         ):
-            # Selected profiles require SM120 hardware with at least 64 SMs.
-            # Phased kernels also have to pass the native cluster occupancy check.
-            if not pairwise_device(device):
+            # Selected profiles require SM120 hardware with at least 64 SMs,
+            # except neighbor-only dcp_ring which uses no clusters and runs on SM89 too.
+            if not (
+                pairwise_device(device)
+                or (
+                    name == "dcp_ring"
+                    and device is not None
+                    and device.vendor == "nvidia"
+                    and device.compute_capability == (8, 9)
+                    and device.sm_count >= 64
+                )
+            ):
                 continue
             if payload["setup"].get("threads_override", 0):
                 counts = (threads,)
@@ -285,6 +296,45 @@ def _configs(query, device=None):
                 _TRIMMED_WIDE_MIN_BLOCKS,
             )
 
+            if name == "hier4x2_sentinel_rsag":
+                if payload["setup"].get("sm89_w13c_oneshot"):
+                    # Wave 13C pruned Pareto candidate space for SM89 TP8 Hier-4+4:
+                    # drops pathological (threads=64/512, blocks=1/2/20) noise winners
+                    # while keeping every proven optimal config across M=1..128 (6-8 vs 28).
+                    size_packs = int(call["size_packs"])
+                    if size_packs < 2560:
+                        block_choices = (4, 8, 16)
+                    elif size_packs <= 40960:
+                        block_choices = (8, 16, 32)
+                    else:
+                        block_choices = (4, 8, 16, 32)
+                    for count_threads in (128, 256):
+                        for count_blocks in block_choices:
+                            yield CollectiveConfig(
+                                implementation=name,
+                                threads=count_threads,
+                                blocks=count_blocks,
+                            )
+                elif payload["setup"].get("sm89_w11b"):
+                    q_packs = max(1, int(call["size_packs"]) // 4)
+                    for count_threads in (64, 128, 256, 512):
+                        for count_blocks in (1, 2, 4, 8, 16, 20, 32):
+                            if count_blocks > 1 and q_packs < count_blocks * 4:
+                                continue
+                            yield CollectiveConfig(
+                                implementation=name,
+                                threads=count_threads,
+                                blocks=count_blocks,
+                            )
+                else:
+                    for count_threads in (128, 256, 512):
+                        for count_blocks in (1, 2, 4, 8):
+                            yield CollectiveConfig(
+                                implementation=name,
+                                threads=count_threads,
+                                blocks=count_blocks,
+                            )
+                continue
             max_blocks = (
                 _MAX_BLOCKS
                 if trimmed_wide
@@ -365,8 +415,14 @@ def _configs(query, device=None):
             if setup["blocks_override"]:
                 block_values = (blocks,)
             else:
+                is_sm89 = (
+                    device is not None
+                    and device.vendor == "nvidia"
+                    and device.compute_capability == (8, 9)
+                )
                 dcp_cap = _resident_block_cap(device, setup, max_blocks=64)
-                filtered = tuple(c for c in (8, 16, 32, 64) if c <= dcp_cap)
+                base_blocks = (1, 2, 4, 8, 16, 32, 64) if is_sm89 else (8, 16, 32, 64)
+                filtered = tuple(c for c in base_blocks if c <= dcp_cap)
                 block_values = tuple(dict.fromkeys((*filtered, min(blocks, dcp_cap))))
             for threads in thread_values:
                 for count in block_values:
@@ -378,6 +434,8 @@ def _configs(query, device=None):
 def _efficient_plain_grid(query, value):
     name = value["implementation"]
     if query.operation != "all_reduce" or name not in _PLAIN_STAGED_TRANSPORTS:
+        return True
+    if name == "hier4x2_sentinel_rsag":
         return True
     call = query.alternatives[name]["call"]
     if not call.get("stage_input") or call.get("dtype") not in ("float16", "bfloat16"):
@@ -549,6 +607,7 @@ def _validate_query(query, device):
 @lru_cache(maxsize=1)
 def _legal_configs(query, device, test_visible_sms: int = 0):
     del test_visible_sms
+    _validate_query(query, device)
     return frozenset(_configs(query, device))
 
 
@@ -689,6 +748,22 @@ def _bucket(query):
                 if field in setup
             },
         )
+        for field in (
+            "hier4x2_2stage_max_packs",
+            "hier4x2_quant_min_packs",
+            "sm89_w11b",
+            "hier4x2_sync_min_packs",
+            "sm89_w13c_oneshot",
+            "hier4x2_i7_sync_min_packs",
+        ):
+            if field in setup:
+                alternatives[name][field] = setup[field]
+        if "hier4x2_quant_min_packs" not in setup and setup.get("sm89_w11b"):
+            from .pcie_oneshot import sm89_w12d_hier4x2_quant_min_bytes
+
+            w12d_q_bytes = sm89_w12d_hier4x2_quant_min_bytes()
+            if w12d_q_bytes > 0:
+                alternatives[name]["w12d_quant_min_bytes"] = int(w12d_q_bytes)
         if call.get("has_addend", False):
             alternatives[name]["has_addend"] = True
         if call.get("has_live_rows", False):
@@ -719,7 +794,7 @@ def _bucket(query):
 TUNING = TuningContract(
     component_id="comm.pcie",
     query_schema_version=8,
-    candidate_contract_version=15,
+    candidate_contract_version=21,
     config_schema_version=2,
     query_fields=frozenset(
         ("operation", "world_size", "rank", "alternatives", "default", "inplace")
@@ -839,6 +914,7 @@ def plan(
 
 
 def oneshot_alternatives(query, runtime):
+    NATIVE.validate_query(query, None)
     alternatives = {}
     field = "transport" if query.surface.endswith(".all_reduce") else "mode"
     selected = query.call[field]
@@ -873,35 +949,62 @@ def oneshot_alternatives(query, runtime):
             and graph_slots
             and 0 < packs <= min(capacity, 0x7FFFFFFF)
         )
-        if (
-            valid_graph
-            and query.call["remote_push_region_packs"] > 0
-            and query.call["remote_push_region_packs"]
-            + 2 * (query.world_size - 1) * capacity
-            <= int(query.setup["eager_storage_shards"]) * capacity
-        ):
-            from .pcie_oneshot import _MAX_BLOCKS
-
-            modes.append("remote_push_ll")
-            if query.world_size == 2:
-                modes.append("tp2_remote_push")
-            if (
-                capacity >= _MAX_BLOCKS
-                and packs * 16 <= capacity * 32 - _MAX_BLOCKS * 16
-            ):
-                modes.append("remote_push_simple")
-                if query.world_size == 2:
-                    modes.append("tp2_remote_push_simple")
-        if (
+        payload_ready_valid = (
             valid_graph
             and query.call["dtype"] == "bfloat16"
             and query.call.get("payload_ready_region_packs", 0) > 0
             and query.call["payload_ready_region_packs"] + query.world_size * capacity
             <= int(query.setup["eager_storage_shards"]) * capacity
-        ):
-            modes += ["remote_push_full", "remote_push_rsag"]
-            if query.world_size == 8 and not query.call.get("has_live_rows", False):
-                modes += ["tp8_island2_oneshot", "tp8_island2_rsag", "tp8_topo224_rsag"]
+        )
+        sm89_lock_hier4x2 = (
+            payload_ready_valid
+            and query.world_size == 8
+            and not query.call.get("has_live_rows", False)
+            and bool(query.setup.get("sm89_w11b"))
+            and packs >= 64
+            and os.getenv("B12X_PCIE_TP8_TRANSPORT", "").strip().lower() != "pull"
+        )
+        if sm89_lock_hier4x2:
+            # Lock SM89 TP8 untrimmed BF16 >= 1 KiB payloads (up to 2.5+ MiB) to
+            # hier4x2_sentinel_rsag so autotuning never selects BAR1-pull / legacy
+            # remote_push_* transports, while leaving < 64 packs untouched.
+            if selected != "hier4x2_sentinel_rsag":
+                alternatives.pop(selected, None)
+            modes = ["hier4x2_sentinel_rsag"]
+        else:
+            if (
+                valid_graph
+                and query.call["remote_push_region_packs"] > 0
+                and query.call["remote_push_region_packs"]
+                + 2 * (query.world_size - 1) * capacity
+                <= int(query.setup["eager_storage_shards"]) * capacity
+            ):
+                from .pcie_oneshot import _MAX_BLOCKS
+
+                modes.append("remote_push_ll")
+                if query.world_size == 2:
+                    modes.append("tp2_remote_push")
+                if (
+                    capacity >= _MAX_BLOCKS
+                    and packs * 16 <= capacity * 32 - _MAX_BLOCKS * 16
+                ):
+                    modes.append("remote_push_simple")
+                    if query.world_size == 2:
+                        modes.append("tp2_remote_push_simple")
+            if payload_ready_valid:
+                modes += ["remote_push_full", "remote_push_rsag"]
+                if query.world_size == 8 and not query.call.get("has_live_rows", False):
+                    if (
+                        query.setup.get("sm89_w11b")
+                        or selected == "hier4x2_sentinel_rsag"
+                    ):
+                        modes.append("hier4x2_sentinel_rsag")
+                    else:
+                        modes += [
+                            "tp8_island2_oneshot",
+                            "tp8_island2_rsag",
+                            "tp8_topo224_rsag",
+                        ]
     elif query.world_size == 4:
         modes += ["stage_remote_push"]
         # The payload-ready fused specialization uses an isolated incoming region.
@@ -918,7 +1021,18 @@ def oneshot_alternatives(query, runtime):
             "remote_push_simple",
         ):
             call.update(threads=128, blocks=min(36, -(-call["size_packs"] // 128)))
-        if field == "transport" and mode in _PAYLOAD_READY_TRANSPORTS:
+        if field == "transport" and mode == "hier4x2_sentinel_rsag":
+            from .pcie_oneshot import (
+                _hier4x2_default_blocks,
+                _hier4x2_default_threads,
+            )
+
+            nbytes = int(call["size_packs"]) * 16
+            call.update(
+                threads=_hier4x2_default_threads(nbytes),
+                blocks=_hier4x2_default_blocks(nbytes),
+            )
+        elif field == "transport" and mode in _PAYLOAD_READY_TRANSPORTS:
             if trimmed_wide:
                 call.update(threads=256, blocks=wide_blocks)
             else:

@@ -471,8 +471,11 @@ def run(binding: Binding) -> torch.Tensor:
     return binding.output_indices
 
 
-def is_supported(device=None) -> bool:
-    return default_is_supported(device, requires=META.requires)
+def is_supported(device=None, *, cache_format: str = "fp8") -> bool:
+    """Ada supports the MXFP4 scorer, not the block-scaled FP8 scorer."""
+    return cache_format in ("fp8", "mxfp4") and default_is_supported(
+        device, requires=META.requires, allow_sm89=cache_format == "mxfp4"
+    )
 
 
 __all__ = [

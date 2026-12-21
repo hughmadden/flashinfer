@@ -28,11 +28,70 @@
 
 """Reusable dense GEMM buffers."""
 
+from contextlib import contextmanager
+from threading import Lock
+
 import torch
 
 from b12x._lib.device_constants import get_device_constant, lookup_device_constant
+from b12x._lib.utils.device import cuda_stream_to_int
 
 _ALPHA_ONE_CONSTANT_NAME = "dense.alpha_one"
+
+
+def _require_current_stream(device, stream):
+    """Triton and Torch enqueue on the current stream, unlike raw CuTe launches."""
+    if (device.type == "cuda" and device.index != torch.cuda.current_device()) or (
+        stream is not None
+        and (
+            getattr(stream, "device", device) != device
+            or cuda_stream_to_int(stream) != torch.cuda.current_stream().cuda_stream
+        )
+    ):
+        raise ValueError("enter the operand device and launch stream before execution")
+
+
+class _OwnedWorkspace:
+    """Protect plan scratch through the last enqueue, not just the GEMM launch."""
+
+    def __init__(self):
+        self._lock = Lock()
+        self._stream = None
+
+    @contextmanager
+    def use(self, workspace, bases=None):
+        if workspace is None and bases is None:
+            yield workspace, bases
+            return
+        # A graph can replay on a different stream without calling Python.
+        # Allocate in its capture pool, never in eager execution or replay.
+        # As for functional outputs, concurrent graphs need distinct pools.
+        if torch.cuda.is_current_stream_capturing():
+            yield (
+                torch.empty_like(workspace) if workspace is not None else None,
+                (
+                    tuple(torch.empty_like(t) for t in bases)
+                    if bases is not None
+                    else None
+                ),
+            )
+            return
+        # Two host threads can interleave even on one stream. On a change of
+        # stream, accept a drained owner without waiting for queued GPU work.
+        if not self._lock.acquire(blocking=False):
+            raise RuntimeError("owned GEMM workspace already in use")
+        try:
+            stream = torch.cuda.current_stream()
+            if self._stream is None or self._stream.cuda_stream != stream.cuda_stream:
+                if self._stream is not None and not self._stream.query():
+                    raise RuntimeError(
+                        "owned GEMM workspace is busy on another stream; "
+                        "provide disjoint workspaces for concurrent executions"
+                    )
+                self._stream = stream
+            yield workspace, bases
+        finally:
+            self._lock.release()
 
 
 def _cached_alpha_one(device: torch.device | str) -> torch.Tensor:

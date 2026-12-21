@@ -120,10 +120,10 @@ def dense_scale_storage(scale_mma: torch.Tensor) -> torch.Tensor:
 
 
 def dense_scale_view_from_storage(
-    scale_mma_base: torch.Tensor, rows: int, columns: int
+    scale_mma_base: torch.Tensor, rows: int, columns: int, *, k_alignment: int = 128
 ) -> torch.Tensor:
     """Build the canonical UE8M0 MMA view over a contiguous physical base."""
-    expected = dense_rows_storage_shapes(rows, columns)[2]
+    expected = dense_rows_storage_shapes(rows, columns, k_alignment=k_alignment)[2]
     if (
         scale_mma_base.shape != expected
         or scale_mma_base.dtype != torch.uint8
@@ -141,8 +141,8 @@ def clear_caches() -> None:
 
 
 def is_supported(device=None) -> bool:
-    """True on SM120/SM121 with nvidia-cutlass-dsl >= 4.6.0."""
-    return default_is_supported(device, requires=META.requires)
+    """True on SM89/SM120/SM121 with nvidia-cutlass-dsl >= 4.6.0."""
+    return default_is_supported(device, requires=META.requires, allow_sm89=True)
 
 
 __all__ = list(META.entry_points)

@@ -17,6 +17,9 @@ def compile_norm(payload, pdl, ordinal, fused_grid: bool = _DEFAULT_FUSED_GRID):
     from ._kernels import compile_fused_mla_norm_mxfp8, mla_norm_mxfp8_kernel
 
     query = Query(**dict(payload))
+    has_pdl_hw = torch.cuda.get_device_capability(ordinal)[0] >= 9
+    effective_pdl = bool(pdl) and has_pdl_hw
+    effective_release = bool(query.release_dependents) and has_pdl_hw
     if fused_grid:
         with torch.cuda.device(ordinal):
             return compile_fused_mla_norm_mxfp8(
@@ -26,8 +29,8 @@ def compile_norm(payload, pdl, ordinal, fused_grid: bool = _DEFAULT_FUSED_GRID):
                 min_amax=query.min_amax,
                 qw_is_bf16=(query.query_weight_dtype == "bfloat16"),
                 kw_is_bf16=(query.kv_weight_dtype == "bfloat16"),
-                incoming_pdl=bool(pdl),
-                release_dependents=bool(query.release_dependents),
+                incoming_pdl=effective_pdl,
+                release_dependents=effective_release,
                 fuse_kv_rope=bool(query.fuse_kv_rope),
                 split_angles=bool(query.split_angles),
                 write_qbf=bool(query.write_qbf),
@@ -69,8 +72,8 @@ def compile_norm(payload, pdl, ordinal, fused_grid: bool = _DEFAULT_FUSED_GRID):
             query.kv_features,
             query.epsilon,
             query.min_amax,
-            pdl,
-            query.release_dependents,
+            effective_pdl,
+            effective_release,
             torch.float32 if query.fuse_kv_rope else torch.bfloat16,
             query.fuse_kv_rope,
             query.split_angles,
@@ -81,7 +84,7 @@ def compile_norm(payload, pdl, ordinal, fused_grid: bool = _DEFAULT_FUSED_GRID):
             grid=(query.rows, 2, 1),
             num_warps=8,
             enable_fp_fusion=False,
-            launch_pdl=pdl,
+            launch_pdl=effective_pdl,
         )
 
 
@@ -248,6 +251,7 @@ class State:
                 kv_swa_out=kv_swa_out if q.quantize_swa_kv else None,
             )
             return
+        has_pdl_hw = torch.cuda.get_device_capability(self.device)[0] >= 9
         self.program[(q.rows, 2, 1)](
             projected,
             qw,
@@ -261,8 +265,8 @@ class State:
             q.kv_features,
             q.epsilon,
             q.min_amax,
-            self.programmatic_serialization,
-            q.release_dependents,
+            bool(self.programmatic_serialization) and has_pdl_hw,
+            bool(q.release_dependents) and has_pdl_hw,
             angles if q.fuse_kv_rope else projected,
             q.fuse_kv_rope,
             q.split_angles,

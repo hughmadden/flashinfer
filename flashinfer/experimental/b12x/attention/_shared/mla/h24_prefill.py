@@ -74,6 +74,8 @@ from b12x._lib.intrinsics.packed import (
     nvfp4_pair_to_bf16x2_sm120,
     pack_f32x2_to_bfloat2,
 )
+from b12x._lib import sm80_pipeline
+from b12x._lib.intrinsics.arch import get_sm_version
 from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 from b12x.attention._shared.cute.ops import LOG2_E
 from b12x.attention._shared.mla import decode_math as dm
@@ -169,6 +171,17 @@ def prefill_smem_offsets():
     return tuple(out), align(offset, 128)
 
 
+def _is_sm12x_target(tensor: torch.Tensor) -> bool:
+    if (
+        tensor.is_cuda
+        and not hasattr(tensor, "fake_mode")
+        and not getattr(tensor, "is_meta", False)
+        and torch.cuda.is_available()
+    ):
+        return get_sm_version(tensor.device) in (120, 121)
+    return True
+
+
 def is_h24_prefill_eligible(
     *,
     q: torch.Tensor,
@@ -187,7 +200,7 @@ def is_h24_prefill_eligible(
     """Return True when SM120 DSV4.1 BF16 24-head prefill should use ``H24PrefillKernel``."""
     from b12x.attention._shared.mla.traits import ComputeMode, ModelType, ScaleFormat
 
-    if not q.is_cuda:
+    if not q.is_cuda or not _is_sm12x_target(q):
         return False
     if float(latent_scale) != 1.0:
         return False
@@ -7355,6 +7368,8 @@ def launch_h24_prefill(
         raise ValueError(
             f"H24 prefill requires latent_scale == 1.0, got {latent_scale}"
         )
+    if not _is_sm12x_target(q):
+        raise ValueError("Native H24 prefill requires SM120/SM121")
     if tuple(q.shape[1:]) != (HEADS, D_NOPE) or int(q.stride(2)) != 1:
         raise ValueError(
             f"H24 prefill needs q (rows, 24, 512) with unit dim stride, got {tuple(q.shape)}"

@@ -223,51 +223,72 @@ def test_a16_split_k_flags_zeroed_on_current_stream_when_stream_none(
 ):
     import torch
 
-    from b12x.gemm.wo_projection._preparation import _PreparedWO
+    from b12x._lib.utils import device
+    from b12x.gemm._shared import wo_mxfp8 as shared
+    from b12x.gemm.wo_projection._preparation import _PreparedWO, _A16WOScratchState
 
     def fail_external_stream(*_args, **_kwargs):
         raise AssertionError("ExternalStream must not be constructed when stream=None")
 
     monkeypatch.setattr(torch.cuda, "ExternalStream", fail_external_stream)
-
-    zero_calls = []
-
-    def fake_zero_u32_async(tensor, stream=None):
-        zero_calls.append((tensor, stream))
-        tensor.zero_()
-
-    monkeypatch.setattr("b12x._lib.utils.device.zero_u32_async", fake_zero_u32_async)
-
-    calls = []
-    flags = torch.full((4,), 0xFFFFFFFF, dtype=torch.uint32)
-    binding = SimpleNamespace(
-        source_tgd=torch.empty((2, 1, 16), dtype=torch.bfloat16),
-        o=torch.empty((2, 1, 16), dtype=torch.bfloat16),
-        positions=torch.zeros((2,), dtype=torch.int64),
-        cos_sin_cache=torch.zeros((4, 16), dtype=torch.float32),
-        weights=SimpleNamespace(
-            wo_a=SimpleNamespace(values=object(), scale_mma=object()),
-            wo_b=SimpleNamespace(values=object(), scale_mma=object()),
-        ),
-        tmp=torch.empty((2, 16), dtype=torch.bfloat16),
-        x_q=object(),
-        tmp_q=flags,
-        output=torch.empty((2, 16, 1), dtype=torch.bfloat16),
-        return_3d=False,
+    monkeypatch.setattr(shared, "_check_gpu_tensor", lambda *_: None)
+    caps = wo.Caps(
+        max_tokens=2, groups=1, group_width=512, rank=128, hidden=256, device="cpu"
     )
+    rope = dict(heads_per_group=1, nope_dim=448, rope_dim=64)
+    inv = method == "run_inv_rope"
+    plan = wo.plan(
+        caps, invocation=dict(operation="inv_rope" if inv else "plain", **rope)
+    )
+    cfg = WoProjectionConfig(backend="a16_tc_gemv", wo_a_split_k=2)
+    scratch = _A16WOScratchState(caps, cfg)
+    calls = []
     state = _PreparedWO(
+        scratch,
+        plan.query,
         None,
         None,
         None,
         None,
-        None,
-        None,
-        a16_wo_a=lambda *args: calls.append(("a", flags.clone(), args[-1])),
+        a16_wo_a=lambda *args: calls.append(("a", args[-2].clone(), args[-1])),
         a16_wo_b=lambda *args: calls.append(("b", args[-1])),
         a16_split_k=2,
     )
+    rows = shared.empty_mxfp8_rows_for_dense_gemm
+    kw = dict(
+        weights=wo.Weights(
+            rows(128, 512, device="cpu"), rows(256, 128, device="cpu"), 1, 512, 128, 256
+        ),
+        scratch=torch.empty(scratch.scratch_specs()[0].nbytes, dtype=torch.uint8),
+        persistent_flags=False,
+    )
+    x = torch.empty((2, 1, 512), dtype=torch.bfloat16)
+    if inv:
+        binding = state.bind_inv_rope(
+            o=x,
+            positions=torch.zeros(2, dtype=torch.int64),
+            cos_sin_cache=torch.zeros((4, 64), dtype=torch.bfloat16),
+            **rope,
+            **kw,
+        )
+    else:
+        binding = state.bind(source_tgd=x, **kw)
+    flags = binding.tmp_q.fill_(0xFFFFFFFF)
+    current = object()
+
+    def memset(ptr, value, words, stream):
+        assert stream is current and ptr == flags.data_ptr()
+        assert words == flags.numel() and value == 0
+        flags.zero_()
+        return (device.cuda.CUresult.CUDA_SUCCESS,)
+
+    monkeypatch.setattr(
+        device,
+        "cuda_stream_from_int_or_current",
+        lambda stream: current if stream is None else stream,
+    )
+    monkeypatch.setattr(device.cuda, "cuMemsetD32Async", memset)
     getattr(state, method)(binding)
-    assert zero_calls == [(flags, None)]
     assert calls[0][0] == "a" and calls[0][2] is None
     assert torch.equal(calls[0][1], torch.zeros_like(flags))
     assert calls[1] == ("b", None)

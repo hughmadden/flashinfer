@@ -16030,7 +16030,24 @@ def _sparse_mla_prefill_mg_flat_launch(
         latent_scale_per_token=bool(latent_scale_per_token),
     )
     traits = replace(traits, fp8_internal=bool(fp8_internal))
-    layout = make_smem_layout_mg(traits, int(mg_n_hg))
+    from ._sm89 import sm89_mla_w13d_enabled, target_is_pre_hopper
+
+    ada = int(model_type) == int(ModelType.DSV41) and target_is_pre_hopper()
+    if ada:
+        if mxfp8_wo_out is not None:
+            raise ValueError("Fused MLA -> MXFP8 WO requires SM120/SM121")
+        if out_mxfp8_values is not None or out_mxfp8_scale_mma is not None:
+            raise ValueError("Fused MLA -> MXFP8 output requires SM120/SM121")
+        if q_angles is not None:
+            raise ValueError("Fused MLA Q-RoPE requires SM120/SM121")
+        if swa32_pipe_override:
+            raise ValueError("MLA swa32_pipe requires SM120/SM121")
+    layout = make_smem_layout_mg(
+        traits,
+        int(mg_n_hg),
+        sm89_dsv41_fp8_qk=ada and bool(traits.fp8_internal),
+        sm89_dsv41_swa_stride_560=ada and not traits.fp8_internal and int(mg_n_hg) == 1,
+    )
     q_head_dim = int(q.shape[2])
     total_heads = int(q.shape[1])
     if active_heads is None:
@@ -16065,8 +16082,9 @@ def _sparse_mla_prefill_mg_flat_launch(
         and int(mg_n_hg) == 1
         and valid_hpb == 8
     )
-    is_dsv41_bf16 = int(model_type) == int(ModelType.DSV41) and not bool(
-        traits.fp8_internal
+    # These flags specialize UnifiedPrefillMGKernel only, not the Ada kernel.
+    is_dsv41_bf16 = (
+        not ada and int(model_type) == int(ModelType.DSV41) and not traits.fp8_internal
     )
     swa_pipe = bool(is_dsv41_bf16)
     swa32_pipe = bool(
@@ -16397,14 +16415,49 @@ def _sparse_mla_prefill_mg_flat_launch(
             "output must not be None when neither mxfp8_wo_out nor out_mxfp8_values is provided"
         )
 
-    use_pdl = (
-        bool(use_pdl_override)
-        if use_pdl_override is not None
-        else sm120_consumer_pdl_enabled(
-            q.device, env_var="B12X_MLA_PREFILL_PDL", default=True
+    if ada:
+        from ._prefill_mg_sm89 import Sm89PrefillMGKernel
+
+        use_pdl = False
+        kernel_cls = Sm89PrefillMGKernel
+        kernel_options = dict(sm89_w13d=sm89_mla_w13d_enabled())
+    else:
+        use_pdl = (
+            bool(use_pdl_override)
+            if use_pdl_override is not None
+            else sm120_consumer_pdl_enabled(
+                q.device, env_var="B12X_MLA_PREFILL_PDL", default=True
+            )
         )
-    )
-    kernel = UnifiedPrefillMGKernel(
+        kernel_cls = UnifiedPrefillMGKernel
+        kernel_options = dict(
+            swa_pipe=swa_pipe,
+            use_pdl=use_pdl,
+            fuse_q_rope=fuse_q_rope,
+            q_angles_stride0=int(q_angles_2d.stride(0)) if fuse_q_rope else 64,
+            swa32_pipe=swa32_pipe,
+            contig_pv=contig_pv,
+            predeq_pv=predeq_pv,
+            direct_s7=direct_s7,
+            balanced_s0=balanced_s0,
+            predeq_lop3=predeq_lop3,
+            nvfp4_b2=nvfp4_b2,
+            qk_prmt=qk_prmt,
+            swa32_ksplit=swa32_ksplit,
+            idx_interleave_32=idx_interleave_32,
+            idx_u64_mask=idx_u64_mask,
+            blk320=blk320,
+            htile1_first=htile1_first,
+            fuse_mxfp8_out=fuse_mxfp8_out,
+            fuse_mxfp8_wo=fuse_mxfp8_wo,
+            mxfp8_heads_per_group=mxfp8_hpg,
+            mxfp8_cos_sin_stride=mxfp8_cs_stride,
+            mxfp8_write_scale_rows=(mxfp8_scale_rows_u8 is not None),
+            inv_rope_angles_stride0=int(inv_rope_angles_2d.stride(0))
+            if fuse_mxfp8_out
+            else 64,
+        )
+    kernel = kernel_cls(
         traits,
         layout,
         int(page_block_size),
@@ -16428,31 +16481,7 @@ def _sparse_mla_prefill_mg_flat_launch(
         head_offset=head_offset,
         valid_hpb=valid_hpb,
         pack_hilo_rows=pack_hilo_rows,
-        swa_pipe=swa_pipe,
-        use_pdl=use_pdl,
-        fuse_q_rope=fuse_q_rope,
-        q_angles_stride0=int(q_angles_2d.stride(0)) if fuse_q_rope else 64,
-        swa32_pipe=swa32_pipe,
-        contig_pv=contig_pv,
-        predeq_pv=predeq_pv,
-        direct_s7=direct_s7,
-        balanced_s0=balanced_s0,
-        predeq_lop3=predeq_lop3,
-        nvfp4_b2=nvfp4_b2,
-        qk_prmt=qk_prmt,
-        swa32_ksplit=swa32_ksplit,
-        idx_interleave_32=idx_interleave_32,
-        idx_u64_mask=idx_u64_mask,
-        blk320=blk320,
-        htile1_first=htile1_first,
-        fuse_mxfp8_out=fuse_mxfp8_out,
-        fuse_mxfp8_wo=fuse_mxfp8_wo,
-        mxfp8_heads_per_group=mxfp8_hpg,
-        mxfp8_cos_sin_stride=mxfp8_cs_stride,
-        mxfp8_write_scale_rows=(mxfp8_scale_rows_u8 is not None),
-        inv_rope_angles_stride0=int(inv_rope_angles_2d.stride(0))
-        if fuse_mxfp8_out
-        else 64,
+        **kernel_options,
     )
     stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
     if fuse_mxfp8_wo:
@@ -16668,8 +16697,10 @@ def _sparse_mla_prefill_mg_flat_launch(
                 ),
             ]
         )
+    if ada:
+        spec_fields.append(key_field("sm89_w13d", int(kernel_options["sm89_w13d"])))
     compile_spec = KernelCompileSpec.from_fields(
-        "attention.mla.sm120.prefill_mg",
+        "attention.mla.sm89.prefill_mg" if ada else "attention.mla.sm120.prefill_mg",
         # Version 20: producer-warp sync_warp around per-warp leader expect_tx/arrives (#295).
         # Version 21: guard coalesced 128-bit output stores on output_stride_row % 8 == 0.
         # Version 22: guard empty-row 128-bit zero stores on output_stride_row % 8 == 0

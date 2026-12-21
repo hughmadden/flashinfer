@@ -34,6 +34,11 @@ from . import launch
 from typing import Literal
 from typing import Optional
 from typing import Tuple
+from b12x._lib.dense_gemm.layout import (
+    validate_sm89_call,
+    validate_sm89_split,
+)
+from b12x._lib.sm80_pipeline import target_is_pre_hopper, target_smem_arch
 from b12x._lib.utils.device import cuda_stream_to_int
 import cutlass
 from b12x._lib.utils.dtypes import cutlass_to_torch_dtype
@@ -45,7 +50,12 @@ from b12x._lib.utils.fp6_geometry import mxfp6_tile_k
 import time
 import torch
 from b12x._lib.dense_gemm._prefill_128x256 import streamk_should_auto_enable
-from b12x._lib.dense_gemm.buffers import _cached_alpha_one, _empty_dense_gemm_output
+from b12x._lib.scratch import require_disjoint
+from b12x._lib.dense_gemm.buffers import (
+    _cached_alpha_one,
+    _empty_dense_gemm_output,
+    _require_current_stream,
+)
 from b12x._lib.dense_gemm.compile import (
     _get_compiled_dense_gemm,
     _get_compiled_dense_gemm_fused_quant_a,
@@ -189,6 +199,8 @@ def dense_gemm_fused_quant_a(
     split_k_slices = policy.split_k_slices
     split_k_output = split_k_slices > 1
     split_k_atomic_bf16 = split_k_output and policy.split_k_atomic_bf16
+    if split_k_output:
+        _require_current_stream(source.device, stream)
     if out is None:
         if _atomic_output_precleared:
             raise ValueError("a precleared fused-quant output must be caller-owned")
@@ -206,7 +218,12 @@ def dense_gemm_fused_quant_a(
         c_tensor_gpu = out
     elif split_k_output:
         split_storage = _dense_split_storage(
-            _split_k_workspace, split_k_slices, m, n, source.device
+            _split_k_workspace,
+            split_k_slices,
+            m,
+            n,
+            source.device,
+            operands=(source, b_launch, sfb, out),
         )
         kernel_c_l = split_k_slices
         kernel_c_dtype = cutlass.Float32
@@ -255,7 +272,7 @@ def _expand_packed_mxfp6_ab(t: torch.Tensor, num_codes: int) -> torch.Tensor:
     return e_lxk.permute(1, 2, 0)  # (X, num_codes, L), K stride 1
 
 
-def _dense_split_storage(workspace, slices, m, n, device):
+def _dense_split_storage(workspace, slices, m, n, device, *, operands=()):
     if workspace is None:
         return torch.empty((slices, m, n), dtype=torch.float32, device=device)
     if (
@@ -264,11 +281,15 @@ def _dense_split_storage(workspace, slices, m, n, device):
         or not workspace.is_contiguous()
         or workspace.data_ptr() % 16
         or workspace.numel() < slices * m * n
+        or (workspace.storage_offset() + slices * m * n) * workspace.element_size()
+        > workspace.untyped_storage().nbytes()
     ):
         raise ValueError(
             "split-K workspace must be aligned contiguous FP32 storage with sufficient capacity"
         )
-    return workspace.view(-1)[: slices * m * n].view(slices, m, n)
+    planes = workspace.view(-1)[: slices * m * n].view(slices, m, n)
+    require_disjoint(planes, operands, owner="split-K workspace")
+    return planes
 
 
 def dense_gemm(
@@ -610,16 +631,40 @@ def dense_gemm(
             a_torch = _expand_packed_mxfp6_ab(a_torch, k)
         if not (b_preexpanded or b_packed):
             b_torch = _expand_packed_mxfp6_ab(b_torch, k)
+    pre_hopper = target_is_pre_hopper()
+    sm89_fp8 = pre_hopper and is_mxfp8 and not block_fp8 and sf_vec_size == 32
+    if sm89_fp8:
+        allow_bf16_atomic_reduction = False
+        fused = residual is not None or rope_cos_sin is not None or rope_dim > 0
+        validate_sm89_call(
+            a_torch,
+            b_torch,
+            sfa_torch,
+            sfb_torch,
+            out,
+            c_dtype=c_dtype,
+            plain_fp8=plain_fp8,
+            tiled_b=rhs_values_tiled,
+            streamk=_prefill_streamk_override,
+            quantized_c=_quantized_c,
+            split=_split_k_slices_override,
+            fused=fused,
+        )
     c_cutlass_dtype = get_cutlass_dtype(c_dtype)
     c_row_stride_bytes = n * c_cutlass_dtype.width // 8
-    output_requires_swapped_store = (m > 1 or l > 1) and c_row_stride_bytes % 16 != 0
-    supports_swap_ab = _supports_dense_swap_ab(
-        l=l,
-        ab_dtype=ab_dtype,
-        sf_vec_size=sf_vec_size,
-        is_mxfp8=is_mxfp8,
-        block_fp8=block_fp8,
-        k=k,
+    output_requires_swapped_store = (
+        not pre_hopper and (m > 1 or l > 1) and c_row_stride_bytes % 16 != 0
+    )
+    supports_swap_ab = (
+        not pre_hopper
+        and _supports_dense_swap_ab(
+            l=l,
+            ab_dtype=ab_dtype,
+            sf_vec_size=sf_vec_size,
+            is_mxfp8=is_mxfp8,
+            block_fp8=block_fp8,
+            k=k,
+        )
     )
     use_default_mma_tiler = mma_tiler_mn is None
     use_default_output_storage = mma_tiler_mn is None and swap_ab is None
@@ -635,13 +680,16 @@ def dense_gemm(
             plain_fp8=plain_fp8,
             allow_fp4_swap=ab_dtype != "float4_e2m1fn" or sf_vec_size == 16,
             expected_m=expected_m,
-            select_swapped_output_storage=_select_swapped_output_storage(
-                use_default_output_storage=use_default_output_storage,
-                supports_swap_ab=supports_swap_ab,
-                output_requires_swapped_store=output_requires_swapped_store,
-                is_mxfp8=is_mxfp8,
-                block_fp8=block_fp8,
-                n=n,
+            select_swapped_output_storage=(
+                not pre_hopper
+                and _select_swapped_output_storage(
+                    use_default_output_storage=use_default_output_storage,
+                    supports_swap_ab=supports_swap_ab,
+                    output_requires_swapped_store=output_requires_swapped_store,
+                    is_mxfp8=is_mxfp8,
+                    block_fp8=block_fp8,
+                    n=n,
+                )
             ),
             batch=l,
         )
@@ -650,7 +698,9 @@ def dense_gemm(
         if load_path is None:
             load_path = default_plan.load_path
         if swap_ab is None:
-            if use_default_mma_tiler:
+            if pre_hopper and is_mxfp8:
+                swap_ab = False
+            elif use_default_mma_tiler:
                 swap_ab = default_plan.swap_ab
             else:
                 swap_ab = _infer_explicit_tile_swap_ab(
@@ -658,6 +708,10 @@ def dense_gemm(
                     supports_swap_ab=supports_swap_ab,
                     output_requires_swapped_store=output_requires_swapped_store,
                 )
+    if pre_hopper and is_mxfp8:
+        swap_ab = False
+        if _tile_k_override is None:
+            tile_k = 64 if (k % 128 != 0 and k % 64 == 0) else 128
     assert load_path is not None
     assert swap_ab is not None
     if ab_dtype == "float4_e2m1fn" and _tile_k_override is None:
@@ -932,8 +986,14 @@ def dense_gemm(
             large_m_unroll=False,
         )
         split_k_slices = 1
+    if sm89_fp8:
+        validate_sm89_split(
+            split_k_slices, k, l, epilogue=fused or _quantized_c is not None
+        )
     split_k_output = split_k_slices > 1
     split_k_atomic_bf16 = split_k_output and policy.split_k_atomic_bf16
+    if split_k_output:
+        _require_current_stream(a_torch.device, stream)
     if split_k_atomic_bf16:
         kernel_c_l = l
     elif split_k_output:
@@ -992,7 +1052,7 @@ def dense_gemm(
             cluster_shape_mn=cluster_shape_mn,
             policy=policy,
             sm_count=sm_count,
-            sm_version="sm_120",
+            sm_version=target_smem_arch(),
             mxfp6_fmt_a=mxfp6_fmt_a,
             mxfp6_fmt_b=mxfp6_fmt_b,
             b_packed=b_packed,
@@ -1095,7 +1155,7 @@ def dense_gemm(
             cluster_shape_mn=cluster_shape_mn,
             policy=policy,
             sm_count=sm_count,
-            sm_version="sm_120",
+            sm_version=target_smem_arch(),
             load_path=load_path,
             swap_ab=swap_ab,
             sfb_k_reuse=sfb_k_reuse,
@@ -1229,7 +1289,7 @@ def dense_gemm(
             cluster_shape_mn=cluster_shape_mn,
             policy=policy,
             sm_count=sm_count,
-            sm_version="sm_120",
+            sm_version=target_smem_arch(),
             load_path=load_path,
             swap_ab=swap_ab,
             sfb_k_reuse=sfb_k_reuse,
@@ -1260,8 +1320,11 @@ def dense_gemm(
         or _prefill_atom_241_override is not None
         or _prefill_streamk_override is not None
     )
-    if out is None and not plain_fp8 and not direct_extra_launch:
-        # No caller-owned output buffer: functional launch (allocate + return
+    provided_planes = (
+        split_k_output and not split_k_atomic_bf16 and _split_k_workspace is not None
+    )
+    if out is None and not (plain_fp8 or direct_extra_launch or provided_planes):
+        # No caller-owned output or planes: functional launch (allocate + return
         # inside the opaque op). The compile graph then carries no
         # auto_functionalized dense node mutating a (possibly strided) caller
         # view -- which inductor's decompose pass cannot remove. No is_compiling;
@@ -1317,7 +1380,12 @@ def dense_gemm(
             out.zero_()
         else:
             split_storage = _dense_split_storage(
-                _split_k_workspace, split_k_slices, m, n, a_torch.device
+                _split_k_workspace,
+                split_k_slices,
+                m,
+                n,
+                a_torch.device,
+                operands=(a_torch, b_launch_torch, sfa_torch, sfb_torch, out, alpha),
             )
             split_scratch = split_storage.permute(1, 2, 0)
     elif out is None:
@@ -1359,7 +1427,7 @@ def dense_gemm(
             cluster_shape_mn=cluster_shape_mn,
             policy=policy,
             sm_count=sm_count,
-            sm_version="sm_120",
+            sm_version=target_smem_arch(),
             load_path=load_path,
             swap_ab=swap_ab,
             sfb_k_reuse=False if plain_fp8 else sfb_k_reuse,

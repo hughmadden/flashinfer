@@ -209,16 +209,16 @@ def test_sm12x_v41_auto_defaults_to_bf16_and_preserves_other_targets_and_v4():
         for heads in (8, 16, 24, 32, 64, 128):
             plan = declaration(heads=heads, mode=mode, arithmetic="auto")
             q = plan.query
-            for sm12x_dev in (DEVICE, gb10):
-                cfg = TUNING.default_config(q, sm12x_dev)
+            for bf16_dev in (DEVICE, gb10, ada):
+                cfg = TUNING.default_config(q, bf16_dev)
                 assert cfg.v41_compute_mode == "bf16"
                 assert cfg.v41_heads_per_block == 16
-                TUNING.validate_config(q, cfg, sm12x_dev)
+                TUNING.validate_config(q, cfg, bf16_dev)
                 off_set, def_set, audit_set = (
                     {
                         c
                         for _, c in TUNING.choices(
-                            replace(q, autotune_effort=e), sm12x_dev
+                            replace(q, autotune_effort=e), bf16_dev
                         )
                     }
                     for e in ("off", q.autotune_effort, "audit")
@@ -227,7 +227,7 @@ def test_sm12x_v41_auto_defaults_to_bf16_and_preserves_other_targets_and_v4():
                 assert cfg in def_set
                 assert def_set <= audit_set
 
-            for other in (b300, b200, ada, None):
+            for other in (b300, b200, None):
                 cfg_other = TUNING.default_config(q, other)
                 assert cfg_other.v41_compute_mode == "fp8"
                 assert cfg_other.v41_heads_per_block == (

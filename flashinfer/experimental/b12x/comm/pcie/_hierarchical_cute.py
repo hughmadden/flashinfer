@@ -17,6 +17,7 @@ from b12x._lib.compiler import KernelCompileSpec
 from b12x._lib.compiler import compile as b12x_compile
 from b12x._lib.compile_plan import attach_programs
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
+from b12x._lib.sm80_pipeline import target_is_pre_hopper
 from b12x._lib.utils.device import current_cuda_stream, require_min_compute_sms
 from b12x._lib.utils.pointers import make_ptr
 
@@ -226,7 +227,7 @@ class _HierarchicalLaunch:
             ).launch(
                 grid=(1, 1, 1),
                 block=(32, 1, 1),
-                cluster=(1, 1, 1),
+                cluster=None if target_is_pre_hopper() else (1, 1, 1),
                 stream=stream,
             )
         self.kernel(
@@ -258,7 +259,7 @@ class _HierarchicalLaunch:
         ).launch(
             grid=(blocks, 1, 1),
             block=[self._threads, 1, 1],
-            cluster=(1, 1, 1),
+            cluster=None if target_is_pre_hopper() else (1, 1, 1),
             stream=stream,
         )
 
@@ -816,7 +817,7 @@ def get_hierarchical_launcher(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "comm.pcie.hierarchical.bf16",
-            4,
+            5,
             cache_key,
             labels=(
                 "world_size",

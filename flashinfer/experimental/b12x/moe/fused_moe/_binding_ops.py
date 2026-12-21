@@ -7,6 +7,7 @@ import math
 
 import torch
 
+from b12x.moe._shared.mxfp8_sidecars import validate_mxfp8_sidecars
 from b12x.preparation.types import plan_from_handle, require_prepared
 
 _NO_PRE_PHASE2_EVENT_SLOT = 0
@@ -35,6 +36,20 @@ def pop_pre_phase2_event(slot: int) -> torch.cuda.Event | None:
     if slot_id == _NO_PRE_PHASE2_EVENT_SLOT:
         return None
     return _PRE_PHASE2_EVENTS.pop(slot_id, None)
+
+
+def _consume_pre_phase2_event_slot(slot: int) -> torch.cuda.Event | None:
+    """Consume a prepared custom-op event slot, failing closed when a non-zero slot is unregistered."""
+    slot_id = int(slot)
+    if slot_id == _NO_PRE_PHASE2_EVENT_SLOT:
+        return None
+    event = pop_pre_phase2_event(slot_id)
+    if event is None:
+        raise RuntimeError(
+            f"pre_phase2_event_slot={slot_id} has no registered CUDA event; "
+            "register one via register_pre_phase2_event(slot, event) before each invocation"
+        )
+    return event
 
 
 def unregister_pre_phase2_event(slot: int) -> torch.cuda.Event | None:
@@ -237,6 +252,21 @@ def release_scale_templates(experts, plan):
     release_state(require_prepared(plan, "moe.decode"))
 
 
+def _layout_is_contiguous(layout: _ScaleLayout) -> bool:
+    return layout.placeholder().is_contiguous()
+
+
+def _w1_can_carry_w2_scale_alias(experts) -> bool:
+    """Whether ``w1_blockscale`` can carry a contiguous dummy ``w2_blockscale`` view."""
+    metadata = scale_templates(experts)
+    w1_layout, w2_layout = metadata.planes
+    if not (_layout_is_contiguous(w1_layout) and _layout_is_contiguous(w2_layout)):
+        return False
+    w1_nbytes = math.prod(w1_layout.shape) * w1_layout.dtype.itemsize
+    w2_nbytes = math.prod(w2_layout.shape) * w2_layout.dtype.itemsize
+    return w2_nbytes > 0 and w1_nbytes >= w2_nbytes
+
+
 def scale_buffers(binding):
     """Expose CSF planes as reads or mutations according to the invocation."""
     from . import _impl
@@ -247,12 +277,19 @@ def scale_buffers(binding):
         if decoder is None or binding.execution_plan.decode_config.csf_inline_scales:
             return [], []
         if _impl._binding_uses_asym_csf_phase2(binding):
-            asym_buffers = [
+            writes = not binding.scales_expanded and not binding.skip_w1_csf_decode
+            if _w1_can_carry_w2_scale_alias(experts):
+                asym_buffers = [
+                    experts.w1_blockscale.view(torch.uint8),
+                    decoder.active,
+                ]
+                return ([], asym_buffers) if writes else (asym_buffers, [])
+            full_buffers = [
                 experts.w1_blockscale.view(torch.uint8),
+                experts.w2_blockscale.view(torch.uint8),
                 decoder.active,
             ]
-            writes = not binding.scales_expanded and not binding.skip_w1_csf_decode
-            return ([], asym_buffers) if writes else (asym_buffers, [])
+            return ([], full_buffers) if writes else (full_buffers, [])
         writes = not binding.scales_expanded or binding.implementation == "micro"
         if writes and _impl._binding_supports_split_csf_sfb(binding):
             return [], [
@@ -364,7 +401,18 @@ def _bind_scale_buffers(binding, buffers):
         w2_layout = metadata.planes[1]
         w2_nbytes = math.prod(w2_layout.shape) * w2_layout.dtype.itemsize
         w1_u8 = buffers[0].view(torch.uint8)
-        if asym_p2 and (not w1_u8.is_contiguous() or w1_u8.numel() < w2_nbytes):
+        can_alias_w2 = (
+            w1_u8.is_contiguous()
+            and _layout_is_contiguous(w2_layout)
+            and w1_u8.numel() >= w2_nbytes
+        )
+        if asym_p2 and not can_alias_w2:
+            if experts.w2_blockscale.is_meta:
+                raise ValueError(
+                    "2-buffer asymmetric CSF requires a contiguous w1 scale plane "
+                    "at least as large as w2 after release_scale_templates; "
+                    "provide 3 scale buffers [w1, w2, active]"
+                )
             resolved = [
                 buffers[0],
                 experts.w2_blockscale.view(torch.uint8),
@@ -437,11 +485,7 @@ def prepared_moe_out(
     skip_w1_csf_decode: bool = False,
 ) -> None:
     state = require_prepared(plan_from_handle(plan_handle), "moe.decode", a.device)
-    pre_phase2_event = (
-        pop_pre_phase2_event(pre_phase2_event_slot)
-        if pre_phase2_event_slot != _NO_PRE_PHASE2_EVENT_SLOT
-        else None
-    )
+    pre_phase2_event = _consume_pre_phase2_event_slot(pre_phase2_event_slot)
     scale_buffers = scale_storage or scale_inputs
     binding = state.bind(
         a=a,
@@ -505,6 +549,11 @@ def supports_prequant_mxfp8(plan, tokens: int) -> bool:
     tokens = int(tokens)
     variant = state.for_tokens(tokens) if hasattr(state, "for_tokens") else state
     if (
+        getattr(variant, "sm89_launches", None) is not None
+        and int(variant.scratch.caps.max_tokens) >= tokens
+    ):
+        return True
+    if (
         getattr(variant, "compact_launches", None) is not None
         and not getattr(variant.config, "compact_fuse_input_quantization", False)
         and int(variant.scratch.caps.max_tokens) == tokens
@@ -548,23 +597,17 @@ def prepared_moe_prequant_out(
     skip_w1_csf_decode: bool = False,
 ) -> None:
     state = require_prepared(plan_from_handle(plan_handle), "moe.decode", a.device)
-    pre_phase2_event = (
-        pop_pre_phase2_event(pre_phase2_event_slot) if pre_phase2_event_slot else None
-    )
+    pre_phase2_event = _consume_pre_phase2_event_slot(pre_phase2_event_slot)
     variant = (
         state.for_tokens(int(a.shape[0])) if hasattr(state, "for_tokens") else state
     )
     if getattr(variant.scratch.caps, "prequantized_input", False):
-        m, k = int(a.shape[0]), int(a.shape[1])
-        bind_a = prequant_a_values.view(torch.float8_e4m3fn)
-        if bind_a.ndim != 2 or tuple(bind_a.shape) != (m, k):
-            bind_a = bind_a.view(m, k)
-        bind_scales = (
-            prequant_a_scales
-            if prequant_a_scales.ndim == 2
-            and tuple(prequant_a_scales.shape) == (m, k // 32)
-            else prequant_a_scales.view(m, k // 32)
+        validate_mxfp8_sidecars(
+            a, prequant_a_values, prequant_a_scales, scale_alignment=16
         )
+        m, k = a.shape
+        bind_a = prequant_a_values.view(-1)[: m * k].view(m, k).view(torch.float8_e4m3fn)
+        bind_scales = prequant_a_scales.view(-1)[: m * (k // 32)].view(m, k // 32)
         bind_kwargs = dict(a=bind_a, a_scales=bind_scales)
     else:
         bind_kwargs = dict(
@@ -594,7 +637,10 @@ def prepared_moe_prequant_out(
         _scale_buffers=scale_buffers,
         _weight_views_cache=_weight_views_cache(state, scale_buffers),
     )
-    state.run(_bind_scale_buffers(binding, scale_buffers))
+    state.run(
+        _bind_scale_buffers(binding, scale_buffers),
+        pre_phase2_event=pre_phase2_event,
+    )
 
 
 @prepared_moe_prequant_out.register_fake
@@ -622,7 +668,7 @@ def _fake_prequant(
     pre_phase2_event_slot=0,
     skip_w1_csf_decode=False,
 ) -> None:
-    pass
+    validate_mxfp8_sidecars(a, prequant_a_values, prequant_a_scales)
 
 
 def _declared_query_supports_prequant_a4(query, tokens: int) -> bool:
@@ -998,11 +1044,7 @@ def prepared_moe_mxfp8_out(
     skip_w1_csf_decode: bool = False,
 ) -> None:
     state = require_prepared(plan_from_handle(plan_handle), "moe.decode", a.device)
-    pre_phase2_event = (
-        pop_pre_phase2_event(pre_phase2_event_slot)
-        if pre_phase2_event_slot != _NO_PRE_PHASE2_EVENT_SLOT
-        else None
-    )
+    pre_phase2_event = _consume_pre_phase2_event_slot(pre_phase2_event_slot)
     scale_buffers = scale_storage or scale_inputs
     binding = state.bind(
         a=a,

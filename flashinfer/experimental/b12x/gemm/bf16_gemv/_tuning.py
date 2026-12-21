@@ -379,9 +379,81 @@ def _wide_lm_head_excludes_torch(query, sm_count: int | None) -> bool:
     )
 
 
-def default_config(query, device):
+def _tc_default_split_k(query, device, tile_n: int = 16):
+    from ._tensor_core import tc_chunk_k
+
+    tile_n = int(tile_n)
+    cands = _tc_split_k_candidates(query, device, tile_n=tile_n)
+    n_blocks = (query.out_features + tile_n - 1) // tile_n
+    chunks = query.in_features // tc_chunk_k(query.in_features)
     sm_count = _device_sm_count(device)
-    sm121 = _device_compute_capability(device) == (12, 1)
+    sms = 128 if sm_count is None else sm_count
+    sm89 = _device_compute_capability(device) == (8, 9)
+    weight_bytes = query.in_features * query.out_features * 2
+    dram_floor = 96
+    max_dram_ctas = int(2.5 * sms) if sm89 else 1024
+    if sms >= 96 and weight_bytes >= (1 << 20):
+        bounded = [
+            sk
+            for sk in cands
+            if sk == 1
+            or (
+                n_blocks * sk <= max_dram_ctas
+                and (not sm89 or sk < 8 or (chunks // sk) >= 8)
+            )
+        ] or list(cands)
+        if any(n_blocks * sk >= dram_floor for sk in bounded):
+            min_dram_ctas = dram_floor
+        else:
+            min_dram_ctas = 0
+        elig = [sk for sk in bounded if n_blocks * sk >= min_dram_ctas] or bounded
+    else:
+        elig = list(cands)
+
+    def _score(sk: int) -> float:
+        ctas = n_blocks * sk
+        waves = (ctas + sms - 1) // sms
+        cps = chunks // sk
+        split_pen = 0.0 if sk == 1 else (0.015 + 0.008 * (sk - 1))
+        short_pen = 0.05 if cps < 4 else 0.0
+        return waves / sk + split_pen + short_pen
+
+    return min(elig, key=_score)
+
+
+def default_config(query, device):
+    from ._tensor_core import TC_SMALL_K
+
+    sm_count = _device_sm_count(device)
+    cc = _device_compute_capability(device)
+    sm121 = cc == (12, 1)
+    sm89 = cc == (8, 9)
+    if sm89 and query.alpha == 1.0:
+        if (
+            query.source_dtype == query.weight_dtype == "bfloat16"
+            and query.max_rows <= 4
+            and query.out_features >= 384
+            and query.source_contiguous
+            and query.source_aligned
+            and query.weight_contiguous
+            and query.weight_aligned
+        ):
+            return GemvConfig(backend="simt", rows_per_tile=4, block_threads=128)
+        if (
+            _tc_eligible(query)
+            and query.bias_dtype is None
+            and query.in_features != TC_SMALL_K
+            and query.max_rows <= 16
+        ):
+            if query.out_features <= 1024:
+                sk8 = _tc_default_split_k(query, device, tile_n=8)
+                n_blocks8 = (query.out_features + 7) // 8
+                if n_blocks8 * sk8 >= min(16, query.out_features):
+                    return GemvConfig(backend="tc_n8", split_k=sk8)
+            sk = _tc_default_split_k(query, device, tile_n=16)
+            n_blocks = (query.out_features + 15) // 16
+            if n_blocks * sk >= min(16, query.out_features):
+                return GemvConfig(backend="tc", split_k=sk)
     k5120_router = query.in_features == 5120 and query.out_features in (32, 384, 512)
     weight_bytes = _weight_bytes(query)
     small_n_no_torch = _small_n_excludes_torch(query, weight_bytes, sm_count)
@@ -579,7 +651,7 @@ def default_config(query, device):
     )
 
 
-def _tc_split_k_candidates(query, device=None):
+def _tc_split_k_candidates(query, device=None, tile_n: int = 16):
     from ._tensor_core import (
         TC_SMALL_K,
         TC_SPLIT_K_VALUES,
@@ -589,8 +661,9 @@ def _tc_split_k_candidates(query, device=None):
 
     if query.in_features == TC_SMALL_K:
         return (1,)
+    tile_n = int(tile_n)
     sm_count = _device_sm_count(device)
-    n_blocks = (query.out_features + 15) // 16
+    n_blocks = (query.out_features + tile_n - 1) // tile_n
     chunks = query.in_features // tc_chunk_k(query.in_features)
     # Allow up to 4*SM CTAs (min 128) on <=64-SM GPUs so narrow-N routers
     # (e.g., N=384, K=5120 on 48-SM GB10 -> 192 CTAs = 4 CTAs/SM at sk=8) can
@@ -637,35 +710,102 @@ def validate_config(query, config, device):
         raise TypeError("projection config must be GemvConfig")
     if config.backend != "prefill" and config.prefill_tile is not None:
         raise ValueError("prefill_tile only configures prefill projection")
-    if config.backend in ("simt", "mixed_vector"):
+    if config.backend in ("simt", "simt_n2", "simt_n4", "mixed_vector"):
         if config.backend == "mixed_vector" and not (
             query.source_dtype == "bfloat16" and query.weight_dtype == "float32"
         ):
             raise ValueError(
                 "mixed vector projection requires BF16 source and FP32 weights"
             )
+        if config.backend in ("simt_n2", "simt_n4") and not (
+            query.alpha == 1.0
+            and query.source_dtype == query.weight_dtype == "bfloat16"
+            and query.in_features % 8 == 0
+            and query.source_contiguous
+            and query.source_aligned
+            and query.weight_contiguous
+            and query.weight_aligned
+        ):
+            raise ValueError(
+                f"projection backend {config.backend!r} is ineligible for this query"
+            )
         if type(config.rows_per_tile) is not int or config.rows_per_tile not in (
             1,
             2,
             4,
             8,
+            16,
         ):
-            raise ValueError("SIMT projection rows_per_tile must be 1, 2, 4 or 8")
+            raise ValueError("SIMT projection rows_per_tile must be 1, 2, 4, 8 or 16")
+        if config.backend == "mixed_vector" and config.rows_per_tile == 16:
+            raise ValueError("mixed_vector projection supports rows_per_tile up to 8")
+        if config.rows_per_tile == 16 and query.alpha != 1.0:
+            raise ValueError("SIMT projection rows_per_tile=16 requires alpha == 1.0")
+        allowed_threads = (
+            (128, 256)
+            if (config.backend == "mixed_vector" or query.alpha != 1.0)
+            else (64, 128, 160, 256, 320)
+        )
+        if (
+            type(config.block_threads) is not int
+            or config.block_threads not in allowed_threads
+        ):
+            raise ValueError(
+                f"SIMT projection block_threads must be in {allowed_threads}"
+            )
+        if config.split_k != 1:
+            raise ValueError("split_k only configures tensor-core projection")
+        return
+    if config.backend in ("simt_streamk", "simt_streamk_n2", "simt_streamk_n4"):
+        if not (
+            query.alpha == 1.0
+            and query.source_dtype == query.weight_dtype == "bfloat16"
+            and query.output_dtype in ("bfloat16", "float32")
+            and query.max_rows <= 16
+            and query.in_features % 256 == 0
+            and query.source_contiguous
+            and query.source_aligned
+            and query.weight_contiguous
+            and query.weight_aligned
+            and query.output_contiguous
+        ):
+            raise ValueError(
+                f"projection backend {config.backend!r} is ineligible for this query"
+            )
+        if (
+            type(config.rows_per_tile) is not int
+            or config.rows_per_tile not in (1, 2, 4, 8, 16)
+            or config.rows_per_tile < query.max_rows
+        ):
+            raise ValueError(
+                "SIMT Stream-K rows_per_tile must be in (1, 2, 4, 8, 16) and >= max_rows"
+            )
         if type(config.block_threads) is not int or config.block_threads not in (
+            64,
             128,
             256,
         ):
-            raise ValueError("SIMT projection block_threads must be 128 or 256")
-        if config.split_k != 1:
-            raise ValueError("split_k only configures tensor-core projection")
+            raise ValueError("SIMT Stream-K block_threads must be 64, 128, or 256")
+        if type(config.split_k) is not int or config.split_k not in (1, 2):
+            raise ValueError(
+                "SIMT Stream-K split_k (SM wave multiplier) must be 1 or 2"
+            )
         return
     if config.rows_per_tile != 8:
         raise ValueError("rows_per_tile only configures SIMT projection")
     if config.block_threads != 128:
         raise ValueError("block_threads only configures SIMT projection")
-    if config.backend == "tc":
+    if config.backend in ("tc", "tc_n8"):
         if not _tc_eligible(query):
-            raise ValueError("projection backend 'tc' is ineligible for this query")
+            raise ValueError(
+                f"projection backend {config.backend!r} is ineligible for this query"
+            )
+        if config.backend == "tc_n8" and (
+            query.bias_dtype is not None
+            or query.alpha != 1.0
+            or query.in_features == TC_SMALL_K
+        ):
+            raise ValueError("projection backend 'tc_n8' is ineligible for this query")
         if query.in_features == TC_SMALL_K:
             if type(config.split_k) is not int or config.split_k != 1:
                 raise ValueError("invalid split_k for small-K16 tensor-core projection")
@@ -677,6 +817,21 @@ def validate_config(query, config, device):
             or chunks % config.split_k != 0
         ):
             raise ValueError("invalid split_k for tensor-core projection")
+        return
+    if config.backend in ("tc_streamk", "tc_streamk_n16"):
+        if not (
+            _tc_eligible(query)
+            and query.bias_dtype is None
+            and query.alpha == 1.0
+            and query.in_features % 64 == 0
+        ):
+            raise ValueError(
+                f"projection backend {config.backend!r} is ineligible for this query"
+            )
+        if type(config.split_k) is not int or config.split_k not in (1, 2):
+            raise ValueError(
+                f"{config.backend} split_k (SM wave multiplier) must be 1 or 2"
+            )
         return
     if config.split_k != 1:
         raise ValueError("split_k only configures tensor-core projection")
@@ -701,17 +856,65 @@ def validate_config(query, config, device):
 
 
 def _parameters(query, device):
+    from ._tensor_core import TC_SMALL_K, sm89_w12d_gemv_enabled, tc_chunk_k
+
+    sm_count = _device_sm_count(device)
+    cc = _device_compute_capability(device)
+    sm121 = cc == (12, 1)
+    sm89 = cc == (8, 9)
+    w12d = sm89 and sm89_w12d_gemv_enabled()
     backends = ["simt"]
+    sm89_simt_multi_ok = (
+        sm89
+        and query.alpha == 1.0
+        and query.source_dtype == query.weight_dtype == "bfloat16"
+        and query.max_rows <= 16
+        and query.in_features % 8 == 0
+        and query.source_contiguous
+        and query.source_aligned
+        and query.weight_contiguous
+        and query.weight_aligned
+    )
+    if sm89_simt_multi_ok:
+        backends.extend(("simt_n2", "simt_n4"))
+    w12d_simt_streamk_ok = (
+        w12d
+        and sm89_simt_multi_ok
+        and query.output_dtype in ("bfloat16", "float32")
+        and query.output_contiguous
+        and query.in_features % 256 == 0
+        and query.out_features <= 2048
+    )
+    simt_streamk_splits = ()
+    if w12d_simt_streamk_ok:
+        backends.extend(("simt_streamk", "simt_streamk_n2", "simt_streamk_n4"))
+        simt_streamk_splits = (1, 2)
     if query.source_dtype == "bfloat16" and query.weight_dtype == "float32":
         backends.append("mixed_vector")
     if _mma_eligible(query):
         backends.append("mma")
     tc_splits = (1,)
+    tc_n8_splits = ()
+    tc_streamk_splits = ()
+    tc_streamk_n16_splits = ()
     if _tc_eligible(query):
         backends.append("tc")
-        tc_splits = _tc_split_k_candidates(query, device)
-    sm_count = _device_sm_count(device)
-    sm121 = _device_compute_capability(device) == (12, 1)
+        tc_splits = _tc_split_k_candidates(query, device, tile_n=16)
+        if (
+            sm89
+            and query.bias_dtype is None
+            and query.alpha == 1.0
+            and query.in_features != TC_SMALL_K
+        ):
+            if query.out_features <= 2048:
+                backends.append("tc_n8")
+                tc_n8_splits = _tc_split_k_candidates(query, device, tile_n=8)
+            if query.in_features % 64 == 0 and query.out_features <= 1024:
+                backends.append("tc_streamk")
+                tc_streamk_splits = (1, 2)
+            if w12d and query.in_features % 64 == 0 and query.out_features <= 2048:
+                backends.append("tc_streamk_n16")
+                tc_streamk_n16_splits = (1, 2)
     prefill_large = (
         query.max_rows >= 17
         and query.out_features >= (1024 if sm121 else 8192)
@@ -731,16 +934,97 @@ def _parameters(query, device):
         backends.append("prefill")
     if _torch_eligible(query):
         backends.append("torch")
-    split_values = tuple(dict.fromkeys((1, *tc_splits)))
+    split_values = tuple(
+        dict.fromkeys(
+            (
+                1,
+                *tc_splits,
+                *tc_n8_splits,
+                *tc_streamk_splits,
+                *tc_streamk_n16_splits,
+                *simt_streamk_splits,
+            )
+        )
+    )
+    sm89_allow_rpt16 = (
+        sm89
+        and query.alpha == 1.0
+        and query.source_dtype == query.weight_dtype == "bfloat16"
+        and query.max_rows >= 9
+    )
+    rpt_values = (1, 2, 4, 8, 16) if sm89_allow_rpt16 else (1, 2, 4, 8)
+    sm89_multi_rpt = (
+        1
+        if query.max_rows == 1
+        else (
+            2
+            if query.max_rows <= 2
+            else (4 if query.max_rows <= 4 else (8 if query.max_rows <= 8 else 16))
+        )
+    )
+    num_vecs = query.in_features // 8
+    sm89_exact_extra_threads = tuple(
+        t for t in (160, 320) if num_vecs >= t and num_vecs % t == 0
+    )
+    simt_threads = (
+        tuple(dict.fromkeys((64, 128, *sm89_exact_extra_threads, 256)))
+        if sm89_simt_multi_ok
+        else (128, 256)
+    )
 
     def eligible(choice):
-        if choice["backend"] in ("simt", "mixed_vector"):
-            return choice["split_k"] == 1
+        if choice["backend"] == "simt":
+            if choice["split_k"] != 1:
+                return False
+            if choice["block_threads"] in (160, 320):
+                return (
+                    sm89_simt_multi_ok
+                    and choice["block_threads"] in sm89_exact_extra_threads
+                    and choice["rows_per_tile"] == sm89_multi_rpt
+                )
+            return True
+        if choice["backend"] in ("simt_n2", "simt_n4"):
+            return (
+                choice["split_k"] == 1
+                and choice["rows_per_tile"] == sm89_multi_rpt
+            )
+        if choice["backend"] in ("simt_streamk", "simt_streamk_n2", "simt_streamk_n4"):
+            if choice["rows_per_tile"] != sm89_multi_rpt:
+                return False
+            if choice["split_k"] == 1:
+                return choice["block_threads"] in (128, 256)
+            if choice["split_k"] == 2:
+                return choice["block_threads"] == 128
+            return False
+        if choice["backend"] == "mixed_vector":
+            return (
+                choice["split_k"] == 1
+                and choice["rows_per_tile"] != 16
+                and choice["block_threads"] in (128, 256)
+            )
         if choice["backend"] == "tc":
             return (
                 choice["rows_per_tile"] == 8
                 and choice["block_threads"] == 128
                 and choice["split_k"] in tc_splits
+            )
+        if choice["backend"] == "tc_n8":
+            return (
+                choice["rows_per_tile"] == 8
+                and choice["block_threads"] == 128
+                and choice["split_k"] in tc_n8_splits
+            )
+        if choice["backend"] == "tc_streamk":
+            return (
+                choice["rows_per_tile"] == 8
+                and choice["block_threads"] == 128
+                and choice["split_k"] in tc_streamk_splits
+            )
+        if choice["backend"] == "tc_streamk_n16":
+            return (
+                choice["rows_per_tile"] == 8
+                and choice["block_threads"] == 128
+                and choice["split_k"] in tc_streamk_n16_splits
             )
         return (
             choice["rows_per_tile"] == 8
@@ -749,6 +1033,12 @@ def _parameters(query, device):
         )
 
     n_blocks = (query.out_features + 15) // 16
+    n_blocks8 = (query.out_features + 7) // 8
+    chunks = (
+        query.in_features // tc_chunk_k(query.in_features)
+        if (_tc_eligible(query) and query.in_features != TC_SMALL_K)
+        else 1
+    )
     weight_bytes = _weight_bytes(query)
     min_dram_ctas = (
         96
@@ -771,6 +1061,58 @@ def _parameters(query, device):
         else 0
     )
 
+    def _sm89_tc_dram_bounds(nb, splits):
+        if not (sm89 and sm_count is not None and sm_count >= 96 and weight_bytes >= (1 << 20)):
+            return 0, 1024, False
+        max_ctas = int(2.5 * sm_count)
+        bounded = [
+            sk
+            for sk in splits
+            if sk == 1 or (nb * sk <= max_ctas and (sk < 8 or (chunks // sk) >= 8))
+        ]
+        enforce_upper = bool(bounded)
+        pool = bounded or list(splits)
+        min_ctas = 96 if any(nb * sk >= 96 for sk in pool) else 0
+        return min_ctas, max_ctas, enforce_upper
+
+    sm89_min16, sm89_max16, sm89_cap16 = _sm89_tc_dram_bounds(n_blocks, tc_splits)
+    sm89_min8, sm89_max8, sm89_cap8 = _sm89_tc_dram_bounds(n_blocks8, tc_n8_splits)
+    min_sm89_simt_rpt = (
+        min(4, query.max_rows)
+        if (
+            sm89
+            and query.source_dtype == query.weight_dtype == "bfloat16"
+            and weight_bytes >= (1 << 20)
+            and query.out_features >= 384
+        )
+        else 1
+    )
+
+    def _sm89_tc_split_ok(choice):
+        if not sm89:
+            return True
+        b = choice["backend"]
+        sk = choice["split_k"]
+        if b == "tc":
+            ctas = n_blocks * sk
+            if sm89_min16 > 0 and ctas < sm89_min16:
+                return False
+            if sm89_cap16 and sk > 1 and (
+                ctas > sm89_max16 or (sk >= 8 and (chunks // sk) < 8)
+            ):
+                return False
+            return True
+        if b == "tc_n8":
+            ctas = n_blocks8 * sk
+            if sm89_min8 > 0 and ctas < sm89_min8:
+                return False
+            if sm89_cap8 and sk > 1 and (
+                ctas > sm89_max8 or (sk >= 8 and (chunks // sk) < 8)
+            ):
+                return False
+            return True
+        return True
+
     small_n_no_torch = _small_n_excludes_torch(query, weight_bytes, sm_count)
     wide_lm_no_torch = _wide_lm_head_excludes_torch(query, sm_count)
     small_m_tc_bounds = (
@@ -779,7 +1121,8 @@ def _parameters(query, device):
         else query.out_features <= 4096
     )
     smalln_prefer_tc = (
-        sm_count is not None
+        not sm89
+        and sm_count is not None
         and sm_count >= 96
         and _tc_eligible(query)
         and 4 <= query.max_rows <= 8
@@ -794,6 +1137,8 @@ def _parameters(query, device):
         TUNING.knobs,
         values={
             "backend": tuple(backends),
+            "rows_per_tile": rpt_values,
+            "block_threads": simt_threads,
             "split_k": split_values,
             "prefill_tile": prefill_tiles or (None,),
         },
@@ -804,7 +1149,8 @@ def _parameters(query, device):
                 and (
                     choice["backend"] != "prefill"
                     or (
-                        prefill_large
+                        not sm89
+                        and prefill_large
                         and (
                             (
                                 choice["prefill_tile"] is not None
@@ -835,20 +1181,28 @@ def _parameters(query, device):
                         or wide_lm_no_torch
                     )
                 )
+                and _sm89_tc_split_ok(choice)
                 and not (
-                    choice["backend"] == "tc"
+                    choice["backend"] == "simt"
+                    and choice["rows_per_tile"] < min_sm89_simt_rpt
+                )
+                and not (
+                    not sm89
+                    and choice["backend"] == "tc"
                     and n_blocks >= 96
                     and choice["split_k"] > 1
                     and not (sm121_wide_tc_split2 and choice["split_k"] == 2)
                 )
                 and not (
-                    choice["backend"] == "tc"
+                    not sm89
+                    and choice["backend"] == "tc"
                     and choice["split_k"] > 1
                     and min_dram_ctas > 0
                     and n_blocks * choice["split_k"] < min_dram_ctas
                 )
                 and not (
-                    choice["backend"] == "tc"
+                    not sm89
+                    and choice["backend"] == "tc"
                     and sparse_wave2_max_ctas > 0
                     and sm_count < n_blocks * choice["split_k"] < sparse_wave2_max_ctas
                     and not (sm121_wide_tc_split2 and choice["split_k"] == 2)
@@ -868,7 +1222,7 @@ def _parameters(query, device):
 TUNING = TuningContract(
     component_id="gemm.bf16_gemv",
     query_schema_version=24,
-    config_schema_version=25,
+    config_schema_version=26,
     query_fields=frozenset(field.name for field in fields(GemvQuery)),
     config_fields=frozenset(field.name for field in fields(GemvConfig)),
     encode_query=asdict,
@@ -880,9 +1234,15 @@ TUNING = TuningContract(
     knobs=(
         Knob(name="backend", values=None, binding=ParameterBinding.COMPILE),
         Knob(
-            name="rows_per_tile", values=(1, 2, 4, 8), binding=ParameterBinding.COMPILE
+            name="rows_per_tile",
+            values=(1, 2, 4, 8, 16),
+            binding=ParameterBinding.COMPILE,
         ),
-        Knob(name="block_threads", values=(128, 256), binding=ParameterBinding.COMPILE),
+        Knob(
+            name="block_threads",
+            values=(64, 128, 160, 256, 320),
+            binding=ParameterBinding.COMPILE,
+        ),
         Knob(
             name="split_k",
             values=(1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 20, 28, 40, 56, 80),
