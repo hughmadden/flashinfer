@@ -2025,7 +2025,7 @@ class _PreparedWO:
 
             with _optional_cuda_device(device):
                 stream_int = cuda_stream_to_int(stream)
-                if self.a16_split_k > 1:
+                if self.a16_split_k != 1:
                     woa_persistent = getattr(binding, "woa_persistent_flags", None)
                     if woa_persistent is not None:
                         flags = woa_persistent
@@ -2042,7 +2042,7 @@ class _PreparedWO:
                     None,
                     binding.weights.wo_a,
                     binding.tmp,
-                    binding.x_q if self.a16_split_k > 1 else None,
+                    binding.x_q if self.a16_split_k != 1 else None,
                     flags,
                     stream_int,
                     persistent_flags=flags_persistent,
@@ -2103,7 +2103,7 @@ class _PreparedWO:
 
             with _optional_cuda_device(device):
                 stream_int = cuda_stream_to_int(stream)
-                if self.a16_split_k > 1:
+                if self.a16_split_k != 1:
                     woa_persistent = getattr(binding, "woa_persistent_flags", None)
                     if woa_persistent is not None:
                         flags = woa_persistent
@@ -2120,7 +2120,7 @@ class _PreparedWO:
                     binding.cos_sin_cache,
                     binding.weights.wo_a,
                     binding.tmp,
-                    binding.x_q if self.a16_split_k > 1 else None,
+                    binding.x_q if self.a16_split_k != 1 else None,
                     flags,
                     stream_int,
                     persistent_flags=flags_persistent,
@@ -2445,7 +2445,7 @@ class _PreparedWO:
                     device=expected_device,
                     owner="WO-A",
                 )
-            if self.a16_split_k > 1 and splitk_flags is not None:
+            if self.a16_split_k != 1 and splitk_flags is not None:
                 if flags is not None:
                     call_flags = flags
                     persistent_flags = True
@@ -2535,7 +2535,7 @@ class _PreparedWO:
                     device=expected_device,
                     owner="WO-A",
                 )
-            if self.a16_split_k > 1 and splitk_flags is not None:
+            if self.a16_split_k != 1 and splitk_flags is not None:
                 if flags is not None:
                     call_flags = flags
                     persistent_flags = True
