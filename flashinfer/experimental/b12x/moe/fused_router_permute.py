@@ -30,7 +30,7 @@ optional SM120 Programmatic Dependent Launch (PDL) overlap:
      while the bijection with ``unpermute_idx`` is always exact.
 
 Supported geometry:
-  - ``num_experts in (64, 128, 256, 384)``
+  - ``num_experts in (64, 128, 256, 384, 512)``
   - ``top_k in (2, 4, 6, 8)``
   - ``1 <= num_tokens <= 512`` in one CTA launch (``M == 0`` zeroes counts/offsets directly)
 """
@@ -67,7 +67,7 @@ FUSED_ROUTER_PERMUTE_COMPILE_VERSION = 1
 FUSED_ROUTER_THREADS = 256
 FUSED_ROUTER_WARPS = 8
 MAX_FUSED_TOKENS = 512
-SUPPORTED_NUM_EXPERTS = (64, 128, 256, 384)
+SUPPORTED_NUM_EXPERTS = (64, 128, 256, 384, 512)
 SUPPORTED_TOP_K = (2, 4, 6, 8)
 SUPPORTED_ROUTING_MODES = ("softmax", "sigmoid", "noaux_tc")
 _NEG_INF = -3.4028234e38
@@ -160,7 +160,7 @@ class FusedMoERouterPermuteKernel:
         self.use_pdl = bool(use_pdl)
 
         self.experts_per_lane = self.num_experts // 32
-        self.n_chunks = self.num_experts // 32  # 2, 4, 8, or 12
+        self.n_chunks = self.num_experts // 32  # 2, 4, 8, 12, or 16
 
     @cute.jit
     def __call__(
@@ -468,7 +468,7 @@ class FusedMoERouterPermuteKernel:
         cute.arch.sync_threads()
 
         # ------------------------------------------------------------------
-        # Stage 2: Exact warp-hierarchical exclusive prefix-sum (E <= 384)
+        # Stage 2: Exact warp-hierarchical exclusive prefix-sum (E <= 512)
         # ------------------------------------------------------------------
         c0 = Int32(0)
         if tid < Int32(self.num_experts):

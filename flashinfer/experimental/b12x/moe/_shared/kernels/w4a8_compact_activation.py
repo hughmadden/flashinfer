@@ -32,6 +32,7 @@ class W4A8CompactMicroActivationKernel:
         swiglu_limit: float | None,
         fast_math: bool,
         trellis_coupled: bool = False,
+        swiglu_clamp_after_silu: bool = False,
     ):
         if trellis_coupled:
             # TrellisMX (coupled-h512-h128-suh-svh-v1) needs, per expert and
@@ -54,6 +55,7 @@ class W4A8CompactMicroActivationKernel:
         self.num_experts = int(num_experts)
         self.has_swiglu_limit = swiglu_limit is not None
         self.swiglu_limit = 0.0 if swiglu_limit is None else float(swiglu_limit)
+        self.swiglu_clamp_after_silu = bool(swiglu_clamp_after_silu)
         self.fast_math = bool(fast_math)
         if self.n < 64 or self.n % 64:
             raise ValueError("compact W4A8 micro activation requires N divisible by 64")
@@ -123,7 +125,8 @@ class W4A8CompactMicroActivationKernel:
                 )
                 if cutlass.const_expr(self.has_swiglu_limit):
                     limit = cutlass.Float32(self.swiglu_limit)
-                    gate[i] = cutlass.min(gate[i], limit)
+                    if cutlass.const_expr(not self.swiglu_clamp_after_silu):
+                        gate[i] = cutlass.min(gate[i], limit)
                     up[i] = cutlass.max(
                         cutlass.min(up[i], limit),
                         -limit,
@@ -134,11 +137,14 @@ class W4A8CompactMicroActivationKernel:
                     cutlass.Float32(1.0)
                     + cute.math.exp(-gate[i], fastmath=self.fast_math)
                 )
+                act = gate[i] * sigmoid
+                if cutlass.const_expr(
+                    self.has_swiglu_limit and self.swiglu_clamp_after_silu
+                ):
+                    act = cutlass.min(act, cutlass.Float32(self.swiglu_limit))
                 # Preserve the common W4A8 contract: BF16 activation
                 # boundary first; route weights are applied after FC2.
-                value[i] = cutlass.BFloat16(gate[i] * sigmoid * up[i]).to(
-                    cutlass.Float32
-                )
+                value[i] = cutlass.BFloat16(act * up[i]).to(cutlass.Float32)
 
         # Padded columns still participate in full-warp scale reductions.
         amax = fabs_f32(value[0])

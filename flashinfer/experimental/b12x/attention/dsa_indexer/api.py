@@ -11,7 +11,8 @@ import torch
 from ..._lib.gating import default_is_supported
 from ..._lib.utils.device import validate_reserve_sms
 from ...preparation import FrozenMapping, Plan, require_prepared
-from . import META
+from . import META, bailing_pool
+from ._bailing_pool_kernels import _write_bailing_pool as write_bailing_pool
 from ._glm_pool_kernels import _write_pool as write_glm_pool
 from ._impl import clear_indexer_caches as clear_caches
 from ._preparation import invocation_from_descriptors, invocation_from_tensors, plan
@@ -502,6 +503,8 @@ __all__ = [
     "INDEX_HEAD_DIM",
     "PAGED_INDEX_PAGE_SIZE",
     "write_glm_pool",
+    "bailing_pool",
+    "write_bailing_pool",
     "is_supported",
     "clear_caches",
 ]

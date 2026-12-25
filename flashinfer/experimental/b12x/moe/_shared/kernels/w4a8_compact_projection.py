@@ -2699,7 +2699,12 @@ class W4A8CompactCoalescedFC1Kernel:
                                     limit = cutlass.Float32(
                                         self.activation.swiglu_limit
                                     )
-                                    act_gate[elem] = cutlass.min(act_gate[elem], limit)
+                                    if cutlass.const_expr(
+                                        not self.activation.swiglu_clamp_after_silu
+                                    ):
+                                        act_gate[elem] = cutlass.min(
+                                            act_gate[elem], limit
+                                        )
                                     act_up[elem] = cutlass.max(
                                         cutlass.min(act_up[elem], limit),
                                         -limit,
@@ -2712,8 +2717,17 @@ class W4A8CompactCoalescedFC1Kernel:
                                         fastmath=self.activation.fast_math,
                                     )
                                 )
+                                act = act_gate[elem] * sigmoid
+                                if cutlass.const_expr(
+                                    self.activation.has_swiglu_limit
+                                    and self.activation.swiglu_clamp_after_silu
+                                ):
+                                    act = cutlass.min(
+                                        act,
+                                        cutlass.Float32(self.activation.swiglu_limit),
+                                    )
                                 act_value[elem] = cutlass.BFloat16(
-                                    act_gate[elem] * sigmoid * act_up[elem]
+                                    act * act_up[elem]
                                 ).to(cutlass.Float32)
                         # All 32 lanes must participate in full-warp shuffle_sync_bfly.
                         amax = fabs_f32(act_value[0])
@@ -2778,7 +2792,12 @@ class W4A8CompactCoalescedFC1Kernel:
                                     limit = cutlass.Float32(
                                         self.activation.swiglu_limit
                                     )
-                                    act_gate[elem] = cutlass.min(act_gate[elem], limit)
+                                    if cutlass.const_expr(
+                                        not self.activation.swiglu_clamp_after_silu
+                                    ):
+                                        act_gate[elem] = cutlass.min(
+                                            act_gate[elem], limit
+                                        )
                                     act_up[elem] = cutlass.max(
                                         cutlass.min(act_up[elem], limit),
                                         -limit,
@@ -2791,8 +2810,17 @@ class W4A8CompactCoalescedFC1Kernel:
                                         fastmath=self.activation.fast_math,
                                     )
                                 )
+                                act = act_gate[elem] * sigmoid
+                                if cutlass.const_expr(
+                                    self.activation.has_swiglu_limit
+                                    and self.activation.swiglu_clamp_after_silu
+                                ):
+                                    act = cutlass.min(
+                                        act,
+                                        cutlass.Float32(self.activation.swiglu_limit),
+                                    )
                                 act_value[elem] = cutlass.BFloat16(
-                                    act_gate[elem] * sigmoid * act_up[elem]
+                                    act * act_up[elem]
                                 ).to(cutlass.Float32)
                         amax = fabs_f32(act_value[0])
                         for elem in cutlass.range_constexpr(1, 4):

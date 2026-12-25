@@ -1691,6 +1691,396 @@ def _route_topk_triton_kernel(
 _route_topk_kernel = _RouteTopKKernelDispatch(_route_topk_triton_kernel)
 
 
+@triton.jit
+def _route_grouped_topk_values(
+    logits_ptr,
+    correction_bias_ptr,
+    image_correction_bias_ptr,
+    image_mask_ptr,
+    pid,
+    logits_row_stride,
+    correction_bias_stride,
+    image_correction_bias_stride,
+    image_mask_stride,
+    routed_scaling_factor,
+    NUM_GROUPS: tl.constexpr,
+    GROUP_SIZE: tl.constexpr,
+    BLOCK_G: tl.constexpr,
+    BLOCK_G_SIZE: tl.constexpr,
+    TOPK_GROUP: tl.constexpr,
+    TOP_K: tl.constexpr,
+    TOPK_BLOCK: tl.constexpr,
+    RENORMALIZE: tl.constexpr,
+    SCORE_FUNC: tl.constexpr,
+    HAS_CORRECTION_BIAS: tl.constexpr,
+    HAS_IMAGE_BIAS: tl.constexpr,
+):
+    g_offs = tl.arange(0, BLOCK_G)
+    e_in_g = tl.arange(0, BLOCK_G_SIZE)
+    valid_g = g_offs < NUM_GROUPS
+    valid_in_g = e_in_g < GROUP_SIZE
+    valid_2d = valid_g[:, None] & valid_in_g[None, :]
+    eid_2d = g_offs[:, None] * GROUP_SIZE + e_in_g[None, :]
+
+    topk_offsets = tl.arange(0, TOPK_BLOCK)
+    topk_mask = topk_offsets < TOP_K
+    neg_inf = float("-inf")
+    row_ptr = logits_ptr + pid * logits_row_stride
+    logits_2d = tl.load(row_ptr + eid_2d, mask=valid_2d, other=neg_inf).to(tl.float32)
+
+    if SCORE_FUNC == "sqrtsoftplus":
+        scores_2d = tl.sqrt(
+            tl.maximum(logits_2d, 0.0) + libdevice.log1p(tl.exp(-tl.abs(logits_2d)))
+        )
+    elif SCORE_FUNC == "sigmoid":
+        scores_2d = tl.sigmoid(logits_2d)
+    elif HAS_CORRECTION_BIAS or HAS_IMAGE_BIAS:
+        row_max = tl.max(tl.where(valid_2d, logits_2d, neg_inf))
+        exp_logits = tl.where(valid_2d, tl.exp(logits_2d - row_max), 0.0)
+        scores_2d = exp_logits / tl.sum(exp_logits)
+    else:
+        scores_2d = logits_2d
+
+    sel_2d = scores_2d
+    if HAS_CORRECTION_BIAS:
+        sel_2d += tl.load(
+            correction_bias_ptr + eid_2d * correction_bias_stride,
+            mask=valid_2d,
+            other=0.0,
+        ).to(tl.float32)
+    if HAS_IMAGE_BIAS:
+        is_image = tl.load(image_mask_ptr + pid * image_mask_stride)
+        if is_image:
+            image_bias = tl.load(
+                image_correction_bias_ptr + eid_2d * image_correction_bias_stride,
+                mask=valid_2d,
+                other=0.0,
+            ).to(tl.float32)
+            sel_2d = scores_2d + image_bias
+
+    clean_2d = tl.where(valid_2d, sel_2d, neg_inf) + 0.0
+    bits_2d = clean_2d.to(tl.uint32, bitcast=True)
+    selectable_2d = valid_2d & ((bits_2d & 0x7FFFFFFF) <= 0x7F800000)
+    key_u32_2d = tl.where(
+        (bits_2d & 0x80000000) != 0, ~bits_2d, bits_2d | 0x80000000
+    )
+
+    # Group score: sum of top-2 selection scores within each group (noaux_tc).
+    packed_in_g = tl.where(
+        selectable_2d,
+        (key_u32_2d.to(tl.uint64) << 16) | e_in_g[None, :].to(tl.uint64),
+        tl.full((BLOCK_G, BLOCK_G_SIZE), 0, dtype=tl.uint64),
+    )
+    max1_p = tl.max(packed_in_g, axis=1)
+    has1 = valid_g & (max1_p != 0)
+    idx1 = (max1_p & 0xFFFF).to(tl.int32)
+    val1 = tl.sum(
+        tl.where(has1[:, None] & valid_2d & (e_in_g[None, :] == idx1[:, None]), sel_2d, 0.0),
+        axis=1,
+    )
+    if GROUP_SIZE >= 2:
+        packed2_in_g = tl.where(e_in_g[None, :] == idx1[:, None], 0, packed_in_g)
+        max2_p = tl.max(packed2_in_g, axis=1)
+        has2 = valid_g & (max2_p != 0)
+        idx2 = (max2_p & 0xFFFF).to(tl.int32)
+        val2 = tl.sum(
+            tl.where(
+                has2[:, None] & valid_2d & (e_in_g[None, :] == idx2[:, None]),
+                sel_2d,
+                0.0,
+            ),
+            axis=1,
+        )
+        group_scores = tl.where(has1 & has2, val1 + val2, tl.where(has1, val1, neg_inf))
+    else:
+        group_scores = tl.where(has1, val1, neg_inf)
+
+    g_clean = tl.where(has1, group_scores, neg_inf) + 0.0
+    g_bits = g_clean.to(tl.uint32, bitcast=True)
+    g_sel = has1 & ((g_bits & 0x7FFFFFFF) <= 0x7F800000)
+    g_key = tl.where((g_bits & 0x80000000) != 0, ~g_bits, g_bits | 0x80000000)
+    g_packed = tl.where(
+        g_sel,
+        (g_key.to(tl.uint64) << 16) | g_offs.to(tl.uint64),
+        tl.full((BLOCK_G,), 0, dtype=tl.uint64),
+    )
+
+    group_keep = tl.zeros((BLOCK_G,), dtype=tl.int1)
+    for _ in tl.static_range(TOPK_GROUP):
+        best_gp = tl.max(g_packed, axis=0)
+        has_g = best_gp != 0
+        best_g = (best_gp & 0xFFFF).to(tl.int32)
+        group_keep = group_keep | (has_g & (g_offs == best_g))
+        g_packed = tl.where(has_g & (g_offs == best_g), 0, g_packed)
+
+    BLOCK_FLAT: tl.constexpr = BLOCK_G * BLOCK_G_SIZE
+    keep_2d = selectable_2d & group_keep[:, None]
+    packed_global_2d = tl.where(
+        keep_2d,
+        (key_u32_2d.to(tl.uint64) << 16) | eid_2d.to(tl.uint64),
+        tl.full((BLOCK_G, BLOCK_G_SIZE), 0, dtype=tl.uint64),
+    )
+    packed_flat = tl.reshape(packed_global_2d, (BLOCK_FLAT,))
+    logits_flat = tl.reshape(logits_2d, (BLOCK_FLAT,))
+    scores_flat = tl.reshape(scores_2d, (BLOCK_FLAT,))
+    eid_flat = tl.reshape(eid_2d, (BLOCK_FLAT,)).to(tl.int32)
+
+    if TOP_K >= 8:
+        sorted_packed = tl.sort(packed_flat, descending=True)
+        top_packed = tl.gather(sorted_packed, topk_offsets, axis=0)
+        has_best = topk_mask & (top_packed != 0)
+        topk_ids = tl.where(has_best, (top_packed & 0xFFFF).to(tl.int32), -1)
+    else:
+        topk_ids = tl.full((TOPK_BLOCK,), -1, dtype=tl.int32)
+        for slot in range(TOP_K):
+            best_packed = tl.max(packed_flat, axis=0)
+            has_best = best_packed != 0
+            best_ids = tl.where(has_best, (best_packed & 0xFFFF).to(tl.int32), -1)
+            topk_ids = tl.where(topk_offsets == slot, best_ids, topk_ids)
+            packed_flat = tl.where(has_best & (eid_flat == best_ids), 0, packed_flat)
+
+    unfilled = topk_ids < 0
+    safe_ids = tl.maximum(topk_ids, 0)
+    safe_flat_ids = (safe_ids // GROUP_SIZE) * BLOCK_G_SIZE + (safe_ids % GROUP_SIZE)
+    topk_logits = tl.where(
+        unfilled, float("nan"), tl.gather(logits_flat, safe_flat_ids, axis=0)
+    )
+    if SCORE_FUNC == "sqrtsoftplus" or SCORE_FUNC == "sigmoid":
+        topk_weights = tl.where(
+            topk_mask & ~unfilled, tl.gather(scores_flat, safe_flat_ids, axis=0), 0.0
+        )
+        if RENORMALIZE and (TOP_K > 1 or SCORE_FUNC == "sigmoid"):
+            topk_weights /= tl.sum(topk_weights, axis=0) + 1e-20
+    elif RENORMALIZE:
+        filled = topk_mask & ~unfilled
+        masked_logits = tl.where(filled, topk_logits, neg_inf)
+        max_val = tl.max(masked_logits, axis=0)
+        finite_max = (max_val - max_val) == 0.0
+        safe_max = tl.where(finite_max, max_val, 0.0)
+        shifted = masked_logits - safe_max
+        exp_logits = tl.where(filled & finite_max, tl.exp(shifted), 0.0)
+        denom = tl.sum(exp_logits, axis=0)
+        safe_denom = tl.where(denom > 0.0, denom, 1.0)
+        topk_weights = tl.where(denom > 0.0, exp_logits / safe_denom, 0.0)
+    else:
+        topk_weights = topk_logits
+    topk_weights = tl.where(unfilled, 0.0, topk_weights)
+    topk_weights *= routed_scaling_factor
+    return topk_logits, topk_ids, topk_weights
+
+
+@triton.jit
+def _route_grouped_topk_triton_kernel(
+    logits_ptr,
+    topk_logits_ptr,
+    topk_ids_ptr,
+    topk_weights_ptr,
+    correction_bias_ptr,
+    image_correction_bias_ptr,
+    image_mask_ptr,
+    logits_row_stride,
+    topk_row_stride,
+    ids_row_stride,
+    weights_row_stride,
+    correction_bias_stride,
+    image_correction_bias_stride,
+    image_mask_stride,
+    routed_scaling_factor,
+    num_valid_tokens_ptr,
+    NUM_GROUPS: tl.constexpr,
+    GROUP_SIZE: tl.constexpr,
+    BLOCK_G: tl.constexpr,
+    BLOCK_G_SIZE: tl.constexpr,
+    TOPK_GROUP: tl.constexpr,
+    TOP_K: tl.constexpr,
+    TOPK_BLOCK: tl.constexpr,
+    RENORMALIZE: tl.constexpr,
+    SCORE_FUNC: tl.constexpr,
+    HAS_CORRECTION_BIAS: tl.constexpr,
+    HAS_IMAGE_BIAS: tl.constexpr,
+    HAS_VALID_TOKENS: tl.constexpr,
+    USE_PDL: tl.constexpr = False,
+):
+    pid = tl.program_id(0).to(tl.int64)
+    topk_offsets = tl.arange(0, TOPK_BLOCK)
+    topk_mask = topk_offsets < TOP_K
+
+    if HAS_VALID_TOKENS:
+        if pid >= tl.load(num_valid_tokens_ptr):
+            tl.store(
+                topk_logits_ptr + pid * topk_row_stride + topk_offsets, 0.0, topk_mask
+            )
+            tl.store(topk_ids_ptr + pid * ids_row_stride + topk_offsets, -1, topk_mask)
+            tl.store(
+                topk_weights_ptr + pid * weights_row_stride + topk_offsets,
+                0.0,
+                topk_mask,
+            )
+            if USE_PDL:
+                tl.extra.cuda.gdc_launch_dependents()
+            return
+
+    topk_logits, topk_ids, topk_weights = _route_grouped_topk_values(
+        logits_ptr,
+        correction_bias_ptr,
+        image_correction_bias_ptr,
+        image_mask_ptr,
+        pid,
+        logits_row_stride,
+        correction_bias_stride,
+        image_correction_bias_stride,
+        image_mask_stride,
+        routed_scaling_factor,
+        NUM_GROUPS,
+        GROUP_SIZE,
+        BLOCK_G,
+        BLOCK_G_SIZE,
+        TOPK_GROUP,
+        TOP_K,
+        TOPK_BLOCK,
+        RENORMALIZE,
+        SCORE_FUNC,
+        HAS_CORRECTION_BIAS,
+        HAS_IMAGE_BIAS,
+    )
+
+    tl.store(
+        topk_logits_ptr + pid * topk_row_stride + topk_offsets,
+        topk_logits,
+        mask=topk_mask,
+    )
+    tl.store(
+        topk_ids_ptr + pid * ids_row_stride + topk_offsets, topk_ids, mask=topk_mask
+    )
+    tl.store(
+        topk_weights_ptr + pid * weights_row_stride + topk_offsets,
+        topk_weights,
+        mask=topk_mask,
+    )
+    if USE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
+
+
+def _validate_group_options(
+    *, num_experts: int, top_k: int, num_groups: int, topk_group: int
+) -> None:
+    if isinstance(num_groups, bool) or not isinstance(num_groups, int) or num_groups <= 0:
+        raise ValueError(f"num_groups must be a positive integer, got {num_groups!r}")
+    if isinstance(topk_group, bool) or not isinstance(topk_group, int) or topk_group <= 0:
+        raise ValueError(f"topk_group must be a positive integer, got {topk_group!r}")
+    if topk_group > num_groups:
+        raise ValueError(
+            f"topk_group={topk_group} exceeds num_groups={num_groups}"
+        )
+    if num_groups > 1:
+        if num_experts % num_groups != 0:
+            raise ValueError(
+                f"num_experts={num_experts} must be divisible by num_groups={num_groups}"
+            )
+        group_size = num_experts // num_groups
+        if topk_group * group_size < top_k:
+            raise ValueError(
+                f"topk_group * (num_experts // num_groups) = {topk_group * group_size} "
+                f"must be >= top_k ({top_k})"
+            )
+
+
+def route_grouped_topk_reference(
+    router_logits: torch.Tensor,
+    *,
+    top_k: int,
+    num_groups: int = 1,
+    topk_group: int = 1,
+    renormalize: bool = True,
+    score_func: str = "sigmoid",
+    correction_bias: torch.Tensor | None = None,
+    image_correction_bias: torch.Tensor | None = None,
+    image_mask: torch.Tensor | None = None,
+    num_valid_tokens: torch.Tensor | None = None,
+    routed_scaling_factor: float = 1.0,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Exact CPU/CUDA PyTorch reference for group-limited top-k routing
+    (matching ``BailingMoeV3Gate.group_limited_topk`` + ``forward``)."""
+    if router_logits.ndim != 2:
+        raise ValueError(
+            f"expected router_logits with rank 2, got shape {tuple(router_logits.shape)}"
+        )
+    num_tokens, num_experts = router_logits.shape
+    if top_k <= 0 or top_k > num_experts:
+        raise ValueError(f"top_k={top_k} must be in [1, {num_experts}]")
+    _validate_score_options(
+        router_logits,
+        score_func=score_func,
+        correction_bias=correction_bias,
+        image_correction_bias=image_correction_bias,
+        image_mask=image_mask,
+    )
+    _validate_group_options(
+        num_experts=num_experts,
+        top_k=top_k,
+        num_groups=num_groups,
+        topk_group=topk_group,
+    )
+    logits = router_logits.to(torch.float32)
+    if score_func == "sigmoid":
+        scores = torch.sigmoid(logits)
+    elif score_func == "sqrtsoftplus":
+        scores = torch.sqrt(torch.nn.functional.softplus(logits))
+    elif correction_bias is not None or (
+        image_correction_bias is not None and image_mask is not None
+    ):
+        scores = torch.softmax(logits, dim=-1)
+    else:
+        scores = logits
+
+    sel = scores
+    if correction_bias is not None:
+        sel = sel + correction_bias.to(torch.float32).unsqueeze(0)
+    if image_correction_bias is not None and image_mask is not None:
+        img_sel = scores + image_correction_bias.to(torch.float32).unsqueeze(0)
+        sel = torch.where(image_mask.unsqueeze(1), img_sel, sel)
+
+    if num_groups > 1 and topk_group < num_groups:
+        group_size = num_experts // num_groups
+        grouped = sel.view(num_tokens, num_groups, group_size)
+        k_g = min(2, group_size)
+        group_scores = grouped.topk(k_g, dim=-1).values.sum(dim=-1)
+        group_idx = torch.topk(group_scores, k=topk_group, dim=-1, sorted=False).indices
+        group_mask = torch.zeros_like(group_scores, dtype=torch.bool)
+        group_mask.scatter_(1, group_idx, True)
+        score_mask = (
+            group_mask.unsqueeze(-1)
+            .expand(num_tokens, num_groups, group_size)
+            .reshape(num_tokens, num_experts)
+        )
+        masked_sel = sel.masked_fill(~score_mask, float("-inf"))
+    else:
+        masked_sel = sel
+
+    topk_ids = torch.topk(masked_sel, k=top_k, dim=-1).indices.to(torch.int32)
+    idx64 = topk_ids.to(torch.long)
+    topk_logits = torch.gather(logits, dim=1, index=idx64)
+    if score_func in ("sigmoid", "sqrtsoftplus"):
+        topk_weights = torch.gather(scores, dim=1, index=idx64)
+        if renormalize and (top_k > 1 or score_func == "sigmoid"):
+            topk_weights = topk_weights / (topk_weights.sum(dim=-1, keepdim=True) + 1e-20)
+    elif renormalize:
+        topk_weights = torch.softmax(topk_logits, dim=-1)
+    else:
+        topk_weights = topk_logits
+    topk_weights = topk_weights * float(routed_scaling_factor)
+
+    if num_valid_tokens is not None:
+        valid_count = int(num_valid_tokens.item())
+        if valid_count < num_tokens:
+            pad_start = max(valid_count, 0)
+            topk_logits[pad_start:] = 0.0
+            topk_ids[pad_start:] = -1
+            topk_weights[pad_start:] = 0.0
+
+    return topk_logits, topk_ids, topk_weights
+
+
 def route_topk(
     router_logits: torch.Tensor,
     topk_logits: torch.Tensor,
@@ -1704,6 +2094,8 @@ def route_topk(
     image_mask: torch.Tensor | None = None,
     num_valid_tokens: torch.Tensor | None = None,
     routed_scaling_factor: float = 1.0,
+    num_groups: int = 1,
+    topk_group: int = 1,
     out_cta_counts: torch.Tensor | None = None,
     _launcher=None,
 ) -> None:
@@ -1775,10 +2167,85 @@ def route_topk(
         raise ValueError("top_k must be positive")
     if top_k > num_experts:
         raise ValueError(f"top_k={top_k} exceeds num_experts={num_experts}")
+    _validate_group_options(
+        num_experts=num_experts,
+        top_k=top_k,
+        num_groups=num_groups,
+        topk_group=topk_group,
+    )
     if num_tokens == 0:
         return
+    use_grouped = num_groups > 1 and topk_group < num_groups
     block_e = triton.next_power_of_2(num_experts)
     topk_block = triton.next_power_of_2(top_k)
+    sm_version = get_sm_version(router_logits.device)
+    use_pdl = sm_version >= 120
+    if use_grouped:
+        if out_cta_counts is not None:
+            raise ValueError(
+                "out_cta_counts is not supported with group-limited routing"
+            )
+        group_size = num_experts // num_groups
+        block_g = triton.next_power_of_2(num_groups)
+        block_g_size = triton.next_power_of_2(group_size)
+        grouped_args = (
+            router_logits,
+            topk_logits,
+            topk_ids,
+            topk_weights,
+            correction_bias,
+            image_correction_bias,
+            image_mask,
+            router_logits.stride(0),
+            topk_logits.stride(0),
+            topk_ids.stride(0),
+            topk_weights.stride(0),
+            correction_bias.stride(0) if correction_bias is not None else 0,
+            image_correction_bias.stride(0) if image_correction_bias is not None else 0,
+            image_mask.stride(0) if image_mask is not None else 0,
+            float(routed_scaling_factor),
+            num_valid_tokens,
+        )
+        if _launcher is not None:
+            _launcher[(num_tokens, 1, 1)](
+                *grouped_args,
+                num_groups,
+                group_size,
+                block_g,
+                block_g_size,
+                topk_group,
+                top_k,
+                topk_block,
+                renormalize,
+                score_func,
+                correction_bias is not None,
+                image_correction_bias is not None and image_mask is not None,
+                num_valid_tokens is not None,
+                use_pdl,
+            )
+            return
+        _route_grouped_topk_triton_kernel[(num_tokens,)](
+            *grouped_args,
+            NUM_GROUPS=num_groups,
+            GROUP_SIZE=group_size,
+            BLOCK_G=block_g,
+            BLOCK_G_SIZE=block_g_size,
+            TOPK_GROUP=topk_group,
+            TOP_K=top_k,
+            TOPK_BLOCK=topk_block,
+            RENORMALIZE=renormalize,
+            SCORE_FUNC=score_func,
+            HAS_CORRECTION_BIAS=correction_bias is not None,
+            HAS_IMAGE_BIAS=(
+                image_correction_bias is not None and image_mask is not None
+            ),
+            HAS_VALID_TOKENS=num_valid_tokens is not None,
+            USE_PDL=use_pdl,
+            num_warps=route_topk_num_warps(
+                block_g * block_g_size, num_tokens, sm_version=sm_version
+            ),
+        )
+        return
     args = (
         router_logits,
         topk_logits,
@@ -1798,8 +2265,6 @@ def route_topk(
         num_experts,
         num_valid_tokens,
     )
-    sm_version = get_sm_version(router_logits.device)
-    use_pdl = sm_version >= 120
     if out_cta_counts is not None:
         if (
             out_cta_counts.ndim != 2

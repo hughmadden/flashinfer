@@ -1058,6 +1058,12 @@ def plan(
     routing = routing or RoutingSpec()
     if routing.apply_router_weight_on_input or routing.collect_activation_amax:
         raise ValueError("token outer scaling requires output-weighted NVFP4 experts")
+    if capacity.route_num_experts and (
+        routing.num_groups != 1 or routing.topk_group != 1
+    ):
+        raise ValueError(
+            "token outer scaling does not support integrated grouped routing"
+        )
     activation, geometry = experts.plan.activation, experts.plan.geometry
     if activation.nonlinearity not in ("silu", "swigluoai_uninterleave"):
         raise ValueError("token outer scaling requires a gated SiLU activation")

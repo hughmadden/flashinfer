@@ -1091,6 +1091,7 @@ class MoEDynamicKernelBackend:
                     4 if self.w4a8_m32_materialized else materialized_fc1_cta_budget
                 ),
                 swiglu_limit=swiglu_limit,
+                swiglu_clamp_after_silu=swiglu_clamp_after_silu,
                 source_tile_m=materialized_source_tile_m,
                 deterministic_output=bool(deterministic_output),
                 num_topk=self.num_topk,

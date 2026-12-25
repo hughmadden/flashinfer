@@ -3448,6 +3448,8 @@ class MoeRouteQuery:
     ids_row_stride: int
     weights_row_stride: int
     has_valid_tokens: bool = False
+    num_groups: int = 1
+    topk_group: int = 1
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -3547,6 +3549,37 @@ def _validate_route_query(query: MoeRouteQuery, _device) -> None:
         <= 0
     ):
         raise ValueError("route row strides must be positive")
+    if (
+        isinstance(query.num_groups, bool)
+        or not isinstance(query.num_groups, int)
+        or query.num_groups <= 0
+    ):
+        raise ValueError(
+            f"num_groups must be a positive integer, got {query.num_groups!r}"
+        )
+    if (
+        isinstance(query.topk_group, bool)
+        or not isinstance(query.topk_group, int)
+        or query.topk_group <= 0
+    ):
+        raise ValueError(
+            f"topk_group must be a positive integer, got {query.topk_group!r}"
+        )
+    if query.topk_group > query.num_groups:
+        raise ValueError(
+            f"topk_group={query.topk_group} exceeds num_groups={query.num_groups}"
+        )
+    if query.num_groups > 1:
+        if query.num_experts % query.num_groups != 0:
+            raise ValueError(
+                f"num_experts={query.num_experts} must be divisible by num_groups={query.num_groups}"
+            )
+        group_size = query.num_experts // query.num_groups
+        if query.topk_group * group_size < query.top_k:
+            raise ValueError(
+                f"topk_group * (num_experts // num_groups) = {query.topk_group * group_size} "
+                f"must be >= top_k ({query.top_k})"
+            )
 
 
 def _validate_fc2_query(query: MoeFC2Query, _device) -> None:
@@ -3715,7 +3748,7 @@ ROUTE_TUNING = make_fixed_contract(
     component_id="moe.route_topk", query_type=MoeRouteQuery, backend="triton"
 )
 ROUTE_TUNING = replace(
-    ROUTE_TUNING, query_schema_version=24, validate_query=_validate_route_query
+    ROUTE_TUNING, query_schema_version=25, validate_query=_validate_route_query
 )
 
 FC2_TUNING = make_fixed_contract(

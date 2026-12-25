@@ -102,9 +102,12 @@ def w4a8_tiny_decode_direct_pool_supported(
     activation: str = "silu",
     weight_pack: str = W4A8_DEFAULT_WEIGHT_PACK,
     swiglu_limit: float | None = None,
+    swiglu_clamp_after_silu: bool = False,
     relu2_clamp_scale: float | None = None,
 ) -> bool:
     if activation not in ("silu", CLAMPED_RELU2):
+        return False
+    if swiglu_clamp_after_silu:
         return False
     if any(
         isinstance(v, bool) or not isinstance(v, int)

@@ -211,6 +211,7 @@ class _DirectW4A8CompactLaunch:
         fc1_split_k: bool = True,
         sm_count: int | None = None,
         weight_pack: str = W4A8_DEFAULT_WEIGHT_PACK,
+        swiglu_clamp_after_silu: bool = False,
     ):
         self.weight_pack = normalize_w4a8_weight_pack(weight_pack)
         if sm_count is None:
@@ -235,6 +236,7 @@ class _DirectW4A8CompactLaunch:
             experts,
             swiglu_limit=swiglu_limit,
             fast_math=fast_math,
+            swiglu_clamp_after_silu=swiglu_clamp_after_silu,
         )
         if coalesced is None:
             self.coalesced = _coalesced_eligible(
@@ -630,11 +632,13 @@ def _compiled_direct_w4a8_compact_cached(
     fc1_split_k: bool,
     sm_count: int,
     weight_pack: str = W4A8_DEFAULT_WEIGHT_PACK,
+    swiglu_clamp_after_silu: bool = False,
 ):
     use_pdl = bool(use_pdl)
     fc1_split_k = bool(fc1_split_k)
     sm_count = max(1, int(sm_count))
     resolved_pack = normalize_w4a8_weight_pack(weight_pack)
+    swiglu_clamp_after_silu = bool(swiglu_clamp_after_silu)
     launch = _DirectW4A8CompactLaunch(
         max_tokens=max_tokens,
         num_topk=num_topk,
@@ -655,6 +659,7 @@ def _compiled_direct_w4a8_compact_cached(
         fc1_split_k=fc1_split_k,
         sm_count=sm_count,
         weight_pack=resolved_pack,
+        swiglu_clamp_after_silu=swiglu_clamp_after_silu,
     )
     ids_type = cutlass.Int32 if ids_dtype == torch.int32 else cutlass.Int64
 
@@ -686,6 +691,7 @@ def _compiled_direct_w4a8_compact_cached(
             bool(launch.fc1_split_k),
             sm_count,
             resolved_pack,
+            swiglu_clamp_after_silu,
         ),
     )
     compiled = b12x_compile(
@@ -737,6 +743,7 @@ def _compiled_direct_w4a8_compact_cached(
                 bool(launch.fc1_split_k),
                 sm_count,
                 resolved_pack,
+                swiglu_clamp_after_silu,
             ),
         ),
     )
@@ -766,6 +773,7 @@ def _compiled_direct_w4a8_compact(
     fc1_split_k: bool = True,
     sm_count: int | None = None,
     weight_pack: str = W4A8_DEFAULT_WEIGHT_PACK,
+    swiglu_clamp_after_silu: bool = False,
 ):
     resolved_pack = normalize_w4a8_weight_pack(weight_pack)
     resolved_pdl = (
@@ -802,6 +810,7 @@ def _compiled_direct_w4a8_compact(
         bool(fc1_split_k),
         resolved_sms,
         resolved_pack,
+        bool(swiglu_clamp_after_silu),
     )
 
 
@@ -840,6 +849,7 @@ def launch_w4a8_compact_micro(
     num_topk: int,
     swiglu_limit: float | None,
     fast_math: bool,
+    swiglu_clamp_after_silu: bool = False,
     csf_inline_scales: bool = False,
     fc1_max_copy_groups: int = 2,
     fuse_input_quantization: bool = False,
@@ -950,6 +960,7 @@ def launch_w4a8_compact_micro(
         use_pdl,
         fc1_split_k,
         weight_pack=resolved_pack,
+        swiglu_clamp_after_silu=swiglu_clamp_after_silu,
     )
     ids = topk_ids.reshape(-1)
     weights = topk_weights.reshape(-1)

@@ -82,7 +82,7 @@ class ActivationSpec:
 
     ``swiglu_clamp_after_silu`` clamps SiLU(gate) instead of gate before
     multiplying by the symmetrically clamped up branch. It specializes the
-    A4 and A16 kernels at compile time; the default clamps gate before SiLU.
+    A4, A8, and A16 kernels at compile time; the default clamps gate before SiLU.
 
     ``outer_scale="token"`` quantizes each input and activated intermediate
     row independently. It requires NVFP4 A4 weights with native or CSF block
@@ -130,10 +130,10 @@ class ActivationSpec:
             raise TypeError("swiglu_clamp_after_silu must be a boolean")
         if self.swiglu_clamp_after_silu and (
             self.nonlinearity != "silu"
-            or self.mode not in (ActivationMode.A4, ActivationMode.A16)
+            or self.mode not in (ActivationMode.A4, ActivationMode.A8, ActivationMode.A16)
         ):
             raise ValueError(
-                "post-SiLU clamping requires SiLU with A4 or A16 activations"
+                "post-SiLU clamping requires SiLU with A4, A8, or A16 activations"
             )
         if self.nonlinearity == CLAMPED_RELU2:
             object.__setattr__(

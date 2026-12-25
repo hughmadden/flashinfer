@@ -139,6 +139,8 @@ class RouteTopKInvocation:
     has_image_mask: bool = False
     has_valid_tokens: bool = False
     routed_scaling_factor: float = 1.0
+    num_groups: int = 1
+    topk_group: int = 1
     logits_row_stride: int | None = None
     topk_row_stride: int | None = None
     ids_row_stride: int | None = None
@@ -159,6 +161,8 @@ class RouteTopKInvocation:
             has_image_mask=self.has_image_mask,
             has_valid_tokens=self.has_valid_tokens,
             routed_scaling_factor=self.routed_scaling_factor,
+            num_groups=self.num_groups,
+            topk_group=self.topk_group,
             logits_row_stride=self.logits_row_stride or self.num_experts,
             topk_row_stride=self.topk_row_stride or self.top_k,
             ids_row_stride=self.ids_row_stride or self.top_k,
@@ -483,6 +487,8 @@ def _route_query_from_moe(query: MoeDecodeQuery, routing: RoutingSpec):
         has_image_mask=routing.has_image_mask,
         has_valid_tokens=routing.has_valid_tokens,
         routed_scaling_factor=routing.routed_scaling_factor,
+        num_groups=routing.num_groups,
+        topk_group=routing.topk_group,
         logits_row_stride=query.route_num_experts or query.num_experts,
         topk_row_stride=query.top_k,
         ids_row_stride=query.top_k,
@@ -1521,6 +1527,7 @@ def _compact_launches(
             plan.decode_config.compact_fuse_input_quantization,
             plan.decode_config.micro_fc1_pipeline_stages,
             weight_pack=w4a8_weight_pack,
+            swiglu_clamp_after_silu=plan.swiglu_clamp_after_silu,
         )
         for dtype in (torch.int32, torch.int64)
     }
@@ -2894,6 +2901,8 @@ class _FusedMoeState:
             route.score_func != self.route_query.score_func
             or route.renormalize != self.route_query.renormalize
             or route.routed_scaling_factor != self.route_query.routed_scaling_factor
+            or getattr(route, "num_groups", 1) != self.route_query.num_groups
+            or getattr(route, "topk_group", 1) != self.route_query.topk_group
             or (route.correction_bias is not None)
             != self.route_query.has_correction_bias
             or (route.image_correction_bias is not None)
@@ -2981,6 +2990,8 @@ class _FusedMoeState:
                     "score_func": binding.score_func,
                     "renormalize": binding.renormalize_topk,
                     "routed_scaling_factor": binding.routed_scaling_factor,
+                    "num_groups": binding.num_groups,
+                    "topk_group": binding.topk_group,
                     "correction_bias": binding.correction_bias,
                     "image_correction_bias": binding.image_correction_bias,
                     "image_mask": binding.image_mask,
@@ -4057,11 +4068,59 @@ def _compile_route_topk_cached(
         compile_sm89_route_topk,
         sm89_route_topk_supported,
     )
-    from b12x.moe._shared.routing import _route_topk_kernel, route_topk_num_warps
+    from b12x.moe._shared.routing import (
+        _route_grouped_topk_triton_kernel,
+        _route_topk_kernel,
+        route_topk_num_warps,
+    )
     from ._tuning import MoeRouteQuery
 
     query = MoeRouteQuery(**dict(query_payload))
     ROUTE_TUNING.validate_query(query, None)
+    use_grouped = query.num_groups > 1 and query.topk_group < query.num_groups
+    topk_block = triton.next_power_of_2(query.top_k)
+    sm_version = get_sm_version(ordinal)
+    use_pdl = sm_version >= 120
+    if use_grouped:
+        group_size = query.num_experts // query.num_groups
+        block_g = triton.next_power_of_2(query.num_groups)
+        block_g_size = triton.next_power_of_2(group_size)
+        with torch.cuda.device(ordinal):
+            return _route_grouped_topk_triton_kernel.warmup(
+                getattr(torch, query.logits_dtype),
+                torch.float32,
+                torch.int32,
+                torch.float32,
+                torch.float32,
+                torch.float32,
+                torch.bool if query.has_image_mask else torch.float32,
+                query.logits_row_stride,
+                query.topk_row_stride,
+                query.ids_row_stride,
+                query.weights_row_stride,
+                1 if query.has_correction_bias else 0,
+                1 if query.has_image_correction_bias else 0,
+                1 if query.has_image_mask else 0,
+                query.routed_scaling_factor,
+                torch.int32,
+                NUM_GROUPS=query.num_groups,
+                GROUP_SIZE=group_size,
+                BLOCK_G=block_g,
+                BLOCK_G_SIZE=block_g_size,
+                TOPK_GROUP=query.topk_group,
+                TOP_K=query.top_k,
+                TOPK_BLOCK=topk_block,
+                RENORMALIZE=query.renormalize,
+                SCORE_FUNC=query.score_func,
+                HAS_CORRECTION_BIAS=query.has_correction_bias,
+                HAS_IMAGE_BIAS=query.has_image_correction_bias,
+                HAS_VALID_TOKENS=query.has_valid_tokens,
+                USE_PDL=use_pdl,
+                num_warps=route_topk_num_warps(
+                    block_g * block_g_size, query.num_tokens, sm_version=sm_version
+                ),
+                grid=(query.num_tokens,),
+            )
     if (
         w12c_enabled
         and torch.cuda.get_device_capability(ordinal) == (8, 9)
@@ -4086,9 +4145,6 @@ def _compile_route_topk_cached(
             has_valid_tokens=query.has_valid_tokens,
         )
     block_e = triton.next_power_of_2(query.num_experts)
-    topk_block = triton.next_power_of_2(query.top_k)
-    sm_version = get_sm_version(ordinal)
-    use_pdl = sm_version >= 120
     with torch.cuda.device(ordinal):
         return _route_topk_kernel.warmup(
             getattr(torch, query.logits_dtype),
@@ -4170,6 +4226,8 @@ class _RouteTopKState:
             ("renormalize", self.query.renormalize),
             ("score_func", self.query.score_func),
             ("routed_scaling_factor", self.query.routed_scaling_factor),
+            ("num_groups", self.query.num_groups),
+            ("topk_group", self.query.topk_group),
         ):
             actual = kwargs.pop(name, expected)
             if actual != expected:
@@ -4206,6 +4264,8 @@ class _RouteTopKState:
             image_mask=image_mask,
             num_valid_tokens=num_valid_tokens,
             routed_scaling_factor=self.query.routed_scaling_factor,
+            num_groups=self.query.num_groups,
+            topk_group=self.query.topk_group,
             _launcher=self.launcher,
             **kwargs,
         )

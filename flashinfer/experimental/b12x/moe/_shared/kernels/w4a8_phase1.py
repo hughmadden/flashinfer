@@ -239,6 +239,7 @@ class W4A8MaterializedPhase1Kernel:
     cta_budget = 2
     has_swiglu_limit = False
     swiglu_limit = 0.0
+    swiglu_clamp_after_silu = False
     csf_inline = False
     # The P8 arms stage through the shared loader with an explicit async-proxy
     # fence before the generic-proxy reads, as their own loader did.
@@ -292,6 +293,7 @@ class W4A8MaterializedPhase1Kernel:
         num_topk: int = 1,
         activation: str = "silu",
         swiglu_limit: float | None = None,
+        swiglu_clamp_after_silu: bool = False,
         relu2_clamp_scale: float | None = None,
         trellis_bits: int | TrellisRateDescriptor | None = None,
         trellis_intermediate_hadamard: bool = False,
@@ -343,6 +345,7 @@ class W4A8MaterializedPhase1Kernel:
         self.csf_inline = False
         self.has_swiglu_limit = swiglu_limit is not None
         self.swiglu_limit = 0.0 if swiglu_limit is None else float(swiglu_limit)
+        self.swiglu_clamp_after_silu = bool(swiglu_clamp_after_silu)
         self.n64_repacked = bool(n64_repacked)
         self.n64_tail = bool(n64_tail)
         self.use_pdl = bool(use_pdl)
@@ -694,6 +697,7 @@ class W4A8MaterializedPhase1Kernel:
             self.csf_inline,
             self.has_swiglu_limit,
             self.swiglu_limit,
+            self.swiglu_clamp_after_silu,
             self.deterministic_output,
             self.num_topk,
             self.is_situ,
@@ -2116,7 +2120,8 @@ class W4A8MaterializedPhase1Kernel:
         up = alpha_value * up
         if cutlass.const_expr(self.has_swiglu_limit):
             limit = cutlass.Float32(self.swiglu_limit)
-            gate = cutlass.min(gate, limit)
+            if cutlass.const_expr(not self.swiglu_clamp_after_silu):
+                gate = cutlass.min(gate, limit)
             up = cutlass.max(cutlass.min(up, limit), -limit)
         sigmoid = cute.arch.rcp_approx(
             cutlass.Float32(1.0) + cute.math.exp(-gate, fastmath=self.fast_math)
@@ -2132,7 +2137,10 @@ class W4A8MaterializedPhase1Kernel:
                 fastmath=self.fast_math,
             )
             return situ_gate * situ_up
-        return gate * sigmoid * up
+        act = gate * sigmoid
+        if cutlass.const_expr(self.has_swiglu_limit and self.swiglu_clamp_after_silu):
+            act = cutlass.min(act, cutlass.Float32(self.swiglu_limit))
+        return act * up
 
     @cute.jit
     def _compute_sync(self):

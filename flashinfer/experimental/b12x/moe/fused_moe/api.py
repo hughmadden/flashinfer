@@ -658,7 +658,13 @@ def route_topk(
 ) -> None:
     """Run caller-owned top-k buffers through their retained route launcher."""
     state = require_prepared(plan, "moe.route_topk", router_logits.device)
-    for name in ("renormalize", "score_func", "routed_scaling_factor"):
+    for name in (
+        "renormalize",
+        "score_func",
+        "routed_scaling_factor",
+        "num_groups",
+        "topk_group",
+    ):
         expected = getattr(state.query, name)
         if kwargs.pop(name, expected) != expected:
             raise ValueError(f"{name} differs from the prepared route invocation")
@@ -781,6 +787,7 @@ def w4a8_tiny_decode_direct_pool_supported(
     activation: str = "silu",
     weight_pack: str = W4A8_DEFAULT_WEIGHT_PACK,
     swiglu_limit: float | None = None,
+    swiglu_clamp_after_silu: bool = False,
     relu2_clamp_scale: float | None = None,
 ) -> bool:
     """Return whether W4A8 tiny-decode direct-pool supports the given geometry."""
@@ -798,6 +805,7 @@ def w4a8_tiny_decode_direct_pool_supported(
             activation=activation,
             weight_pack=weight_pack,
             swiglu_limit=swiglu_limit,
+            swiglu_clamp_after_silu=swiglu_clamp_after_silu,
             relu2_clamp_scale=relu2_clamp_scale,
         )
     )

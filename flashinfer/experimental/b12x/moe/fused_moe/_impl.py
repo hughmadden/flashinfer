@@ -1827,6 +1827,8 @@ class TPMoERouteBinding:
     image_mask: torch.Tensor | None = None
     num_valid_tokens: torch.Tensor | None = None
     routed_scaling_factor: float = 1.0
+    num_groups: int = 1
+    topk_group: int = 1
     plan: object | None = None
 
     def run(self) -> B12XTopKRouting:
@@ -1850,6 +1852,8 @@ class TPMoESparseFP4Binding:
     image_mask: torch.Tensor | None = None
     num_valid_tokens: torch.Tensor | None = None
     routed_scaling_factor: float = 1.0
+    num_groups: int = 1
+    topk_group: int = 1
     output: torch.Tensor | None = None
     return_routing: bool = False
     input_scales_static: bool = False
@@ -15075,6 +15079,8 @@ def build_tp_moe_route_binding(
     image_mask: torch.Tensor | None = None,
     num_valid_tokens: torch.Tensor | None = None,
     routed_scaling_factor: float = 1.0,
+    num_groups: int = 1,
+    topk_group: int = 1,
 ) -> TPMoERouteBinding:
     """Bind prepared routing; score controls match :func:`route_topk`."""
     if scratch is not None and not isinstance(
@@ -15106,6 +15112,8 @@ def build_tp_moe_route_binding(
         image_mask=image_mask,
         num_valid_tokens=num_valid_tokens,
         routed_scaling_factor=float(routed_scaling_factor),
+        num_groups=int(num_groups),
+        topk_group=int(topk_group),
     )
 
 
@@ -15126,6 +15134,8 @@ def build_tp_moe_sparse_fp4_binding(
     image_mask: torch.Tensor | None = None,
     num_valid_tokens: torch.Tensor | None = None,
     routed_scaling_factor: float = 1.0,
+    num_groups: int = 1,
+    topk_group: int = 1,
     output: torch.Tensor | None = None,
     return_routing: bool = False,
     input_scales_static: bool = False,
@@ -15171,6 +15181,8 @@ def build_tp_moe_sparse_fp4_binding(
             or image_correction_bias is not None
             or image_mask is not None
             or num_valid_tokens is not None
+            or num_groups != 1
+            or topk_group != 1
         ):
             raise ValueError(
                 "routing is mutually exclusive with gate, top-k, and score-selection arguments"
@@ -15193,6 +15205,8 @@ def build_tp_moe_sparse_fp4_binding(
         image_mask=image_mask,
         num_valid_tokens=num_valid_tokens,
         routed_scaling_factor=float(routed_scaling_factor),
+        num_groups=int(num_groups),
+        topk_group=int(topk_group),
         output=output,
         return_routing=bool(return_routing),
         input_scales_static=bool(input_scales_static),
@@ -20975,6 +20989,7 @@ def b12x_moe_fp4(
             max_tokens=plan.max_rows // num_topk,
             num_topk=num_topk,
             swiglu_limit=swiglu_limit,
+            swiglu_clamp_after_silu=swiglu_clamp_after_silu,
             fast_math=fast_math,
             csf_inline_scales=inline_scales is not None,
             fuse_input_quantization=plan.decode_config.compact_fuse_input_quantization,
@@ -21743,6 +21758,8 @@ def b12x_route_experts_fast(
     image_mask = binding.image_mask
     num_valid_tokens = binding.num_valid_tokens
     routed_scaling_factor = binding.routed_scaling_factor
+    num_groups = binding.num_groups
+    topk_group = binding.topk_group
     scratch = binding.scratch
     if hidden_states.ndim != 2:
         raise ValueError(
@@ -21842,6 +21859,8 @@ def b12x_route_experts_fast(
         image_mask=image_mask,
         num_valid_tokens=num_valid_tokens,
         routed_scaling_factor=routed_scaling_factor,
+        num_groups=num_groups,
+        topk_group=topk_group,
         out_cta_counts=out_cta_counts,
         _launcher=route_topk_launcher,
     )
@@ -21950,6 +21969,8 @@ def _select_sparse_routing(
     image_mask = binding.image_mask
     num_valid_tokens = binding.num_valid_tokens
     routed_scaling_factor = binding.routed_scaling_factor
+    num_groups = binding.num_groups
+    topk_group = binding.topk_group
 
     if routing is not None:
         if (
@@ -21962,6 +21983,8 @@ def _select_sparse_routing(
             or image_correction_bias is not None
             or image_mask is not None
             or num_valid_tokens is not None
+            or num_groups != 1
+            or topk_group != 1
         ):
             raise ValueError(
                 "routing is mutually exclusive with gate, top-k, and score-selection arguments"
@@ -21984,6 +22007,8 @@ def _select_sparse_routing(
             image_mask=image_mask,
             num_valid_tokens=num_valid_tokens,
             routed_scaling_factor=routed_scaling_factor,
+            num_groups=num_groups,
+            topk_group=topk_group,
         )
         selected = b12x_route_experts_fast(
             binding=route_binding,

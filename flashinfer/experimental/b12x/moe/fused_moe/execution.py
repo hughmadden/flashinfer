@@ -73,6 +73,8 @@ class RoutingSpec:
     has_image_mask: bool = False
     has_valid_tokens: bool = False
     routed_scaling_factor: float = 1.0
+    num_groups: int = 1
+    topk_group: int = 1
 
 
 def supports_route_output(
