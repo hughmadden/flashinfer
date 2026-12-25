@@ -1101,10 +1101,11 @@ class TPMoEScratchCaps:
         if type(self.swiglu_clamp_after_silu) is not bool:
             raise TypeError("swiglu_clamp_after_silu must be a boolean")
         if self.swiglu_clamp_after_silu and (
-            quant_mode not in {"nvfp4", "w4a16"} or self.activation != "silu"
+            quant_mode not in ({"nvfp4", "w4a16"} | _W4A8_QUANT_MODES | _MX_BYTE_CONTAINER_QUANT_MODES)
+            or self.activation != "silu"
         ):
             raise ValueError(
-                "post-SiLU clamping requires SiLU with A4 or A16 activations"
+                "post-SiLU clamping requires SiLU with A4, A8, or A16 activations"
             )
         if self.core_token_counts is not None:
             object.__setattr__(
