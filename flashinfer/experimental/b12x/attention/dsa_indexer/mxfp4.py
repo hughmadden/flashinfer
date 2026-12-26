@@ -226,6 +226,8 @@ class _Quantize:
         nan_flag = nan_flag | cute.arch.shuffle_sync_bfly(nan_flag, offset=2)
         amax = fmax_f32(amax, Float32(6.0 * 2.0**-127))
         raw_scale = amax * Float32(1.0 / 6.0)
+        sf = Uint32(0)
+        inv_sf = Float32(1.0)
         if nan_flag != Uint32(0):
             sf = Uint32(0xFF)
             inv_sf = Float32(1.0)
@@ -424,6 +426,8 @@ class _QuantizeWithRope:
         nan_flag = nan_flag | cute.arch.shuffle_sync_bfly(nan_flag, offset=2)
         amax = fmax_f32(amax, Float32(6.0 * 2.0**-127))
         raw_scale = amax * Float32(1.0 / 6.0)
+        sf = Uint32(0)
+        inv_sf = Float32(1.0)
         if nan_flag != Uint32(0):
             sf = Uint32(0xFF)
             inv_sf = Float32(1.0)
