@@ -554,6 +554,13 @@ def ld_global_nc_evict_v8_u32(
     base_ptr: Int64, *, loc=None, ip=None
 ) -> Tuple[Uint32, Uint32, Uint32, Uint32, Uint32, Uint32, Uint32, Uint32]:
     """Load 256 bits from global memory via non-coherent cache with L2 evict-first hint."""
+    from b12x._lib.sm80_pipeline import target_is_pre_hopper
+
+    if target_is_pre_hopper():
+        return (
+            *ld_global_nc_evict_v4_u32(base_ptr, loc=loc, ip=ip),
+            *ld_global_nc_evict_v4_u32(base_ptr + Int64(16), loc=loc, ip=ip),
+        )
     result = llvm.inline_asm(
         llvm.StructType.get_literal([T.i32()] * 8),
         [Int64(base_ptr).ir_value(loc=loc, ip=ip)],
@@ -712,6 +719,13 @@ def ld_global_evict_v8_u32(
     base_ptr: Int64, *, loc=None, ip=None
 ) -> Tuple[Uint32, Uint32, Uint32, Uint32, Uint32, Uint32, Uint32, Uint32]:
     """Load 256 bits from coherent global memory with L2 evict-first hint."""
+    from b12x._lib.sm80_pipeline import target_is_pre_hopper
+
+    if target_is_pre_hopper():
+        return (
+            *ld_global_evict_v4_u32(base_ptr, loc=loc, ip=ip),
+            *ld_global_evict_v4_u32(base_ptr + Int64(16), loc=loc, ip=ip),
+        )
     result = llvm.inline_asm(
         llvm.StructType.get_literal([T.i32()] * 8),
         [Int64(base_ptr).ir_value(loc=loc, ip=ip)],
