@@ -1423,9 +1423,9 @@ def _ue8m0_byte_value(word: Uint32, byte: int) -> Float32:
     if byte == 0:
         bits = (word & Uint32(255)) << Uint32(23)
     elif byte == 1:
-        bits = (word << Uint32(15)) & Uint32(0x7F800000)
+        bits = (word & Uint32(0x0000FF00)) << Uint32(15)
     elif byte == 2:
-        bits = (word << Uint32(7)) & Uint32(0x7F800000)
+        bits = (word & Uint32(0x00FF0000)) << Uint32(7)
     else:
         bits = (word >> Uint32(1)) & Uint32(0x7F800000)
     return _ue8m0_bits_to_f32(bits)

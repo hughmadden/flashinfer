@@ -149,6 +149,54 @@ def test_block_fp8_gemv_selection_respects_execution_contract(
     assert _uses_block_fp8_gemv(query) is uses_gemv
 
 
+@pytest.mark.parametrize(
+    ("capability", "expected"),
+    [
+        ((8, 9), False),
+        ((9, 0), False),
+        ((10, 0), False),
+        ((10, 3), False),
+        ((12, 0), True),
+        ((12, 1), True),
+        (None, True),
+    ],
+)
+def test_block_fp8_gemv_selection_guards_sm120_plus(capability, expected):
+    from types import SimpleNamespace
+    from b12x.gemm.blockscaled._preparation import _plan_fixed
+    from b12x.preparation import DeviceIdentity
+
+    query = FixedBlockscaledQuery(
+        recipe="block_fp8",
+        call_kind="serialized",
+        max_rows=4,
+        in_features=128,
+        padded_in_features=128,
+        out_features=1024,
+        input_dtype="float8_e4m3fn",
+        output_dtype="bfloat16",
+        expected_m=4,
+        alpha_mode="unit",
+    )
+    assert _uses_block_fp8_gemv(query, capability) is expected
+    if capability in ((12, 0), (12, 1)):
+        plan = _plan_fixed(query)
+        device = SimpleNamespace(
+            ordinal=0,
+            identity=DeviceIdentity("nvidia", capability, 48, "test"),
+        )
+        (job,) = plan._compile_jobs(None, device)
+        assert job.factory.endswith(":compile_block_fp8_gemv")
+    elif capability == (8, 9):
+        plan = _plan_fixed(query)
+        device = SimpleNamespace(
+            ordinal=0,
+            identity=DeviceIdentity("nvidia", capability, 114, "test"),
+        )
+        (job,) = plan._compile_jobs(None, device)
+        assert job.factory.endswith(":compile_fixed")
+
+
 @pytest.mark.parametrize("m,hint,uses_gemv", [(16, 1, False), (4, 16, True)])
 def test_block_fp8_gemv_expected_rows_remain_a_hint(m, hint, uses_gemv):
     require_b12x()

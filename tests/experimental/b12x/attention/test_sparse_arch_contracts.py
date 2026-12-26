@@ -97,8 +97,9 @@ def test_compressed_mla_device_contract(monkeypatch, cap):
     )
     device = DeviceIdentity("nvidia", cap, 114, "test device")
     if not supported:
-        with pytest.raises(ValueError, match="SM120"):
-            plan.contract.configure(plan.query, device=device)
+        # Cross-arch tuning contracts stay conservative on non-SM12x devices,
+        # while native lowering fails closed before kernel compilation.
+        assert plan.contract.configure(plan.query, device=device).default.single_pass is False
         from b12x.attention.compressed_sparse_mla import _preparation as prep
 
         monkeypatch.setattr(

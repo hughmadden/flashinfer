@@ -32,7 +32,7 @@ def _scale_bytes(scale):
 
 def _unpack_weights_args(
     weights: Weights,
-    plan: Plan,
+    plan: Plan | None = None,
 ) -> tuple[
     list[torch.Tensor],
     torch.Tensor | None,
@@ -40,16 +40,17 @@ def _unpack_weights_args(
     torch.Tensor | None,
     torch.Tensor | None,
 ]:
-    q = plan.query
-    if (weights.groups, weights.group_width, weights.rank, weights.hidden) != (
-        q.groups,
-        q.group_width,
-        q.rank,
-        q.hidden,
-    ):
-        raise ValueError("WO weights geometry differs from scratch caps")
-    if q.sfb_k_replicated and not weights.sfb_k_replicated:
-        raise ValueError("WO weights do not guarantee replicated block scales")
+    q = getattr(plan, "query", None)
+    if q is not None:
+        if (weights.groups, weights.group_width, weights.rank, weights.hidden) != (
+            q.groups,
+            q.group_width,
+            q.rank,
+            q.hidden,
+        ):
+            raise ValueError("WO weights geometry differs from scratch caps")
+        if q.sfb_k_replicated and not weights.sfb_k_replicated:
+            raise ValueError("WO weights do not guarantee replicated block scales")
     operands = [
         tensor
         for packed in (weights.wo_a, weights.wo_b)
@@ -141,6 +142,19 @@ def _run_out(
     scratch: torch.Tensor,
     handle: int,
 ) -> None:
+    require_disjoint(
+        out,
+        (
+            source,
+            scratch,
+            *weights,
+            scale_rows_a,
+            scale_rows_b,
+            tiled_a,
+            tiled_b,
+        ),
+        owner="WO output",
+    )
     plan = plan_from_handle(handle)
     state = require_prepared(plan, "gemm.wo_projection", source.device)
     q = plan.query
@@ -313,6 +327,21 @@ def _run_inv_rope_out(
     scratch: torch.Tensor,
     handle: int,
 ) -> None:
+    require_disjoint(
+        out,
+        (
+            o,
+            positions,
+            cos_sin_cache,
+            scratch,
+            *weights,
+            scale_rows_a,
+            scale_rows_b,
+            tiled_a,
+            tiled_b,
+        ),
+        owner="WO inverse-RoPE output",
+    )
     plan = plan_from_handle(handle)
     state = require_prepared(plan, "gemm.wo_projection", o.device)
     q = plan.query
@@ -910,6 +939,11 @@ def _run_prequantized_wo_a(
     scratch: torch.Tensor,
     handle: int,
 ) -> None:
+    require_disjoint(
+        scratch,
+        (wo_a_values, wo_a_scale_mma, scale_rows_a, tiled_a),
+        owner="WO prequantized wo_a scratch",
+    )
     plan = plan_from_handle(handle)
     state = require_prepared(plan, "gemm.wo_projection", x_q_values.device)
     wo_a = _single_matrix_parts(wo_a_values, wo_a_scale_mma, scale_rows_a, tiled_a)
@@ -974,6 +1008,22 @@ def _run_prequantized_wo_b(
     scratch: torch.Tensor,
     handle: int,
 ) -> None:
+    require_disjoint(
+        out,
+        (
+            scratch,
+            wo_b_values,
+            wo_b_scale_mma,
+            scale_rows_b,
+            tiled_b,
+        ),
+        owner="WO prequantized wo_b output",
+    )
+    require_disjoint(
+        scratch,
+        (wo_b_values, wo_b_scale_mma, scale_rows_b, tiled_b),
+        owner="WO prequantized wo_b scratch",
+    )
     plan = plan_from_handle(handle)
     state = require_prepared(plan, "gemm.wo_projection", out.device)
     if state.generation != generation or out.shape[0] != tokens:
@@ -1040,6 +1090,11 @@ def _run_wo_a(
     scratch: torch.Tensor,
     handle: int,
 ) -> None:
+    require_disjoint(
+        scratch,
+        (source, wo_a_values, wo_a_scale_mma, scale_rows_a, tiled_a),
+        owner="WO wo_a scratch",
+    )
     plan = plan_from_handle(handle)
     state = require_prepared(plan, "gemm.wo_projection", source.device)
     wo_a = _single_matrix_parts(wo_a_values, wo_a_scale_mma, scale_rows_a, tiled_a)
@@ -1150,6 +1205,19 @@ def _run_inv_rope_wo_a(
     scratch: torch.Tensor,
     handle: int,
 ) -> None:
+    require_disjoint(
+        scratch,
+        (
+            o,
+            positions,
+            cos_sin_cache,
+            wo_a_values,
+            wo_a_scale_mma,
+            scale_rows_a,
+            tiled_a,
+        ),
+        owner="WO inverse-RoPE wo_a scratch",
+    )
     plan = plan_from_handle(handle)
     state = require_prepared(plan, "gemm.wo_projection", o.device)
     q = plan.query
@@ -1313,6 +1381,22 @@ def _run_wo_b(
     scratch: torch.Tensor,
     handle: int,
 ) -> None:
+    require_disjoint(
+        out,
+        (
+            scratch,
+            wo_b_values,
+            wo_b_scale_mma,
+            scale_rows_b,
+            tiled_b,
+        ),
+        owner="WO wo_b output",
+    )
+    require_disjoint(
+        scratch,
+        (wo_b_values, wo_b_scale_mma, scale_rows_b, tiled_b),
+        owner="WO wo_b scratch",
+    )
     plan = plan_from_handle(handle)
     state = require_prepared(plan, "gemm.wo_projection", out.device)
     if state.generation != generation or out.shape[0] != tokens:

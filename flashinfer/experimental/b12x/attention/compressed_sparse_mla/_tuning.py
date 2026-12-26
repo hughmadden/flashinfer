@@ -263,6 +263,8 @@ def _single_pass_q_angles_compatible(
 
 def _is_sm89_device(device: DeviceIdentity | None) -> bool:
     return device is not None and device.compute_capability == (8, 9)
+
+
 def _default_config(
     query: SparseMlaQuery, device: DeviceIdentity | None
 ) -> SparseMlaConfig:
@@ -333,8 +335,6 @@ def _validate_query(query: SparseMlaQuery, _device: DeviceIdentity | None) -> No
         raise ValueError("compressed MLA requires the compressed_dsv4 layout")
     if query.cache_format not in ("deepseek_v4", "deepseek_v41"):
         raise ValueError("unsupported compressed MLA cache_format")
-    if _device is not None and _device.compute_capability not in ((8, 9), (12, 0), (12, 1)):
-        raise ValueError("compressed MLA requires SM89, SM120 or SM121")
     if query.compute_mode not in ("auto", "bf16"):
         raise ValueError("compute_mode must be 'auto' or 'bf16'")
     if query.compute_mode != "auto" and query.cache_format != "deepseek_v41":

@@ -922,6 +922,8 @@ def compile_compressed_sparse_mla(
     TUNING.validate_query(query, identity)
     if query.compute_mode != "auto" or query.swa_history_present:
         TUNING.validate_config(query, config, identity)
+    if identity.compute_capability not in ((8, 9), (12, 0), (12, 1)):
+        raise ValueError("compressed MLA requires SM89, SM120 or SM121")
     launch = (
         _lower_launch(query, config, ordinal)
         if sm_count is None

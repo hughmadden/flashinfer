@@ -2235,10 +2235,16 @@ class _FixedExecutionState:
             )[:, :, 0]
 
 
-def _uses_block_fp8_gemv(query) -> bool:
+def _uses_block_fp8_gemv(
+    query, capability: tuple[int, int] | None = None
+) -> bool:
     """Whether the small-row block-FP8 GEMV serves this fixed plan."""
     from ._block_fp8_gemv import supports
 
+    # BlockFP8Gemv emits Blackwell-only mxfp8_mma_m16n8k32_f32_e4m3 instructions;
+    # fail closed on SM89 and any other non-SM120/SM121 device.
+    if capability is not None and capability not in ((12, 0), (12, 1)):
+        return False
     return (
         query.recipe == "block_fp8"
         and query.call_kind == "serialized"
@@ -2249,48 +2255,15 @@ def _uses_block_fp8_gemv(query) -> bool:
     )
 
 
-def _plan_fixed_block_fp8_gemv(query, *, invocation, override):
-    from ._tuning import FIXED_TUNING
-
-    def materialize(selection, device):
-        from ._block_fp8_gemv import compile_block_fp8_gemv
-
-        program = compile_block_fp8_gemv(
-            device.ordinal, query.out_features, query.in_features
-        )
-        load_programs(program)
-        target = torch.device("cuda", device.ordinal)
-        return _FixedExecutionState(query, target, None, None, None, True, gemv=program)
-
-    return Plan(
-        shared=True,
-        contract=FIXED_TUNING,
-        query=query,
-        invocation=FrozenMapping(invocation),
-        override=override,
-        _compile_jobs=lambda config, device: (
-            CompileJob.create(
-                "b12x.gemm.blockscaled._block_fp8_gemv:compile_block_fp8_gemv",
-                CompileJob.DEVICE_ORDINAL,
-                query.out_features,
-                query.in_features,
-            ),
-        ),
-        _memory_requirements=lambda config, device: MemoryRequirements(),
-        _materialize=materialize,
-    )
-
-
 def _plan_fixed(query, *, invocation=FrozenMapping(), override=None):
     from ._tuning import FIXED_TUNING
 
     if invocation:
         raise ValueError("fixed packed semantics belong in FixedBlockscaledQuery")
-    if _uses_block_fp8_gemv(query):
-        return _plan_fixed_block_fp8_gemv(
-            query, invocation=invocation, override=override
-        )
     cache = {}
+
+    def use_gemv(device):
+        return _uses_block_fp8_gemv(query, device.identity.compute_capability)
 
     def lower(device):
         key = (device.identity, getattr(device, "l2_cache_size", None))
@@ -2298,7 +2271,29 @@ def _plan_fixed(query, *, invocation=FrozenMapping(), override=None):
             cache[key] = _fixed_lowering(query, device)
         return cache[key]
 
+    def compile_jobs(config, device):
+        if use_gemv(device):
+            return (
+                CompileJob.create(
+                    "b12x.gemm.blockscaled._block_fp8_gemv:compile_block_fp8_gemv",
+                    CompileJob.DEVICE_ORDINAL,
+                    query.out_features,
+                    query.in_features,
+                ),
+            )
+        return (
+            CompileJob.create(
+                "b12x.gemm.blockscaled._preparation:compile_fixed",
+                FIXED_TUNING.encode_query(query),
+                lower(device)[0].to_dict(),
+                CompileJob.DEVICE_ORDINAL,
+                device.identity.sm_count,
+            ),
+        )
+
     def memory(config, device):
+        if use_gemv(device):
+            return MemoryRequirements()
         from . import _linear
 
         p, use_block = lower(device)
@@ -2342,6 +2337,17 @@ def _plan_fixed(query, *, invocation=FrozenMapping(), override=None):
         return MemoryRequirements(persistent=tuple(entries))
 
     def materialize(selection, device):
+        if use_gemv(device):
+            from ._block_fp8_gemv import compile_block_fp8_gemv
+
+            program = compile_block_fp8_gemv(
+                device.ordinal, query.out_features, query.in_features
+            )
+            load_programs(program)
+            target = torch.device("cuda", device.ordinal)
+            return _FixedExecutionState(
+                query, target, None, None, None, True, gemv=program
+            )
         from . import _linear
 
         p, use_block = lower(device)
@@ -2382,15 +2388,7 @@ def _plan_fixed(query, *, invocation=FrozenMapping(), override=None):
         query=query,
         invocation=FrozenMapping(invocation),
         override=override,
-        _compile_jobs=lambda config, device: (
-            CompileJob.create(
-                "b12x.gemm.blockscaled._preparation:compile_fixed",
-                FIXED_TUNING.encode_query(query),
-                lower(device)[0].to_dict(),
-                CompileJob.DEVICE_ORDINAL,
-                device.identity.sm_count,
-            ),
-        ),
+        _compile_jobs=compile_jobs,
         _memory_requirements=memory,
         _materialize=materialize,
     )

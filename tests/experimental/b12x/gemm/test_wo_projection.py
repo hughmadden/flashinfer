@@ -155,6 +155,36 @@ def test_declared_weight_contract_rejects_incompatible_binding():
         state._check_weights(SimpleNamespace(wo_a=SimpleNamespace(values_tiled=None)))
 
 
+def test_wo_projection_unpack_handles_fx_stub_and_run_out_checks_disjoint():
+    from types import SimpleNamespace
+    from b12x.gemm.wo_projection import api as wo_api
+
+    empty_vals = torch.empty((1, 32), dtype=torch.float8_e4m3fn)
+    empty_scales = torch.empty((1, 1), dtype=torch.uint8)
+    rows = wo.MXFP8Rows(empty_vals, empty_scales, empty_scales)
+    weights = wo.Weights(
+        wo_a=rows,
+        wo_b=rows,
+        groups=2,
+        group_width=4096,
+        rank=1024,
+        hidden=5120,
+    )
+    operands, sr_a, sr_b, tiled_a, tiled_b = wo_api._unpack_weights_args(
+        weights, SimpleNamespace(handle=1)
+    )
+    assert len(operands) == 4
+    assert sr_a is not None and sr_b is not None
+    assert tiled_a is None and tiled_b is None
+
+    buf = torch.empty((4, 16), dtype=torch.bfloat16)
+    scratch = torch.empty((64,), dtype=torch.uint8)
+    with pytest.raises(ValueError, match="WO output must not overlap"):
+        wo_api._run_out(
+            buf, operands, sr_a, sr_b, tiled_a, tiled_b, buf, scratch, 1
+        )
+
+
 def _prepared(caps, source, weights, *, invocation=None, override=None):
     resources = ExitStack()
     specs = ()
