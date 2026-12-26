@@ -197,6 +197,7 @@ def prepare_w8a8_mxfp8_weights(
     hidden_size: int,
     intermediate_size: int,
     activation: str = "silu",
+    allocate=None,
 ) -> PreparedW8A8MXFP8Weights:
     """Prepare W8A8 MXFP8 expert weights for the fused MoE kernel.
 
@@ -331,11 +332,19 @@ def prepare_w8a8_mxfp8_weights(
         w13_sf_swizzled = swizzle_block_scale(w13_grid.view(torch.float8_e8m0fnu))
     w2_sf_swizzled = swizzle_block_scale(w2_grid.view(torch.float8_e8m0fnu))
 
+    w13_sf_u8 = w13_sf_swizzled.view(torch.uint8).contiguous()
+    w2_sf_u8 = w2_sf_swizzled.view(torch.uint8).contiguous()
+    if allocate is not None:
+        w13_sf_u8 = allocate(w13_sf_u8.shape, dtype=w13_sf_u8.dtype, device=w13_sf_u8.device).copy_(w13_sf_u8)
+        w2_sf_u8 = allocate(w2_sf_u8.shape, dtype=w2_sf_u8.dtype, device=w2_sf_u8.device).copy_(w2_sf_u8)
+        w13_alpha = allocate(w13_alpha.shape, dtype=w13_alpha.dtype, device=w13_alpha.device).copy_(w13_alpha)
+        w2_alpha = allocate(w2_alpha.shape, dtype=w2_alpha.dtype, device=w2_alpha.device).copy_(w2_alpha)
+
     return PreparedW8A8MXFP8Weights(
         w13_values=w13_values,
         w2_values=w2_values,
-        w13_sf_swizzled=w13_sf_swizzled.view(torch.uint8).contiguous(),
-        w2_sf_swizzled=w2_sf_swizzled.view(torch.uint8).contiguous(),
+        w13_sf_swizzled=w13_sf_u8,
+        w2_sf_swizzled=w2_sf_u8,
         w13_alpha=w13_alpha,
         w2_alpha=w2_alpha,
         num_experts=num_experts,
