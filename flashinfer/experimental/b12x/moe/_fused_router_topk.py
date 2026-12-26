@@ -65,10 +65,11 @@ from b12x._lib.program_cache import program_cache
 from b12x._lib.scratch import scratch_buffer_spec
 from b12x._lib.sm80_pipeline import target_arch_major_minor
 from b12x._lib.utils.device import (
+    _offline_compile_active,
     cuda_stream_from_int_or_current,
-    cuda_stream_to_int,
     current_cuda_stream,
     get_active_sm_count,
+    require_min_compute_sms,
 )
 from b12x._lib.utils.dsmem import (
     SM120_DSMEM_AUTO_CLUSTER_SIZES,
@@ -94,12 +95,14 @@ from ._fused_router_topk_tuning import (
     FUSED_ROUTER_TOPK_MAX_EXPERTS,
     FUSED_ROUTER_TOPK_MAX_K,
     FUSED_ROUTER_TOPK_MAX_ROWS,
+    FUSED_ROUTER_TOPK_SUPPORTED_CAPABILITIES,
     FusedRouterTopKConfig,
     FusedRouterTopKQuery,
     LANES as _LANES,
     MAX_TUNABLE_WARPS as _MAX_TUNABLE_WARPS,
     MAX_WARPS as _MAX_WARPS,
     TUNING,
+    _capability_supports_fused_router_topk,
     _dsmem_env_disabled,
     _fused_router_dsmem_smem_bytes,
     _fused_router_topk_compile_key,
@@ -107,6 +110,21 @@ from ._fused_router_topk_tuning import (
     fused_router_topk_sm_budget,
     fused_router_topk_split_k,
 )
+
+
+def _device_supports_fused_router_topk(device: torch.device | int) -> bool:
+    if isinstance(device, torch.device):
+        if device.type != "cuda" or not torch.cuda.is_available():
+            return False
+        try:
+            cap = torch.cuda.get_device_capability(device)
+        except (AssertionError, RuntimeError):
+            return False
+        return _capability_supports_fused_router_topk(cap)
+    if _offline_compile_active() and not torch.cuda.is_available():
+        return _capability_supports_fused_router_topk(target_arch_major_minor())
+    sm_ver = int(get_sm_version(int(device)))
+    return _capability_supports_fused_router_topk((sm_ver // 10, sm_ver % 10))
 
 
 @dsl_user_op
@@ -444,8 +462,8 @@ def _fused_router_auto_dsmem(
     *,
     warps: int | None = None,
 ) -> bool:
-    """Return True when automatic SM120 DSMEM cluster split-K is eligible and single-wave."""
-    if get_sm_version(ordinal) != 120:
+    """Return True when automatic SM12x DSMEM cluster split-K is eligible."""
+    if not _device_supports_fused_router_topk(int(ordinal)):
         return False
     hidden = int(hidden)
     experts = int(experts)
@@ -507,14 +525,8 @@ def supports_fused_router_topk(
     experts: int,
     top_k: int,
 ) -> bool:
-    """Return True when SM120 single-launch fused Router GEMV + Top-K is supported."""
-    if device.type != "cuda" or not torch.cuda.is_available():
-        return False
-    try:
-        major, _ = torch.cuda.get_device_capability(device)
-    except (AssertionError, RuntimeError):
-        return False
-    if major < 12:
+    """Return True when SM12x single-launch fused Router GEMV + Top-K is supported."""
+    if not _device_supports_fused_router_topk(device):
         return False
     return (
         1 <= int(max_rows) <= FUSED_ROUTER_TOPK_MAX_ROWS
@@ -1361,6 +1373,116 @@ class FusedRouterTopKKernel:
             cute.arch.griddepcontrol_launch_dependents()
 
 
+def _verify_raw_cuda_stream_device(
+    raw_handle: int, *, expected_device: torch.device, ordinal: int
+) -> None:
+    if not torch.cuda.is_initialized():
+        raise ValueError(
+            f"cannot verify CUDA device locality of raw stream handle {raw_handle:#x} for {expected_device}: CUDA is not initialized"
+        )
+    query_fn = getattr(cuda, "cuStreamGetDevice", None)
+    if query_fn is None:
+        raise ValueError(
+            f"cannot verify CUDA device locality of raw stream handle {raw_handle:#x} for {expected_device}: cuStreamGetDevice is unavailable"
+        )
+    err, dev_id = query_fn(cuda.CUstream(raw_handle))
+    if err != cuda.CUresult.CUDA_SUCCESS:
+        raise ValueError(
+            f"cannot verify CUDA device locality of raw stream handle {raw_handle:#x} for {expected_device}: cuStreamGetDevice returned {err}"
+        )
+    if int(dev_id) != int(ordinal):
+        raise ValueError(
+            f"stream must reside on {expected_device}, got cuda:{int(dev_id)}"
+        )
+
+
+def _parse_stream_device(stream_device: object) -> torch.device:
+    try:
+        return torch.device(stream_device)
+    except (TypeError, RuntimeError, ValueError) as exc:
+        raise ValueError(
+            f"stream has invalid device metadata {stream_device!r}"
+        ) from exc
+
+
+def _normalize_and_validate_stream(
+    stream: object | None, *, expected_device: torch.device, ordinal: int
+) -> int | None:
+    if stream is None:
+        return None
+    if isinstance(stream, bool):
+        raise ValueError(
+            "stream must be None, a torch.cuda.Stream, CUstream, or non-negative int"
+        )
+    if isinstance(stream, torch.cuda.Stream):
+        stream_device = getattr(stream, "device", None)
+        if stream_device is None:
+            raise ValueError(
+                f"stream must expose a CUDA device matching {expected_device}"
+            )
+        resolved_dev = _parse_stream_device(stream_device)
+        if resolved_dev != expected_device:
+            raise ValueError(
+                f"stream must reside on {expected_device}, got {resolved_dev}"
+            )
+        raw_handle = getattr(stream, "cuda_stream", None)
+        if (
+            isinstance(raw_handle, bool)
+            or not isinstance(raw_handle, int)
+            or raw_handle < 0
+        ):
+            raise ValueError(f"invalid CUDA stream handle {raw_handle!r}")
+        raw_int = int(raw_handle)
+        if raw_int != 0:
+            _verify_raw_cuda_stream_device(
+                raw_int, expected_device=expected_device, ordinal=ordinal
+            )
+        return raw_int
+    if isinstance(stream, (int, cuda.CUstream)):
+        raw_handle = int(stream)
+        if raw_handle < 0:
+            raise ValueError(f"invalid CUDA stream handle {raw_handle}")
+        if raw_handle == 0:
+            return 0
+        _verify_raw_cuda_stream_device(
+            raw_handle, expected_device=expected_device, ordinal=ordinal
+        )
+        return raw_handle
+    if hasattr(stream, "cuda_stream"):
+        raw_attr = getattr(stream, "cuda_stream", None)
+        if isinstance(raw_attr, bool) or not isinstance(
+            raw_attr, (int, cuda.CUstream)
+        ):
+            raise ValueError(
+                f"unsupported stream object {type(stream).__name__} with invalid cuda_stream={raw_attr!r}"
+            )
+        raw_handle = int(raw_attr)
+        if raw_handle < 0:
+            raise ValueError(f"invalid CUDA stream handle {raw_handle}")
+        stream_device = getattr(stream, "device", None)
+        if stream_device is not None:
+            resolved_dev = _parse_stream_device(stream_device)
+            if resolved_dev != expected_device:
+                raise ValueError(
+                    f"stream must reside on {expected_device}, got {resolved_dev}"
+                )
+        if raw_handle != 0:
+            _verify_raw_cuda_stream_device(
+                raw_handle, expected_device=expected_device, ordinal=ordinal
+            )
+        return raw_handle
+    device = getattr(stream, "device", None)
+    if device is not None:
+        resolved_dev = _parse_stream_device(device)
+        if resolved_dev != expected_device:
+            raise ValueError(
+                f"stream must reside on {expected_device}, got {resolved_dev}"
+            )
+    raise ValueError(
+        f"unsupported stream object of type {type(stream).__name__}; expected None, torch.cuda.Stream, CUstream, or int"
+    )
+
+
 @program_cache
 def _compile_fused_router_topk_cached(
     ordinal: int,
@@ -1379,6 +1501,12 @@ def _compile_fused_router_topk_cached(
     eff_use_dsmem: bool,
     eff_warps: int,
 ):
+    if not _device_supports_fused_router_topk(int(ordinal)):
+        raise ValueError(
+            "FusedRouterTopK requires an SM120 or SM121 device, got ordinal "
+            f"{ordinal}"
+        )
+    expected_device = torch.device("cuda", int(ordinal))
     bias_is_bf16 = bias_dtype == torch.bfloat16
     bias_cute_dt = BFloat16 if bias_is_bf16 else Float32
     kernel_kwargs = dict(
@@ -1469,6 +1597,10 @@ def _compile_fused_router_topk_cached(
     ) -> None:
         if not isinstance(tensor, torch.Tensor):
             raise TypeError(f"{name} must be a torch.Tensor")
+        if tensor.device != expected_device:
+            raise ValueError(
+                f"{name} must reside on {expected_device}, got {tensor.device}"
+            )
         if tensor.dtype not in dtypes:
             raise ValueError(f"{name} must have dtype in {dtypes}, got {tensor.dtype}")
         if not tensor.is_contiguous():
@@ -1497,16 +1629,29 @@ def _compile_fused_router_topk_cached(
         routed_scaling_factor: float = 1.0,
         stream=None,
     ) -> None:
+        if not isinstance(x, torch.Tensor):
+            raise TypeError("x must be a torch.Tensor")
+        if not isinstance(weight, torch.Tensor):
+            raise TypeError("weight must be a torch.Tensor")
+        if x.device != expected_device:
+            raise ValueError(f"x must reside on {expected_device}, got {x.device}")
+        if weight.device != expected_device:
+            raise ValueError(
+                f"weight must reside on {expected_device}, got {weight.device}"
+            )
+        stream_int = _normalize_and_validate_stream(
+            stream, expected_device=expected_device, ordinal=int(ordinal)
+        )
+        if x.ndim != 2 or int(x.shape[1]) != hidden:
+            raise ValueError(
+                f"x must have shape (rows, {hidden}), got {tuple(x.shape)}"
+            )
         rows = int(x.shape[0])
         if rows == 0:
             return
         if rows > max_rows:
             raise ValueError(
                 f"FusedRouterTopK compiled for max_rows={max_rows}, got {rows}"
-            )
-        if x.ndim != 2 or int(x.shape[1]) != hidden:
-            raise ValueError(
-                f"x must have shape (rows, {hidden}), got {tuple(x.shape)}"
             )
         if weight.ndim != 2 or tuple(weight.shape) != (experts, hidden):
             raise ValueError(
@@ -1618,78 +1763,89 @@ def _compile_fused_router_topk_cached(
         else:
             vt_t = arrive_counter
         rl_t = router_logits
-        stream_int = cuda_stream_to_int(stream)
-        cs = cuda_stream_from_int_or_current(stream_int)
-        w_ptr_int = weight.data_ptr()
-        use_a32 = (w_ptr_int & 31) == 0
-        run_compiled(
-            raw_a32 if use_a32 else raw_a16,
-            (
-                make_ptr(
-                    BFloat16, x.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
+        if eff_use_dsmem:
+            require_min_compute_sms(
+                eff_split_k,
+                device=x.device,
+                stream=(
+                    stream
+                    if (stream is None or isinstance(stream, torch.cuda.Stream))
+                    else stream_int
                 ),
-                make_ptr(
-                    BFloat16,
-                    w_ptr_int,
-                    cute.AddressSpace.gmem,
-                    assumed_align=32 if use_a32 else 16,
+                owner="FusedRouterTopK(dsmem)",
+            )
+        with torch.cuda.device(int(ordinal)):
+            cs = cuda_stream_from_int_or_current(stream_int)
+            w_ptr_int = weight.data_ptr()
+            use_a32 = (w_ptr_int & 31) == 0
+            run_compiled(
+                raw_a32 if use_a32 else raw_a16,
+                (
+                    make_ptr(
+                        BFloat16, x.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
+                    ),
+                    make_ptr(
+                        BFloat16,
+                        w_ptr_int,
+                        cute.AddressSpace.gmem,
+                        assumed_align=32 if use_a32 else 16,
+                    ),
+                    make_ptr(
+                        Float32,
+                        partials.data_ptr(),
+                        cute.AddressSpace.gmem,
+                        assumed_align=16,
+                    ),
+                    make_ptr(
+                        Int32,
+                        arrive_counter.data_ptr(),
+                        cute.AddressSpace.gmem,
+                        assumed_align=4,
+                    ),
+                    make_ptr(
+                        Float32,
+                        rl_t.data_ptr(),
+                        cute.AddressSpace.gmem,
+                        assumed_align=logits_align,
+                    ),
+                    make_ptr(
+                        Float32,
+                        topk_logits.data_ptr(),
+                        cute.AddressSpace.gmem,
+                        assumed_align=4,
+                    ),
+                    make_ptr(
+                        Int32, topk_ids.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
+                    ),
+                    make_ptr(
+                        Float32,
+                        topk_weights.data_ptr(),
+                        cute.AddressSpace.gmem,
+                        assumed_align=4,
+                    ),
+                    make_ptr(
+                        bias_cute_dt,
+                        cb_t.data_ptr(),
+                        cute.AddressSpace.gmem,
+                        assumed_align=4,
+                    ),
+                    make_ptr(
+                        bias_cute_dt,
+                        ib_t.data_ptr(),
+                        cute.AddressSpace.gmem,
+                        assumed_align=4,
+                    ),
+                    make_ptr(
+                        Uint8, im_t.data_ptr(), cute.AddressSpace.gmem, assumed_align=1
+                    ),
+                    make_ptr(
+                        Int32, vt_t.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
+                    ),
+                    Float32(float(routed_scaling_factor)),
+                    Int32(rows),
+                    cs,
                 ),
-                make_ptr(
-                    Float32,
-                    partials.data_ptr(),
-                    cute.AddressSpace.gmem,
-                    assumed_align=16,
-                ),
-                make_ptr(
-                    Int32,
-                    arrive_counter.data_ptr(),
-                    cute.AddressSpace.gmem,
-                    assumed_align=4,
-                ),
-                make_ptr(
-                    Float32,
-                    rl_t.data_ptr(),
-                    cute.AddressSpace.gmem,
-                    assumed_align=logits_align,
-                ),
-                make_ptr(
-                    Float32,
-                    topk_logits.data_ptr(),
-                    cute.AddressSpace.gmem,
-                    assumed_align=4,
-                ),
-                make_ptr(
-                    Int32, topk_ids.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
-                ),
-                make_ptr(
-                    Float32,
-                    topk_weights.data_ptr(),
-                    cute.AddressSpace.gmem,
-                    assumed_align=4,
-                ),
-                make_ptr(
-                    bias_cute_dt,
-                    cb_t.data_ptr(),
-                    cute.AddressSpace.gmem,
-                    assumed_align=4,
-                ),
-                make_ptr(
-                    bias_cute_dt,
-                    ib_t.data_ptr(),
-                    cute.AddressSpace.gmem,
-                    assumed_align=4,
-                ),
-                make_ptr(
-                    Uint8, im_t.data_ptr(), cute.AddressSpace.gmem, assumed_align=1
-                ),
-                make_ptr(
-                    Int32, vt_t.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
-                ),
-                Float32(float(routed_scaling_factor)),
-                Int32(rows),
-                cs,
-            ),
-        )
+            )
 
     run.split_k = eff_split_k
     run.warps = kernel.warps
@@ -1741,7 +1897,12 @@ def compile_fused_router_topk(
     use_pdl: bool = True,
     use_dsmem: bool | None = None,
 ):
-    """Compile and cache a single-launch SM120 ``FusedRouterTopKKernel`` runner."""
+    """Compile and cache a single-launch SM12x ``FusedRouterTopKKernel`` runner."""
+    if not _device_supports_fused_router_topk(int(ordinal)):
+        raise ValueError(
+            "FusedRouterTopK requires an SM120 or SM121 device, got ordinal "
+            f"{ordinal}"
+        )
     hidden = int(hidden)
     experts = int(experts)
     top_k = int(top_k)
@@ -2289,6 +2450,7 @@ __all__ = [
     "FUSED_ROUTER_TOPK_MAX_EXPERTS",
     "FUSED_ROUTER_TOPK_MAX_K",
     "FUSED_ROUTER_TOPK_MAX_ROWS",
+    "FUSED_ROUTER_TOPK_SUPPORTED_CAPABILITIES",
     "FusedRouterTopKConfig",
     "FusedRouterTopKKernel",
     "FusedRouterTopKQuery",

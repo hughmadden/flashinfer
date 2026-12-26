@@ -35,6 +35,7 @@ from b12x.preparation._efficiency import (
 FUSED_ROUTER_TOPK_MAX_ROWS = 32
 FUSED_ROUTER_TOPK_MAX_EXPERTS = 1024
 FUSED_ROUTER_TOPK_MAX_K = 32
+FUSED_ROUTER_TOPK_SUPPORTED_CAPABILITIES = ((12, 0), (12, 1))
 CHUNK_K = 64
 LANES = 32
 MAX_WARPS = 8
@@ -76,6 +77,10 @@ def _dsmem_env_disabled() -> bool:
 
 def _capture_dsmem_allowed() -> bool:
     return not _dsmem_env_disabled()
+
+
+def _capability_supports_fused_router_topk(cap: tuple[int, int]) -> bool:
+    return (int(cap[0]), int(cap[1])) in FUSED_ROUTER_TOPK_SUPPORTED_CAPABILITIES
 
 
 def _device_compute_capability(device) -> tuple[int, int] | None:
@@ -185,16 +190,22 @@ def fused_router_topk_split_k(
     sm_budget = fused_router_topk_sm_budget(experts, sm_count)
     max_split = max(1, sm_budget // n_blocks)
     if allow_dsmem:
+        # On smaller SM12x GPUs (<128 SMs), allow a 2-CTA DSMEM cluster split
+        # to fill the active SM partition when it fits in a single wave (e.g.
+        # 48-SM GB10 H=5120, E=384 -> 24 clusters x 2 CTAs = 48 CTAs; 46-SM
+        # green context -> split_k=1) while staying monotonically non-decreasing
+        # across all SM counts.
+        dsmem_max_split = max(max_split, min(2, sm_count // n_blocks))
         # Prefer DSMEM cluster sizes (4, 2) with full register weight prefetch (chunks_per_warp <= 2).
         for sk in sorted(DSMEM_AUTO_CLUSTER_SIZES, reverse=True):
-            if sk <= max_split and total_chunks % sk == 0:
+            if sk <= dsmem_max_split and total_chunks % sk == 0:
                 chunks_per_split = total_chunks // sk
                 warps = _select_warps(chunks_per_split, use_dsmem=True)
                 if chunks_per_split // warps <= 2:
                     return sk
         # Next prefer any DSMEM cluster size (4, 2) that divides total_chunks.
         for sk in sorted(DSMEM_AUTO_CLUSTER_SIZES, reverse=True):
-            if sk <= max_split and total_chunks % sk == 0:
+            if sk <= dsmem_max_split and total_chunks % sk == 0:
                 return sk
     best = 1
     for sk in range(min(max_split, total_chunks), 0, -1):
@@ -312,13 +323,15 @@ def _dsmem_sm120_auto_eligible(
     split_k: int,
     warps: int,
 ) -> bool:
-    """Pure-Python single-wave SM120 automatic DSMEM predicate matching runtime gating."""
+    """Pure-Python single-wave SM12x automatic DSMEM predicate matching runtime gating."""
     if not _dsmem_enabled_for_query(query):
         return False
     cap = _device_compute_capability(device)
-    if cap != (12, 0):
+    if cap is None or not _capability_supports_fused_router_topk(cap):
         return False
     if split_k not in DSMEM_AUTO_CLUSTER_SIZES:
+        return False
+    if cap == (12, 1) and split_k == 4 and query.max_rows <= warps:
         return False
     sm_count = _device_sm_count(device)
     if sm_count is None or sm_count < split_k:
@@ -347,7 +360,12 @@ def _dsmem_default_race_eligible(
         return False
     cap = _device_compute_capability(device)
     sm_count = _device_sm_count(device)
-    if cap is None or cap[0] < 12 or sm_count is None or sm_count < split_k:
+    if (
+        cap is None
+        or not _capability_supports_fused_router_topk(cap)
+        or sm_count is None
+        or sm_count < split_k
+    ):
         return False
     ctas_per_sm = _estimated_dsmem_ctas_per_sm(query.experts, query.max_rows, warps)
     if ctas_per_sm < 1:
@@ -359,10 +377,11 @@ def _dsmem_default_race_eligible(
         effective_ctas_per_sm = min(ctas_per_sm, _DSMEM_MAX_CLUSTER_CTAS_PER_SM)
         max_clusters_per_wave = (sm_count // split_k) * effective_ctas_per_sm
         return n_blocks <= max_clusters_per_wave
-    # On non-SM120 SM12x devices (e.g. SM121 GB10), 4-CTA clusters require
-    # multi-CTA Top-K finalization (max_rows > warps) and strict headroom below
-    # 2 CTAs/SM; 2-CTA clusters over a split_k==1 baseline likewise require
-    # multi-CTA Top-K finalization so small-M cold-DRAM decode stays single-split.
+    # On SM121 (GB10), 4-CTA clusters require multi-CTA Top-K finalization
+    # (max_rows > warps) and strict headroom below 2 CTAs/SM; single-wave 2-CTA
+    # clusters (n_blocks * 2 <= sm_count, e.g. 48-SM H=5120 E=384) are admitted
+    # across all M, while multi-wave 2-CTA clusters over a split_k==1 baseline
+    # still require max_rows > MAX_TUNABLE_WARPS.
     if split_k == 4:
         return (
             query.max_rows > warps
@@ -370,13 +389,9 @@ def _dsmem_default_race_eligible(
         )
     if n_blocks * split_k > _DSMEM_MAX_CLUSTER_CTAS_PER_SM * sm_count:
         return False
-    if base_split_k <= 1 and query.max_rows <= warps:
-        return False
-    if (
-        base_split_k <= 1
-        and n_blocks * split_k > sm_count
-        and query.max_rows <= MAX_TUNABLE_WARPS
-    ):
+    if n_blocks * split_k <= sm_count:
+        return True
+    if base_split_k <= 1 and query.max_rows <= MAX_TUNABLE_WARPS:
         return False
     return True
 
@@ -428,9 +443,9 @@ def _validate_query(
     ):
         raise ValueError(f"unsupported autotune_effort: {query.autotune_effort!r}")
     cap = _device_compute_capability(device)
-    if cap is not None and cap[0] < 12:
+    if cap is not None and not _capability_supports_fused_router_topk(cap):
         raise ValueError(
-            f"FusedRouterTopK requires SM120 or newer, got SM{cap[0]}{cap[1]}"
+            f"FusedRouterTopK requires SM120 or SM121, got SM{cap[0]}{cap[1]}"
         )
 
 
@@ -490,9 +505,9 @@ def _default_config(
     total_chunks = query.hidden // CHUNK_K
     sm_count = _device_sm_count(device)
     eff_sms = _DEFAULT_FALLBACK_SM_COUNT if sm_count is None else sm_count
-    if _dsmem_enabled_for_query(query) and _device_compute_capability(device) == (
-        12,
-        0,
+    cap = _device_compute_capability(device)
+    if _dsmem_enabled_for_query(query) and (
+        cap is not None and _capability_supports_fused_router_topk(cap)
     ):
         cand_sk = fused_router_topk_split_k(
             query.hidden, query.experts, eff_sms, allow_dsmem=True
@@ -668,12 +683,14 @@ __all__ = [
     "FUSED_ROUTER_TOPK_MAX_EXPERTS",
     "FUSED_ROUTER_TOPK_MAX_K",
     "FUSED_ROUTER_TOPK_MAX_ROWS",
+    "FUSED_ROUTER_TOPK_SUPPORTED_CAPABILITIES",
     "FusedRouterTopKConfig",
     "FusedRouterTopKQuery",
     "LANES",
     "MAX_TUNABLE_WARPS",
     "MAX_WARPS",
     "TUNING",
+    "_capability_supports_fused_router_topk",
     "_dsmem_env_disabled",
     "_fused_router_dsmem_smem_bytes",
     "_fused_router_topk_compile_key",

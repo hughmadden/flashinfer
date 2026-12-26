@@ -106,7 +106,8 @@ def test_proportional_sm_budget_and_split_k_monotonicity() -> None:
     assert fused_router_topk_split_k(5120, 384, 170, allow_dsmem=True) == 4
     assert fused_router_topk_split_k(5120, 384, 170, allow_dsmem=False) == 5
     assert fused_router_topk_split_k(5120, 384, 84, allow_dsmem=True) == 2
-    assert fused_router_topk_split_k(5120, 384, 48, allow_dsmem=True) == 1
+    assert fused_router_topk_split_k(5120, 384, 48, allow_dsmem=True) == 2
+    assert fused_router_topk_split_k(5120, 384, 46, allow_dsmem=True) == 1
     assert fused_router_topk_split_k(5120, 128, 48, allow_dsmem=True) == 4
     assert fused_router_topk_split_k(5120, 128, 48, allow_dsmem=False) == 5
     assert fused_router_topk_split_k(640, 384, 188, allow_dsmem=False) == 1
@@ -185,10 +186,15 @@ def test_tuning_contract_metadata_fingerprint_and_validation() -> None:
     TUNING.validate_query(valid_q, SM121_48)
     TUNING.validate_query(valid_q, None)
 
-    # Reject pre-SM120 devices.
-    sm100 = DeviceIdentity("nvidia", (10, 0), 148, "NVIDIA B200")
-    with pytest.raises(ValueError, match="SM120 or newer"):
-        TUNING.validate_query(valid_q, sm100)
+    # Reject non-SM120/SM121 devices (strict ((12, 0), (12, 1)) allowlist).
+    for bad_dev in (
+        DeviceIdentity("nvidia", (8, 9), 114, "NVIDIA RTX 4090 D"),
+        DeviceIdentity("nvidia", (10, 0), 148, "NVIDIA B200"),
+        DeviceIdentity("nvidia", (12, 2), 48, "NVIDIA SM122"),
+        DeviceIdentity("nvidia", (13, 0), 148, "NVIDIA SM130"),
+    ):
+        with pytest.raises(ValueError, match="SM120 or SM121"):
+            TUNING.validate_query(valid_q, bad_dev)
 
     # Reject invalid geometry & bool-as-int traps.
     with pytest.raises(TypeError, match="hidden must be an int"):
@@ -304,8 +310,8 @@ def test_default_audit_off_invariants_across_devices_and_shapes(
     assert len(default_cfgs) == len(set(default_cfgs))
     assert len(audit_cfgs) == len(set(audit_cfgs))
 
-    # Conservative off-mode invariants: SM121 and device=None never enable DSMEM by default.
-    if device is None or device.compute_capability == (12, 1):
+    # Conservative off-mode invariants: device=None never enables DSMEM by default.
+    if device is None:
         assert default_cfg.use_dsmem is False
 
 
@@ -338,11 +344,11 @@ def test_effort_tiers_exact_behavior_sm120_and_sm121(monkeypatch) -> None:
     assert all(not (c.use_dsmem and c.split_k == 8) for c in sm120_default)
     assert FusedRouterTopKConfig(split_k=8, use_dsmem=True, warps=10) in sm120_audit
 
-    # SM121 48-SM GB10: off default stays conservative (split_k=1, use_dsmem=False, warps=8);
-    # at max_rows=32 (> warps), default effort races warps=16 and 2-CTA DSMEM while pruning
+    # SM121 48-SM GB10: H=5120, E=384 places 24 2-CTA clusters across all 48 SMs
+    # (split_k=2, use_dsmem=True, warps=10) at both small-M and M=32 while pruning
     # 2-wave-saturating split_k=4 DSMEM (24*4 == 2*48) to audit.
     assert TUNING.default_config(q_384, SM121_48) == FusedRouterTopKConfig(
-        split_k=1, use_dsmem=False, warps=8
+        split_k=2, use_dsmem=True, warps=10
     )
     sm121_default = [cfg for _, cfg in TUNING.eligible_plan(q_384, SM121_48).candidates]
     sm121_audit = [
@@ -357,12 +363,18 @@ def test_effort_tiers_exact_behavior_sm120_and_sm121(monkeypatch) -> None:
     )
     assert FusedRouterTopKConfig(split_k=4, use_dsmem=True, warps=10) in sm121_audit
 
-    # At small max_rows=8 on SM121 with split_k==1 baseline, default stays singleton (1, False, 8)
-    # to prevent warm-L2 race selection of cold-DRAM-regressing multi-split or wide-warp schedules.
+    # At small max_rows=8 on 48-SM SM121, single-wave 2-CTA DSMEM (24*2 == 48) is admitted
+    # alongside the split_k=1 baseline, while a 46-SM green context falls back to split_k=1.
     q_384_m8 = replace(q_384, max_rows=8)
-    assert [cfg for _, cfg in TUNING.eligible_plan(q_384_m8, SM121_48).candidates] == [
-        FusedRouterTopKConfig(split_k=1, use_dsmem=False, warps=8)
+    sm121_m8_default = [
+        cfg for _, cfg in TUNING.eligible_plan(q_384_m8, SM121_48).candidates
     ]
+    assert FusedRouterTopKConfig(split_k=2, use_dsmem=True, warps=10) in sm121_m8_default
+    assert FusedRouterTopKConfig(split_k=1, use_dsmem=False, warps=8) in sm121_m8_default
+    sm121_gc46 = DeviceIdentity("nvidia", (12, 1), 46, "NVIDIA GB10 GC-46")
+    assert TUNING.default_config(q_384_m8, sm121_gc46) == FusedRouterTopKConfig(
+        split_k=1, use_dsmem=False, warps=8
+    )
 
     # On E=128 (n_blocks=8, split_k*4 = 32 < 2*SMs), SM121 admits 4-CTA DSMEM at max_rows=32
     # (> warps=10) and keeps max_rows=8 focused on split_k=2 without 4-CTA cluster overhead.
@@ -445,6 +457,7 @@ def test_dsmem_kill_switch_in_tuning_and_compile(monkeypatch) -> None:
     assert cfgs_stale and all(not c.use_dsmem for c in cfgs_stale)
 
     # Eager compile_fused_router_topk(..., use_dsmem=True) also honors the kill switch.
+    monkeypatch.setattr(mod, "get_sm_version", lambda _ord: 120)
     with pytest.raises(ValueError, match="B12X_SM120_DSMEM_SPLIT=0"):
         mod.compile_fused_router_topk(
             0, 5120, 384, 8, max_rows=32, split_k=4, use_dsmem=True
@@ -583,6 +596,7 @@ def test_active_sm_count_and_cpu_safety(monkeypatch) -> None:
         seen.append((args[5], args[13], args[14]))
         return SimpleNamespace(split_k=args[5], use_dsmem=args[13], warps=args[14])
 
+    monkeypatch.setattr(mod, "get_sm_version", lambda _ord: 120)
     monkeypatch.setattr(mod, "_compile_fused_router_topk_cached", _fake_cached)
     r_gc = mod.compile_fused_router_topk(0, 5120, 384, 8, max_rows=32, use_dsmem=False)
     # Under a 48-SM green context (not physical 170 SMs), E=384 selects split_k=1 (not split_k=5).
@@ -628,6 +642,7 @@ def test_plan_fused_router_topk_compile_jobs_memory_and_ineligibility(
 
     # Materialize converts infeasible DSMEM cluster checks into CandidateResourceIneligibleError.
     mod._compile_prepared_fused_router_topk.cache_clear()
+    monkeypatch.setattr(mod, "get_sm_version", lambda _ord: 120)
     monkeypatch.setattr(
         mod, "sm120_dsmem_cluster_feasible", lambda _ord, *, num_splits: False
     )
