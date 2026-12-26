@@ -3,7 +3,7 @@ from typing import Optional
 import torch
 import triton  # type: ignore[import]
 
-from flashinfer.triton.kernels.norm import rms_norm_kernel
+from flashinfer.triton.kernels.norm import fused_add_rms_norm_kernel, rms_norm_kernel
 
 
 @torch.library.custom_op("flashinfer::triton_rms_norm", mutates_args=("out",))
@@ -60,6 +60,57 @@ def _rms_norm_fake(
     eps: float,
     in_scale: Optional[torch.Tensor] = None,
     out_scale: Optional[torch.Tensor] = None,
+    *,
+    round_before_weight: bool = False,
+) -> None:
+    pass
+
+
+@torch.library.custom_op(
+    "flashinfer::triton_fused_add_rms_norm",
+    mutates_args=("residual_out", "out"),
+)
+def fused_add_rms_norm(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    residual_out: torch.Tensor,
+    out: torch.Tensor,
+    eps: float,
+    *,
+    round_before_weight: bool = False,
+) -> None:
+    """Out-of-place fused residual add + RMS norm: ``residual_out = x + residual``, ``out = rms_norm(residual_out) * weight``."""
+    b, n = x.shape
+    block_size = triton.next_power_of_2(n)
+    num_warps = max(8, min(32, block_size // 256))
+    fused_add_rms_norm_kernel[(b,)](
+        n=n,
+        b=b,
+        x_ptr=x,
+        x_stride=x.stride(0),
+        r_ptr=residual,
+        r_stride=residual.stride(0),
+        w_ptr=weight,
+        r_out_ptr=residual_out,
+        r_out_stride=residual_out.stride(0),
+        o_ptr=out,
+        o_stride=out.stride(0),
+        EPS=eps,
+        BLOCK_SIZE=block_size,
+        ROUND_BEFORE_WEIGHT=round_before_weight,
+        num_warps=num_warps,
+    )
+
+
+@fused_add_rms_norm.register_fake
+def _fused_add_rms_norm_fake(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    residual_out: torch.Tensor,
+    out: torch.Tensor,
+    eps: float,
     *,
     round_before_weight: bool = False,
 ) -> None:

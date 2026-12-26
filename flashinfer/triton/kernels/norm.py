@@ -77,3 +77,76 @@ def rms_norm_kernel(
         if HAS_OUT_SCALE:
             result = scale_and_clamp(result, o_scale, output_dtype)
         tl.store(o_row + offsets, result, mask=mask)
+
+
+@triton.jit
+def fused_add_rms_norm_kernel(
+    n,
+    b,
+    x_ptr,
+    x_stride,
+    r_ptr,
+    r_stride,
+    w_ptr,
+    r_out_ptr,
+    r_out_stride,
+    o_ptr,
+    o_stride,
+    EPS: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+    ROUND_BEFORE_WEIGHT: tl.constexpr = False,
+) -> None:
+    """Out-of-place fused residual add + RMS norm: ``r_out = x + r``, ``o = rms_norm(r_out) * w``.
+
+    When ``BLOCK_SIZE >= n`` (e.g., ``n = 4096``, ``BLOCK_SIZE = 4096``), executes in a single
+    register-resident pass with zero reload of ``r_out``. With ``ROUND_BEFORE_WEIGHT=True``,
+    rounds ``(x + r)`` to ``r_out``'s dtype before RMS accumulation and rounds ``(h * rms)``
+    before multiplying by ``w`` for 0-ULP bit-exact parity with ``hidden = hidden + delta``
+    followed by ``rms_norm(hidden, w, out, eps, round_before_weight=True)``.
+    """
+    i = tl.program_id(axis=0).to(tl.int64)
+    x_row = x_ptr + i * x_stride
+    r_row = r_ptr + i * r_stride
+    r_out_row = r_out_ptr + i * r_out_stride
+    o_row = o_ptr + i * o_stride
+    res_dtype = r_out_ptr.dtype.element_ty
+
+    if BLOCK_SIZE >= n:
+        offsets = tl.arange(0, BLOCK_SIZE)
+        mask = offsets < n
+        x = tl.load(x_row + offsets, mask=mask, other=0.0).to(tl.float32)
+        r = tl.load(r_row + offsets, mask=mask, other=0.0).to(tl.float32)
+        h = x + r
+        tl.store(r_out_row + offsets, h, mask=mask)
+        if ROUND_BEFORE_WEIGHT:
+            h = h.to(res_dtype).to(tl.float32)
+        rms = tl.rsqrt(tl.sum(h * h) / n + EPS)
+        w = tl.load(w_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
+        normalized = h * rms
+        if ROUND_BEFORE_WEIGHT:
+            normalized = normalized.to(res_dtype).to(tl.float32)
+        tl.store(o_row + offsets, w * normalized, mask=mask)
+        return
+
+    square_sum = tl.zeros([BLOCK_SIZE], dtype=tl.float32)
+    for off in range(0, n, BLOCK_SIZE):
+        offsets = off + tl.arange(0, BLOCK_SIZE)
+        mask = offsets < n
+        x = tl.load(x_row + offsets, mask=mask, other=0.0).to(tl.float32)
+        r = tl.load(r_row + offsets, mask=mask, other=0.0).to(tl.float32)
+        h = x + r
+        tl.store(r_out_row + offsets, h, mask=mask)
+        if ROUND_BEFORE_WEIGHT:
+            h = h.to(res_dtype).to(tl.float32)
+        square_sum += h * h
+
+    rms = tl.rsqrt(tl.sum(square_sum) / n + EPS)
+    for off in range(0, n, BLOCK_SIZE):
+        offsets = off + tl.arange(0, BLOCK_SIZE)
+        mask = offsets < n
+        h = tl.load(r_out_row + offsets, mask=mask, other=0.0).to(tl.float32)
+        w = tl.load(w_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
+        normalized = h * rms
+        if ROUND_BEFORE_WEIGHT:
+            normalized = normalized.to(res_dtype).to(tl.float32)
+        tl.store(o_row + offsets, w * normalized, mask=mask)
