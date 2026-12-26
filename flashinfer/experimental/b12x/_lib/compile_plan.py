@@ -15,7 +15,7 @@ from pathlib import Path
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field, fields, is_dataclass
-from threading import Lock
+from threading import Lock, RLock
 from typing import Any
 from types import FunctionType, ModuleType
 
@@ -57,7 +57,9 @@ _TRITON_HOOK_LOCK = Lock()
 _TRITON_JIT_COMPILE_LOCK = Lock()
 _RESIDENT_PROGRAMS = weakref.WeakValueDictionary()
 _LIVE_RETAINED_PROGRAMS = weakref.WeakSet()
-_LIVE_PROGRAMS_LOCK = Lock()
+# Must be re-entrant: Python cyclic GC can invoke weakref _cleanup callbacks on
+# the same thread while _track_live_kernel/_untrack_live_kernel holds the lock.
+_LIVE_PROGRAMS_LOCK = RLock()
 _LIVE_DEFERRED_KERNELS: dict[ProgramKey, dict[int, weakref.ref[Any]]] = {}
 _LIVE_TRITON_KERNELS: dict[ProgramKey, dict[int, weakref.ref[Any]]] = {}
 _NATIVE_JITS = weakref.WeakSet()
@@ -103,7 +105,7 @@ def _untrack_live_kernel(
         ref = bucket.get(obj_id)
         if ref is not None and ref() is kernel:
             del bucket[obj_id]
-            if not bucket:
+            if not bucket and registry.get(program) is bucket:
                 del registry[program]
 
 
