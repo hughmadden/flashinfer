@@ -61,7 +61,27 @@ def query_from_call(x, weight, *, bias=None, out=None, output_dtype=None, alpha=
     return query
 
 
+def _device_sm_count(device, ordinal: int) -> int:
+    ident = getattr(device, "identity", None)
+    sms = (
+        getattr(ident, "sm_count", None)
+        if ident is not None
+        else getattr(device, "sm_count", None)
+    )
+    if sms is not None:
+        return int(sms)
+    if torch.cuda.is_available():
+        from b12x._lib.utils.device import get_active_sm_count
+
+        return int(get_active_sm_count(ordinal))
+    return 114
+
+
+
 def _bf16_gemv_pdl_key(query_payload, config_payload, ordinal):
+    from b12x._lib.sm80_pipeline import target_is_pre_hopper
+    from ._tensor_core import sm89_w11a_gemv_enabled, sm89_w12d_gemv_enabled
+
     del query_payload
     dsmem_key = sm120_dsmem_context_key(ordinal, env_var="B12X_TC_GEMV_DSMEM_SPLIT")
     if (
@@ -70,13 +90,22 @@ def _bf16_gemv_pdl_key(query_payload, config_payload, ordinal):
         and not dsmem_key[0]
     ):
         dsmem_key = (True, get_active_sm_count(ordinal))
-    return (
+    is_sm89 = target_is_pre_hopper()
+    base = (
         sm120_consumer_pdl_enabled(ordinal, env_var="B12X_BF16_GEMV_PDL", default=True),
         sm120_consumer_pdl_enabled(
             ordinal, env_var="B12X_BF16_GEMV_PDL", default=False
         ),
         dsmem_key,
         _is_no_compile_phase() if dsmem_key[0] else False,
+    )
+    if not is_sm89:
+        return base
+    return (
+        *base,
+        True,
+        sm89_w11a_gemv_enabled(),
+        sm89_w12d_gemv_enabled(),
     )
 
 
@@ -103,7 +132,42 @@ def compile_gemv(query_payload, config_payload, ordinal):
             prefill_tile=config.prefill_tile,
             evict_b=config.prefill_evict_b,
         )
-    elif config.backend == "tc":
+    elif config.backend in ("tc_streamk", "tc_streamk_n16"):
+        from ._tensor_core import compile_streamk_tc_projection
+
+        num_ctas = config.split_k * _device_sm_count(None, ordinal)
+        launcher = compile_streamk_tc_projection(
+            ordinal,
+            query.max_rows,
+            num_ctas,
+            query.out_features,
+            query.in_features,
+            query.output_dtype,
+            tile_n=16 if config.backend == "tc_streamk_n16" else 8,
+        )
+    elif config.backend in ("simt_streamk", "simt_streamk_n2", "simt_streamk_n4"):
+        from ._kernel import compile_simt_streamk_projection
+
+        cols_per_tile = (
+            2
+            if config.backend == "simt_streamk_n2"
+            else 4
+            if config.backend == "simt_streamk_n4"
+            else 1
+        )
+        num_ctas = config.split_k * _device_sm_count(None, ordinal)
+        launcher = compile_simt_streamk_projection(
+            ordinal,
+            config.rows_per_tile,
+            cols_per_tile,
+            config.block_threads,
+            num_ctas,
+            query.out_features,
+            query.in_features,
+            query.output_dtype,
+            query.bias_dtype,
+        )
+    elif config.backend in ("tc", "tc_n8"):
         from ._tensor_core import compile_tc_projection
 
         launcher = compile_tc_projection(
@@ -116,13 +180,20 @@ def compile_gemv(query_payload, config_payload, ordinal):
             query.bias_dtype,
             has_alpha=has_alpha,
             use_dsmem=config.tc_gemv_dsmem,
+            tile_n=8 if config.backend == "tc_n8" else 16,
         )
     else:
         from ._kernel import compile_projection
 
+        cols_per_cta = (
+            2 if config.backend == "simt_n2" else 4 if config.backend == "simt_n4" else 1
+        )
+        proj_backend = (
+            "simt" if config.backend in ("simt_n2", "simt_n4") else config.backend
+        )
         launcher = compile_projection(
             ordinal,
-            config.backend,
+            proj_backend,
             config.rows_per_tile,
             query.out_features,
             query.in_features,
@@ -132,6 +203,7 @@ def compile_gemv(query_payload, config_payload, ordinal):
             query.bias_dtype,
             config.block_threads,
             has_alpha=has_alpha,
+            cols_per_cta=cols_per_cta,
         )
     return {"gemv": launcher}
 
@@ -424,30 +496,89 @@ def plan(query: GemvQuery, *, invocation=FrozenMapping(), override=None) -> Plan
 
     def memory(config, device):
         TUNING.validate_config(query, config, device)
-        if config.backend == "tc" and config.split_k > 1:
+        if config.backend in ("tc", "tc_n8") and config.split_k > 1:
             from b12x._lib.scratch import scratch_buffer_spec
             from ._tensor_core import tc_gemv_auto_dsmem, tc_splitk_workspace_bytes
 
+            tile_n = 8 if config.backend == "tc_n8" else 16
             use_dsmem = (
-                config.tc_gemv_dsmem
-                if config.tc_gemv_dsmem is not None
-                else tc_gemv_auto_dsmem(
-                    device.ordinal,
-                    query.max_rows,
-                    config.split_k,
-                    query.out_features,
-                    query.in_features,
+                False
+                if tile_n != 16
+                else (
+                    config.tc_gemv_dsmem
+                    if config.tc_gemv_dsmem is not None
+                    else tc_gemv_auto_dsmem(
+                        device.ordinal,
+                        query.max_rows,
+                        config.split_k,
+                        query.out_features,
+                        query.in_features,
+                    )
                 )
             )
             if use_dsmem:
                 return MemoryRequirements()
             total = tc_splitk_workspace_bytes(
-                query.max_rows, query.out_features, config.split_k
+                query.max_rows, query.out_features, config.split_k, tile_n=tile_n
             )
             return MemoryRequirements(
                 scratch=(
                     scratch_buffer_spec(
                         "bf16_gemv.tc_splitk",
+                        nbytes=total,
+                        device=torch.device("cuda", device.ordinal),
+                    ),
+                ),
+            )
+        if config.backend in ("tc_streamk", "tc_streamk_n16"):
+            from b12x._lib.scratch import scratch_buffer_spec
+            from ._tensor_core import tc_streamk_workspace_bytes
+
+            tile_n = 16 if config.backend == "tc_streamk_n16" else 8
+            num_ctas = config.split_k * _device_sm_count(device, device.ordinal)
+            total = tc_streamk_workspace_bytes(
+                query.max_rows,
+                query.out_features,
+                query.in_features,
+                num_ctas,
+                tile_n=tile_n,
+            )
+            if not total:
+                return MemoryRequirements()
+            return MemoryRequirements(
+                scratch=(
+                    scratch_buffer_spec(
+                        "bf16_gemv.tc_streamk",
+                        nbytes=total,
+                        device=torch.device("cuda", device.ordinal),
+                    ),
+                ),
+            )
+        if config.backend in ("simt_streamk", "simt_streamk_n2", "simt_streamk_n4"):
+            from b12x._lib.scratch import scratch_buffer_spec
+            from ._kernel import bf16_simt_streamk_workspace_bytes
+
+            cols_per_tile = (
+                2
+                if config.backend == "simt_streamk_n2"
+                else 4
+                if config.backend == "simt_streamk_n4"
+                else 1
+            )
+            num_ctas = config.split_k * _device_sm_count(device, device.ordinal)
+            total = bf16_simt_streamk_workspace_bytes(
+                config.rows_per_tile,
+                query.out_features,
+                query.in_features,
+                num_ctas,
+                cols_per_tile=cols_per_tile,
+            )
+            if not total:
+                return MemoryRequirements()
+            return MemoryRequirements(
+                scratch=(
+                    scratch_buffer_spec(
+                        "bf16_gemv.simt_streamk",
                         nbytes=total,
                         device=torch.device("cuda", device.ordinal),
                     ),
@@ -471,7 +602,7 @@ def plan(query: GemvQuery, *, invocation=FrozenMapping(), override=None) -> Plan
         required_workspace = 0
         persistent_flags_bytes = 0
         if (
-            selection.config.backend == "tc"
+            selection.config.backend in ("tc", "tc_n8")
             and selection.config.split_k > 1
             and not getattr(programs["gemv"], "use_dsmem", False)
         ):
@@ -481,17 +612,92 @@ def plan(query: GemvQuery, *, invocation=FrozenMapping(), override=None) -> Plan
                 tc_splitk_workspace_bytes,
             )
 
+            tile_n = 8 if selection.config.backend == "tc_n8" else 16
             tc_split_k = int(selection.config.split_k)
             required_workspace = tc_splitk_workspace_bytes(
-                query.max_rows, query.out_features, tc_split_k
+                query.max_rows, query.out_features, tc_split_k, tile_n=tile_n
             )
             persistent_flags_bytes = max(
                 128,
                 align_up(
-                    tc_splitk_flags_bytes(query.out_features, tc_split_k),
+                    tc_splitk_flags_bytes(
+                        query.out_features, tc_split_k, tile_n=tile_n
+                    ),
                     SCRATCH_ALIGN_BYTES,
                 ),
             )
+        elif selection.config.backend in ("tc_streamk", "tc_streamk_n16"):
+            from b12x._lib.scratch_layout import SCRATCH_ALIGN_BYTES, align_up
+            from ._tensor_core import (
+                tc_streamk_flags_bytes,
+                tc_streamk_workspace_bytes,
+            )
+
+            tile_n = 16 if selection.config.backend == "tc_streamk_n16" else 8
+            num_ctas = selection.config.split_k * _device_sm_count(
+                device, device.ordinal
+            )
+            required_workspace = tc_streamk_workspace_bytes(
+                query.max_rows,
+                query.out_features,
+                query.in_features,
+                num_ctas,
+                tile_n=tile_n,
+            )
+            if required_workspace:
+                persistent_flags_bytes = max(
+                    128,
+                    align_up(
+                        tc_streamk_flags_bytes(
+                            query.out_features,
+                            query.in_features,
+                            num_ctas,
+                            tile_n=tile_n,
+                        ),
+                        SCRATCH_ALIGN_BYTES,
+                    ),
+                )
+        elif selection.config.backend in (
+            "simt_streamk",
+            "simt_streamk_n2",
+            "simt_streamk_n4",
+        ):
+            from b12x._lib.scratch_layout import SCRATCH_ALIGN_BYTES, align_up
+            from ._kernel import (
+                bf16_simt_streamk_flags_bytes,
+                bf16_simt_streamk_workspace_bytes,
+            )
+
+            cols_per_tile = (
+                2
+                if selection.config.backend == "simt_streamk_n2"
+                else 4
+                if selection.config.backend == "simt_streamk_n4"
+                else 1
+            )
+            num_ctas = selection.config.split_k * _device_sm_count(
+                device, device.ordinal
+            )
+            required_workspace = bf16_simt_streamk_workspace_bytes(
+                selection.config.rows_per_tile,
+                query.out_features,
+                query.in_features,
+                num_ctas,
+                cols_per_tile=cols_per_tile,
+            )
+            if required_workspace:
+                persistent_flags_bytes = max(
+                    128,
+                    align_up(
+                        bf16_simt_streamk_flags_bytes(
+                            query.out_features,
+                            query.in_features,
+                            num_ctas,
+                            cols_per_tile=cols_per_tile,
+                        ),
+                        SCRATCH_ALIGN_BYTES,
+                    ),
+                )
         return attach_programs(
             _GemvExecutionState(
                 query,

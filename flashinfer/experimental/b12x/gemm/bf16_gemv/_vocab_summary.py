@@ -67,6 +67,7 @@ from b12x._lib.intrinsics.memory import (
 )
 from b12x._lib.intrinsics.mma import bf16_mma_m16n8k16_f32
 from b12x._lib.program_cache import program_cache
+from b12x._lib.sm80_pipeline import target_arch_major_minor, target_is_pre_hopper
 from b12x._lib.utils.device import current_cuda_stream
 from b12x._lib.utils.pointers import make_ptr
 
@@ -698,7 +699,11 @@ class TensorCoreVocabSummarySmallMKernel:
 
         # Each CTA streams disjoint weight rows once while all CTAs reuse x and
         # Stage-2 reads the L2-resident tile summaries; mark weight loads evict-first.
-        use_v8_evict = cutlass.const_expr(self.chunk_k == 64 and self.weight_aligned_32)
+        use_v8_evict = cutlass.const_expr(
+            target_arch_major_minor()[0] >= 10
+            and self.chunk_k == 64
+            and self.weight_aligned_32
+        )
         if cutlass.const_expr(not use_v8_evict):
             w_policy = create_l2_evict_first_policy()
 
@@ -3144,7 +3149,12 @@ def bf16_gemv_vocab_summary_stage1(
         if (write_logits and logits_out is not None)
         else "bfloat16"
     )
-    if bucket > _SMALL_M_THRESHOLD and k % 64 == 0:
+    if (
+        bucket > _SMALL_M_THRESHOLD
+        and k % 64 == 0
+        and not target_is_pre_hopper()
+        and torch.cuda.get_device_capability(x.device)[0] >= 9
+    ):
         tma_tile_m = 64 if bucket <= 64 else 128
         launcher = _compile_vocab_summary_stage1_tma(
             int(x.device.index or 0),

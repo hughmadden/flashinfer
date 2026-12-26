@@ -1639,6 +1639,10 @@ def test_candidate_recovery_keeps_other_failures_fatal(tmp_path, monkeypatch, fa
         req = replace(req, prepare_call=lambda state: PreparedCall(run=fail))
     with session(tmp_path) as engine:
         if failure == "sync":
+            from b12x.preparation import types
+
+            # Isolate process-terminal state on this synthetic device.
+            monkeypatch.setattr(types, "_DRAIN_QUARANTINE", [])
             monkeypatch.setattr(engine, "_synchronize", cleanup_failure)
         with pytest.raises(
             RuntimeError,

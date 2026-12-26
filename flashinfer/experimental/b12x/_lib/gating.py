@@ -31,6 +31,11 @@ def is_b12x(device=None) -> bool:
     return cap is not None and cap[0] == 12 and cap[1] in (0, 1)
 
 
+def is_sm89(device=None) -> bool:
+    """Ada is an explicit per-operation opt-in, not a Blackwell device."""
+    return get_compute_capability(device) == (8, 9)
+
+
 def _version_tuple(text: str) -> tuple[int, ...]:
     return tuple(int(part) for part in re.findall(r"\d+", text)[:3])
 
@@ -86,9 +91,11 @@ def _requirement_met(requirement: str) -> bool:
     raise ValueError(f"unknown op requirement {requirement!r}")
 
 
-def default_is_supported(device=None, *, requires: tuple[str, ...] = ()) -> bool:
-    """The standard ``is_supported`` used by ops without extra constraints."""
-    if not is_b12x(device):
+def default_is_supported(
+    device=None, *, requires: tuple[str, ...] = (), allow_sm89: bool = False
+) -> bool:
+    """Only ops with an Ada lowering may opt in to SM89."""
+    if not is_b12x(device) and not (allow_sm89 and is_sm89(device)):
         return False
     if not has_cutlass_dsl():
         return False
@@ -99,6 +106,7 @@ __all__ = [
     "MIN_CUTLASS_DSL",
     "get_compute_capability",
     "is_b12x",
+    "is_sm89",
     "cutlass_dsl_version",
     "has_cutlass_dsl",
     "require_cutlass_dsl",

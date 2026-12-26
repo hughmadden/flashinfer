@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from ..._lib.gating import is_b12x
+from ..._lib.gating import is_b12x, is_sm89
 from .pcie_allreduce import (
     PCIeAllReduce as AllReduce,
 )
@@ -35,6 +35,7 @@ from .pcie_dcp_kv_gather import (
     kv_gather_reference,
 )
 from .pcie_dma import (
+    Hier4x2DmaAllReduce,
     PCIeDmaAllReduce as DmaAllReduce,
     SUPPORTS_DATA_DONE_EVENT,
     SUPPORTS_DIRECT_DST_TARGETS,
@@ -110,14 +111,14 @@ def allocate_shared_buffer(
 
 
 def is_supported(device=None) -> bool:
-    """True on SM120/SM121 with >= 2 visible CUDA devices.
+    """True on SM89/SM120/SM121 with >= 2 visible CUDA devices.
 
     Device programs are compiled and primed by PreparationSession before use;
     no repo-authored C++/CUDA extension or runtime nvcc build is involved.
     """
     import torch
 
-    return is_b12x(device) and torch.cuda.device_count() >= 2
+    return (is_b12x(device) or is_sm89(device)) and torch.cuda.device_count() >= 2
 
 
 __all__ = [
@@ -134,6 +135,7 @@ __all__ = [
     "DmaAllReduce",
     "SUPPORTS_DIRECT_DST_TARGETS",
     "SUPPORTS_DATA_DONE_EVENT",
+    "Hier4x2DmaAllReduce",
     "supports_segmented_all_gather",
     "PCIeTwoShotBF16",
     "WireMxfp8RSAG",

@@ -11,6 +11,7 @@ _PAYLOAD_READY_TRANSPORTS = frozenset(
     (
         "remote_push_full",
         "remote_push_rsag",
+        "hier4x2_sentinel_rsag",
         "tp8_island2_oneshot",
         "tp8_island2_rsag",
         "tp8_topo224_rsag",

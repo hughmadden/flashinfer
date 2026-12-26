@@ -17,12 +17,16 @@ DEQUANT_BLOCK_R = 4
 DEQUANT_BLOCK_K = 512
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize=["linear_scales"],
+    do_not_specialize_on_alignment=["linear_scales"],
+)
 def _dequantize_mxfp8(
     W,
     S,
     OUT,
     N,
+    linear_scales,
     K: tl.constexpr,
     BLOCK_R: tl.constexpr,
     BLOCK_K: tl.constexpr,
@@ -35,9 +39,16 @@ def _dequantize_mxfp8(
     k0 = tl.program_id(1) * BLOCK_K
     groups = tl.arange(0, BLOCK_K // 32)
     g = k0 // 32 + groups
-    g_mask = g < (K // 32)
+    sf_k: tl.constexpr = K // 32
+    stride_sf_k: tl.constexpr = STRIDE_K // 32
+    g_mask = g < sf_k
+    s_off = tl.where(
+        linear_scales != 0,
+        rows[:, None] * stride_sf_k + g[None, :],
+        _scale_offset(rows[:, None], g[None, :], stride_sf_k),
+    )
     e_u8 = tl.load(
-        S + _scale_offset(rows[:, None], g[None, :], STRIDE_K // 32),
+        S + s_off,
         r_mask[:, None] & g_mask[None, :],
         127,
     ).to(tl.uint32)

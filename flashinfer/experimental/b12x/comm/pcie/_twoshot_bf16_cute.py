@@ -14,6 +14,7 @@ deterministic across runs.
 
 from __future__ import annotations
 
+from b12x._lib.sm80_pipeline import target_is_pre_hopper
 from collections.abc import Callable, Sequence
 
 import cuda.bindings.driver as cuda
@@ -42,7 +43,7 @@ from ._cute_intrinsics import (
     graph_epoch_arrive_serialized,
     ld_relaxed_gpu_u32,
     ld_relaxed_sys_global_v4_u32,
-    pack_f32x2_to_bf16x2,
+    pack_reduced_bf16x2,
     st_relaxed_sys_global_v4_u32,
     sync_threads_after_u32,
     unpack_bf16x2,
@@ -225,7 +226,9 @@ class _TwoShotBf16Launch:
             block=[self._threads, 1, 1],
             max_number_threads=(512, 1, 1),
             min_blocks_per_mp=1,
-            cluster=(8 if self._pairwise else 1, 1, 1),
+            cluster=(
+                None if target_is_pre_hopper() else (8 if self._pairwise else 1, 1, 1)
+            ),
             stream=stream,
         )
 
@@ -334,20 +337,20 @@ class _TwoShotBf16Launch:
     def _store_pack(self, output_address: Int64, accumulator: cute.Tensor) -> None:
         st_global_v4_u32(
             output_address,
-            pack_f32x2_to_bf16x2(accumulator[0], accumulator[1]),
-            pack_f32x2_to_bf16x2(accumulator[2], accumulator[3]),
-            pack_f32x2_to_bf16x2(accumulator[4], accumulator[5]),
-            pack_f32x2_to_bf16x2(accumulator[6], accumulator[7]),
+            pack_reduced_bf16x2(accumulator[0], accumulator[1]),
+            pack_reduced_bf16x2(accumulator[2], accumulator[3]),
+            pack_reduced_bf16x2(accumulator[4], accumulator[5]),
+            pack_reduced_bf16x2(accumulator[6], accumulator[7]),
         )
 
     @cute.jit
     def _store_pack_sys(self, output_address: Int64, accumulator: cute.Tensor) -> None:
         st_relaxed_sys_global_v4_u32(
             output_address,
-            pack_f32x2_to_bf16x2(accumulator[0], accumulator[1]),
-            pack_f32x2_to_bf16x2(accumulator[2], accumulator[3]),
-            pack_f32x2_to_bf16x2(accumulator[4], accumulator[5]),
-            pack_f32x2_to_bf16x2(accumulator[6], accumulator[7]),
+            pack_reduced_bf16x2(accumulator[0], accumulator[1]),
+            pack_reduced_bf16x2(accumulator[2], accumulator[3]),
+            pack_reduced_bf16x2(accumulator[4], accumulator[5]),
+            pack_reduced_bf16x2(accumulator[6], accumulator[7]),
         )
 
     @cute.kernel
@@ -710,7 +713,7 @@ def get_twoshot_bf16_launcher(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             f"comm.pcie.twoshot_bf16.{operation}",
-            6,
+            7,
             cache_key,
         ),
     )
@@ -793,6 +796,11 @@ def get_twoshot_bf16_launcher(
     return attach_programs(run, raw)
 
 
+def _pull_pdl_enabled(use_pdl: bool) -> bool:
+    # The launch attribute and griddepcontrol instructions require SM90+.
+    return bool(use_pdl) and not target_is_pre_hopper()
+
+
 class _TwoShotPullAllReduceLaunch(_TwoShotBf16Launch):
     """Single-launch BF16 all-reduce with one rounding, using remote reads.
 
@@ -846,7 +854,7 @@ class _TwoShotPullAllReduceLaunch(_TwoShotBf16Launch):
                 f"invalid two-shot pull skip_rank {skip_rank} for world size {world_size}"
             )
         self._skip_rank = skip_rank
-        self._pdl = bool(use_pdl)
+        self._pdl = _pull_pdl_enabled(use_pdl)
 
     @cute.jit
     def __call__(
@@ -940,7 +948,7 @@ class _TwoShotPullAllReduceLaunch(_TwoShotBf16Launch):
             block=[self._threads, 1, 1],
             max_number_threads=(512, 1, 1),
             min_blocks_per_mp=1,
-            cluster=(1, 1, 1),
+            cluster=None if target_is_pre_hopper() else (1, 1, 1),
             stream=stream,
             use_pdl=self._pdl,
         )
@@ -1296,7 +1304,7 @@ def _get_twoshot_bf16_allreduce_launcher_cached(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "comm.pcie.twoshot_bf16.all_reduce_pull",
-            10,
+            11,
             cache_key,
         ),
     )
@@ -1408,7 +1416,7 @@ def get_twoshot_bf16_allreduce_launcher(
         device_index,
         bool(has_addend),
         int(skip_rank),
-        bool(use_pdl),
+        _pull_pdl_enabled(use_pdl),
     )
 
 

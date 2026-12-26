@@ -282,6 +282,11 @@ def _should_trim_q(rows: int) -> bool:
     return int(rows) <= _TRIM_Q_MAX_ROWS
 
 
+def _has_pdl_hw(device) -> bool:
+    """Grid dependent control (PDL) requires SM90 or newer."""
+    return torch.cuda.get_device_capability(device)[0] >= 9
+
+
 def supports_reduce_norm(projection, norm) -> bool:
     """Return True if prepared ``gemm.mm`` and ``mla_norm_mxfp8`` states can fuse split-K reduction."""
     p = projection.core.lowering
@@ -334,6 +339,9 @@ def _program(
     split_k_slices = int(split_k_slices)
     skip_q8 = bool(skip_q8)
     trim_q = bool(trim_q)
+    has_pdl_hw = _has_pdl_hw(device_ordinal)
+    pdl = bool(pdl) and has_pdl_hw
+    release = bool(release) and has_pdl_hw
     if split_k_slices not in SUPPORTED_SPLIT_K_SLICES:
         raise ValueError(f"unsupported MLA split-K slice count: {split_k_slices}")
     raise_if_kernel_resolution_frozen(
@@ -426,14 +434,15 @@ def prepare_reduce_norm(
     split_k_slices = int(projection.core.lowering.policy.split_k_slices)
     trim_q = _should_trim_q(spec.rows)
     device = torch.device(projection.core.device)
+    has_pdl_hw = _has_pdl_hw(device)
     effective_swa_slot_dtype = swa_slot_dtype if fuse_swa_write else torch.uint8
     _program(
         device.index,
         spec.rows,
         getattr(torch, spec.query_weight_dtype),
         getattr(torch, spec.kv_weight_dtype),
-        norm.programmatic_serialization,
-        spec.release_dependents,
+        bool(norm.programmatic_serialization) and has_pdl_hw,
+        bool(spec.release_dependents) and has_pdl_hw,
         bool(write_projected),
         bool(write_qbf),
         bool(fuse_kv_rope),
@@ -543,6 +552,9 @@ def reduce_norm_partials(
         swa_slot_capacity = 0
         swa_slot_dtype = scale_mma.dtype
     use_trim_q = _should_trim_q(rows) if trim_q is None else bool(trim_q)
+    has_pdl_hw = _has_pdl_hw(partials.device)
+    effective_pdl = bool(pdl) and has_pdl_hw
+    effective_release = bool(release_dependents) and has_pdl_hw
     angles_arg = partials if angles is None else angles
     total = rows * _TOTAL_FEATURES
     launch = _program(
@@ -550,8 +562,8 @@ def reduce_norm_partials(
         rows,
         qw.dtype,
         kw.dtype,
-        bool(pdl),
-        bool(release_dependents),
+        effective_pdl,
+        effective_release,
         bool(write_projected),
         bool(write_qbf),
         bool(fuse_kv_rope),
@@ -585,8 +597,8 @@ def reduce_norm_partials(
         _KV_FEATURES,
         1e-20,
         1e-4,
-        bool(pdl),
-        bool(release_dependents),
+        effective_pdl,
+        effective_release,
         bool(write_projected),
         bool(write_qbf),
         bool(fuse_kv_rope),
@@ -811,11 +823,12 @@ def _run_impl(
     sfa = dense_scale_view_from_storage(a_scale, rows, columns)
     sfb = dense_scale_view_from_storage(b_scale, _TOTAL_FEATURES, columns)
     split_k_slices = int(projection.core.lowering.policy.split_k_slices)
+    has_pdl_hw = _has_pdl_hw(a.device)
     reduction = _NormalizePartials(
         rows,
         (qw, kw, angles, query_low, kv, encoded, scale_rows, scale_mma),
-        norm.programmatic_serialization,
-        spec.release_dependents,
+        bool(norm.programmatic_serialization) and has_pdl_hw,
+        bool(spec.release_dependents) and has_pdl_hw,
         write_projected,
         write_qbf,
         fuse_kv_rope,

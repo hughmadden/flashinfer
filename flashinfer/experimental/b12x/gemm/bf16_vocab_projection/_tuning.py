@@ -84,6 +84,7 @@ def _default_config(
     device: DeviceIdentity | None,
 ) -> Bf16VocabProjectionConfig:
     supported_device = device is not None and device.compute_capability in {
+        (8, 9),
         (12, 0),
         (12, 1),
     }

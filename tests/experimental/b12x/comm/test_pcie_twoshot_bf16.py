@@ -27,6 +27,7 @@ from b12x.comm.pcie._twoshot_bf16_cute import get_twoshot_bf16_launcher
 from b12x.comm.pcie.pcie_allreduce import PCIeAllReduce
 from b12x.comm.pcie.pcie_twoshot_bf16 import _make_layout, _pad_scalar_peer_ptrs
 from b12x.preparation import CollectiveRequirement, PreparationSession
+from b12x.preparation.types import require_prepared
 
 
 @pytest.mark.parametrize("shape", ((128, 1024), (32, 4096), (16, 8192), (131072,)))
@@ -327,14 +328,16 @@ def _prepare(session, runtime, operation, payload, out, *, transport="push"):
         plan = preparation.plan(query, runtime=runtime)
     name = f"{operation}-{payload.numel()}"
     prime_out = torch.empty_like(payload) if out is None else out
-    if plan.query.surface.startswith("PCIeTwoShotBF16."):
-        prime = lambda state: preparation.prepared_call(
-            state, payload=payload, out=prime_out
-        )
-    else:
+
+    def prime(state):
+        # A collective declaration can select multiple native surfaces. Bind the
+        # state actually selected, not the outer CollectiveQuery.
+        if state.query.surface.startswith("PCIeTwoShotBF16."):
+            return preparation.prepared_call(state, payload=payload, out=prime_out)
         from b12x.comm.pcie._oneshot_preparation import _prepare_plain_call
 
-        prime = lambda state: _prepare_plain_call(state, inp=payload, out=prime_out)
+        return _prepare_plain_call(state, inp=payload, out=prime_out)
+
     session.prepare(
         (
             plan.request(
@@ -564,9 +567,175 @@ def _check_payload_ready(session, manager, rank):
             graph.reset()
 
 
+def _snapshot_epochs(channel, stream, dst):
+    """Copy contiguous pull, tagged and Lamport (generation, arrivals) pairs."""
+    from b12x.comm.pcie._oneshot_cute import _GRAPH_EPOCH_OFFSET
+
+    channel._ipc.cudaMemcpyAsync(
+        dst,
+        channel.signal_ptrs[channel.rank] + _GRAPH_EPOCH_OFFSET,
+        6 * 4,
+        int(stream.cuda_stream),
+    )
+
+
+def _checked_epochs(words, previous=None, advances=1):
+    assert tuple(words[1::2]) == (0, 0, 0)
+    current = tuple(words[::2])
+    if previous is not None:
+        # plain_graph_epoch_arrive skips the final two uint32 generations.
+        pull, tagged, epoch = previous
+        assert current == (pull, tagged, (epoch + advances) % 0xFFFFFFFE)
+    return current
+
+
+def _lamport_epochs(channel, stream, previous=None, advances=1):
+    words = (ctypes.c_uint32 * 6)()
+    _snapshot_epochs(channel, stream, ctypes.addressof(words))
+    stream.synchronize()
+    return _checked_epochs(words, previous, advances)
+
+
+def _seed_lamport_wrap(channel, stream, epochs, step):
+    """Wrap on producer 1, then 2, then 3 without repeating a slot."""
+    from b12x.comm.pcie._oneshot_cute import _LAMPORT_GRAPH_EPOCH_OFFSET
+
+    if step >= 3:
+        return epochs
+    epoch = ctypes.c_uint32(0xFFFFFFFD - step)
+    if step:
+        assert epoch.value % 2 == epochs[-1] % 2
+    channel._ipc.cudaMemcpyAsync(
+        channel.signal_ptrs[channel.rank] + _LAMPORT_GRAPH_EPOCH_OFFSET,
+        ctypes.addressof(epoch),
+        ctypes.sizeof(epoch),
+        int(stream.cuda_stream),
+    )
+    seeded = _lamport_epochs(channel, stream)
+    assert seeded == (*epochs[:2], epoch.value)
+    return seeded
+
+
+@pytest.mark.parametrize("bias", [0, 1])
+def test_lamport_signal_words_wrap_without_mutating_tagged_generation(bias):
+    # Fixed ABI offsets, not the constants used by the reader/writer.
+    base = 36 * 16
+    words = (ctypes.c_uint32 * (base + 7))()
+    words[base + 1], words[base + 3] = 41, 97
+    channel = SimpleNamespace(
+        signal_ptrs=[0, ctypes.addressof(words)],
+        rank=1,
+        _ipc=SimpleNamespace(
+            cudaMemcpyAsync=lambda dst, src, n, stream: ctypes.memmove(dst, src, n)
+        ),
+    )
+    stream = SimpleNamespace(cuda_stream=0, synchronize=lambda: None)
+    epochs = (41, 97, 0)
+    slot = 1 - bias
+    traces = ((0, 1, 2), (0xFFFFFFFD, 0, 1), (0xFFFFFFFC, 0xFFFFFFFD, 0), (1, 2, 3))
+    for step, trace in enumerate(traces):
+        start = epochs = _seed_lamport_wrap(channel, stream, epochs, step)
+        for observed in trace:
+            assert (epochs[-1] + bias) % 2 == slot
+            slot ^= 1
+            words[base + 5] = observed
+            epochs = _lamport_epochs(channel, stream, epochs)
+            assert epochs == (41, 97, observed)
+        assert _lamport_epochs(channel, stream, start, advances=3) == epochs
+        if step < 3:
+            words[base + 5] = (start[-1] + 3) & 0xFFFFFFFF
+            with pytest.raises(AssertionError):
+                _lamport_epochs(channel, stream, start, advances=3)
+            words[base + 5] = epochs[-1]
+
+
+@pytest.mark.parametrize(
+    "index,value",
+    [
+        (0, 42),
+        (1, 3),
+        (2, 98),
+        (3, 3),
+        (4, 0xFFFFFFFD),
+        (4, 0xFFFFFFFE),
+        (4, 1),
+        (5, 3),
+    ],
+)
+def test_lamport_rejects_neighbor_arrival_and_wrap_mutants(index, value):
+    # Stalled, uint32-wrap and double retirement (e.g. max(4, 2) vs 4*2 CTAs).
+    words = [41, 0, 97, 0, 0, 0]
+    words[index] = value
+    with pytest.raises(AssertionError):
+        _checked_epochs(words, (41, 97, 0xFFFFFFFD))
+
+
+def _grouped_payload(inp, *, input_addend, group_weights, group_ids, group_id_limit):
+    local = torch.zeros_like(input_addend, dtype=torch.float32)
+    for group in range(inp.shape[1]):
+        ids = group_ids[:, group, None]
+        term = torch.where(
+            (ids >= 0) & (ids < group_id_limit), inp[:, group].float(), 0.0
+        )
+        local.add_(term * group_weights[:, group, None])
+    return (local.bfloat16().float() + input_addend.float()).bfloat16()
+
+
+def _payload_reference(local, residual=None):
+    """TP4 sentinel traffic rotates, but FP32 addition always runs 0→3."""
+    values = [torch.empty_like(local) for _ in range(4)]
+    dist.all_gather(values, local)
+    acc = values[0].float()
+    for source in values[1:]:
+        acc.add_(source.float())
+    if residual is not None:
+        return acc + residual  # No BF16 rounding before the FP32 residual.
+    reduced = acc.bfloat16()
+    return reduced.masked_fill_(reduced == 0, 0.0)  # Strip the wire -0.
+
+
+_ORDER_PROBE = (2**25, 1, -(2**25), 1)
+_ROUND_PROBE = (256, 1, 0, 0)
+
+
+def test_payload_source_order_and_residual_bits(monkeypatch):
+    def gather(values, _):
+        for rank, value in enumerate(values):
+            value[:, 0] = _ORDER_PROBE[rank]
+            value[:, 1] = _ROUND_PROBE[rank]
+            value[:, 2:] = -0.0
+
+    monkeypatch.setattr(dist, "all_gather", gather)
+    monkeypatch.setattr(dist, "get_world_size", lambda: 4)
+    monkeypatch.setattr(dist, "get_rank", lambda: 1)
+    inp = torch.empty((4, 8), dtype=torch.bfloat16)
+    # Receiver 1 and shard owner 1 both lose the trailing unit in cyclic order.
+    assert _reference(inp, owner_reduction=False)[1, 0] == 0
+    assert _reference(inp)[1, 0] == 0
+    plain = _payload_reference(inp)
+    assert plain[1].view(torch.int16).tolist() == [0x3F80, 0x4380] + [0] * 6
+    residual = torch.full_like(inp, 0.125, dtype=torch.float32)
+    grouped = _payload_reference(inp, residual)
+    expected = torch.tensor([1.125, 257.125] + [0.125] * 6)
+    assert torch.equal(grouped[1].view(torch.int32), expected.view(torch.int32))
+
+
+def test_grouped_payload_masks_and_rounds_before_and_after_addend():
+    payload = _grouped_payload(
+        torch.tensor(
+            [[[256, 256, 1], [0.5, 0, -1], [99] * 3, [99] * 3]], dtype=torch.bfloat16
+        ),
+        input_addend=torch.tensor([[-256, 1, 0]], dtype=torch.bfloat16),
+        group_weights=torch.tensor([[1.0, 1.0 + 2**-9, 1.0, 1.0]]),
+        group_ids=torch.tensor([[0, 7, -1, 8]]),
+        group_id_limit=8,
+    )
+    expected = torch.tensor([[0, 256, -(2**-9)]], dtype=torch.bfloat16)
+    assert torch.equal(payload.view(torch.int16), expected.view(torch.int16))
+
+
 def _check_payload_protocol_transitions(session, manager, rank):
     from b12x.comm.pcie import _oneshot_preparation as oneshot
-    from b12x.comm.pcie._oneshot_cute import _PLAIN_GRAPH_EPOCH_OFFSET
 
     channel = manager._runtime._prepared_channel_for_stream(None, None)
     cases = []
@@ -592,7 +761,6 @@ def _check_payload_protocol_transitions(session, manager, rank):
             plan = manager.plan(
                 inp, operation="all_reduce_fused_add", residual=residual, **options
             )
-            assert plan.query.call["mode"] == "stage_bf16_sentinel"
             session.prepare(
                 (
                     plan.request(
@@ -622,51 +790,47 @@ def _check_payload_protocol_transitions(session, manager, rank):
         else:
             plan = _prepare(session, manager, "all_reduce", inp, out)
             run = lambda: manager.all_reduce(inp, plan=plan, out=out)
+        state = require_prepared(plan, "comm.pcie", manager.device)
+        assert state.runtime is channel
+        if fused:
+            assert state.query.call["mode"] == "stage_bf16_sentinel"
+        else:
+            assert state.query.call["transport"] == (
+                "remote_push_full" if rows == 1 else "remote_push_rsag"
+            )
         graph = torch.cuda.CUDAGraph()
         with session.capture(), manager.capture(), torch.cuda.graph(graph):
             run()
-        cases.append((graph, inp, out, plan, fused))
+        cases.append((graph, inp, out, fused))
 
     # The payload protocol drains consumed records and can wrap without retaining tags.
-    epoch = ctypes.c_uint32(0xFFFFFFFC)
     stream = torch.cuda.current_stream(manager.device)
-    channel._ipc.cudaMemcpyAsync(
-        channel.signal_ptrs[rank] + _PLAIN_GRAPH_EPOCH_OFFSET,
-        ctypes.addressof(epoch),
-        ctypes.sizeof(epoch),
-        int(stream.cuda_stream),
-    )
-    stream.synchronize()
+    epochs = _lamport_epochs(channel, stream)
     dist.barrier()
     for step in range(8):
-        for graph, inp, out, plan, fused in cases[:: 1 if step % 2 else -1]:
+        epochs = _seed_lamport_wrap(channel, stream, epochs, step)
+        for graph, inp, out, fused in cases[:: 1 if step % 2 else -1]:
             _fill(inp, rank, 500 + step)
             if fused:
                 ids.fill_(-1 if step == 1 else 0)
+                if step == 2:
+                    ids[:, 2].fill_(8)
                 weights.fill_(0.25)
                 addend.fill_(-0.5)
                 residual.fill_(0.125)
-                local = torch.zeros_like(residual)
-                for group in range(3):
-                    local += (
-                        torch.where(
-                            ids[:, group, None] >= 0, inp[:, group].float(), 0.0
-                        )
-                        * weights[:, group, None]
-                    )
-                local = (local.bfloat16().float() + addend.float()).bfloat16()
-                values = [torch.empty_like(local) for _ in range(4)]
-                dist.all_gather(values, local)
-                expected = values[rank].float()
-                for offset in range(1, 4):
-                    expected += values[(rank + offset) % 4].float()
-                expected += residual
+                inp[:, :, :2].zero_()
+                inp[:, 0, 0].fill_(4 * _ORDER_PROBE[rank])
+                inp[:, 0, 1].fill_(4 * _ROUND_PROBE[rank])
+                addend[:, :2].zero_()
+                expected = _payload_reference(
+                    _grouped_payload(inp, **options), residual
+                )
                 actual = residual
             else:
-                expected = _reference(
-                    inp,
-                    owner_reduction=plan.query.call["transport"] == "remote_push_rsag",
-                )
+                # Repeat the order witness across RSAG owners, plus signed zero.
+                inp[:, 0].fill_(_ORDER_PROBE[rank])
+                inp[:, 1].fill_(-0.0)
+                expected = _payload_reference(inp)
                 actual = out
             torch.cuda.synchronize()
             before = _allocation_state(manager.device)
@@ -674,7 +838,9 @@ def _check_payload_protocol_transitions(session, manager, rank):
                 graph.replay()
             torch.cuda.synchronize()
             assert _allocation_state(manager.device) == before
-            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+            epochs = _lamport_epochs(channel, stream, epochs)
+            assert actual.dtype == expected.dtype
+            assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
     for graph, *_ in cases:
         graph.reset()
 
@@ -998,7 +1164,12 @@ def main():
     parser.add_argument("--equal-shards", action="store_true")
     parser.add_argument("--benchmark", action="store_true")
     parser.add_argument("--benchmark-only", action="store_true")
+    parser.add_argument("--payload-transitions-only", action="store_true")
     args = parser.parse_args()
+    if args.payload_transitions_only and (
+        args.alias_only or args.packed_only or args.benchmark or args.benchmark_only
+    ):
+        parser.error("run --payload-transitions-only separately")
     if args.transport == "pull" and not (args.packed_only or args.alias_only):
         parser.error("--transport pull requires --packed-only or --alias-only")
     if (args.exact_inputs or args.equal_shards) and not args.packed_only:
@@ -1054,6 +1225,9 @@ def main():
     manager.prepare_channels(("test:bf16",))
     session = PreparationSession(device=device, autotune=False, compile_workers=1)
     try:
+        if args.payload_transitions_only:
+            _check_payload_protocol_transitions(session, manager, rank)
+            return
         _check_dispatch(
             session,
             manager,

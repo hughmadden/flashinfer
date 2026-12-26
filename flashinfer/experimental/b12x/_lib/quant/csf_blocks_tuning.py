@@ -9,6 +9,7 @@ Routing capacities below 64 retain direct checks; capacities at least sixteen
 times the expert count expand every expert at every effort.
 """
 
+import os
 from dataclasses import asdict, dataclass, field, replace
 
 import torch
@@ -122,8 +123,33 @@ def _is_sm120(device) -> bool:
     return device is not None and getattr(device, "compute_capability", None) == (12, 0)
 
 
+def _is_sm89(device) -> bool:
+    return device is not None and getattr(device, "compute_capability", None) == (8, 9)
+
+
 def _is_sm121(device) -> bool:
     return device is not None and getattr(device, "compute_capability", None) == (12, 1)
+
+
+_VALID_CSF_GROUPS = (1, 2, 4, 8, 16, 32, 64)
+
+
+def sm89_csf_groups_per_task() -> int:
+    """Return the default SM89 CSF `groups_per_task` setting.
+
+    Env override ``B12X_SM89_CSF_GROUPS_PER_TASK`` accepts ``auto`` (default
+    ``16`` with 4 KiB SMEM looped prefetched expansion) or an explicit power of
+    two in ``{1, 2, 4, 8, 16, 32, 64}`` for A/B benchmarking.
+    """
+    raw = os.environ.get("B12X_SM89_CSF_GROUPS_PER_TASK", "").strip().lower()
+    if raw in ("", "auto"):
+        return 16
+    val = int(raw)
+    if val not in _VALID_CSF_GROUPS:
+        raise ValueError(
+            f"B12X_SM89_CSF_GROUPS_PER_TASK must be 'auto' or in {_VALID_CSF_GROUPS}, got {raw!r}"
+        )
+    return val
 
 
 def _active_output_bytes(query: CsfExpansionQuery) -> int:
@@ -140,6 +166,12 @@ def _active_output_bytes(query: CsfExpansionQuery) -> int:
 
 def _default_config(query: CsfExpansionQuery, device) -> CsfExpansionConfig:
     uses_presence = _uses_presence(query)
+    if _is_sm89(device):
+        return CsfExpansionConfig(
+            groups_per_task=sm89_csf_groups_per_task(),
+            shared_exceptions=True,
+            bitmap_routes=uses_presence,
+        )
     is_sm120 = _is_sm120(device)
     if not _is_sm121(device) and not is_sm120:
         return CsfExpansionConfig(

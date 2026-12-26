@@ -22,6 +22,7 @@ from b12x._lib.compile_plan import attach_programs
 from b12x._lib.compiler import KernelCompileSpec, compile as b12x_compile
 from b12x._lib.intrinsics.memory import ld_global_v4_u32, st_global_v4_u32
 from b12x._lib.program_cache import program_cache
+from b12x._lib.sm80_pipeline import target_is_pre_hopper
 from b12x._lib.utils.device import (
     cuda_stream_from_int_or_current,
     cuda_stream_to_int,
@@ -365,7 +366,7 @@ class _TP8RoMix7168Launch:
         ).launch(
             grid=(self._ab + self._rows, 1, 1),
             block=(self._threads, 1, 1),
-            cluster=(1, 1, 1),
+            cluster=None if target_is_pre_hopper() else (1, 1, 1),
             stream=stream,
         )
 
@@ -891,7 +892,7 @@ class _TP8RoNorm3584Launch:
         ).launch(
             grid=(self._ab + self._rows, 1, 1),
             block=(self._threads, 1, 1),
-            cluster=(1, 1, 1),
+            cluster=None if target_is_pre_hopper() else (1, 1, 1),
             stream=stream,
         )
 
@@ -1105,7 +1106,7 @@ class _TP8RoResNorm7168Launch:
         ).launch(
             grid=(self._ab + self._rows, 1, 1),
             block=(self._threads, 1, 1),
-            cluster=(1, 1, 1),
+            cluster=None if target_is_pre_hopper() else (1, 1, 1),
             stream=stream,
         )
 
@@ -1372,7 +1373,7 @@ def get_tp8_ro_mix7168_launcher(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "comm.pcie.tp8_ro_mix7168.bf16",
-            3,
+            4,
             (
                 int(rank),
                 int(rows),
@@ -1529,7 +1530,7 @@ def get_tp8_ro_norm3584_launcher(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "comm.pcie.tp8_ro_norm3584.bf16",
-            3,
+            4,
             (
                 int(rank),
                 int(rows),
@@ -1647,7 +1648,7 @@ def get_tp8_ro_resnorm7168_launcher(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "comm.pcie.tp8_ro_resnorm7168.bf16",
-            3,
+            4,
             (
                 int(rank),
                 int(rows),

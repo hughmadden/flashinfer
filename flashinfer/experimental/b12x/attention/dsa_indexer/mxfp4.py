@@ -22,6 +22,8 @@ from ..._lib.program_cache import program_cache
 from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 from b12x._lib.intrinsics.conversion import (
     cvt_e2m1x8_f32,
+    e2m1x8_to_e4m3x8,
+    fp32x2_to_e2m1x2_sm89,
     pow2_ceil_ue8m0,
     ue8m0_to_output_scale,
 )
@@ -39,6 +41,7 @@ from b12x._lib.intrinsics.memory import (
     st_global_v4_u32,
     u32_as_f32,
 )
+from b12x._lib.intrinsics.mma import mma_m16n8k32_f16_e4m3, mma_m16n8k32_f32_e4m3
 from b12x._lib.intrinsics.atomics import (
     atomic_add_global_i32,
     atomic_add_shared_i32,
@@ -49,12 +52,14 @@ from b12x._lib.intrinsics.atomics import (
 )
 from b12x._lib.intrinsics.sync import threadfence
 from ..._lib.runtime_control import raise_if_kernel_resolution_frozen
+from b12x._lib.sm80_pipeline import target_is_pre_hopper
 from b12x._lib.utils.device import (
     current_cuda_stream,
     effective_cooperative_sms,
     require_min_compute_sms,
 )
 from b12x._lib.utils.pointers import make_ptr
+from ._mxfp4_tuning import SM89_DSA_F16_MMA_ENV, sm89_dsa_f16_mma_enabled
 
 MXFP4_INDEX_PAGE_SIZE = 64
 MXFP4_INDEX_PAGE_BYTES = 64 * 68
@@ -80,6 +85,18 @@ def _flat(ptr: cute.Pointer):
     # All actual accesses are bounded by runtime extents. The large logical
     # extent avoids narrowing pointer arithmetic for high recycled pool pages.
     return cute.make_tensor(ptr, cute.make_layout((Int64(1) << Int64(40),)))
+
+
+@cute.jit
+def _pack_e2m1x8(v0, v1, v2, v3, v4, v5, v6, v7):
+    if cutlass.const_expr(target_is_pre_hopper()):
+        return (
+            fp32x2_to_e2m1x2_sm89(v0, v1)
+            | (fp32x2_to_e2m1x2_sm89(v2, v3) << Uint32(8))
+            | (fp32x2_to_e2m1x2_sm89(v4, v5) << Uint32(16))
+            | (fp32x2_to_e2m1x2_sm89(v6, v7) << Uint32(24))
+        )
+    return cvt_e2m1x8_f32(v0, v1, v2, v3, v4, v5, v6, v7)
 
 
 class _Quantize:
@@ -180,7 +197,7 @@ class _Quantize:
         amax = fmax_f32(amax, Float32(6.0 * 2.0**-126))
         _, sf = pow2_ceil_ue8m0(amax * Float32(1.0 / 6.0))
         inv_sf = ue8m0_to_output_scale(sf)
-        packed = cvt_e2m1x8_f32(
+        packed = _pack_e2m1x8(
             v0 * inv_sf,
             v1 * inv_sf,
             v2 * inv_sf,
@@ -361,7 +378,7 @@ class _QuantizeWithRope:
         amax = fmax_f32(amax, Float32(6.0 * 2.0**-126))
         _, sf = pow2_ceil_ue8m0(amax * Float32(1.0 / 6.0))
         inv_sf = ue8m0_to_output_scale(sf)
-        packed = cvt_e2m1x8_f32(
+        packed = _pack_e2m1x8(
             v0 * inv_sf,
             v1 * inv_sf,
             v2 * inv_sf,
@@ -402,7 +419,110 @@ class _QuantizeWithRope:
 
 
 @dsl_user_op
-def _mxfp4_mma(
+def _ue8m0_byte_to_f32_sm89(byte_u32: Uint32, *, loc=None, ip=None) -> Float32:
+    """Decode UE8M0 byte -> FP32 (0 -> 2^-127, 1..254 -> 2^(b-127), 255 -> NaN)."""
+    return Float32(
+        llvm.inline_asm(
+            T.f32(),
+            [Uint32(byte_u32).ir_value(loc=loc, ip=ip)],
+            """
+            {
+                .reg .pred p_zero, p_nan;
+                .reg .b32 s_bits;
+                shl.b32 s_bits, $1, 23;
+                setp.eq.u32 p_zero, $1, 0;
+                selp.b32 s_bits, 0x00400000, s_bits, p_zero;
+                setp.eq.u32 p_nan, $1, 255;
+                selp.b32 s_bits, 0x7FC00000, s_bits, p_nan;
+                mov.b32 $0, s_bits;
+            }
+            """,
+            "=f,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _ue8m0_pair_to_hi16x2_sm89(
+    byte0_u32: Uint32, byte1_u32: Uint32, *, loc=None, ip=None
+) -> Uint32:
+    """Decode two UE8M0 bytes and pack their exact upper-16 FP32 bits into one Uint32.
+
+    Every UE8M0 FP32 value (0 -> 0x00400000, 1..254 -> b << 23, 255 -> 0x7FC00000)
+    has zero low 16 bits, so packing hi16(b0) in [15:0] and hi16(b1) in [31:16] is
+    bit-exact (0 ULP) while halving SMEM footprint and load bandwidth.
+    """
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [
+                Uint32(byte0_u32).ir_value(loc=loc, ip=ip),
+                Uint32(byte1_u32).ir_value(loc=loc, ip=ip),
+            ],
+            """
+            {
+                .reg .pred p_z0, p_n0, p_z1, p_n1;
+                .reg .b32 s0, s1;
+                shl.b32 s0, $1, 23;
+                setp.eq.u32 p_z0, $1, 0;
+                selp.b32 s0, 0x00400000, s0, p_z0;
+                setp.eq.u32 p_n0, $1, 255;
+                selp.b32 s0, 0x7FC00000, s0, p_n0;
+                shl.b32 s1, $2, 23;
+                setp.eq.u32 p_z1, $2, 0;
+                selp.b32 s1, 0x00400000, s1, p_z1;
+                setp.eq.u32 p_n1, $2, 255;
+                selp.b32 s1, 0x7FC00000, s1, p_n1;
+                prmt.b32 $0, s0, s1, 0x7632;
+            }
+            """,
+            "=r,r,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _unpack_hi16x2_to_f32x2(
+    packed_u32: Uint32, *, loc=None, ip=None
+) -> tuple[Float32, Float32]:
+    """Unpack two exact upper-16 FP32 bit patterns from one Uint32 into two Float32."""
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal([T.f32(), T.f32()]),
+        [Uint32(packed_u32).ir_value(loc=loc, ip=ip)],
+        """
+        {
+            .reg .b32 b0, b1;
+            shl.b32 b0, $2, 16;
+            and.b32 b1, $2, 0xFFFF0000;
+            mov.b32 $0, b0;
+            mov.b32 $1, b1;
+        }
+        """,
+        "=f,=f,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Float32(llvm.extractvalue(T.f32(), res, [0], loc=loc, ip=ip)),
+        Float32(llvm.extractvalue(T.f32(), res, [1], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def _mxfp4_mma_sm120(
     d0,
     d1,
     d2,
@@ -449,6 +569,372 @@ def _mxfp4_mma(
     return tuple(
         Float32(llvm.extractvalue(T.f32(), result, [i], loc=loc, ip=ip))
         for i in range(4)
+    )
+
+
+@cute.jit
+def _sm89_prepare_k_mxfp4(
+    a0_0: Uint32,
+    a1_0: Uint32,
+    a2_0: Uint32,
+    a3_0: Uint32,
+    a0_1: Uint32,
+    a1_1: Uint32,
+    a2_1: Uint32,
+    a3_1: Uint32,
+    sfa: Uint32,
+):
+    """Hoist SM89 K E2M1->E4M3 expansion and UE8M0 scale shuffle/decode once per 16-key tile.
+
+    Returns a flat 24-tuple: 16 E4M3 K registers (4 k-blocks x 4 MMA A regs) followed by
+    8 decoded FP32 K-scale registers ``(sa0_0, sa1_0, ..., sa0_3, sa1_3)``.
+    """
+    a0_0_lo, a0_0_hi = e2m1x8_to_e4m3x8(a0_0)
+    a1_0_lo, a1_0_hi = e2m1x8_to_e4m3x8(a1_0)
+    a2_0_lo, a2_0_hi = e2m1x8_to_e4m3x8(a2_0)
+    a3_0_lo, a3_0_hi = e2m1x8_to_e4m3x8(a3_0)
+    a0_1_lo, a0_1_hi = e2m1x8_to_e4m3x8(a0_1)
+    a1_1_lo, a1_1_hi = e2m1x8_to_e4m3x8(a1_1)
+    a2_1_lo, a2_1_hi = e2m1x8_to_e4m3x8(a2_1)
+    a3_1_lo, a3_1_hi = e2m1x8_to_e4m3x8(a3_1)
+
+    lane = cute.arch.lane_idx()
+    g_base = lane & ~Int32(3)
+    sfa_r0 = cute.arch.shuffle_sync(sfa, g_base)
+    sfa_r1 = cute.arch.shuffle_sync(sfa, g_base | Int32(1))
+
+    sa0_0 = _ue8m0_byte_to_f32_sm89(sfa_r0 & Uint32(0xFF))
+    sa1_0 = _ue8m0_byte_to_f32_sm89(sfa_r1 & Uint32(0xFF))
+    sa0_1 = _ue8m0_byte_to_f32_sm89((sfa_r0 >> Uint32(8)) & Uint32(0xFF))
+    sa1_1 = _ue8m0_byte_to_f32_sm89((sfa_r1 >> Uint32(8)) & Uint32(0xFF))
+    sa0_2 = _ue8m0_byte_to_f32_sm89((sfa_r0 >> Uint32(16)) & Uint32(0xFF))
+    sa1_2 = _ue8m0_byte_to_f32_sm89((sfa_r1 >> Uint32(16)) & Uint32(0xFF))
+    sa0_3 = _ue8m0_byte_to_f32_sm89((sfa_r0 >> Uint32(24)) & Uint32(0xFF))
+    sa1_3 = _ue8m0_byte_to_f32_sm89((sfa_r1 >> Uint32(24)) & Uint32(0xFF))
+
+    return (
+        a0_0_lo,
+        a1_0_lo,
+        a0_0_hi,
+        a1_0_hi,
+        a2_0_lo,
+        a3_0_lo,
+        a2_0_hi,
+        a3_0_hi,
+        a0_1_lo,
+        a1_1_lo,
+        a0_1_hi,
+        a1_1_hi,
+        a2_1_lo,
+        a3_1_lo,
+        a2_1_hi,
+        a3_1_hi,
+        sa0_0,
+        sa1_0,
+        sa0_1,
+        sa1_1,
+        sa0_2,
+        sa1_2,
+        sa0_3,
+        sa1_3,
+    )
+
+
+@cute.jit
+def _sm89_mxfp4_mma_hoisted(
+    d0: Float32,
+    d1: Float32,
+    d2: Float32,
+    d3: Float32,
+    k_e4m3_4: tuple,
+    sa0: Float32,
+    sa1: Float32,
+    b_e4m3_2: tuple,
+    sb0: Float32,
+    sb1: Float32,
+    *,
+    use_f16_mma: cutlass.Constexpr[bool] = True,
+):
+    """Run one hoisted SM89 K32 FP8 MMA step and accumulate UE8M0-scaled products."""
+    ka0, ka1, ka2, ka3 = k_e4m3_4
+    kb0, kb1 = b_e4m3_2
+    if cutlass.const_expr(use_f16_mma):
+        p0, p1, p2, p3 = mma_m16n8k32_f16_e4m3(ka0, ka1, ka2, ka3, kb0, kb1)
+    else:
+        p0, p1, p2, p3 = mma_m16n8k32_f32_e4m3(
+            Float32(0.0),
+            Float32(0.0),
+            Float32(0.0),
+            Float32(0.0),
+            ka0,
+            ka1,
+            ka2,
+            ka3,
+            kb0,
+            kb1,
+        )
+    # Combine UE8M0 power-of-two scales before scaling the MMA dot product, matching
+    # Blackwell's block-scaled MMA so opposite extreme exponents (e.g. 2^127 * 2^-127)
+    # cancel cleanly to 1.0 without intermediate FP32 overflow to Inf/NaN.
+    d0 = d0 + p0 * (sa0 * sb0)
+    d1 = d1 + p1 * (sa0 * sb1)
+    d2 = d2 + p2 * (sa1 * sb0)
+    d3 = d3 + p3 * (sa1 * sb1)
+    return d0, d1, d2, d3
+
+
+@cute.jit
+def _sm89_mxfp4_head_tile_hoisted_k(
+    k0_e4m3: tuple,
+    k1_e4m3: tuple,
+    k2_e4m3: tuple,
+    k3_e4m3: tuple,
+    sa0_0: Float32,
+    sa1_0: Float32,
+    sa0_1: Float32,
+    sa1_1: Float32,
+    sa0_2: Float32,
+    sa1_2: Float32,
+    sa0_3: Float32,
+    sa1_3: Float32,
+    b0_0: Uint32,
+    b1_0: Uint32,
+    b0_1: Uint32,
+    b1_1: Uint32,
+    sfb: Uint32,
+    lane_c: Int32,
+    *,
+    use_f16_mma: cutlass.Constexpr[bool] = True,
+):
+    """Score one 8-head tile using hoisted K E4M3 + K scales and packed Q + Q scales."""
+    sfb_c0 = cute.arch.shuffle_sync(sfb, lane_c * Int32(8))
+    sfb_c1 = cute.arch.shuffle_sync(sfb, lane_c * Int32(8) + Int32(4))
+
+    b0_lo, b0_hi = e2m1x8_to_e4m3x8(b0_0)
+    sb0_0 = _ue8m0_byte_to_f32_sm89(sfb_c0 & Uint32(0xFF))
+    sb1_0 = _ue8m0_byte_to_f32_sm89(sfb_c1 & Uint32(0xFF))
+    d0, d1, d2, d3 = _sm89_mxfp4_mma_hoisted(
+        Float32(0.0),
+        Float32(0.0),
+        Float32(0.0),
+        Float32(0.0),
+        k0_e4m3,
+        sa0_0,
+        sa1_0,
+        (b0_lo, b0_hi),
+        sb0_0,
+        sb1_0,
+        use_f16_mma=use_f16_mma,
+    )
+
+    b1_lo, b1_hi = e2m1x8_to_e4m3x8(b1_0)
+    sb0_1 = _ue8m0_byte_to_f32_sm89((sfb_c0 >> Uint32(8)) & Uint32(0xFF))
+    sb1_1 = _ue8m0_byte_to_f32_sm89((sfb_c1 >> Uint32(8)) & Uint32(0xFF))
+    d0, d1, d2, d3 = _sm89_mxfp4_mma_hoisted(
+        d0,
+        d1,
+        d2,
+        d3,
+        k1_e4m3,
+        sa0_1,
+        sa1_1,
+        (b1_lo, b1_hi),
+        sb0_1,
+        sb1_1,
+        use_f16_mma=use_f16_mma,
+    )
+
+    b2_lo, b2_hi = e2m1x8_to_e4m3x8(b0_1)
+    sb0_2 = _ue8m0_byte_to_f32_sm89((sfb_c0 >> Uint32(16)) & Uint32(0xFF))
+    sb1_2 = _ue8m0_byte_to_f32_sm89((sfb_c1 >> Uint32(16)) & Uint32(0xFF))
+    d0, d1, d2, d3 = _sm89_mxfp4_mma_hoisted(
+        d0,
+        d1,
+        d2,
+        d3,
+        k2_e4m3,
+        sa0_2,
+        sa1_2,
+        (b2_lo, b2_hi),
+        sb0_2,
+        sb1_2,
+        use_f16_mma=use_f16_mma,
+    )
+
+    b3_lo, b3_hi = e2m1x8_to_e4m3x8(b1_1)
+    sb0_3 = _ue8m0_byte_to_f32_sm89((sfb_c0 >> Uint32(24)) & Uint32(0xFF))
+    sb1_3 = _ue8m0_byte_to_f32_sm89((sfb_c1 >> Uint32(24)) & Uint32(0xFF))
+    d0, d1, d2, d3 = _sm89_mxfp4_mma_hoisted(
+        d0,
+        d1,
+        d2,
+        d3,
+        k3_e4m3,
+        sa0_3,
+        sa1_3,
+        (b3_lo, b3_hi),
+        sb0_3,
+        sb1_3,
+        use_f16_mma=use_f16_mma,
+    )
+    return d0, d1, d2, d3
+
+
+@cute.jit
+def _mxfp4_mma_sm89(
+    d0: Float32,
+    d1: Float32,
+    d2: Float32,
+    d3: Float32,
+    a0: Uint32,
+    a1: Uint32,
+    a2: Uint32,
+    a3: Uint32,
+    b0: Uint32,
+    b1: Uint32,
+    sfa: Uint32,
+    sfb: Uint32,
+    *,
+    scale_byte_id: cutlass.Constexpr = 0,
+    use_f16_mma: cutlass.Constexpr[bool | None] = None,
+):
+    """SM89 E2M1xE2M1 m16n8k64 via 2x FP8 m16n8k32 MMA + UE8M0 scaling.
+
+    Each E2M1 value is an exact multiple of 0.5 in [-6, 6], so every product is
+    an integer multiple of 0.25 in [-36, 36] and any 32-term sum lies in
+    [-1152, 1152] (never overflowing FP16's 65,504 max and bit-exact in FP16 for
+    |sum| <= 256). When ``use_f16_mma`` is enabled (default ON via
+    ``B12X_SM89_DSA_F16_MMA=1``), runs full-rate FP16-accum ``mma.m16n8k32.f16.e4m3``
+    (2x Tensor Core throughput); ``=0`` reverts to exact FP32 accumulation.
+    """
+    eff_f16 = (
+        sm89_dsa_f16_mma_enabled() if use_f16_mma is None else bool(use_f16_mma)
+    )
+    a0_lo, a0_hi = e2m1x8_to_e4m3x8(a0)
+    a1_lo, a1_hi = e2m1x8_to_e4m3x8(a1)
+    b0_lo, b0_hi = e2m1x8_to_e4m3x8(b0)
+    if cutlass.const_expr(eff_f16):
+        p0, p1, p2, p3 = mma_m16n8k32_f16_e4m3(
+            a0_lo,
+            a1_lo,
+            a0_hi,
+            a1_hi,
+            b0_lo,
+            b0_hi,
+        )
+    else:
+        p0, p1, p2, p3 = mma_m16n8k32_f32_e4m3(
+            Float32(0.0),
+            Float32(0.0),
+            Float32(0.0),
+            Float32(0.0),
+            a0_lo,
+            a1_lo,
+            a0_hi,
+            a1_hi,
+            b0_lo,
+            b0_hi,
+        )
+
+    a2_lo, a2_hi = e2m1x8_to_e4m3x8(a2)
+    a3_lo, a3_hi = e2m1x8_to_e4m3x8(a3)
+    b1_lo, b1_hi = e2m1x8_to_e4m3x8(b1)
+    if cutlass.const_expr(eff_f16):
+        q0, q1, q2, q3 = mma_m16n8k32_f16_e4m3(
+            a2_lo,
+            a3_lo,
+            a2_hi,
+            a3_hi,
+            b1_lo,
+            b1_hi,
+        )
+    else:
+        q0, q1, q2, q3 = mma_m16n8k32_f32_e4m3(
+            Float32(0.0),
+            Float32(0.0),
+            Float32(0.0),
+            Float32(0.0),
+            a2_lo,
+            a3_lo,
+            a2_hi,
+            a3_hi,
+            b1_lo,
+            b1_hi,
+        )
+
+    lane = cute.arch.lane_idx()
+    g_base = lane & ~Int32(3)
+    c = lane & Int32(3)
+    sfa_r0 = cute.arch.shuffle_sync(sfa, g_base)
+    sfa_r1 = cute.arch.shuffle_sync(sfa, g_base | Int32(1))
+    sfb_c0 = cute.arch.shuffle_sync(sfb, c * Int32(8))
+    sfb_c1 = cute.arch.shuffle_sync(sfb, c * Int32(8) + Int32(4))
+
+    shift0 = Uint32(scale_byte_id * 8)
+    shift1 = Uint32((scale_byte_id + 1) * 8)
+    sa0_0 = _ue8m0_byte_to_f32_sm89((sfa_r0 >> shift0) & Uint32(0xFF))
+    sa1_0 = _ue8m0_byte_to_f32_sm89((sfa_r1 >> shift0) & Uint32(0xFF))
+    sb0_0 = _ue8m0_byte_to_f32_sm89((sfb_c0 >> shift0) & Uint32(0xFF))
+    sb1_0 = _ue8m0_byte_to_f32_sm89((sfb_c1 >> shift0) & Uint32(0xFF))
+    sa0_1 = _ue8m0_byte_to_f32_sm89((sfa_r0 >> shift1) & Uint32(0xFF))
+    sa1_1 = _ue8m0_byte_to_f32_sm89((sfa_r1 >> shift1) & Uint32(0xFF))
+    sb0_1 = _ue8m0_byte_to_f32_sm89((sfb_c0 >> shift1) & Uint32(0xFF))
+    sb1_1 = _ue8m0_byte_to_f32_sm89((sfb_c1 >> shift1) & Uint32(0xFF))
+
+    d0 = d0 + p0 * (sa0_0 * sb0_0) + q0 * (sa0_1 * sb0_1)
+    d1 = d1 + p1 * (sa0_0 * sb1_0) + q1 * (sa0_1 * sb1_1)
+    d2 = d2 + p2 * (sa1_0 * sb0_0) + q2 * (sa1_1 * sb0_1)
+    d3 = d3 + p3 * (sa1_0 * sb1_0) + q3 * (sa1_1 * sb1_1)
+    return d0, d1, d2, d3
+
+
+@cute.jit
+def _mxfp4_mma(
+    d0,
+    d1,
+    d2,
+    d3,
+    a0,
+    a1,
+    a2,
+    a3,
+    b0,
+    b1,
+    sfa,
+    sfb,
+    *,
+    scale_byte_id: cutlass.Constexpr = 0,
+):
+    if cutlass.const_expr(target_is_pre_hopper()):
+        return _mxfp4_mma_sm89(
+            d0,
+            d1,
+            d2,
+            d3,
+            a0,
+            a1,
+            a2,
+            a3,
+            b0,
+            b1,
+            sfa,
+            sfb,
+            scale_byte_id=scale_byte_id,
+        )
+    return _mxfp4_mma_sm120(
+        d0,
+        d1,
+        d2,
+        d3,
+        a0,
+        a1,
+        a2,
+        a3,
+        b0,
+        b1,
+        sfa,
+        sfb,
+        scale_byte_id=scale_byte_id,
     )
 
 
@@ -601,6 +1087,7 @@ class _TensorCorePagedScore:
         page_size: int,
         *,
         cand_fast_lookup: bool | None = None,
+        sm89_hoist: bool | None = None,
     ):
         self.heads = heads
         self.candidates = candidates
@@ -613,6 +1100,7 @@ class _TensorCorePagedScore:
                 else cand_fast_lookup
             )
         )
+        self.sm89_hoist = sm89_hoist
 
     @cute.jit
     def _load_weight_pairs(self, weights: cute.Tensor, row: Int32):
@@ -1069,6 +1557,65 @@ class _TensorCorePagedScore:
             qb_ptr = get_ptr_as_int64(q, qb + lane_col_bytes)
             qsb_ptr = get_ptr_as_int64(qs, qsb)
         num_weight_pairs = (self.heads + 1) // 2
+        sm89_hoist = (
+            target_is_pre_hopper()
+            if self.sm89_hoist is None
+            else bool(self.sm89_hoist)
+        )
+        sm89_use_f16 = sm89_dsa_f16_mma_enabled() if sm89_hoist else False
+        sm89_k_blocks = None
+        sm89_sa_pairs = None
+        sm89_c = Int32(0)
+        if cutlass.const_expr(sm89_hoist):
+            (
+                sm89_k0_0,
+                sm89_k0_1,
+                sm89_k0_2,
+                sm89_k0_3,
+                sm89_k1_0,
+                sm89_k1_1,
+                sm89_k1_2,
+                sm89_k1_3,
+                sm89_k2_0,
+                sm89_k2_1,
+                sm89_k2_2,
+                sm89_k2_3,
+                sm89_k3_0,
+                sm89_k3_1,
+                sm89_k3_2,
+                sm89_k3_3,
+                sm89_sa0_0,
+                sm89_sa1_0,
+                sm89_sa0_1,
+                sm89_sa1_1,
+                sm89_sa0_2,
+                sm89_sa1_2,
+                sm89_sa0_3,
+                sm89_sa1_3,
+            ) = _sm89_prepare_k_mxfp4(
+                k0_a0,
+                k0_a1,
+                k0_a2,
+                k0_a3,
+                k1_a0,
+                k1_a1,
+                k1_a2,
+                k1_a3,
+                sfa_word,
+            )
+            sm89_k_blocks = (
+                (sm89_k0_0, sm89_k0_1, sm89_k0_2, sm89_k0_3),
+                (sm89_k1_0, sm89_k1_1, sm89_k1_2, sm89_k1_3),
+                (sm89_k2_0, sm89_k2_1, sm89_k2_2, sm89_k2_3),
+                (sm89_k3_0, sm89_k3_1, sm89_k3_2, sm89_k3_3),
+            )
+            sm89_sa_pairs = (
+                (sm89_sa0_0, sm89_sa1_0),
+                (sm89_sa0_1, sm89_sa1_1),
+                (sm89_sa0_2, sm89_sa1_2),
+                (sm89_sa0_3, sm89_sa1_3),
+            )
+            sm89_c = lane & Int32(3)
         for head_tile in cutlass.range_constexpr((self.heads + 7) // 8):
             head = Int32(head_tile * 8) + lane // Int32(4)
             if cutlass.const_expr(q_smem_addr is not None):
@@ -1104,12 +1651,13 @@ class _TensorCorePagedScore:
                             sfb_word = ld_global_nc_u32(qsb_ptr)
                         else:
                             sfb_word = _fused_qword(qs, qsb, aligned_q)
+            if cutlass.const_expr(sm89_hoist):
+                sfb_c0 = cute.arch.shuffle_sync(sfb_word, sm89_c * Int32(8))
+                sfb_c1 = cute.arch.shuffle_sync(
+                    sfb_word, sm89_c * Int32(8) + Int32(4)
+                )
             d0, d1, d2, d3 = Float32(0), Float32(0), Float32(0), Float32(0)
             for kstep in cutlass.range_constexpr(2):
-                if cutlass.const_expr(kstep == 0):
-                    a0, a1, a2, a3 = k0_a0, k0_a1, k0_a2, k0_a3
-                else:
-                    a0, a1, a2, a3 = k1_a0, k1_a1, k1_a2, k1_a3
                 if cutlass.const_expr(q_smem_addr is not None):
                     if cutlass.const_expr(kstep == 0):
                         b0, b1 = b0_0, b1_0
@@ -1144,27 +1692,69 @@ class _TensorCorePagedScore:
                                 b1 = _fused_qword(
                                     q, qb + byte_col + Int64(16), aligned_q
                                 )
-                if cutlass.const_expr(hardware_scale_select):
-                    sfa = sfa_word
-                    sfb = sfb_word
+                if cutlass.const_expr(sm89_hoist):
+                    k_idx0 = kstep * 2
+                    k_idx1 = kstep * 2 + 1
+                    shift0 = Uint32(k_idx0 * 8)
+                    shift1 = Uint32(k_idx1 * 8)
+                    b0_lo, b0_hi = e2m1x8_to_e4m3x8(b0)
+                    sb0_0 = _ue8m0_byte_to_f32_sm89((sfb_c0 >> shift0) & Uint32(0xFF))
+                    sb1_0 = _ue8m0_byte_to_f32_sm89((sfb_c1 >> shift0) & Uint32(0xFF))
+                    d0, d1, d2, d3 = _sm89_mxfp4_mma_hoisted(
+                        d0,
+                        d1,
+                        d2,
+                        d3,
+                        sm89_k_blocks[k_idx0],
+                        sm89_sa_pairs[k_idx0][0],
+                        sm89_sa_pairs[k_idx0][1],
+                        (b0_lo, b0_hi),
+                        sb0_0,
+                        sb1_0,
+                        use_f16_mma=sm89_use_f16,
+                    )
+                    b1_lo, b1_hi = e2m1x8_to_e4m3x8(b1)
+                    sb0_1 = _ue8m0_byte_to_f32_sm89((sfb_c0 >> shift1) & Uint32(0xFF))
+                    sb1_1 = _ue8m0_byte_to_f32_sm89((sfb_c1 >> shift1) & Uint32(0xFF))
+                    d0, d1, d2, d3 = _sm89_mxfp4_mma_hoisted(
+                        d0,
+                        d1,
+                        d2,
+                        d3,
+                        sm89_k_blocks[k_idx1],
+                        sm89_sa_pairs[k_idx1][0],
+                        sm89_sa_pairs[k_idx1][1],
+                        (b1_lo, b1_hi),
+                        sb0_1,
+                        sb1_1,
+                        use_f16_mma=sm89_use_f16,
+                    )
                 else:
-                    sfa = (sfa_word >> Uint32(kstep * 16)) & Uint32(65535)
-                    sfb = (sfb_word >> Uint32(kstep * 16)) & Uint32(65535)
-                d0, d1, d2, d3 = _mxfp4_mma(
-                    d0,
-                    d1,
-                    d2,
-                    d3,
-                    a0,
-                    a1,
-                    a2,
-                    a3,
-                    b0,
-                    b1,
-                    sfa,
-                    sfb,
-                    scale_byte_id=kstep * 2 if hardware_scale_select else 0,
-                )
+                    if cutlass.const_expr(kstep == 0):
+                        a0, a1, a2, a3 = k0_a0, k0_a1, k0_a2, k0_a3
+                    else:
+                        a0, a1, a2, a3 = k1_a0, k1_a1, k1_a2, k1_a3
+                    if cutlass.const_expr(hardware_scale_select):
+                        sfa = sfa_word
+                        sfb = sfb_word
+                    else:
+                        sfa = (sfa_word >> Uint32(kstep * 16)) & Uint32(65535)
+                        sfb = (sfb_word >> Uint32(kstep * 16)) & Uint32(65535)
+                    d0, d1, d2, d3 = _mxfp4_mma(
+                        d0,
+                        d1,
+                        d2,
+                        d3,
+                        a0,
+                        a1,
+                        a2,
+                        a3,
+                        b0,
+                        b1,
+                        sfa,
+                        sfb,
+                        scale_byte_id=kstep * 2 if hardware_scale_select else 0,
+                    )
             if cutlass.const_expr(weight_pairs is not None):
                 weight_word = cute.arch.shuffle_sync(
                     weight_pairs, Int32(head_tile * 4) + lane % Int32(4)
@@ -1521,7 +2111,8 @@ class _FusedStateReset:
 
     @cute.kernel
     def kernel(self, state: cute.Tensor, live_rows: Int32, groups: Int32):
-        cute.arch.griddepcontrol_launch_dependents()
+        if cutlass.const_expr(not target_is_pre_hopper()):
+            cute.arch.griddepcontrol_launch_dependents()
         tx, _, _ = cute.arch.thread_idx()
         bx, _, _ = cute.arch.block_idx()
         word = Int32(bx) * Int32(1024) + Int32(tx) * Int32(4)
@@ -1863,6 +2454,11 @@ def prepare_fused_mxfp4(
         tuple(
             (tuple(t.shape), tuple(t.stride()), str(t.dtype))
             for t in (*tensors, active_width, candidate_indices)
+        ),
+        *(
+            ("sm89_fast_v1", sm89_dsa_f16_mma_enabled())
+            if target_is_pre_hopper()
+            else ()
         ),
     )
     with torch.cuda.device(device):
@@ -2269,7 +2865,7 @@ def _fused_pack_bf16_pair(lo, hi, *, loc=None, ip=None):
 
 
 @dsl_user_op
-def _fused_bf16_pair_accumulate(total, packed, *, loc=None, ip=None):
+def _fused_bf16_pair_accumulate_sm120(total, packed, *, loc=None, ip=None):
     result = llvm.inline_asm(
         T.f32(),
         [
@@ -2294,7 +2890,44 @@ def _fused_bf16_pair_accumulate(total, packed, *, loc=None, ip=None):
 
 
 @dsl_user_op
-def _fused_bf16_products_packed(d0, d1, w0, w1, *, fused_relu=False, loc=None, ip=None):
+def _fused_bf16_pair_accumulate_sm89(total, packed, *, loc=None, ip=None):
+    result = llvm.inline_asm(
+        T.f32(),
+        [
+            Float32(total).ir_value(loc=loc, ip=ip),
+            Uint32(packed).ir_value(loc=loc, ip=ip),
+        ],
+        """{
+        .reg .b32 lo_u, hi_u;
+        .reg .f32 lo_f, hi_f, partial;
+        shl.b32 lo_u, $2, 16;
+        and.b32 hi_u, $2, 0xFFFF0000;
+        mov.b32 lo_f, lo_u;
+        mov.b32 hi_f, hi_u;
+        add.rn.f32 partial, lo_f, $1;
+        add.rn.f32 $0, hi_f, partial;
+        }""",
+        "=f,f,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return Float32(result)
+
+
+@cute.jit
+def _fused_bf16_pair_accumulate(total, packed):
+    if cutlass.const_expr(target_is_pre_hopper()):
+        return _fused_bf16_pair_accumulate_sm89(total, packed)
+    return _fused_bf16_pair_accumulate_sm120(total, packed)
+
+
+@dsl_user_op
+def _fused_bf16_products_packed_sm120(
+    d0, d1, w0, w1, *, fused_relu=False, loc=None, ip=None
+):
     operands = [Float32(v).ir_value(loc=loc, ip=ip) for v in (d0, d1)]
     operands.extend(
         llvm.bitcast(T.i16(), v.ir_value(loc=loc, ip=ip), loc=loc, ip=ip)
@@ -2328,7 +2961,57 @@ def _fused_bf16_products_packed(d0, d1, w0, w1, *, fused_relu=False, loc=None, i
 
 
 @dsl_user_op
-def _fused_bf16_products_word(d0, d1, weights, *, fused_relu=False, loc=None, ip=None):
+def _fused_bf16_products_packed_sm89(d0, d1, w0, w1, *, loc=None, ip=None):
+    operands = [Float32(v).ir_value(loc=loc, ip=ip) for v in (d0, d1)]
+    operands.extend(
+        llvm.bitcast(T.i16(), v.ir_value(loc=loc, ip=ip), loc=loc, ip=ip)
+        for v in (w0, w1)
+    )
+    result = llvm.inline_asm(
+        T.i32(),
+        operands,
+        """{
+        .reg .b32 dots, d0_u, d1_u, weights, w0_u, w1_u;
+        .reg .f32 f0, f1, wf0, wf1, p0, p1;
+        cvt.rn.bf16x2.f32 dots, $2, $1;
+        shl.b32 d0_u, dots, 16;
+        and.b32 d1_u, dots, 0xFFFF0000;
+        mov.b32 f0, d0_u;
+        mov.b32 f1, d1_u;
+        max.f32 f0, f0, 0f00000000;
+        max.f32 f1, f1, 0f00000000;
+        mov.b32 weights, {$3, $4};
+        shl.b32 w0_u, weights, 16;
+        and.b32 w1_u, weights, 0xFFFF0000;
+        mov.b32 wf0, w0_u;
+        mov.b32 wf1, w1_u;
+        mul.rn.f32 p0, f0, wf0;
+        mul.rn.f32 p1, f1, wf1;
+        cvt.rn.bf16x2.f32 $0, p1, p0;
+        }""",
+        "=r,f,f,h,h",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return Uint32(result)
+
+
+@cute.jit
+def _fused_bf16_products_packed(
+    d0, d1, w0, w1, *, fused_relu: cutlass.Constexpr = False
+):
+    if cutlass.const_expr(target_is_pre_hopper()):
+        return _fused_bf16_products_packed_sm89(d0, d1, w0, w1)
+    return _fused_bf16_products_packed_sm120(d0, d1, w0, w1, fused_relu=fused_relu)
+
+
+@dsl_user_op
+def _fused_bf16_products_word_sm120(
+    d0, d1, weights, *, fused_relu=False, loc=None, ip=None
+):
     operands = [Float32(v).ir_value(loc=loc, ip=ip) for v in (d0, d1)]
     operands.append(Uint32(weights).ir_value(loc=loc, ip=ip))
     conversion = (
@@ -2355,6 +3038,50 @@ def _fused_bf16_products_word(d0, d1, weights, *, fused_relu=False, loc=None, ip
         ip=ip,
     )
     return Uint32(result)
+
+
+@dsl_user_op
+def _fused_bf16_products_word_sm89(d0, d1, weights, *, loc=None, ip=None):
+    operands = [Float32(v).ir_value(loc=loc, ip=ip) for v in (d0, d1)]
+    operands.append(Uint32(weights).ir_value(loc=loc, ip=ip))
+    result = llvm.inline_asm(
+        T.i32(),
+        operands,
+        """{
+        .reg .b32 dots, d0_u, d1_u, w0_u, w1_u;
+        .reg .f32 f0, f1, wf0, wf1, p0, p1;
+        cvt.rn.bf16x2.f32 dots, $2, $1;
+        shl.b32 d0_u, dots, 16;
+        and.b32 d1_u, dots, 0xFFFF0000;
+        mov.b32 f0, d0_u;
+        mov.b32 f1, d1_u;
+        max.f32 f0, f0, 0f00000000;
+        max.f32 f1, f1, 0f00000000;
+        shl.b32 w0_u, $3, 16;
+        and.b32 w1_u, $3, 0xFFFF0000;
+        mov.b32 wf0, w0_u;
+        mov.b32 wf1, w1_u;
+        mul.rn.f32 p0, f0, wf0;
+        mul.rn.f32 p1, f1, wf1;
+        cvt.rn.bf16x2.f32 $0, p1, p0;
+        }""",
+        "=r,f,f,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return Uint32(result)
+
+
+@cute.jit
+def _fused_bf16_products_word(
+    d0, d1, weights, *, fused_relu: cutlass.Constexpr = False
+):
+    if cutlass.const_expr(target_is_pre_hopper()):
+        return _fused_bf16_products_word_sm89(d0, d1, weights)
+    return _fused_bf16_products_word_sm120(d0, d1, weights, fused_relu=fused_relu)
 
 
 @dsl_user_op
@@ -3535,6 +4262,7 @@ def compute_discrete_waterfill_alloc(
 
 
 _MULTIQUERY_MAX_SMEM_BYTES = 101_376
+_SM89_MULTIQUERY_MAX_SMEM_BYTES = 99_328
 _MULTIQUERY_VALID_Q_TILES = (2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16)
 _DEFAULT_DSA_INDEXER_MIN_KEYS_PER_CTA = 512
 _DSA_INDEXER_SMALL_GROUP_EFF_CTA_CAP = 64
@@ -3779,15 +4507,58 @@ def _multiquery_dense_carry_cap_6b_alias(carry_cap_4b: int) -> int:
     return ((int(carry_cap_4b) * 4) // 6) // 8 * 8
 
 
-def _multiquery_dense_carry_cap(
+def _align16(nbytes: int) -> int:
+    return ((int(nbytes) + 15) // 16) * 16
+
+
+def _multiquery_dense_fixed_smem_bytes(
     heads: int,
     q_tile: int,
-    threads: int | None = None,
+    *,
+    weighted_split: bool = False,
+    carry5b: bool = False,
+    preexpand_q: bool = False,
+) -> int:
+    num_ht = (int(heads) + 7) // 8
+    weight_pairs_per_row = (int(heads) + 1) // 2
+    q_words = 256 if preexpand_q else 128
+    qs_words = 16 if preexpand_q else 8
+    scalars_words = (11 + 2 * int(q_tile)) if carry5b else (7 + 2 * int(q_tile))
+    return (
+        _align16(int(q_tile) * num_ht * q_words * 4)
+        + _align16(int(q_tile) * num_ht * qs_words * 4)
+        + _align16(int(q_tile) * weight_pairs_per_row * 4)
+        + _align16(1025 * 2)
+        + _align16(512 * 2)
+        + _align16(scalars_words * 4)
+        + _align16(int(q_tile) * 4)
+        + _align16(int(q_tile) * 4)
+        + (_WEIGHTED_REQ_SMEM_BYTES if weighted_split else 0)
+    )
+
+
+def _multiquery_dense_carry_bytes(
+    q_tile: int, carry_cap: int, *, pack4b: bool = False, carry5b: bool = False
+) -> int:
+    if carry5b:
+        return _align16(int(q_tile) * int(carry_cap) * 4) + _align16(
+            int(q_tile) * int(carry_cap)
+        )
+    if pack4b:
+        return _align16(int(q_tile) * int(carry_cap) * 4)
+    return _align16(int(q_tile) * int(carry_cap) * 2) + _align16(
+        int(q_tile) * int(carry_cap) * 4
+    )
+
+
+def _multiquery_dense_base_carry_cap(
+    heads: int,
+    q_tile: int,
+    eff_threads: int,
     *,
     pack4b: bool = False,
     carry5b: bool = False,
 ) -> int:
-    eff_threads = _multiquery_dense_threads(q_tile, threads)
     if carry5b and int(q_tile) <= 6:
         # W30.10 S3.1: Decode q_tile <= 6 5B split carry fits carry_cap=2048 for
         # all heads <= 64 (<= 92,608 B <= 101,376 B), giving 1024 headroom slots
@@ -3877,6 +4648,105 @@ def _multiquery_dense_carry_cap(
     return 1280
 
 
+def _sm89_max_carry_cap(
+    heads: int,
+    q_tile: int,
+    base_cap: int,
+    *,
+    weighted_split: bool = False,
+    pack4b: bool = False,
+    carry5b: bool = False,
+    preexpand_q: bool = True,
+) -> int:
+    fixed = _multiquery_dense_fixed_smem_bytes(
+        heads,
+        q_tile,
+        weighted_split=weighted_split,
+        carry5b=carry5b,
+        preexpand_q=preexpand_q,
+    )
+    budget = _SM89_MULTIQUERY_MAX_SMEM_BYTES - fixed
+    if budget <= 0:
+        return 0
+    bytes_per_slot = 5 if carry5b else (4 if pack4b else 6)
+    cap = min(int(base_cap), (budget // (int(q_tile) * bytes_per_slot)) // 8 * 8)
+    while (
+        cap >= 8
+        and fixed
+        + _multiquery_dense_carry_bytes(q_tile, cap, pack4b=pack4b, carry5b=carry5b)
+        > _SM89_MULTIQUERY_MAX_SMEM_BYTES
+    ):
+        cap -= 8
+    return max(0, cap)
+
+
+def _sm89_mq_preexpand_q_eligible(
+    heads: int,
+    q_tile: int,
+    threads: int | None = None,
+    *,
+    weighted_split: bool = False,
+    pack4b: bool = False,
+    carry5b: bool = False,
+) -> bool:
+    eff_threads = _multiquery_dense_threads(q_tile, threads)
+    tile_keys = (eff_threads // 32) * 16
+    min_cap = 512 + tile_keys  # 1024 for 1024t, 768 for 512t
+    use_carry5b = bool(carry5b and (int(q_tile) >= 8 or int(q_tile) <= 6))
+    use_pack4b = bool((not use_carry5b) and pack4b and int(q_tile) >= 8)
+    base_cap = _multiquery_dense_base_carry_cap(
+        heads, q_tile, eff_threads, pack4b=use_pack4b, carry5b=use_carry5b
+    )
+    cap = _sm89_max_carry_cap(
+        heads,
+        q_tile,
+        base_cap,
+        weighted_split=weighted_split,
+        pack4b=use_pack4b,
+        carry5b=use_carry5b,
+        preexpand_q=True,
+    )
+    return cap >= min_cap
+
+
+def _multiquery_dense_carry_cap(
+    heads: int,
+    q_tile: int,
+    threads: int | None = None,
+    *,
+    pack4b: bool = False,
+    carry5b: bool = False,
+    sm89: bool | None = None,
+    weighted_split: bool = False,
+) -> int:
+    eff_threads = _multiquery_dense_threads(q_tile, threads)
+    use_carry5b = bool(carry5b and (int(q_tile) >= 8 or int(q_tile) <= 6))
+    use_pack4b = bool((not use_carry5b) and pack4b and int(q_tile) >= 8)
+    base_cap = _multiquery_dense_base_carry_cap(
+        heads, q_tile, eff_threads, pack4b=use_pack4b, carry5b=use_carry5b
+    )
+    eff_sm89 = target_is_pre_hopper() if sm89 is None else bool(sm89)
+    if not eff_sm89:
+        return base_cap
+    preexpand = _sm89_mq_preexpand_q_eligible(
+        heads,
+        q_tile,
+        eff_threads,
+        weighted_split=weighted_split,
+        pack4b=use_pack4b,
+        carry5b=use_carry5b,
+    )
+    return _sm89_max_carry_cap(
+        heads,
+        q_tile,
+        base_cap,
+        weighted_split=weighted_split,
+        pack4b=use_pack4b,
+        carry5b=use_carry5b,
+        preexpand_q=preexpand,
+    )
+
+
 def _multiquery_dense_smem_bytes(
     heads: int,
     q_tile: int,
@@ -3885,39 +4755,40 @@ def _multiquery_dense_smem_bytes(
     weighted_split: bool = False,
     pack4b: bool = False,
     carry5b: bool = False,
+    sm89: bool | None = None,
 ) -> int:
-    def _align16(nbytes: int) -> int:
-        return ((int(nbytes) + 15) // 16) * 16
-
-    num_ht = (int(heads) + 7) // 8
-    weight_pairs_per_row = (int(heads) + 1) // 2
+    eff_threads = _multiquery_dense_threads(q_tile, threads)
     use_carry5b = bool(carry5b and (int(q_tile) >= 8 or int(q_tile) <= 6))
     use_pack4b = bool((not use_carry5b) and pack4b and int(q_tile) >= 8)
-    carry_cap = _multiquery_dense_carry_cap(
-        heads, q_tile, threads, pack4b=use_pack4b, carry5b=use_carry5b
+    eff_sm89 = target_is_pre_hopper() if sm89 is None else bool(sm89)
+    preexpand = bool(
+        eff_sm89
+        and _sm89_mq_preexpand_q_eligible(
+            heads,
+            q_tile,
+            eff_threads,
+            weighted_split=weighted_split,
+            pack4b=use_pack4b,
+            carry5b=use_carry5b,
+        )
     )
-    if use_carry5b:
-        carry_bytes = _align16(int(q_tile) * carry_cap * 4) + _align16(
-            int(q_tile) * carry_cap
-        )
-    elif use_pack4b:
-        carry_bytes = _align16(int(q_tile) * carry_cap * 4)
-    else:
-        carry_bytes = _align16(int(q_tile) * carry_cap * 2) + _align16(
-            int(q_tile) * carry_cap * 4
-        )
-    scalars_words = (11 + 2 * int(q_tile)) if use_carry5b else (7 + 2 * int(q_tile))
-    return (
-        _align16(int(q_tile) * num_ht * 128 * 4)
-        + _align16(int(q_tile) * num_ht * 8 * 4)
-        + _align16(int(q_tile) * weight_pairs_per_row * 4)
-        + carry_bytes
-        + _align16(1025 * 2)
-        + _align16(512 * 2)
-        + _align16(scalars_words * 4)
-        + _align16(int(q_tile) * 4)
-        + _align16(int(q_tile) * 4)
-        + (_WEIGHTED_REQ_SMEM_BYTES if weighted_split else 0)
+    carry_cap = _multiquery_dense_carry_cap(
+        heads,
+        q_tile,
+        eff_threads,
+        pack4b=use_pack4b,
+        carry5b=use_carry5b,
+        sm89=eff_sm89,
+        weighted_split=weighted_split,
+    )
+    return _multiquery_dense_fixed_smem_bytes(
+        heads,
+        q_tile,
+        weighted_split=weighted_split,
+        carry5b=use_carry5b,
+        preexpand_q=preexpand,
+    ) + _multiquery_dense_carry_bytes(
+        q_tile, carry_cap, pack4b=use_pack4b, carry5b=use_carry5b
     )
 
 
@@ -3962,6 +4833,8 @@ class MultiQueryFusedMXFP4:
         sm_count: int | None = None,
         decode_port_w309: bool | None = None,
         blk1024_kpref_batch: bool = True,
+        sm89_hoist: bool | None = None,
+        sm89_f16_mma: bool | None = None,
     ):
         if heads < 1 or heads > 64 or 64 % heads:
             raise ValueError("MXFP4 heads must divide 64")
@@ -4022,6 +4895,28 @@ class MultiQueryFusedMXFP4:
             and int(q_tile) >= 8
             and (int(heads) <= 32 or int(q_tile) <= 9)
         )
+        eff_sm89_hoist = (
+            target_is_pre_hopper() if sm89_hoist is None else bool(sm89_hoist)
+        )
+        eff_sm89_preexpand_q = bool(
+            eff_sm89_hoist
+            and _sm89_mq_preexpand_q_eligible(
+                heads,
+                q_tile,
+                eff_threads,
+                weighted_split=use_weighted,
+                pack4b=eff_pack4b,
+                carry5b=eff_carry5b,
+            )
+        )
+        eff_sm89_f16_mma = (
+            sm89_dsa_f16_mma_enabled() if sm89_f16_mma is None else bool(sm89_f16_mma)
+        )
+        smem_limit = (
+            _SM89_MULTIQUERY_MAX_SMEM_BYTES
+            if eff_sm89_hoist
+            else _MULTIQUERY_MAX_SMEM_BYTES
+        )
         smem_bytes = _multiquery_dense_smem_bytes(
             heads,
             q_tile,
@@ -4029,13 +4924,17 @@ class MultiQueryFusedMXFP4:
             weighted_split=use_weighted,
             pack4b=eff_pack4b,
             carry5b=eff_carry5b,
+            sm89=eff_sm89_hoist,
         )
-        if smem_bytes > _MULTIQUERY_MAX_SMEM_BYTES:
+        if smem_bytes > smem_limit:
             raise ValueError(
                 f"MultiQueryFusedMXFP4 SMEM ({smem_bytes} B) exceeds "
-                f"{_MULTIQUERY_MAX_SMEM_BYTES} B limit for heads={heads}, "
+                f"{smem_limit} B limit for heads={heads}, "
                 f"q_tile={q_tile}, threads={eff_threads}"
             )
+        self.sm89_hoist = eff_sm89_hoist
+        self.sm89_preexpand_q = eff_sm89_preexpand_q
+        self.sm89_f16_mma = eff_sm89_f16_mma
         self.heads = int(heads)
         self.page_size = int(page_size)
         self.ctas = int(ctas)
@@ -4174,6 +5073,19 @@ class MultiQueryFusedMXFP4:
             *(("kload_opt",) if self.k_prefetch else ()),
             *(("kload_batch",) if self.kload_batch else ()),
             *(("blk1024_kpref_batch",) if self.blk1024_kpref_batch else ()),
+            *(
+                (
+                    "sm89_fast_v1",
+                    bool(self.sm89_preexpand_q),
+                    bool(self.sm89_f16_mma),
+                )
+                if self.sm89_hoist
+                else (
+                    ("sm89_unhoisted", bool(self.sm89_f16_mma))
+                    if target_is_pre_hopper()
+                    else ()
+                )
+            ),
         )
 
     @cute.jit
@@ -4701,6 +5613,8 @@ class MultiQueryFusedMXFP4:
             self.threads,
             pack4b=self.pack4b,
             carry5b=self.carry5b,
+            sm89=self.sm89_hoist,
+            weighted_split=self.weighted_split,
         )
         carry_cap_6b = (
             _multiquery_dense_carry_cap_6b_alias(carry_cap)
@@ -4713,13 +5627,33 @@ class MultiQueryFusedMXFP4:
         scalars_words = (
             (11 + 2 * self.q_tile) if self.carry5b else (7 + 2 * self.q_tile)
         )
-        # Vectorized 128-bit Q layout: [q_tile, num_ht, 32_lanes, 4_kchunks].
-        q_smem = smem.allocate_tensor(
-            Uint32, cute.make_layout((self.q_tile * num_ht * 128,)), byte_alignment=16
-        )
-        qs_smem = smem.allocate_tensor(
-            Uint32, cute.make_layout((self.q_tile * num_ht * 8,)), byte_alignment=16
-        )
+        if cutlass.const_expr(self.sm89_preexpand_q):
+            # SM89 pre-expanded E4M3 Q: [q_tile, num_ht, 2_khalves, 32_lanes, 4_u32]
+            # (two bank-conflict-free 512 B planes per (ql, ht) for 128-bit LDS.128).
+            q_smem = smem.allocate_tensor(
+                Uint32,
+                cute.make_layout((self.q_tile * num_ht * 256,)),
+                byte_alignment=16,
+            )
+            # SM89 pre-decoded UE8M0 Q scales: [q_tile, num_ht, 4_c, 4_kblocks]
+            # where each Uint32 packs exact upper-16 FP32 bits of (sb0, sb1).
+            qs_smem = smem.allocate_tensor(
+                Uint32,
+                cute.make_layout((self.q_tile * num_ht * 16,)),
+                byte_alignment=16,
+            )
+        else:
+            # Vectorized 128-bit Q layout: [q_tile, num_ht, 32_lanes, 4_kchunks].
+            q_smem = smem.allocate_tensor(
+                Uint32,
+                cute.make_layout((self.q_tile * num_ht * 128,)),
+                byte_alignment=16,
+            )
+            qs_smem = smem.allocate_tensor(
+                Uint32,
+                cute.make_layout((self.q_tile * num_ht * 8,)),
+                byte_alignment=16,
+            )
         w_smem = smem.allocate_tensor(
             Uint32,
             cute.make_layout((self.q_tile * weight_pairs_per_row,)),
@@ -4988,9 +5922,12 @@ class MultiQueryFusedMXFP4:
         lane_row = lane >> Int32(2)
         lane_w_off = lane & Int32(3)
         q_smem_lane_addr = q_smem_addr + Uint32(lane << Int32(4))
-        qs_smem_lane_addr = qs_smem_addr + Uint32(
-            (lane_row * Int32(num_ht)) << Int32(2)
-        )
+        if cutlass.const_expr(self.sm89_preexpand_q):
+            qs_smem_lane_addr = qs_smem_addr + Uint32((lane & Int32(3)) << Int32(4))
+        else:
+            qs_smem_lane_addr = qs_smem_addr + Uint32(
+                (lane_row * Int32(num_ht)) << Int32(2)
+            )
         w_smem_lane_addr = w_smem_addr + Uint32(lane_w_off << Int32(4))
 
         row_base = group_start
@@ -5127,36 +6064,108 @@ class MultiQueryFusedMXFP4:
                                 | (Uint32(q[bbase + Int64(2)]) << Uint32(16))
                                 | (Uint32(q[bbase + Int64(3)]) << Uint32(24))
                             )
-                    q_smem[idx] = word
+                    if cutlass.const_expr(self.sm89_preexpand_q):
+                        q_lo, q_hi = e2m1x8_to_e4m3x8(word)
+                        khalf = kchunk >> Int32(1)
+                        sub = kchunk & Int32(1)
+                        dst_q = (
+                            ((ql * Int32(num_ht) + ht) * Int32(2) + khalf)
+                            * Int32(128)
+                            + l_idx * Int32(4)
+                            + sub * Int32(2)
+                        )
+                        q_smem[dst_q] = q_lo
+                        q_smem[dst_q + Int32(1)] = q_hi
+                    else:
+                        q_smem[idx] = word
                     idx += Int32(self.threads)
 
-                total_qs_words = actual_q * Int32(num_ht * 8)
-                idx = tx
-                while idx < total_qs_words:
-                    ql = idx // Int32(num_ht * 8)
-                    h = idx - ql * Int32(num_ht * 8)
-                    r = row_base + ql
-                    word = Uint32(0x7F7F7F7F)
-                    if h < Int32(self.heads):
-                        sbase = (Int64(r) * Int64(self.heads) + Int64(h)) * Int64(4)
-                        if qs_aligned4:
-                            word = ld_global_nc_u32(qs_base_ptr + sbase)
+                if cutlass.const_expr(self.sm89_preexpand_q):
+                    total_qs_pairs = actual_q * Int32(num_ht * 4)
+                    idx = tx
+                    while idx < total_qs_pairs:
+                        ql = idx // Int32(num_ht * 4)
+                        rem = idx - ql * Int32(num_ht * 4)
+                        ht = rem // Int32(4)
+                        c_idx = rem - ht * Int32(4)
+                        h0 = ht * Int32(8) + c_idx * Int32(2)
+                        h1 = h0 + Int32(1)
+                        r = row_base + ql
+                        w0 = Uint32(0x7F7F7F7F)
+                        if h0 < Int32(self.heads):
+                            sbase0 = (
+                                Int64(r) * Int64(self.heads) + Int64(h0)
+                            ) * Int64(4)
+                            if qs_aligned4:
+                                w0 = ld_global_nc_u32(qs_base_ptr + sbase0)
+                            else:
+                                w0 = (
+                                    Uint32(qs[sbase0])
+                                    | (Uint32(qs[sbase0 + Int64(1)]) << Uint32(8))
+                                    | (Uint32(qs[sbase0 + Int64(2)]) << Uint32(16))
+                                    | (Uint32(qs[sbase0 + Int64(3)]) << Uint32(24))
+                                )
+                        w1 = Uint32(0x7F7F7F7F)
+                        if h1 < Int32(self.heads):
+                            sbase1 = (
+                                Int64(r) * Int64(self.heads) + Int64(h1)
+                            ) * Int64(4)
+                            if qs_aligned4:
+                                w1 = ld_global_nc_u32(qs_base_ptr + sbase1)
+                            else:
+                                w1 = (
+                                    Uint32(qs[sbase1])
+                                    | (Uint32(qs[sbase1 + Int64(1)]) << Uint32(8))
+                                    | (Uint32(qs[sbase1 + Int64(2)]) << Uint32(16))
+                                    | (Uint32(qs[sbase1 + Int64(3)]) << Uint32(24))
+                                )
+                        dst_s = idx * Int32(4)
+                        qs_smem[dst_s] = _ue8m0_pair_to_hi16x2_sm89(
+                            w0 & Uint32(0xFF), w1 & Uint32(0xFF)
+                        )
+                        qs_smem[dst_s + Int32(1)] = _ue8m0_pair_to_hi16x2_sm89(
+                            (w0 >> Uint32(8)) & Uint32(0xFF),
+                            (w1 >> Uint32(8)) & Uint32(0xFF),
+                        )
+                        qs_smem[dst_s + Int32(2)] = _ue8m0_pair_to_hi16x2_sm89(
+                            (w0 >> Uint32(16)) & Uint32(0xFF),
+                            (w1 >> Uint32(16)) & Uint32(0xFF),
+                        )
+                        qs_smem[dst_s + Int32(3)] = _ue8m0_pair_to_hi16x2_sm89(
+                            (w0 >> Uint32(24)) & Uint32(0xFF),
+                            (w1 >> Uint32(24)) & Uint32(0xFF),
+                        )
+                        idx += Int32(self.threads)
+                else:
+                    total_qs_words = actual_q * Int32(num_ht * 8)
+                    idx = tx
+                    while idx < total_qs_words:
+                        ql = idx // Int32(num_ht * 8)
+                        h = idx - ql * Int32(num_ht * 8)
+                        r = row_base + ql
+                        word = Uint32(0x7F7F7F7F)
+                        if h < Int32(self.heads):
+                            sbase = (
+                                Int64(r) * Int64(self.heads) + Int64(h)
+                            ) * Int64(4)
+                            if qs_aligned4:
+                                word = ld_global_nc_u32(qs_base_ptr + sbase)
+                            else:
+                                word = (
+                                    Uint32(qs[sbase])
+                                    | (Uint32(qs[sbase + Int64(1)]) << Uint32(8))
+                                    | (Uint32(qs[sbase + Int64(2)]) << Uint32(16))
+                                    | (Uint32(qs[sbase + Int64(3)]) << Uint32(24))
+                                )
+                        if cutlass.const_expr(self.hoist_qs_scales):
+                            ht_s = h >> Int32(3)
+                            lr_s = h & Int32(7)
+                            qs_smem[
+                                ql * Int32(num_ht * 8) + lr_s * Int32(num_ht) + ht_s
+                            ] = word
                         else:
-                            word = (
-                                Uint32(qs[sbase])
-                                | (Uint32(qs[sbase + Int64(1)]) << Uint32(8))
-                                | (Uint32(qs[sbase + Int64(2)]) << Uint32(16))
-                                | (Uint32(qs[sbase + Int64(3)]) << Uint32(24))
-                            )
-                    if cutlass.const_expr(self.hoist_qs_scales):
-                        ht_s = h >> Int32(3)
-                        lr_s = h & Int32(7)
-                        qs_smem[
-                            ql * Int32(num_ht * 8) + lr_s * Int32(num_ht) + ht_s
-                        ] = word
-                    else:
-                        qs_smem[idx] = word
-                    idx += Int32(self.threads)
+                            qs_smem[idx] = word
+                        idx += Int32(self.threads)
 
                 total_w_words = actual_q * Int32(weight_pairs_per_row)
                 idx = tx
@@ -5458,6 +6467,79 @@ class MultiQueryFusedMXFP4:
                                 )
                             v0_ok = lane_is_out & p0_valid
                             v1_ok = lane_is_out & p1_valid
+                            sm89_k0 = None
+                            sm89_k1 = None
+                            sm89_k2 = None
+                            sm89_k3 = None
+                            sm89_sa0_0 = Float32(0.0)
+                            sm89_sa1_0 = Float32(0.0)
+                            sm89_sa0_1 = Float32(0.0)
+                            sm89_sa1_1 = Float32(0.0)
+                            sm89_sa0_2 = Float32(0.0)
+                            sm89_sa1_2 = Float32(0.0)
+                            sm89_sa0_3 = Float32(0.0)
+                            sm89_sa1_3 = Float32(0.0)
+                            if cutlass.const_expr(self.sm89_hoist):
+                                (
+                                    sm89_k0_0,
+                                    sm89_k0_1,
+                                    sm89_k0_2,
+                                    sm89_k0_3,
+                                    sm89_k1_0,
+                                    sm89_k1_1,
+                                    sm89_k1_2,
+                                    sm89_k1_3,
+                                    sm89_k2_0,
+                                    sm89_k2_1,
+                                    sm89_k2_2,
+                                    sm89_k2_3,
+                                    sm89_k3_0,
+                                    sm89_k3_1,
+                                    sm89_k3_2,
+                                    sm89_k3_3,
+                                    sm89_sa0_0,
+                                    sm89_sa1_0,
+                                    sm89_sa0_1,
+                                    sm89_sa1_1,
+                                    sm89_sa0_2,
+                                    sm89_sa1_2,
+                                    sm89_sa0_3,
+                                    sm89_sa1_3,
+                                ) = _sm89_prepare_k_mxfp4(
+                                    a0_0,
+                                    a1_0,
+                                    a2_0,
+                                    a3_0,
+                                    a0_1,
+                                    a1_1,
+                                    a2_1,
+                                    a3_1,
+                                    sfa,
+                                )
+                                sm89_k0 = (
+                                    sm89_k0_0,
+                                    sm89_k0_1,
+                                    sm89_k0_2,
+                                    sm89_k0_3,
+                                )
+                                sm89_k1 = (
+                                    sm89_k1_0,
+                                    sm89_k1_1,
+                                    sm89_k1_2,
+                                    sm89_k1_3,
+                                )
+                                sm89_k2 = (
+                                    sm89_k2_0,
+                                    sm89_k2_1,
+                                    sm89_k2_2,
+                                    sm89_k2_3,
+                                )
+                                sm89_k3 = (
+                                    sm89_k3_0,
+                                    sm89_k3_1,
+                                    sm89_k3_2,
+                                    sm89_k3_3,
+                                )
                             for ql in cutlass.range(actual_q, unroll=1):
                                 tot0 = Float32(0.0)
                                 tot1 = Float32(0.0)
@@ -5466,7 +6548,9 @@ class MultiQueryFusedMXFP4:
                                 w_v0, w_v1, w_v2, w_v3 = ld_shared_v4_u32(w_row_addr)
                                 w_vals = (w_v0, w_v1, w_v2, w_v3)
                                 sfb_vals = None
-                                if cutlass.const_expr(self.hoist_qs_scales):
+                                if cutlass.const_expr(
+                                    self.hoist_qs_scales and not self.sm89_preexpand_q
+                                ):
                                     qs_row_addr = qs_smem_lane_addr + Uint32(
                                         ql << Int32(7)
                                     )
@@ -5481,7 +6565,135 @@ class MultiQueryFusedMXFP4:
                                     cut_bits_hoisted = _smem_ld_u32(
                                         scalars_addr, Int32(4 + self.q_tile) + ql
                                     )
-                                if cutlass.const_expr(self.kload_batch):
+                                if cutlass.const_expr(self.sm89_preexpand_q):
+                                    for head_tile in cutlass.range_constexpr(num_ht):
+                                        ht_idx = q_row_ht + Int32(head_tile)
+                                        q_addr = q_smem_lane_addr + Uint32(
+                                            ht_idx << Int32(10)
+                                        )
+                                        qs_addr = qs_smem_lane_addr + Uint32(
+                                            ht_idx << Int32(6)
+                                        )
+                                        sp0, sp1, sp2, sp3 = ld_shared_v4_u32(qs_addr)
+                                        b0_lo, b0_hi, b1_lo, b1_hi = ld_shared_v4_u32(
+                                            q_addr
+                                        )
+                                        sb0_0, sb1_0 = _unpack_hi16x2_to_f32x2(sp0)
+                                        d0, d1, d2, d3 = _sm89_mxfp4_mma_hoisted(
+                                            Float32(0.0),
+                                            Float32(0.0),
+                                            Float32(0.0),
+                                            Float32(0.0),
+                                            sm89_k0,
+                                            sm89_sa0_0,
+                                            sm89_sa1_0,
+                                            (b0_lo, b0_hi),
+                                            sb0_0,
+                                            sb1_0,
+                                            use_f16_mma=self.sm89_f16_mma,
+                                        )
+                                        sb0_1, sb1_1 = _unpack_hi16x2_to_f32x2(sp1)
+                                        d0, d1, d2, d3 = _sm89_mxfp4_mma_hoisted(
+                                            d0,
+                                            d1,
+                                            d2,
+                                            d3,
+                                            sm89_k1,
+                                            sm89_sa0_1,
+                                            sm89_sa1_1,
+                                            (b1_lo, b1_hi),
+                                            sb0_1,
+                                            sb1_1,
+                                            use_f16_mma=self.sm89_f16_mma,
+                                        )
+                                        b2_lo, b2_hi, b3_lo, b3_hi = ld_shared_v4_u32(
+                                            q_addr + Uint32(512)
+                                        )
+                                        sb0_2, sb1_2 = _unpack_hi16x2_to_f32x2(sp2)
+                                        d0, d1, d2, d3 = _sm89_mxfp4_mma_hoisted(
+                                            d0,
+                                            d1,
+                                            d2,
+                                            d3,
+                                            sm89_k2,
+                                            sm89_sa0_2,
+                                            sm89_sa1_2,
+                                            (b2_lo, b2_hi),
+                                            sb0_2,
+                                            sb1_2,
+                                            use_f16_mma=self.sm89_f16_mma,
+                                        )
+                                        sb0_3, sb1_3 = _unpack_hi16x2_to_f32x2(sp3)
+                                        d0, d1, d2, d3 = _sm89_mxfp4_mma_hoisted(
+                                            d0,
+                                            d1,
+                                            d2,
+                                            d3,
+                                            sm89_k3,
+                                            sm89_sa0_3,
+                                            sm89_sa1_3,
+                                            (b3_lo, b3_hi),
+                                            sb0_3,
+                                            sb1_3,
+                                            use_f16_mma=self.sm89_f16_mma,
+                                        )
+                                        w_word = w_vals[head_tile]
+                                        p_lo = _fused_bf16_products_word(
+                                            d0, d1, w_word, fused_relu=True
+                                        )
+                                        p_hi = _fused_bf16_products_word(
+                                            d2, d3, w_word, fused_relu=True
+                                        )
+                                        tot0 = _fused_bf16_pair_accumulate(tot0, p_lo)
+                                        tot1 = _fused_bf16_pair_accumulate(tot1, p_hi)
+                                elif cutlass.const_expr(self.sm89_hoist):
+                                    for head_tile in cutlass.range_constexpr(num_ht):
+                                        ht_idx = q_row_ht + Int32(head_tile)
+                                        q_addr = q_smem_lane_addr + Uint32(
+                                            ht_idx << Int32(9)
+                                        )
+                                        b0_0, b1_0, b0_1, b1_1 = ld_shared_v4_u32(
+                                            q_addr
+                                        )
+                                        if cutlass.const_expr(self.hoist_qs_scales):
+                                            sfb = sfb_vals[head_tile]
+                                        else:
+                                            sfb = Uint32(
+                                                qs_smem[(ht_idx << Int32(3)) + lane_row]
+                                            )
+                                        d0, d1, d2, d3 = (
+                                            _sm89_mxfp4_head_tile_hoisted_k(
+                                                sm89_k0,
+                                                sm89_k1,
+                                                sm89_k2,
+                                                sm89_k3,
+                                                sm89_sa0_0,
+                                                sm89_sa1_0,
+                                                sm89_sa0_1,
+                                                sm89_sa1_1,
+                                                sm89_sa0_2,
+                                                sm89_sa1_2,
+                                                sm89_sa0_3,
+                                                sm89_sa1_3,
+                                                b0_0,
+                                                b1_0,
+                                                b0_1,
+                                                b1_1,
+                                                sfb,
+                                                lane_w_off,
+                                                use_f16_mma=self.sm89_f16_mma,
+                                            )
+                                        )
+                                        w_word = w_vals[head_tile]
+                                        p_lo = _fused_bf16_products_word(
+                                            d0, d1, w_word, fused_relu=True
+                                        )
+                                        p_hi = _fused_bf16_products_word(
+                                            d2, d3, w_word, fused_relu=True
+                                        )
+                                        tot0 = _fused_bf16_pair_accumulate(tot0, p_lo)
+                                        tot1 = _fused_bf16_pair_accumulate(tot1, p_hi)
+                                elif cutlass.const_expr(self.kload_batch):
                                     q_row_addr = q_smem_lane_addr + Uint32(
                                         q_row_ht << Int32(9)
                                     )
@@ -6099,6 +7311,31 @@ class MultiQueryFusedMXFP4:
                     a3_1 = Uint32(0)
                     sfa = Uint32(0x7F7F7F7F)
 
+                    t_k0_0 = Uint32(0)
+                    t_k0_1 = Uint32(0)
+                    t_k0_2 = Uint32(0)
+                    t_k0_3 = Uint32(0)
+                    t_k1_0 = Uint32(0)
+                    t_k1_1 = Uint32(0)
+                    t_k1_2 = Uint32(0)
+                    t_k1_3 = Uint32(0)
+                    t_k2_0 = Uint32(0)
+                    t_k2_1 = Uint32(0)
+                    t_k2_2 = Uint32(0)
+                    t_k2_3 = Uint32(0)
+                    t_k3_0 = Uint32(0)
+                    t_k3_1 = Uint32(0)
+                    t_k3_2 = Uint32(0)
+                    t_k3_3 = Uint32(0)
+                    t_sa0_0 = Float32(0.0)
+                    t_sa1_0 = Float32(0.0)
+                    t_sa0_1 = Float32(0.0)
+                    t_sa1_1 = Float32(0.0)
+                    t_sa0_2 = Float32(0.0)
+                    t_sa1_2 = Float32(0.0)
+                    t_sa0_3 = Float32(0.0)
+                    t_sa1_3 = Float32(0.0)
+
                     # P2c / PF28-8: When all queries share row 0 of page_table
                     # (100% of prefill and single-request decode), hoist page
                     # lookup and K-data/scale load completely outside the per-ql
@@ -6136,6 +7373,43 @@ class MultiQueryFusedMXFP4:
                             evict_k,
                             pool_vec_aligned,
                         )
+                        if cutlass.const_expr(self.sm89_hoist):
+                            (
+                                t_k0_0,
+                                t_k0_1,
+                                t_k0_2,
+                                t_k0_3,
+                                t_k1_0,
+                                t_k1_1,
+                                t_k1_2,
+                                t_k1_3,
+                                t_k2_0,
+                                t_k2_1,
+                                t_k2_2,
+                                t_k2_3,
+                                t_k3_0,
+                                t_k3_1,
+                                t_k3_2,
+                                t_k3_3,
+                                t_sa0_0,
+                                t_sa1_0,
+                                t_sa0_1,
+                                t_sa1_1,
+                                t_sa0_2,
+                                t_sa1_2,
+                                t_sa0_3,
+                                t_sa1_3,
+                            ) = _sm89_prepare_k_mxfp4(
+                                a0_0,
+                                a1_0,
+                                a2_0,
+                                a3_0,
+                                a0_1,
+                                a1_1,
+                                a2_1,
+                                a3_1,
+                                sfa,
+                            )
                     elif shared_page_table:
                         (
                             p0_valid,
@@ -6168,6 +7442,43 @@ class MultiQueryFusedMXFP4:
                             evict_k,
                             pool_vec_aligned,
                         )
+                        if cutlass.const_expr(self.sm89_hoist):
+                            (
+                                t_k0_0,
+                                t_k0_1,
+                                t_k0_2,
+                                t_k0_3,
+                                t_k1_0,
+                                t_k1_1,
+                                t_k1_2,
+                                t_k1_3,
+                                t_k2_0,
+                                t_k2_1,
+                                t_k2_2,
+                                t_k2_3,
+                                t_k3_0,
+                                t_k3_1,
+                                t_k3_2,
+                                t_k3_3,
+                                t_sa0_0,
+                                t_sa1_0,
+                                t_sa0_1,
+                                t_sa1_1,
+                                t_sa0_2,
+                                t_sa1_2,
+                                t_sa0_3,
+                                t_sa1_3,
+                            ) = _sm89_prepare_k_mxfp4(
+                                a0_0,
+                                a1_0,
+                                a2_0,
+                                a3_0,
+                                a0_1,
+                                a1_1,
+                                a2_1,
+                                a3_1,
+                                sfa,
+                            )
 
                     for ql in cutlass.range(actual_q, unroll=1):
                         ext_q = Int32(q_extents[ql])
@@ -6176,6 +7487,7 @@ class MultiQueryFusedMXFP4:
                                 not self.specialize_shared_page_table
                             ):
                                 if not shared_page_table:
+                                    k_dirty = cutlass.Boolean(False)
                                     prow_idx = Int32(q_page_rows[ql])
                                     if (last_prow < Int32(0)) | (
                                         (prow_idx != last_prow)
@@ -6270,6 +7582,7 @@ class MultiQueryFusedMXFP4:
                                                 a3_1 = Uint32(0)
                                                 sfa = Uint32(0x7F7F7F7F)
                                             loaded_p0 = p0
+                                            k_dirty = cutlass.Boolean(True)
                                     else:
                                         p0_valid = p0 >= Int32(0)
                                         p1_valid = p1 >= Int32(0)
@@ -6303,6 +7616,7 @@ class MultiQueryFusedMXFP4:
                                                 if lane_is_even:
                                                     sfa = Uint32(0x7F7F7F7F)
                                             loaded_p0 = p0
+                                            k_dirty = cutlass.Boolean(True)
                                         if p1 != loaded_p1:
                                             if p1_valid:
                                                 p1_base = Int64(p1) * pool_stride
@@ -6333,6 +7647,45 @@ class MultiQueryFusedMXFP4:
                                                 if not lane_is_even:
                                                     sfa = Uint32(0x7F7F7F7F)
                                             loaded_p1 = p1
+                                            k_dirty = cutlass.Boolean(True)
+                                    if cutlass.const_expr(self.sm89_hoist):
+                                        if k_dirty:
+                                            (
+                                                t_k0_0,
+                                                t_k0_1,
+                                                t_k0_2,
+                                                t_k0_3,
+                                                t_k1_0,
+                                                t_k1_1,
+                                                t_k1_2,
+                                                t_k1_3,
+                                                t_k2_0,
+                                                t_k2_1,
+                                                t_k2_2,
+                                                t_k2_3,
+                                                t_k3_0,
+                                                t_k3_1,
+                                                t_k3_2,
+                                                t_k3_3,
+                                                t_sa0_0,
+                                                t_sa1_0,
+                                                t_sa0_1,
+                                                t_sa1_1,
+                                                t_sa0_2,
+                                                t_sa1_2,
+                                                t_sa0_3,
+                                                t_sa1_3,
+                                            ) = _sm89_prepare_k_mxfp4(
+                                                a0_0,
+                                                a1_0,
+                                                a2_0,
+                                                a3_0,
+                                                a0_1,
+                                                a1_1,
+                                                a2_1,
+                                                a3_1,
+                                                sfa,
+                                            )
 
                             tot0 = Float32(0.0)
                             tot1 = Float32(0.0)
@@ -6343,7 +7696,9 @@ class MultiQueryFusedMXFP4:
                                 w_v0, w_v1, w_v2, w_v3 = ld_shared_v4_u32(w_row_addr)
                                 w_vals = (w_v0, w_v1, w_v2, w_v3)
                             sfb_vals = None
-                            if cutlass.const_expr(self.hoist_qs_scales):
+                            if cutlass.const_expr(
+                                self.hoist_qs_scales and not self.sm89_preexpand_q
+                            ):
                                 qs_row_addr = qs_smem_lane_addr + Uint32(
                                     ql * Int32(num_ht * 32)
                                 )
@@ -6376,44 +7731,149 @@ class MultiQueryFusedMXFP4:
                                     )
                             for head_tile in cutlass.range_constexpr(num_ht):
                                 ht_idx = q_row_ht + Int32(head_tile)
-                                q_addr = q_smem_lane_addr + Uint32(ht_idx << Int32(9))
-                                b0_0, b1_0, b0_1, b1_1 = ld_shared_v4_u32(q_addr)
-                                if cutlass.const_expr(self.hoist_qs_scales):
-                                    sfb = sfb_vals[head_tile]
-                                else:
-                                    sfb = Uint32(
-                                        qs_smem[(ht_idx << Int32(3)) + lane_row]
+                                if cutlass.const_expr(self.sm89_preexpand_q):
+                                    q_addr = q_smem_lane_addr + Uint32(
+                                        ht_idx << Int32(10)
                                     )
-                                d0, d1, d2, d3 = _mxfp4_mma(
-                                    Float32(0.0),
-                                    Float32(0.0),
-                                    Float32(0.0),
-                                    Float32(0.0),
-                                    a0_0,
-                                    a1_0,
-                                    a2_0,
-                                    a3_0,
-                                    b0_0,
-                                    b1_0,
-                                    sfa,
-                                    sfb,
-                                    scale_byte_id=0,
-                                )
-                                d0, d1, d2, d3 = _mxfp4_mma(
-                                    d0,
-                                    d1,
-                                    d2,
-                                    d3,
-                                    a0_1,
-                                    a1_1,
-                                    a2_1,
-                                    a3_1,
-                                    b0_1,
-                                    b1_1,
-                                    sfa,
-                                    sfb,
-                                    scale_byte_id=2,
-                                )
+                                    qs_addr = qs_smem_lane_addr + Uint32(
+                                        ht_idx << Int32(6)
+                                    )
+                                    sp0, sp1, sp2, sp3 = ld_shared_v4_u32(qs_addr)
+                                    b0_lo, b0_hi, b1_lo, b1_hi = ld_shared_v4_u32(
+                                        q_addr
+                                    )
+                                    sb0_0, sb1_0 = _unpack_hi16x2_to_f32x2(sp0)
+                                    d0, d1, d2, d3 = _sm89_mxfp4_mma_hoisted(
+                                        Float32(0.0),
+                                        Float32(0.0),
+                                        Float32(0.0),
+                                        Float32(0.0),
+                                        (t_k0_0, t_k0_1, t_k0_2, t_k0_3),
+                                        t_sa0_0,
+                                        t_sa1_0,
+                                        (b0_lo, b0_hi),
+                                        sb0_0,
+                                        sb1_0,
+                                        use_f16_mma=self.sm89_f16_mma,
+                                    )
+                                    sb0_1, sb1_1 = _unpack_hi16x2_to_f32x2(sp1)
+                                    d0, d1, d2, d3 = _sm89_mxfp4_mma_hoisted(
+                                        d0,
+                                        d1,
+                                        d2,
+                                        d3,
+                                        (t_k1_0, t_k1_1, t_k1_2, t_k1_3),
+                                        t_sa0_1,
+                                        t_sa1_1,
+                                        (b1_lo, b1_hi),
+                                        sb0_1,
+                                        sb1_1,
+                                        use_f16_mma=self.sm89_f16_mma,
+                                    )
+                                    b2_lo, b2_hi, b3_lo, b3_hi = ld_shared_v4_u32(
+                                        q_addr + Uint32(512)
+                                    )
+                                    sb0_2, sb1_2 = _unpack_hi16x2_to_f32x2(sp2)
+                                    d0, d1, d2, d3 = _sm89_mxfp4_mma_hoisted(
+                                        d0,
+                                        d1,
+                                        d2,
+                                        d3,
+                                        (t_k2_0, t_k2_1, t_k2_2, t_k2_3),
+                                        t_sa0_2,
+                                        t_sa1_2,
+                                        (b2_lo, b2_hi),
+                                        sb0_2,
+                                        sb1_2,
+                                        use_f16_mma=self.sm89_f16_mma,
+                                    )
+                                    sb0_3, sb1_3 = _unpack_hi16x2_to_f32x2(sp3)
+                                    d0, d1, d2, d3 = _sm89_mxfp4_mma_hoisted(
+                                        d0,
+                                        d1,
+                                        d2,
+                                        d3,
+                                        (t_k3_0, t_k3_1, t_k3_2, t_k3_3),
+                                        t_sa0_3,
+                                        t_sa1_3,
+                                        (b3_lo, b3_hi),
+                                        sb0_3,
+                                        sb1_3,
+                                        use_f16_mma=self.sm89_f16_mma,
+                                    )
+                                elif cutlass.const_expr(self.sm89_hoist):
+                                    q_addr = q_smem_lane_addr + Uint32(
+                                        ht_idx << Int32(9)
+                                    )
+                                    b0_0, b1_0, b0_1, b1_1 = ld_shared_v4_u32(q_addr)
+                                    if cutlass.const_expr(self.hoist_qs_scales):
+                                        sfb = sfb_vals[head_tile]
+                                    else:
+                                        sfb = Uint32(
+                                            qs_smem[(ht_idx << Int32(3)) + lane_row]
+                                        )
+                                    d0, d1, d2, d3 = _sm89_mxfp4_head_tile_hoisted_k(
+                                        (t_k0_0, t_k0_1, t_k0_2, t_k0_3),
+                                        (t_k1_0, t_k1_1, t_k1_2, t_k1_3),
+                                        (t_k2_0, t_k2_1, t_k2_2, t_k2_3),
+                                        (t_k3_0, t_k3_1, t_k3_2, t_k3_3),
+                                        t_sa0_0,
+                                        t_sa1_0,
+                                        t_sa0_1,
+                                        t_sa1_1,
+                                        t_sa0_2,
+                                        t_sa1_2,
+                                        t_sa0_3,
+                                        t_sa1_3,
+                                        b0_0,
+                                        b1_0,
+                                        b0_1,
+                                        b1_1,
+                                        sfb,
+                                        lane_w_off,
+                                        use_f16_mma=self.sm89_f16_mma,
+                                    )
+                                else:
+                                    q_addr = q_smem_lane_addr + Uint32(
+                                        ht_idx << Int32(9)
+                                    )
+                                    b0_0, b1_0, b0_1, b1_1 = ld_shared_v4_u32(q_addr)
+                                    if cutlass.const_expr(self.hoist_qs_scales):
+                                        sfb = sfb_vals[head_tile]
+                                    else:
+                                        sfb = Uint32(
+                                            qs_smem[(ht_idx << Int32(3)) + lane_row]
+                                        )
+                                    d0, d1, d2, d3 = _mxfp4_mma(
+                                        Float32(0.0),
+                                        Float32(0.0),
+                                        Float32(0.0),
+                                        Float32(0.0),
+                                        a0_0,
+                                        a1_0,
+                                        a2_0,
+                                        a3_0,
+                                        b0_0,
+                                        b1_0,
+                                        sfa,
+                                        sfb,
+                                        scale_byte_id=0,
+                                    )
+                                    d0, d1, d2, d3 = _mxfp4_mma(
+                                        d0,
+                                        d1,
+                                        d2,
+                                        d3,
+                                        a0_1,
+                                        a1_1,
+                                        a2_1,
+                                        a3_1,
+                                        b0_1,
+                                        b1_1,
+                                        sfa,
+                                        sfb,
+                                        scale_byte_id=2,
+                                    )
                                 if cutlass.const_expr(pf_vec_w):
                                     w_word = w_vals[head_tile]
                                 else:

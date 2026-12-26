@@ -62,6 +62,16 @@ def _resolved_options_type():
     return ResolvedCompileOptions
 
 
+def _normalize_gpu_arch(arch: str) -> str:
+    """Strip the Hopper+ ``a`` suffix from pre-Hopper SM strings (e.g. sm_89a -> sm_89)."""
+    if not arch:
+        return arch
+    match = re.fullmatch(r"sm_(\d+)(\d)a", arch)
+    if match and int(match.group(1)) < 9:
+        return f"sm_{match.group(1)}{match.group(2)}"
+    return arch
+
+
 @lru_cache(maxsize=128)
 def resolve_compile_options(
     compile_callable, bracket_options=None, string_options=None
@@ -119,6 +129,10 @@ def resolve_compile_options(
     resolved._ptxas_diagnostics_enabled |= explicit._ptxas_diagnostics_enabled
     if not resolved.options[GPUArch].value:
         resolved.options[GPUArch].value = envar.arch
+    if isinstance(resolved.options[GPUArch].value, str):
+        resolved.options[GPUArch].value = _normalize_gpu_arch(
+            resolved.options[GPUArch].value
+        )
     if resolved.options[DeviceTarget].value:
         resolved.options[RDC].value = True
     result = CompileCallable()

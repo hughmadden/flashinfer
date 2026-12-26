@@ -1600,12 +1600,17 @@ def test_pcie_dma_counters_live_inside_ipc_slab(
     )
     monkeypatch.setattr(torch, "ones", lambda *args, **kwargs: torch.tensor([1]))
 
+    monkeypatch.setattr(
+        "b12x.comm.pcie.pcie_oneshot._broadcast_gather_object",
+        lambda value, group: [value] * world_size,
+    )
     dma = PCIeDmaAllReduce(
         exchange_group=object(),
         device="cuda:0",
         max_bytes=world_size * 4096,
         ipc=SimpleNamespace(),
     )
+    assert dma._fp8 == ""
     flags_bytes = FLAG_SLOTS * FLAG_STRIDE
     counters_bytes = pcie_dma._align_up(3 * FLAG_SLOTS * 4, pcie_dma.SCRATCH_ALIGN)
     header_bytes = pcie_dma._align_up(

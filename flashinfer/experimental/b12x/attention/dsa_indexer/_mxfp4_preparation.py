@@ -24,7 +24,12 @@ from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 from b12x._lib.utils.pointers import make_ptr
 from b12x.preparation import FrozenMapping
 
-from ._mxfp4_tuning import effective_device_sms, resolve_mxfp4_serial_merge
+from ._mxfp4_tuning import (
+    effective_device_sms,
+    is_sm89_device,
+    resolve_mxfp4_serial_merge,
+    sm89_dsa_f16_mma_enabled,
+)
 
 _UNSET = object()
 
@@ -152,6 +157,7 @@ class FusedMXFP4Runtime:
 def resolve_fused_mxfp4_kwargs(query, config, device, *, sms: int | None = None):
     """Map the typed configuration to concrete kernel constructor choices."""
     from .fused_indexer import KV_LAYOUT_PAGED
+    from ._mxfp4_tuning import _state_reset_pdl_supported
 
     fused = config.mxfp4
     has_persistent_merge_state = (getattr(query, "operands", None) or {}).get(
@@ -181,7 +187,11 @@ def resolve_fused_mxfp4_kwargs(query, config, device, *, sms: int | None = None)
         grid_layout=fused.grid_layout,
         ordered_output=fused.ordered_output,
         output_position_capacity=query.max_page_table_width * query.page_size,
-        state_reset_pdl=bool(fused.state_reset_pdl) and not self_reset,
+        state_reset_pdl=(
+            bool(fused.state_reset_pdl)
+            and not self_reset
+            and _state_reset_pdl_supported(device)
+        ),
         self_reset=self_reset,
         vector_output_pairs=fused.vector_output_pairs,
         mxfp4_warp_weights=fused.mxfp4_warp_weights,
@@ -997,6 +1007,8 @@ def _compile_multiquery_dense(
     specialize_shared_page_table: bool = False,
     specialize_pool_vec_aligned: bool = False,
     hoist_qs_scales: bool = True,
+    is_sm89: bool = False,
+    sm89_f16_mma: bool = True,
 ):
     from ._mxfp4_tuning import query_tuning_width
     from .mxfp4 import (
@@ -1044,6 +1056,8 @@ def _compile_multiquery_dense(
         specialize_pool_vec_aligned=specialize_pool_vec_aligned,
         hoist_qs_scales=hoist_qs_scales,
         long_ctx_uncap=long_ctx_uncap,
+        sm89_hoist=is_sm89,
+        sm89_f16_mma=sm89_f16_mma,
         **pack4b_kw,
         **({"sm_count": eff_sms} if eff_sms > 0 else {}),
     )
@@ -1103,6 +1117,11 @@ def _compile_multiquery_dense(
         *(("fast_index",) if obj.fast_index else ()),
         *(("prune_dead_b2",) if obj.prune_dead_batch2 else ()),
         *(("decode_port_w309",) if obj.decode_port_w309 else ()),
+        *(
+            ("sm89_fast_v1", bool(obj.sm89_preexpand_q), bool(obj.sm89_f16_mma))
+            if obj.sm89_hoist
+            else ()
+        ),
     )
     merge_spec_key = (
         *base_key,
@@ -1154,6 +1173,8 @@ def _compile_multiquery_hierarchical(
     specialize_pool_vec_aligned: bool = False,
     hoist_qs_scales: bool = True,
     hier_port_w309: bool | None = None,
+    is_sm89: bool = False,
+    sm89_f16_mma: bool = True,
 ):
     from .hierarchical_fused import (
         MultiQueryHierarchicalMXFP4,
@@ -1229,6 +1250,7 @@ def _compile_multiquery_hierarchical(
         *(("cut_f32",) if obj.cut_f32 else ()),
         *(("force_newest", False) if not obj.force_newest else ()),
         *(("dynamic_force_newest",) if obj.has_force_newest_rows else ()),
+        *(("sm89_f16_mma_v1", bool(sm89_f16_mma)) if is_sm89 else ()),
     )
     merge_spec_key = (
         *base_key,
@@ -1424,11 +1446,12 @@ def _fused_mxfp4_env_key(query_payload, config_payload, ordinal):
     del query_payload, config_payload
     from .mxfp4 import dsa_hier_prefilter_enabled, dsa_mq_merge_split_enabled
 
-    return (
+    base = (
         dsa_hier_prefilter_enabled(),
         dsa_mq_merge_split_enabled(),
         sm120_consumer_pdl_enabled(ordinal, env_var="B12X_DSA_INDEXER_PDL"),
     )
+    return base if sm89_dsa_f16_mma_enabled() else (*base, False)
 
 
 @program_cache(scope="preparation", context_key=_fused_mxfp4_env_key)
@@ -1475,6 +1498,8 @@ def compile_fused_mxfp4(query_payload, config_payload, ordinal):
             query, detected, mq_dense[0], mq_dense[1], hierarchical=False, sms=eff_sms
         )
     use_pdl = sm120_consumer_pdl_enabled(ordinal, env_var="B12X_DSA_INDEXER_PDL")
+    is_sm89 = is_sm89_device(detected)
+    sm89_f16_mma = sm89_dsa_f16_mma_enabled()
     mq_spec_enabled = dsa_mq_specialize_enabled()
     # Do not compile-time specialize shared_page_table: a plan prepared without request_ids
     # can be bound with multi-request request_ids (e.g. prefill18432 ragged chunks). Keep
@@ -1498,6 +1523,8 @@ def compile_fused_mxfp4(query_payload, config_payload, ordinal):
         "compact_smem_v2": dsa_fused_indexer_compact_smem_enabled(),
         "use_pdl": use_pdl,
     }
+    if is_sm89:
+        facts_payload["sm89_fast_mma"] = ("v1", bool(sm89_f16_mma))
     if (not query.candidate_topk_blocks) and mq_dense is not None:
         facts_payload["multiquery_merge_splits"] = int(mq_dispatch[3])
     facts = FrozenMapping(facts_payload)
@@ -1523,6 +1550,8 @@ def compile_fused_mxfp4(query_payload, config_payload, ordinal):
                     hier_port_w309=None
                     if (is_sm120_device(detected) or q_tile >= 5)
                     else False,
+                    is_sm89=is_sm89,
+                    sm89_f16_mma=sm89_f16_mma,
                 )
             else:
                 local, merge = _compile_hierarchical(query, config, facts)
@@ -1542,6 +1571,8 @@ def compile_fused_mxfp4(query_payload, config_payload, ordinal):
                 specialize_shared_page_table=mq_spec_shared_pt,
                 specialize_pool_vec_aligned=mq_spec_pool_aligned,
                 hoist_qs_scales=mq_hoist_qs,
+                is_sm89=is_sm89,
+                sm89_f16_mma=sm89_f16_mma,
             )
         else:
             from .kernel import _to_kernel_tensor

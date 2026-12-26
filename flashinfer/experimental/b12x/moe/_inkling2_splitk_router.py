@@ -17,6 +17,7 @@ from b12x._lib.intrinsics.memory import (
     ld_global_nc_v4_u32_pure,
 )
 from b12x._lib.intrinsics.mma import bf16_mma_m16n8k16_f32
+from b12x._lib.sm80_pipeline import target_arch_major_minor
 from b12x._lib.utils.device import current_cuda_stream
 from b12x._lib.utils.pointers import make_ptr
 
@@ -220,31 +221,70 @@ class SplitKRouterGemvKernel:
             acc2 = Float32(0.0)
             acc3 = Float32(0.0)
             w_aligned_32 = ((w_base | (w_stride * Int64(2))) & Int64(31)) == Int64(0)
-            if w_aligned_32:
-                for step in cutlass.range_constexpr(self.chunks):
-                    chunk = Int32(split) * Int32(self.chunks) + Int32(step)
-                    offset = Int64(chunk * Int32(128) + quad * Int32(32))
-                    pa = w_base + Int64(row_a) * w_stride * Int64(2) + offset
-                    pb = w_base + Int64(row_b) * w_stride * Int64(2) + offset
-                    px = x_base + Int64(token) * x_stride * Int64(2) + offset
-                    wa = _ld_global_nc_noalloc_evict_first_v8_b32(pa)
-                    wb = _ld_global_nc_noalloc_evict_first_v8_b32(pb)
-                    x0, x1, x2, x3 = ld_global_nc_v4_u32_pure(px)
-                    x4, x5, x6, x7 = ld_global_nc_v4_u32_pure(px + Int64(16))
-                    xs = (x0, x1, x2, x3, x4, x5, x6, x7)
-                    for s in cutlass.range_constexpr(4):
-                        acc0, acc1, acc2, acc3 = bf16_mma_m16n8k16_f32(
-                            acc0,
-                            acc1,
-                            acc2,
-                            acc3,
-                            wa[2 * s],
-                            wb[2 * s],
-                            wa[2 * s + 1],
-                            wb[2 * s + 1],
-                            xs[2 * s],
-                            xs[2 * s + 1],
+            if cutlass.const_expr(target_arch_major_minor()[0] >= 10):
+                if w_aligned_32:
+                    for step in cutlass.range_constexpr(self.chunks):
+                        chunk = Int32(split) * Int32(self.chunks) + Int32(step)
+                        offset = Int64(chunk * Int32(128) + quad * Int32(32))
+                        pa = w_base + Int64(row_a) * w_stride * Int64(2) + offset
+                        pb = w_base + Int64(row_b) * w_stride * Int64(2) + offset
+                        px = x_base + Int64(token) * x_stride * Int64(2) + offset
+                        wa = _ld_global_nc_noalloc_evict_first_v8_b32(pa)
+                        wb = _ld_global_nc_noalloc_evict_first_v8_b32(pb)
+                        x0, x1, x2, x3 = ld_global_nc_v4_u32_pure(px)
+                        x4, x5, x6, x7 = ld_global_nc_v4_u32_pure(px + Int64(16))
+                        xs = (x0, x1, x2, x3, x4, x5, x6, x7)
+                        for s in cutlass.range_constexpr(4):
+                            acc0, acc1, acc2, acc3 = bf16_mma_m16n8k16_f32(
+                                acc0,
+                                acc1,
+                                acc2,
+                                acc3,
+                                wa[2 * s],
+                                wb[2 * s],
+                                wa[2 * s + 1],
+                                wb[2 * s + 1],
+                                xs[2 * s],
+                                xs[2 * s + 1],
+                            )
+                else:
+                    evict_policy = create_l2_evict_first_policy()
+                    for step in cutlass.range_constexpr(self.chunks):
+                        chunk = Int32(split) * Int32(self.chunks) + Int32(step)
+                        offset = Int64(chunk * Int32(128) + quad * Int32(32))
+                        pa = w_base + Int64(row_a) * w_stride * Int64(2) + offset
+                        pb = w_base + Int64(row_b) * w_stride * Int64(2) + offset
+                        px = x_base + Int64(token) * x_stride * Int64(2) + offset
+                        wa0, wa1, wa2, wa3 = _ld_global_nc_noalloc_evict_first_v4_u32(
+                            pa, evict_policy
                         )
+                        wa4, wa5, wa6, wa7 = _ld_global_nc_noalloc_evict_first_v4_u32(
+                            pa + Int64(16), evict_policy
+                        )
+                        wb0, wb1, wb2, wb3 = _ld_global_nc_noalloc_evict_first_v4_u32(
+                            pb, evict_policy
+                        )
+                        wb4, wb5, wb6, wb7 = _ld_global_nc_noalloc_evict_first_v4_u32(
+                            pb + Int64(16), evict_policy
+                        )
+                        x0, x1, x2, x3 = ld_global_nc_v4_u32_pure(px)
+                        x4, x5, x6, x7 = ld_global_nc_v4_u32_pure(px + Int64(16))
+                        wa = (wa0, wa1, wa2, wa3, wa4, wa5, wa6, wa7)
+                        wb = (wb0, wb1, wb2, wb3, wb4, wb5, wb6, wb7)
+                        xs = (x0, x1, x2, x3, x4, x5, x6, x7)
+                        for s in cutlass.range_constexpr(4):
+                            acc0, acc1, acc2, acc3 = bf16_mma_m16n8k16_f32(
+                                acc0,
+                                acc1,
+                                acc2,
+                                acc3,
+                                wa[2 * s],
+                                wb[2 * s],
+                                wa[2 * s + 1],
+                                wb[2 * s + 1],
+                                xs[2 * s],
+                                xs[2 * s + 1],
+                            )
             else:
                 evict_policy = create_l2_evict_first_policy()
                 for step in cutlass.range_constexpr(self.chunks):

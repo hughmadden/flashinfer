@@ -5,7 +5,7 @@ from dataclasses import replace
 import pytest
 
 from b12x.norm.mhc import _preparation, _tuning
-from b12x.preparation import DeviceIdentity, FrozenMapping
+from b12x.preparation import DetectedDevice, DeviceIdentity, FrozenMapping
 
 
 def query(tokens=8192, hidden=5120, effort="default", pin=None):
@@ -287,6 +287,57 @@ def test_sm121_heuristic_naturally_survives_and_roundtrips(
         assert _tuning.TUNING.lower(q, sm121, choice) == config
     else:
         _tuning.TUNING.parameter_space(q, sm121).validate(assignment(config))
+
+
+@pytest.mark.parametrize("tokens,tile", [(64, 16), (128, 32), (1024, 32)])
+def test_sm89_fused_mhc_keeps_its_lagged_full_split_contract(tokens, tile):
+    ada = DeviceIdentity("nvidia", (8, 9), 114, "AD102")
+    gb10 = DeviceIdentity("nvidia", (12, 1), 48, "GB10")
+    q = query(tokens=tokens, hidden=5120, effort="audit")
+    contract = _tuning.TUNING
+    cfg = contract.configure(q, device=ada)
+    assert cfg.default == _tuning._fused_config(q, tile, 160)
+    assert contract.lower(q, ada, assignment(cfg.default)) == cfg.default
+    knobs = {k.name: k.values for k in cfg.space.knobs}
+    assert knobs["fused_k_splits"] == (160,)
+    assert knobs["fused_tile_m"] == ((16,) if tokens < 128 else (16, 32))
+    assert "tf32_gram_proj" not in knobs["backend"]
+    with pytest.raises(ValueError, match="SM89 fused mHC"):
+        contract.configure(q, device=ada, override=contract.default_config(q, gb10))
+    with pytest.raises(ValueError, match="Blackwell"):
+        contract.configure(q, device=ada, override=_tuning._gram_proj_config(16, 1))
+    plain = replace(q, lagged_mix=False)
+    assert contract.default_config(plain, ada).backend == "tf32_tma"
+    with pytest.raises(ValueError, match="SM89 fused mHC"):
+        contract.configure(plain, device=ada, override=cfg.default)
+
+
+def test_sm121_wave_limit_uses_the_detected_identity():
+    gb10 = DeviceIdentity("nvidia", (12, 1), 48, "GB10")
+    detected = DetectedDevice(ordinal=0, identity=gb10)
+    q = query(tokens=1024)
+    contract = _tuning.TUNING
+    assert contract.default_config(q, detected) == contract.default_config(q, gb10)
+    assert (
+        contract.parameter_space(q, detected).knobs
+        == contract.parameter_space(q, gb10).knobs
+    )
+
+
+@pytest.mark.parametrize("sms", [114, 128])
+def test_sm89_prefill_opt_out_keeps_the_unfused_default_lowerable(sms):
+    ada = DeviceIdentity("nvidia", (8, 9), sms, "AD102")
+    q = replace(
+        query(tokens=1024),
+        controls=FrozenMapping(
+            {"B12X_MHC_SM89_FUSED_PREFILL": "0", "B12X_AUTOTUNE_EFFORT": "off"}
+        ),
+    )
+    contract = _tuning.TUNING
+    cfg = contract.configure(q, device=ada)
+    assert cfg.default.backend == "tf32_tma"
+    assert contract.lower(q, ada, assignment(cfg.default)) == cfg.default
+    assert [c for _, c in contract.iterate(cfg)] == [cfg.default]
 
 
 def test_sm121_fused_defaults_and_reachability_preserve_non_sm121():

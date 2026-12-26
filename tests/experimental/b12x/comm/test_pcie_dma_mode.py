@@ -61,6 +61,45 @@ def test_supported_wire_mode_aliases(value: str, expected: str) -> None:
     assert _normalize_fp8_mode(value) == expected
 
 
+@pytest.mark.parametrize("world", (4, 8))
+@pytest.mark.parametrize("divergence", ("local", "peer", "wire", "memop"))
+def test_dma_rejects_implicit_compression_and_disagreement_before_ipc(
+    monkeypatch, world, divergence
+):
+    from b12x.comm.pcie import pcie_dma as dma
+    from b12x.comm.pcie import pcie_oneshot as native
+
+    monkeypatch.setenv("B12X_PCIE_DMA_FP8", "i8" if divergence == "local" else "0")
+    monkeypatch.setattr(dma, "_is_sm89_cuda_device", lambda _: False)
+    monkeypatch.setattr(dma.dist, "get_rank", lambda group: 0)
+    monkeypatch.setattr(dma.dist, "get_world_size", lambda group: world)
+    monkeypatch.setattr(
+        dma, "_load_kernels", lambda _: pytest.fail("allocated before agreement")
+    )
+
+    def gather(local, group):
+        if not local or isinstance(local[0], str) and len(local) == 1:
+            if divergence == "peer":
+                return [()] * (world - 1) + [("B12X_PCIE_DMA_FP8",)]
+            return [local] * world
+        assert local[0] == ""
+        peer = list(local)
+        if divergence == "wire":
+            peer[0] = "i8"
+        else:
+            peer[5] = not local[5]
+        return [local] * (world - 1) + [tuple(peer)]
+
+    monkeypatch.setattr(native, "_broadcast_gather_object", gather)
+    message = (
+        "B12X_PCIE_DMA_FP8" if divergence in ("local", "peer") else "contract differs"
+    )
+    with pytest.raises(RuntimeError, match=message):
+        dma.PCIeDmaAllReduce(
+            exchange_group=object(), device="cuda:0", max_bytes=4096, ipc=object()
+        )
+
+
 def test_unknown_wire_mode_is_rejected() -> None:
     with pytest.raises(ValueError, match="unrecognized PCIe DMA wire mode"):
         _normalize_fp8_mode("mx_rnig")

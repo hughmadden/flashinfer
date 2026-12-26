@@ -310,6 +310,12 @@ def run(
     plan = binding.plan
     if plan is not None:
         require_prepared(plan, "moe.decode", binding.a.device)
+    binding_event = getattr(binding, "pre_phase2_event", None)
+    event_slot = int(getattr(binding, "pre_phase2_event_slot", 0) or 0)
+    if (pre_phase2_event is not None or binding_event is not None) and event_slot != 0:
+        raise ValueError(
+            "pre_phase2_event cannot be combined with a non-zero pre_phase2_event_slot"
+        )
     if (
         plan is not None
         and binding.compiler_scratch is not None
@@ -318,15 +324,16 @@ def run(
         from torch.fx.experimental.proxy_tensor import get_proxy_mode
 
         if torch.compiler.is_compiling() or get_proxy_mode() is not None:
-            if pre_phase2_event is not None:
+            if pre_phase2_event is not None or binding_event is not None:
                 raise ValueError(
                     "pre_phase2_event cannot be passed directly during torch.compile "
                     "tracing; register it via register_pre_phase2_event(slot, event) "
-                    "and invoke the prepared custom op with pre_phase2_event_slot"
+                    "and bind or invoke with pre_phase2_event_slot"
                 )
             from ._binding_ops import (
                 prepared_moe_mxfp8_out,
                 prepared_moe_out,
+                prepared_moe_prequant_out,
                 scale_buffers,
             )
 
@@ -339,6 +346,11 @@ def run(
             pre_phase2_stream = int(getattr(binding, "pre_phase2_stream", 0) or 0)
             skip_w1_csf_decode = bool(getattr(binding, "skip_w1_csf_decode", False))
             if getattr(binding, "router_logits", None) is not None:
+                if pre_phase2_stream != 0 or event_slot != 0:
+                    raise ValueError(
+                        "integrated routed MoE custom op does not support "
+                        "pre_phase2_stream or pre_phase2_event_slot"
+                    )
                 from ._binding_ops import prepared_routed_moe_out
 
                 prepared_routed_moe_out(
@@ -378,12 +390,17 @@ def run(
                     binding.compiler_a4_prefill,
                     skip_zero_scatter,
                     pre_phase2_stream,
-                    0,
+                    event_slot,
                     skip_w1_csf_decode,
                 )
                 return output
-            prepared_moe_out(
+            sidecars = ()
+            if getattr(binding, "prequant_a_values", None) is not None:
+                sidecars = (binding.prequant_a_values, binding.prequant_a_scales)
+            op = prepared_moe_prequant_out if sidecars else prepared_moe_out
+            op(
                 binding.a,
+                *sidecars,
                 binding.topk_weights,
                 binding.topk_ids,
                 output,
@@ -400,10 +417,14 @@ def run(
                 binding.compiler_a4_prefill,
                 skip_zero_scatter,
                 pre_phase2_stream,
-                0,
+                event_slot,
                 skip_w1_csf_decode,
             )
             return output
+    if pre_phase2_event is None and binding_event is None and event_slot != 0:
+        from ._binding_ops import _consume_pre_phase2_event_slot
+
+        pre_phase2_event = _consume_pre_phase2_event_slot(event_slot)
     from ._token_outer import TokenOuterBinding
 
     if isinstance(binding, TokenOuterBinding):
@@ -991,7 +1012,7 @@ def run_fc2(
 
 def is_supported(device=None) -> bool:
     """Return whether the active device satisfies the fused-MoE requirements."""
-    return default_is_supported(device, requires=META.requires)
+    return default_is_supported(device, requires=META.requires, allow_sm89=True)
 
 
 __all__ = [

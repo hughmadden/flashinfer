@@ -565,8 +565,14 @@ def test_non_sm121_and_deviceless_defaults_unchanged(
 ) -> None:
     query = _make_query(**kwargs)
     cfg = TUNING.default_config(query, device)
-    assert cfg.backend == want_backend
-    assert cfg.dynamic_tile_m == want_tile_m
+    if device is _SM89:
+        # SM89 uses its native W4A8-MX dynamic default (tile_m=32 decode, 64 prefill),
+        # never SM121's M128 promotion.
+        assert cfg.backend == "dynamic"
+        assert cfg.dynamic_tile_m == (64 if query.num_tokens > 128 else 32)
+    else:
+        assert cfg.backend == want_backend
+        assert cfg.dynamic_tile_m == want_tile_m
     validate_moe_decode_config(query, cfg, device)
 
 

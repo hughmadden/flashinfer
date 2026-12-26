@@ -9,6 +9,8 @@ from typing import Literal
 import torch
 import triton
 
+from b12x._lib.dense_gemm.layout import _overlap
+
 from b12x.preparation import Plan
 from . import _quantize as kernels
 
@@ -81,9 +83,21 @@ def _check_tensor(name, tensor, device, dtype=None):
 
 
 def scale_storage(scale: torch.Tensor, n: int, k: int, group: int) -> torch.Tensor:
-    """Return a zero-copy flat byte view of the F8_128x4 physical storage."""
+    """Return a zero-copy flat byte view of F8_128x4 or SM89 linear UE8M0 storage."""
+
     if scale.dtype not in (torch.uint8, torch.float8_e4m3fn, torch.float8_e8m0fnu):
         raise ValueError("block scales must have uint8/E4M3/UE8M0 storage")
+    if (
+        group == 32
+        and scale.ndim == 3
+        and tuple(scale.shape) == (1, n, k // group)
+        and scale.dtype in (torch.uint8, torch.float8_e8m0fnu)
+        and scale.is_contiguous()
+    ):
+        from b12x._lib.gating import is_sm89
+
+        if is_sm89(scale.device):
+            return scale.view(torch.uint8).view(-1)
     nt, kt = triton.cdiv(n, 128), triton.cdiv(k // group, 4)
     if scale.ndim == 6:
         if tuple(scale.shape) != (32, 4, nt, 4, kt, 1):
@@ -140,15 +154,6 @@ def _stream_context(stream, device):
     if stream.device != device:
         raise ValueError("stream must be on the operand device")
     return torch.cuda.stream(stream)
-
-
-def _overlap(a, b):
-    if not a.numel() or not b.numel():
-        return False
-    return (
-        a.data_ptr() < b.data_ptr() + b.numel() * b.element_size()
-        and b.data_ptr() < a.data_ptr() + a.numel() * a.element_size()
-    )
 
 
 def _validate_output(source, out, n):

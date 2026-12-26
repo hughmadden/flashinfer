@@ -63,6 +63,7 @@ from b12x._lib.intrinsics.mma import bf16_mma_m16n8k16_f32
 from b12x._lib.intrinsics.packed import f32_to_raw_bits
 from b12x._lib.program_cache import program_cache
 from b12x._lib.scratch import scratch_buffer_spec
+from b12x._lib.sm80_pipeline import target_arch_major_minor
 from b12x._lib.utils.device import (
     cuda_stream_from_int_or_current,
     cuda_stream_to_int,
@@ -726,7 +727,9 @@ class FusedRouterTopKKernel:
 
     @cute.jit
     def _load_w8(self, addr: Int64):
-        if cutlass.const_expr(self.w_aligned32):
+        if cutlass.const_expr(
+            target_arch_major_minor()[0] >= 10 and self.w_aligned32
+        ):
             return _ld_global_noalloc_evict_first_v8_b32_pinned(addr)
         w0, w1, w2, w3 = _ld_global_noalloc_evict_first_v4_u32_pinned(addr)
         w4, w5, w6, w7 = _ld_global_noalloc_evict_first_v4_u32_pinned(addr + Int64(16))

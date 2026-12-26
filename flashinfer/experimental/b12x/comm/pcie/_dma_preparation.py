@@ -26,6 +26,15 @@ from ._dma_kernels import (
     compile_launchers,
 )
 from ._tuning import PcieConfig, PcieQuery, TUNING
+from .pcie_dma import (
+    DEFAULT_HIER4X2_AG_MAX_BYTES,
+    DEFAULT_HIER4X2_AR_COMPRESSED_MAX_BYTES,
+    DEFAULT_HIER4X2_MAX_BYTES,
+    DEFAULT_HIER4X2_RS_MAX_BYTES,
+    SM89_TP8_DEFAULT_SOCKET_RINGS,
+)
+
+_DEFAULT_HIER4X2_TWIN_MAP = (4, 6, 5, 7, 0, 2, 1, 3)
 
 _SURFACE = "DmaAllReduce.all_reduce"
 
@@ -96,21 +105,81 @@ def query_from_runtime(runtime, *, surface: str, call) -> PcieQuery:
         )
         local_accum_nbytes = 0
         counter_bytes = 0
-    setup = FrozenMapping(
-        {
-            "shard_capacity": int(runtime.shard_capacity),
-            "flag_slots": flag_slots,
-            "flag_stride": 128,
-            "steps": steps,
-            "slab_nbytes": slab_nbytes,
-            "local_accum_nbytes": local_accum_nbytes,
-            "counter_bytes": counter_bytes,
-            "stage_nbytes": 0
-            if runtime._fp8_stage is None
-            else int(runtime._fp8_stage.numel()),
-            "stage_stride": int(runtime._fp8_stage_stride),
-        }
-    )
+    setup_dict: dict[str, object] = {
+        "shard_capacity": int(runtime.shard_capacity),
+        "flag_slots": flag_slots,
+        "flag_stride": 128,
+        "steps": steps,
+        "slab_nbytes": slab_nbytes,
+        "local_accum_nbytes": local_accum_nbytes,
+        "counter_bytes": counter_bytes,
+        "stage_nbytes": 0
+        if runtime._fp8_stage is None
+        else int(runtime._fp8_stage.numel()),
+        "stage_stride": int(runtime._fp8_stage_stride),
+    }
+    ring_order = getattr(runtime, "_ring_order", None)
+    if ring_order is not None and tuple(ring_order) != tuple(range(world)):
+        setup_dict["ring_order"] = tuple(int(r) for r in ring_order)
+    schedule = getattr(runtime, "_schedule", "ring")
+    if schedule != "ring":
+        setup_dict["schedule"] = str(schedule)
+    if schedule == "auto":
+        setup_dict["hier4x2_max_bytes"] = int(
+            getattr(runtime, "_hier4x2_max_bytes", DEFAULT_HIER4X2_MAX_BYTES)
+        )
+        ar_comp_max = int(
+            getattr(
+                runtime,
+                "_hier4x2_ar_compressed_max_bytes",
+                DEFAULT_HIER4X2_AR_COMPRESSED_MAX_BYTES,
+            )
+        )
+        if ar_comp_max != DEFAULT_HIER4X2_AR_COMPRESSED_MAX_BYTES:
+            setup_dict["hier4x2_ar_compressed_max_bytes"] = ar_comp_max
+    if schedule in ("auto", "hier4x2") and getattr(runtime, "_hier4x2_staged", False):
+        setup_dict["hier4x2_staged"] = True
+    rs_ag_schedule = getattr(runtime, "_rs_ag_schedule", "ring")
+    if rs_ag_schedule != "ring":
+        setup_dict["rs_ag_schedule"] = str(rs_ag_schedule)
+    if rs_ag_schedule == "auto":
+        rs_max = int(
+            getattr(runtime, "_hier4x2_rs_max_bytes", DEFAULT_HIER4X2_RS_MAX_BYTES)
+        )
+        ag_max = int(
+            getattr(runtime, "_hier4x2_ag_max_bytes", DEFAULT_HIER4X2_AG_MAX_BYTES)
+        )
+        if rs_max != DEFAULT_HIER4X2_RS_MAX_BYTES:
+            setup_dict["hier4x2_rs_max_bytes"] = rs_max
+        if ag_max != DEFAULT_HIER4X2_AG_MAX_BYTES:
+            setup_dict["hier4x2_ag_max_bytes"] = ag_max
+    s0_ring = getattr(runtime, "_hier4x2_s0_ring", None)
+    s1_ring = getattr(runtime, "_hier4x2_s1_ring", None)
+    twin_map = getattr(runtime, "_hier4x2_twin_map", None)
+    if s0_ring is not None and s1_ring is not None and twin_map is not None:
+        s0_t = tuple(int(r) for r in s0_ring)
+        s1_t = tuple(int(r) for r in s1_ring)
+        tm_t = tuple(int(r) for r in twin_map)
+        non_default_topo = (
+            s0_t != SM89_TP8_DEFAULT_SOCKET_RINGS[0]
+            or s1_t != SM89_TP8_DEFAULT_SOCKET_RINGS[1]
+            or tm_t != _DEFAULT_HIER4X2_TWIN_MAP
+        )
+        if (
+            schedule in ("auto", "hier4x2")
+            or rs_ag_schedule in ("auto", "hier4x2")
+            or non_default_topo
+        ):
+            setup_dict["hier4x2_s0_ring"] = s0_t
+            setup_dict["hier4x2_s1_ring"] = s1_t
+            setup_dict["hier4x2_twin_map"] = tm_t
+    if bool(getattr(runtime, "_fused_wait", False)):
+        setup_dict["fused_wait"] = True
+    if getattr(runtime, "_min_wire_piece_bytes_explicit", False):
+        min_wire = getattr(runtime, "_min_wire_piece_bytes", None)
+        if min_wire is not None:
+            setup_dict["min_wire_piece_bytes"] = int(min_wire)
+    setup = FrozenMapping(setup_dict)
     return PcieQuery(
         surface=surface,
         world_size=int(runtime.world_size),
@@ -211,6 +280,8 @@ class _DmaExecutionState:
                 kernels.install(self.launchers)
 
     def run(self, inp, *, out=None):
+        if self.runtime._fp8 != self.query.call["wire_mode"]:
+            raise ValueError("DMA wire mode differs from preparation")
         self._sync_launchers()
         return self.runtime._run_prepared(inp, out=out, state=self)
 
@@ -359,6 +430,8 @@ def plan(
     if (runtime.rank, runtime.world_size) != (query.rank, query.world_size):
         raise ValueError("DMA query does not match its runtime channel")
 
+    if query.call["wire_mode"] != runtime._fp8:
+        raise ValueError("DMA wire mode differs from the agreed channel")
     payload = TUNING.encode_query(query)
 
     def compile_jobs(config, device):

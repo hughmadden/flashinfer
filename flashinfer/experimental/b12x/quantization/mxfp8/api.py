@@ -155,8 +155,8 @@ def clear_caches() -> None:
 
 
 def is_supported(device=None) -> bool:
-    """True on SM120/SM121 with nvidia-cutlass-dsl >= 4.6.0."""
-    return default_is_supported(device, requires=META.requires)
+    """True on SM89/SM120/SM121 with nvidia-cutlass-dsl >= 4.6.0."""
+    return default_is_supported(device, requires=META.requires, allow_sm89=True)
 
 
 __all__ = list(META.entry_points)

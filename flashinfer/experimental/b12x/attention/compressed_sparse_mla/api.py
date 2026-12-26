@@ -51,8 +51,9 @@ from ._tuning import SparseMlaConfig, SparseMlaQuery
 
 
 def is_supported(device=None) -> bool:
-    """True on SM120/SM121 with nvidia-cutlass-dsl and Triton available."""
-    return default_is_supported(device, requires=META.requires)
+    """True on SM89/SM120/SM121 with nvidia-cutlass-dsl and Triton available."""
+
+    return default_is_supported(device, requires=META.requires, allow_sm89=True)
 
 
 __all__ = [

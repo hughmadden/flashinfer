@@ -22,7 +22,12 @@ from . import types as _types
 from .types import (
     CollectiveTuningRequirement,
     FrozenMapping,
+    _Cancelled,
+    _close_all,
     call_scope,
+    check_cuda_work,
+    cuda_work_quarantined,
+    quarantine_cuda_work,
 )
 
 
@@ -74,10 +79,6 @@ def validate_retained_calibration(obligation):
             f"retained collective {obligation.request.name} has a {record.role} calibration "
             f"that cannot supply the declared {calibration.role} calibration"
         )
-
-
-class _Cancelled(Exception):
-    pass
 
 
 def tuning_bucket(obligation):
@@ -395,6 +396,8 @@ def select(job, obligation, selections):
             else:
                 selection = yield from race(job, obligation, bucket=bucket)
         except _Cancelled:
+            if cuda_work_quarantined():
+                raise  # Failed cancellation cleanup cannot fall back to a default.
             return job._selection(
                 obligation, obligation.configuration.default, "default"
             )
@@ -475,7 +478,7 @@ def _prepare_trial(
                     call.reset()
                 producer()
                 call.invoke()
-            job.session._synchronize()
+            job.session.synchronize()
             validation_error = None
             try:
                 if call.validate is not None:
@@ -517,6 +520,19 @@ def _prepare_trial(
     return trial
 
 
+def _finish_trials(job, live, *extra_owners):
+    # The measuring generator has unwound its host gate by now. Never retry a
+    # failed wait or mask a producer/validation error during this final drain.
+    try:
+        _close_all((job.session.synchronize,))
+        _close_all(tuple(trial.close for trial in reversed(live)), independent=True)
+    finally:
+        if cuda_work_quarantined():
+            quarantine_cuda_work(job, live, *extra_owners)
+        else:
+            live.clear()
+
+
 def _reuse_calibration(job, obligation, choice):
     live = []
     try:
@@ -536,9 +552,7 @@ def _reuse_calibration(job, obligation, choice):
         obligation.cache_pending = True
         return job._selection(obligation, config, "tuned", assignment)
     finally:
-        job.session._synchronize()
-        for trial in reversed(live):
-            trial.close()
+        _finish_trials(job, live)
 
 
 def race(job, obligation, *, bucket=None):
@@ -642,6 +656,7 @@ def race(job, obligation, *, bucket=None):
         _same(peers, "indices")
 
     completed = False
+    drained = False
     try:
         if (
             job.session.compile_workers > 0
@@ -752,17 +767,15 @@ def race(job, obligation, *, bucket=None):
         champion_index = champion.index
         champion_config = champion.config
         champion_assignment = champion.assignment
-        # Release benchmark trials before potentially releasing lazy collective
-        # storage so no captured benchmark graph retains pointers into freed slabs.
-        job.session._synchronize()
-        for trial in reversed(live):
-            trial.close()
-        live.clear()
-        trials = None
-        trial = None
-        item = None
-        champion = None
         if agreed_lazy_keys:
+            # Release benchmark trials before potentially releasing lazy collective
+            # storage so no captured benchmark graph retains pointers into freed slabs.
+            trials = None
+            trial = None
+            item = None
+            champion = None
+            drained = True
+            _finish_trials(job, live, raced_lazy_runtimes)
             gc.collect()
             live_plans = (
                 *getattr(job.session, "_plans", ()),
@@ -791,6 +804,7 @@ def race(job, obligation, *, bucket=None):
                 )
             for idx, key in enumerate(agreed_lazy_keys):
                 if all(peer["releasable"][idx] for peer in peers):
+                    check_cuda_work()
                     raced_lazy_runtimes[key].release_storage()
         obligation.coverage["measured_count"] = len(measurements)
         if bucket is not None:
@@ -820,8 +834,7 @@ def race(job, obligation, *, bucket=None):
         completed = True
         return result
     finally:
-        job.session._synchronize()
-        for trial in reversed(live):
-            trial.close()
-        if completed:
+        if not drained:
+            _finish_trials(job, live, raced_lazy_runtimes)
+        if completed and not cuda_work_quarantined():
             job._maybe_reclaim_device_pressure()

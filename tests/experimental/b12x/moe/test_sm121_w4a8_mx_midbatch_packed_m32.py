@@ -519,6 +519,11 @@ def test_non_sm121_and_deviceless_defaults_invariant(
     want_packed: bool,
 ) -> None:
     q = _make_query(**kwargs)
+    if device is _SM89:
+        # SM89 W4A8-MX supports only silu/situ/relu2; clamped_relu2 fails closed.
+        with pytest.raises(ValueError, match="SM89 MX MoE requires"):
+            list(TUNING.choices(q, device))
+        return
     cfg = _assert_valid_and_reachable(q, device)
     assert cfg.backend == "dynamic"
     assert cfg.dynamic_tile_m == want_tile_m

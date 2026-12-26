@@ -80,6 +80,8 @@ def query_from_runtime(runtime, *, surface, call) -> PcieQuery:
                 {"device_index": logits.device.index, "max_rows": int(logits.shape[0])}
             ),
         )
+    from ._ring_gather_cute import _ring_gather_compile_facts
+
     runtime = _runtime(runtime)
     setup_fields = {
         "device_index": runtime.device.index,
@@ -94,6 +96,9 @@ def query_from_runtime(runtime, *, surface, call) -> PcieQuery:
         "signal_words": len(runtime._signal_ptrs),
         "threads_override": int(runtime._threads_override),
         "blocks_override": int(runtime._block_limit_override),
+        "ring_gather_compile_facts": _ring_gather_compile_facts(
+            int(runtime.world_size)
+        ),
     }
     channels = int(getattr(runtime, "_max_concurrent_channels", 1))
     if channels > 1:
@@ -119,9 +124,22 @@ def query_from_runtime(runtime, *, surface, call) -> PcieQuery:
                 {"capacity": output.shape[1], "bank_bytes": call["bank_bytes"]}
             ),
         )
+    from .pcie_oneshot import _is_sm89_cuda_device
+
     requested_threads = int(call.get("threads", 256))
+    default_blocks = (
+        1
+        if (
+            surface.endswith("all_gather_heads")
+            and runtime.world_size == 8
+            and _is_sm89_cuda_device(runtime.device)
+        )
+        else 16
+    )
     has_explicit_block_limit = "block_limit" in call and call["block_limit"] is not None
-    requested_blocks = int(call["block_limit"]) if has_explicit_block_limit else 16
+    requested_blocks = (
+        int(call["block_limit"]) if has_explicit_block_limit else default_blocks
+    )
     uses_block_limit = surface.endswith(("lse_reduce_scatter", "all_gather_heads"))
     effective_threads, effective_blocks = runtime._resolve_launch_config(
         threads=requested_threads,

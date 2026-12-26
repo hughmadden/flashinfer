@@ -33,6 +33,7 @@ from b12x._lib.intrinsics.memory import (
 )
 from b12x._lib.intrinsics.mma import bf16_mma_m16n8k16_f32
 from b12x._lib.program_cache import program_cache
+from b12x._lib.sm80_pipeline import target_arch_major_minor
 from b12x._lib.utils.device import current_cuda_stream
 from b12x._lib.utils.dsmem import (
     SM120_DSMEM_CLUSTER_SIZES,
@@ -211,13 +212,16 @@ class DualBf16TCGemvKernel:
 
     @cute.jit
     def _load_w8(self, ptr: Int64, policy: Uint64):
+        use_v8 = cutlass.const_expr(
+            target_arch_major_minor()[0] >= 10 and self.w_aligned32
+        )
         if cutlass.const_expr(self.use_pdl):
-            if cutlass.const_expr(self.w_aligned32):
+            if cutlass.const_expr(use_v8):
                 return ld_global_evict_v8_u32(ptr)
             w0, w1, w2, w3 = ld_global_evict_v4_u32(ptr)
             w4, w5, w6, w7 = ld_global_evict_v4_u32(ptr + Int64(16))
             return (w0, w1, w2, w3, w4, w5, w6, w7)
-        if cutlass.const_expr(self.w_aligned32):
+        if cutlass.const_expr(use_v8):
             return ld_global_nc_noalloc_evict_first_v8_b32(ptr)
         w0, w1, w2, w3 = ld_global_nc_noalloc_evict_first_v4_u32(ptr, policy)
         w4, w5, w6, w7 = ld_global_nc_noalloc_evict_first_v4_u32(
@@ -266,9 +270,12 @@ class DualBf16TCGemvKernel:
                 acc[mt, e] = Float32(0.0)
 
         split_chunk_base = Int32(k_split) * self.chunks_per_split
+        use_v8 = cutlass.const_expr(
+            target_arch_major_minor()[0] >= 10 and self.w_aligned32
+        )
         w_policy = (
             create_l2_evict_first_policy()
-            if cutlass.const_expr(not self.use_pdl and not self.w_aligned32)
+            if cutlass.const_expr(not self.use_pdl and not use_v8)
             else Uint64(0)
         )
         if cutlass.const_expr(self.use_pdl):

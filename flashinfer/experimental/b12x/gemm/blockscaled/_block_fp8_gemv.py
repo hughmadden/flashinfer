@@ -32,6 +32,7 @@ from b12x._lib.intrinsics.memory import (
 )
 from b12x._lib.intrinsics.mma import mxfp8_mma_m16n8k32_f32_e4m3
 from b12x._lib.program_cache import program_cache
+from b12x._lib.sm80_pipeline import target_arch_major_minor
 from b12x._lib.utils.device import cuda_stream_from_int_or_current, current_cuda_stream
 from b12x._lib.utils.pointers import make_ptr
 from b12x.gemm.bf16_gemv._kernel import _flat
@@ -137,9 +138,12 @@ class BlockFP8Gemv:
         acc1 = Float32(0.0)
         acc2 = Float32(0.0)
         acc3 = Float32(0.0)
+        use_v8_evict = cutlass.const_expr(
+            target_arch_major_minor()[0] >= 10 and self.w_aligned32
+        )
         w_policy = (
             create_l2_evict_first_policy()
-            if cutlass.const_expr(not self.w_aligned32)
+            if cutlass.const_expr(not use_v8_evict)
             else Uint64(0)
         )
         for step in cutlass.range_constexpr(self.blocks_per_warp):
@@ -149,7 +153,7 @@ class BlockFP8Gemv:
                 pa = rhs_base + Int64(row_a) * k + offset
                 pb = rhs_base + Int64(row_b) * k + offset
                 px = lhs_base + Int64(token) * k + offset
-                if cutlass.const_expr(self.w_aligned32):
+                if cutlass.const_expr(use_v8_evict):
                     wa0, wa1, wa2, wa3, wa4, wa5, wa6, wa7 = (
                         ld_global_nc_noalloc_evict_first_v8_b32(pa)
                     )

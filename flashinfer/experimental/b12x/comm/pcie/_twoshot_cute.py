@@ -9,6 +9,7 @@ ranks are widened before multiplication.
 
 from __future__ import annotations
 
+from b12x._lib.sm80_pipeline import target_is_pre_hopper
 from collections.abc import Callable, Sequence
 
 import cuda.bindings.driver as cuda
@@ -269,7 +270,7 @@ class _TwoShotLaunch:
             block=[self._threads, 1, 1],
             max_number_threads=(512, 1, 1),
             min_blocks_per_mp=1,
-            cluster=(1, 1, 1),
+            cluster=None if target_is_pre_hopper() else (1, 1, 1),
             stream=stream,
         )
 
@@ -755,7 +756,7 @@ def get_twoshot_launcher(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             f"comm.pcie.twoshot.{operation}",
-            4,
+            5,
             cache_key,
         ),
     )

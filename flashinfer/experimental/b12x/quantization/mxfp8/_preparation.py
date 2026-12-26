@@ -6,6 +6,8 @@ from dataclasses import dataclass
 
 import torch
 
+from b12x._lib.dense_gemm.layout import check_mxfp8_outputs
+
 from b12x._lib.compile_plan import load_programs
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
@@ -160,6 +162,7 @@ def query_from_call(
     _check_pointer_alignment("values", values)
     _check_pointer_alignment("scale_rows", scale_rows)
     _check_pointer_alignment("scale_mma", scale_mma)
+    check_mxfp8_outputs(values, scale_rows, scale_mma)
     scale_rows_storage = _scale_storage_name(scale_rows.dtype)
     scale_mma_storage = _scale_storage_name(scale_mma.dtype)
     query = Mxfp8Query(
@@ -276,6 +279,7 @@ class _Mxfp8RowsExecutionState:
         self._check(source, values, scale_rows, scale_mma)
         if source.shape[0] == 0:
             return
+        check_mxfp8_outputs(values, scale_rows, scale_mma)
         with torch.cuda.device(self.device):
             self.quantizer(source, values, scale_rows, scale_mma)
 
