@@ -1132,8 +1132,9 @@ class _PackedExecutionState:
                     )
                 if (
                     config.mode == "a16"
-                    and config.a16_backend == "tc_gemv"
-                    and config.split_k > 1
+                    and config.a16_backend in ("tc_gemv", "simt_gemv")
+                    and config.split_k is not None
+                    and config.split_k != 1
                     and not getattr(self.programs["gemm"], "use_dsmem", False)
                 ):
                     if q.recipe not in ("nvfp4", "mxfp4", "mxfp8"):
@@ -1220,13 +1221,14 @@ class _PackedExecutionState:
             if config.mode == "a16" and config.a16_backend == "simt_gemv":
                 src_2d = source if source.ndim == 2 else source.view(m, q.in_features)
                 if config.split_k is not None and config.split_k < 0:
+                    simt_flags = flags if flags is not None else self.tc_flags
                     self.programs["gemm"](
                         src_2d,
                         values,
                         scale_bytes,
                         out.view(m, q.out_features),
                         workspace,
-                        self.tc_flags,
+                        simt_flags,
                         cuda_stream_to_int(stream),
                         linear_scales=(scales.ndim == 3),
                     )
@@ -1243,7 +1245,7 @@ class _PackedExecutionState:
             if config.mode == "a16" and config.a16_backend == "tc_gemv":
                 src_2d = source if source.ndim == 2 else source.view(m, q.in_features)
                 uses_dsmem = getattr(self.programs["gemm"], "use_dsmem", False)
-                if config.split_k > 1 and not uses_dsmem:
+                if config.split_k != 1 and not uses_dsmem:
                     call_flags = flags if flags is not None else self.tc_flags
                 else:
                     call_flags = None
@@ -1254,7 +1256,7 @@ class _PackedExecutionState:
                         scale_bytes,
                         global_scale if nvfp4_weight else None,
                         out.view(m, q.out_features),
-                        workspace if (config.split_k > 1 and not uses_dsmem) else None,
+                        workspace if (config.split_k != 1 and not uses_dsmem) else None,
                         call_flags,
                         cuda_stream_to_int(stream),
                     )
@@ -1264,8 +1266,8 @@ class _PackedExecutionState:
                         values,
                         scale_bytes,
                         out.view(m, q.out_features),
-                        workspace if (config.split_k > 1 and not uses_dsmem) else None,
-                        None if uses_dsmem else self.tc_flags,
+                        workspace if (config.split_k != 1 and not uses_dsmem) else None,
+                        None if uses_dsmem else call_flags,
                         cuda_stream_to_int(stream),
                         global_scale if has_weight_global_scale else None,
                     )
@@ -1660,9 +1662,10 @@ def _plan_bf16(query: BlockscaledQuery, *, invocation=FrozenMapping(), override=
         persistent_flags_bytes = 0
         if (
             config.mode == "a16"
-            and config.a16_backend == "tc_gemv"
+            and config.a16_backend in ("tc_gemv", "simt_gemv")
             and query.recipe in ("nvfp4", "mxfp4", "mxfp8")
-            and config.split_k > 1
+            and config.split_k is not None
+            and config.split_k != 1
             and not getattr(programs["gemm"], "use_dsmem", False)
         ):
             from b12x._lib.scratch_layout import SCRATCH_ALIGN_BYTES, align_up
@@ -1673,13 +1676,29 @@ def _plan_bf16(query: BlockscaledQuery, *, invocation=FrozenMapping(), override=
                 raw_flags = nvfp4_tc_gemv_flags_bytes(
                     query.out_features, config.split_k, config.tile_n or 16
                 )
+            elif config.a16_backend == "simt_gemv":
+                from ._mxfp8_simt_gemv import mxfp8_simt_streamk_flags_bytes
+
+                raw_flags = mxfp8_simt_streamk_flags_bytes(
+                    query.out_features,
+                    query.in_features,
+                    abs(int(config.split_k)) * int(device.identity.sm_count),
+                    cols_per_tile=config.tile_n,
+                )
             else:
                 from ._mxfp8_tc_gemv import mxfp8_tc_gemv_flags_bytes
 
                 raw_flags = mxfp8_tc_gemv_flags_bytes(
-                    query.out_features, config.split_k, config.tile_n or 16
+                    query.out_features,
+                    config.split_k,
+                    config.tile_n or 16,
+                    active_k=query.in_features,
+                    sm_count=int(device.identity.sm_count),
                 )
-            persistent_flags_bytes = max(128, align_up(raw_flags, SCRATCH_ALIGN_BYTES))
+            if raw_flags > 0:
+                persistent_flags_bytes = max(
+                    128, align_up(raw_flags, SCRATCH_ALIGN_BYTES)
+                )
         return _PackedExecutionState(
             query,
             config,

@@ -624,7 +624,7 @@ def prepare_tc_gemv_rope(
     load_programs(runner)
     tc_flags = None
     tc_flags_bytes = 0
-    if config.split_k > 1 and not getattr(runner, "use_dsmem", False):
+    if config.split_k != 1 and not getattr(runner, "use_dsmem", False):
         from b12x._lib.scratch_layout import SCRATCH_ALIGN_BYTES, align_up
         from ._mxfp8_tc_gemv import (
             mxfp8_tc_gemv_flags_bytes,
@@ -632,15 +632,18 @@ def prepare_tc_gemv_rope(
         )
 
         if mxfp8_tc_gemv_persistent_flags_enabled():
-            tc_flags_bytes = max(
-                128,
-                align_up(
-                    mxfp8_tc_gemv_flags_bytes(
-                        query.out_features, config.split_k, config.tile_n or 16
-                    ),
-                    SCRATCH_ALIGN_BYTES,
-                ),
+            raw_flags = mxfp8_tc_gemv_flags_bytes(
+                query.out_features,
+                config.split_k,
+                config.tile_n or 16,
+                active_k=query.in_features,
+                sm_count=get_active_sm_count(device),
             )
+            if raw_flags > 0:
+                tc_flags_bytes = max(
+                    128,
+                    align_up(raw_flags, SCRATCH_ALIGN_BYTES),
+                )
         if flags is not None:
             if tc_flags_bytes > 0:
                 if flags.dtype != torch.uint32 or not flags.is_contiguous():
@@ -704,6 +707,21 @@ def run_tc_gemv_rope(
         _check_tensor("workspace", workspace, device, torch.uint8)
         if workspace.numel() < tc_runner.required_workspace:
             raise ValueError("TC-GEMV workspace is smaller than the prepared capacity")
+    if flags is not None and tc_runner.tc_flags_bytes > 0:
+        if (
+            flags.device != device
+            or flags.dtype != torch.uint32
+            or not flags.is_contiguous()
+        ):
+            raise ValueError(
+                "TC-GEMV flags must be a contiguous uint32 tensor on the prepared device"
+            )
+        actual_bytes = flags.numel() * flags.element_size()
+        if actual_bytes < tc_runner.tc_flags_bytes:
+            raise ValueError(
+                f"TC-GEMV flags require at least {tc_runner.tc_flags_bytes} bytes, "
+                f"got {actual_bytes}"
+            )
     tc_runner.runner(
         source,
         values,
