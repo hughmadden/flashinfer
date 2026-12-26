@@ -29,17 +29,19 @@ def _alignment(tensor):
 
 
 def _kda_strides(mixed_qkv, a, b, dt_bias, state, output):
+    # When token dim == 1, index 0 * stride(0) == 0 regardless of outer stride;
+    # normalize dim-0 stride so eager views and Inductor reinterpret_tensor agree.
     return (
-        mixed_qkv.stride(0),
-        a.stride(0),
+        mixed_qkv.shape[1] if mixed_qkv.shape[0] == 1 else mixed_qkv.stride(0),
+        a.shape[1] * a.stride(1) if a.shape[0] == 1 else a.stride(0),
         a.stride(1),
-        b.stride(0),
+        b.shape[1] if b.shape[0] == 1 else b.stride(0),
         b.stride(1),
         dt_bias.stride(0),
         state.stride(0),
         state.stride(1),
         state.stride(2),
-        output.stride(0),
+        output.shape[1] * output.stride(1) if output.shape[0] == 1 else output.stride(0),
         output.stride(1),
     )
 
