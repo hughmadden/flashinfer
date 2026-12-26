@@ -150,6 +150,46 @@ def test_glm_prefill_dispatch_keeps_the_bound_index_storage(monkeypatch) -> None
     assert all(item is active_counts for item in captured_lengths)
 
 
+def test_glm_nsa_prefill_dispatch_supports_c4_2051_width(monkeypatch) -> None:
+    """Ling-3.3-Flash (GLM_NSA 656B + C4 pool) dispatches topk=2051 without padding."""
+    import b12x.attention._shared.mla.prefill_mg as prefill_mg
+    from b12x.attention._shared.mla.prefill import run_unified_prefill
+
+    captured: list[tuple[torch.Tensor, torch.Tensor]] = []
+
+    def fake_run_unified_prefill_mg(**kwargs) -> None:
+        captured.append((kwargs["topk_indices"], kwargs["topk_length"]))
+
+    monkeypatch.setattr(
+        prefill_mg, "run_unified_prefill_mg", fake_run_unified_prefill_mg
+    )
+
+    rows, heads, planned_width = 2, 16, 2051
+    q = torch.empty((rows, heads, 576), dtype=torch.bfloat16)
+    kv_cache = torch.empty((1, 64, 656), dtype=torch.uint8)
+    selected_indices = torch.empty((rows, planned_width), dtype=torch.int32)
+    active_counts = torch.tensor([64, 2051], dtype=torch.int32)
+    output = torch.empty((rows, heads, 512), dtype=torch.bfloat16)
+    lse = torch.empty((rows, heads), dtype=torch.float32)
+
+    actual_output, actual_lse = run_unified_prefill(
+        q=q,
+        kv_cache=kv_cache,
+        topk_indices=selected_indices,
+        topk_length=active_counts,
+        sm_scale=512**-0.5,
+        page_block_size=64,
+        output=output,
+        lse_out=lse,
+        model_type=ModelType.GLM_NSA,
+    )
+    assert actual_output is output
+    assert actual_lse is lse
+    assert len(captured) == 1
+    assert captured[0][0] is selected_indices
+    assert captured[0][1] is active_counts
+
+
 def test_glm_prefill_rejects_an_unplanned_width_without_padding(monkeypatch) -> None:
     from b12x.attention._shared.mla.prefill import run_unified_prefill
 

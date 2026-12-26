@@ -19,9 +19,23 @@ from ``modeling_bailing_moe_v3_3.py``:
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 import torch
 import triton
 import triton.language as tl
+
+from b12x._lib.compile_plan import load_programs
+from b12x._lib.compile_pool import CompileJob
+from b12x._lib.program_cache import program_cache
+from b12x.preparation import (
+    FrozenMapping,
+    MemoryRequirements,
+    Plan,
+    attach_programs,
+    make_fixed_contract,
+)
+from b12x.preparation.types import plan_from_handle, require_prepared
 
 
 def bailing_mrope_axis_map(
@@ -365,7 +379,7 @@ def _bailing_mrope_interleave_kernel(
                     tl.store(dst_base + d_odd, o_odd, mask=p_mask)
 
 
-def apply_bailing_mrope_interleave(
+def _mrope_launch_spec(
     q_rot: torch.Tensor,
     k_rot: torch.Tensor | None,
     positions_3d: torch.Tensor,
@@ -376,35 +390,7 @@ def apply_bailing_mrope_interleave(
     inplace: bool = False,
     q_out: torch.Tensor | None = None,
     k_out: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """Apply Bailing 3D interleaved MRoPE to ``q_rot`` (and optional ``k_rot``).
-
-    Args:
-        q_rot: ``[T, H_q, D]`` or ``[T, D]`` (typically ``D=64``) BF16/FP16/FP32.
-        k_rot: Optional ``[T, H_k, D]`` or ``[T, D]`` (typically ``[T, 1, 64]``).
-        positions_3d: ``[3, T]`` int32/int64 ``(T, H, W)`` coordinates.
-        inv_freq: ``[D // 2]`` FP32 inverse frequencies (typically ``[32]``).
-        mrope_section: ``(t_sec, h_sec, w_sec)`` summing to ``D // 2``.
-        attention_scaling: Multiplicative RoPE scale (default ``1.0``).
-        inplace: Mutate ``q_rot`` (and ``k_rot``) in place when True.
-        q_out, k_out: Optional caller-owned output buffers.
-
-    Returns:
-        ``(q_rotated, k_rotated)`` where ``k_rotated`` is ``None`` if ``k_rot is None``.
-    """
-    if not q_rot.is_cuda:
-        return apply_bailing_mrope_interleave_reference(
-            q_rot,
-            k_rot,
-            positions_3d,
-            inv_freq,
-            mrope_section=mrope_section,
-            attention_scaling=attention_scaling,
-            inplace=inplace,
-            q_out=q_out,
-            k_out=k_out,
-        )
-
+):
     num_tokens, num_q_heads, num_k_heads, rotary_dim, hw_section = (
         _validate_mrope_inputs(q_rot, k_rot, positions_3d, inv_freq, mrope_section)
     )
@@ -430,9 +416,6 @@ def apply_bailing_mrope_interleave(
         if res_k.stride(-1) != 1:
             raise ValueError("k_out must be contiguous in the last dimension")
 
-    if num_tokens == 0:
-        return res_q, res_k
-
     half_dim = rotary_dim // 2
     block_half = triton.next_power_of_2(half_dim)
     block_h = 8 if num_q_heads >= 8 else max(1, triton.next_power_of_2(num_q_heads))
@@ -442,9 +425,7 @@ def apply_bailing_mrope_interleave(
     k_in_arg = k_rot if k_rot is not None else q_rot
     k_out_arg = res_k if res_k is not None else res_q
 
-    torch.library.wrap_triton(_bailing_mrope_interleave_kernel)[
-        (num_tokens, q_blocks + k_blocks)
-    ](
+    args = (
         q_rot,
         res_q,
         k_in_arg,
@@ -464,20 +445,369 @@ def apply_bailing_mrope_interleave(
         num_q_heads,
         num_k_heads,
         float(attention_scaling),
-        ROTARY_DIM=rotary_dim,
-        HALF_DIM=half_dim,
-        BLOCK_HALF=block_half,
-        HW_SECTION=hw_section,
-        BLOCK_H=block_h,
-        HAS_K=res_k is not None,
+    )
+    constexprs = {
+        "ROTARY_DIM": rotary_dim,
+        "HALF_DIM": half_dim,
+        "BLOCK_HALF": block_half,
+        "HW_SECTION": hw_section,
+        "BLOCK_H": block_h,
+        "HAS_K": res_k is not None,
+    }
+    grid = (num_tokens, q_blocks + k_blocks)
+    return num_tokens, res_q, res_k, args, constexprs, grid
+
+
+def warmup_bailing_mrope_interleave(
+    q_rot: torch.Tensor,
+    k_rot: torch.Tensor | None,
+    positions_3d: torch.Tensor,
+    inv_freq: torch.Tensor,
+    *,
+    mrope_section: tuple[int, int, int] = (8, 12, 12),
+    attention_scaling: float = 1.0,
+    inplace: bool = False,
+    q_out: torch.Tensor | None = None,
+    k_out: torch.Tensor | None = None,
+):
+    """Pre-compile and initialize ``_bailing_mrope_interleave_kernel`` before freezing a session."""
+    if not q_rot.is_cuda:
+        return None
+    from triton.runtime.autotuner import Config
+
+    num_tokens, _, _, args, constexprs, grid = _mrope_launch_spec(
+        q_rot,
+        k_rot,
+        positions_3d,
+        inv_freq,
+        mrope_section=mrope_section,
+        attention_scaling=attention_scaling,
+        inplace=inplace,
+        q_out=q_out,
+        k_out=k_out,
+    )
+    if num_tokens == 0:
+        return None
+    opts = dict(constexprs)
+    opts.update(Config({}, num_warps=2).all_kwargs())
+    compiled = _bailing_mrope_interleave_kernel.warmup(*args, grid=grid, **opts)
+    init_handles = getattr(compiled, "_init_handles", None)
+    if callable(init_handles):
+        init_handles()
+    return compiled
+
+
+def apply_bailing_mrope_interleave(
+    q_rot: torch.Tensor,
+    k_rot: torch.Tensor | None,
+    positions_3d: torch.Tensor,
+    inv_freq: torch.Tensor,
+    *,
+    mrope_section: tuple[int, int, int] = (8, 12, 12),
+    attention_scaling: float = 1.0,
+    inplace: bool = False,
+    q_out: torch.Tensor | None = None,
+    k_out: torch.Tensor | None = None,
+    plan: Plan | None = None,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Apply Bailing 3D interleaved MRoPE to ``q_rot`` (and optional ``k_rot``).
+
+    Args:
+        q_rot: ``[T, H_q, D]`` or ``[T, D]`` (typically ``D=64``) BF16/FP16/FP32.
+        k_rot: Optional ``[T, H_k, D]`` or ``[T, D]`` (typically ``[T, 1, 64]``).
+        positions_3d: ``[3, T]`` int32/int64 ``(T, H, W)`` coordinates.
+        inv_freq: ``[D // 2]`` FP32 inverse frequencies (typically ``[32]``).
+        mrope_section: ``(t_sec, h_sec, w_sec)`` summing to ``D // 2``.
+        attention_scaling: Multiplicative RoPE scale (default ``1.0``).
+        inplace: Mutate ``q_rot`` (and ``k_rot``) in place when True.
+        q_out, k_out: Optional caller-owned output buffers.
+        plan: Optional prepared :class:`b12x.preparation.Plan` from
+            :func:`plan_bailing_mrope_interleave` for frozen-session / CUDA-graph execution.
+
+    Returns:
+        ``(q_rotated, k_rotated)`` where ``k_rotated`` is ``None`` if ``k_rot is None``.
+    """
+    if not q_rot.is_cuda:
+        return apply_bailing_mrope_interleave_reference(
+            q_rot,
+            k_rot,
+            positions_3d,
+            inv_freq,
+            mrope_section=mrope_section,
+            attention_scaling=attention_scaling,
+            inplace=inplace,
+            q_out=q_out,
+            k_out=k_out,
+        )
+
+    num_tokens, res_q, res_k, args, constexprs, grid = _mrope_launch_spec(
+        q_rot,
+        k_rot,
+        positions_3d,
+        inv_freq,
+        mrope_section=mrope_section,
+        attention_scaling=attention_scaling,
+        inplace=inplace,
+        q_out=q_out,
+        k_out=k_out,
+    )
+    if num_tokens == 0:
+        return res_q, res_k
+
+    if plan is not None:
+        k_in_arg = k_rot if k_rot is not None else q_rot
+        k_out_arg = res_k if res_k is not None else res_q
+        _execute_bailing_mrope_interleave(
+            q_rot,
+            res_q,
+            k_in_arg,
+            k_out_arg,
+            positions_3d,
+            inv_freq,
+            plan.handle,
+        )
+        return res_q, res_k
+
+    torch.library.wrap_triton(_bailing_mrope_interleave_kernel)[grid](
+        *args,
+        **constexprs,
         num_warps=2,
     )
     return res_q, res_k
 
 
+@dataclass(frozen=True, kw_only=True)
+class MropeQuery:
+    rows: int
+    num_q_heads: int
+    num_k_heads: int
+    rotary_dim: int
+    mrope_section: tuple[int, int, int] = (8, 12, 12)
+    attention_scaling: float = 1.0
+    has_k: bool = True
+    dtype: str = "bfloat16"
+    pos_dtype: str = "int64"
+    strides: tuple[int, ...] = ()
+
+    def __post_init__(self):
+        sec = tuple(int(v) for v in self.mrope_section)
+        if len(sec) != 3 or any(v < 0 for v in sec) or sum(sec) != self.rotary_dim // 2:
+            raise ValueError(
+                f"mrope_section must be a 3-tuple summing to {self.rotary_dim // 2}, got {self.mrope_section!r}"
+            )
+        object.__setattr__(self, "mrope_section", sec)
+
+
+_MROPE_CONTRACT = make_fixed_contract(
+    component_id="attention.mla_mrope.bailing_interleave",
+    query_type=MropeQuery,
+    backend="triton",
+)
+
+
+@dataclass(frozen=True)
+class _MropePointer:
+    dtype: torch.dtype
+
+    def data_ptr(self):
+        return 16
+
+
+def _mrope_strides(q_rot, res_q, k_in, k_out, positions_3d) -> tuple[int, ...]:
+    return (
+        int(q_rot.stride(0)),
+        int(q_rot.stride(1)) if q_rot.ndim == 3 else 0,
+        int(res_q.stride(0)),
+        int(res_q.stride(1)) if res_q.ndim == 3 else 0,
+        int(k_in.stride(0)),
+        int(k_in.stride(1)) if k_in.ndim == 3 else 0,
+        int(k_out.stride(0)),
+        int(k_out.stride(1)) if k_out.ndim == 3 else 0,
+        int(positions_3d.stride(0)),
+        int(positions_3d.stride(1)),
+    )
+
+
+@program_cache(scope="preparation")
+def compile_bailing_mrope(payload, ordinal):
+    query = MropeQuery(**dict(payload))
+    x_ptr = _MropePointer(getattr(torch, query.dtype))
+    p_ptr = _MropePointer(getattr(torch, query.pos_dtype))
+    f_ptr = _MropePointer(torch.float32)
+
+    half_dim = query.rotary_dim // 2
+    block_half = triton.next_power_of_2(half_dim)
+    hw_section = int(query.mrope_section[1]) + int(query.mrope_section[2])
+    block_h = 8 if query.num_q_heads >= 8 else max(1, triton.next_power_of_2(query.num_q_heads))
+    q_blocks = triton.cdiv(query.num_q_heads, block_h)
+    k_blocks = triton.cdiv(query.num_k_heads, block_h) if query.has_k else 0
+
+    with torch.cuda.device(ordinal):
+        return (
+            _bailing_mrope_interleave_kernel.warmup(
+                x_ptr,
+                x_ptr,
+                x_ptr,
+                x_ptr,
+                p_ptr,
+                f_ptr,
+                *query.strides,
+                query.num_q_heads,
+                query.num_k_heads,
+                float(query.attention_scaling),
+                query.rotary_dim,
+                half_dim,
+                block_half,
+                hw_section,
+                block_h,
+                query.has_k,
+                num_warps=2,
+                grid=(query.rows, q_blocks + k_blocks),
+            ),
+        )
+
+
+@dataclass(frozen=True)
+class _MropeState:
+    query: MropeQuery
+    programs: tuple
+
+    def run(self, q_rot, q_out, k_in, k_out, positions_3d, inv_freq):
+        q = self.query
+        if q_rot.is_cuda and any(
+            t.data_ptr() % 16 != 0 for t in (q_rot, q_out, k_in, k_out, positions_3d, inv_freq)
+        ):
+            raise ValueError("Bailing MRoPE operands must be 16-byte aligned on CUDA")
+        actual_strides = _mrope_strides(q_rot, q_out, k_in, k_out, positions_3d)
+        if (
+            int(q_rot.shape[0]) != q.rows
+            or (int(q_rot.shape[1]) if q_rot.ndim == 3 else 1) != q.num_q_heads
+            or actual_strides != q.strides
+        ):
+            raise ValueError("Bailing MRoPE shape or strides differ from preparation")
+        half_dim = q.rotary_dim // 2
+        block_half = triton.next_power_of_2(half_dim)
+        hw_section = int(q.mrope_section[1]) + int(q.mrope_section[2])
+        block_h = 8 if q.num_q_heads >= 8 else max(1, triton.next_power_of_2(q.num_q_heads))
+        q_blocks = triton.cdiv(q.num_q_heads, block_h)
+        k_blocks = triton.cdiv(q.num_k_heads, block_h) if q.has_k else 0
+        self.programs[0][(q.rows, q_blocks + k_blocks, 1)](
+            q_rot,
+            q_out,
+            k_in,
+            k_out,
+            positions_3d,
+            inv_freq,
+            *q.strides,
+            q.num_q_heads,
+            q.num_k_heads,
+            float(q.attention_scaling),
+            q.rotary_dim,
+            half_dim,
+            block_half,
+            hw_section,
+            block_h,
+            q.has_k,
+        )
+
+
+@torch.library.custom_op(
+    "b12x::bailing_mrope_interleave", mutates_args=("q_out", "k_out")
+)
+def _execute_bailing_mrope_interleave(
+    q_rot: torch.Tensor,
+    q_out: torch.Tensor,
+    k_in: torch.Tensor,
+    k_out: torch.Tensor,
+    positions_3d: torch.Tensor,
+    inv_freq: torch.Tensor,
+    handle: int,
+) -> None:
+    require_prepared(
+        plan_from_handle(handle), _MROPE_CONTRACT.component_id, q_rot.device
+    ).run(q_rot, q_out, k_in, k_out, positions_3d, inv_freq)
+
+
+@_execute_bailing_mrope_interleave.register_fake
+def _fake_bailing_mrope_interleave(
+    q_rot, q_out, k_in, k_out, positions_3d, inv_freq, handle
+):
+    pass
+
+
+def plan_bailing_mrope_interleave(
+    q_rot: torch.Tensor,
+    k_rot: torch.Tensor | None,
+    positions_3d: torch.Tensor,
+    inv_freq: torch.Tensor,
+    *,
+    mrope_section: tuple[int, int, int] = (8, 12, 12),
+    attention_scaling: float = 1.0,
+    inplace: bool = False,
+    q_out: torch.Tensor | None = None,
+    k_out: torch.Tensor | None = None,
+) -> Plan:
+    """Declare a prepared Bailing 3D interleaved MRoPE kernel for frozen-session serving."""
+    num_tokens, res_q, res_k, _, _, _ = _mrope_launch_spec(
+        q_rot,
+        k_rot,
+        positions_3d,
+        inv_freq,
+        mrope_section=mrope_section,
+        attention_scaling=attention_scaling,
+        inplace=inplace,
+        q_out=q_out,
+        k_out=k_out,
+    )
+    if num_tokens <= 0:
+        raise ValueError("plan_bailing_mrope_interleave requires non-empty tokens")
+    num_q_heads = int(q_rot.shape[1]) if q_rot.ndim == 3 else 1
+    num_k_heads = (
+        (int(k_rot.shape[1]) if k_rot.ndim == 3 else 1)
+        if k_rot is not None
+        else 0
+    )
+    k_in_arg = k_rot if k_rot is not None else q_rot
+    k_out_arg = res_k if res_k is not None else res_q
+    query = MropeQuery(
+        rows=num_tokens,
+        num_q_heads=num_q_heads,
+        num_k_heads=num_k_heads,
+        rotary_dim=int(q_rot.shape[-1]),
+        mrope_section=mrope_section,
+        attention_scaling=float(attention_scaling),
+        has_k=res_k is not None,
+        dtype=str(q_rot.dtype).removeprefix("torch."),
+        pos_dtype=str(positions_3d.dtype).removeprefix("torch."),
+        strides=_mrope_strides(q_rot, res_q, k_in_arg, k_out_arg, positions_3d),
+    )
+    payload = _MROPE_CONTRACT.encode_query(query)
+    return Plan(
+        contract=_MROPE_CONTRACT,
+        query=query,
+        invocation=FrozenMapping(),
+        _compile_jobs=lambda config, detected: (
+            CompileJob.create(
+                "b12x.attention.mla_mrope:compile_bailing_mrope",
+                payload,
+                CompileJob.DEVICE_ORDINAL,
+            ),
+        ),
+        _memory_requirements=lambda config, detected: MemoryRequirements(),
+        _materialize=lambda selection, detected: attach_programs(
+            _MropeState(query, load_programs(compile_bailing_mrope(payload, detected.ordinal))),
+            *compile_bailing_mrope(payload, detected.ordinal),
+        ),
+        _device=q_rot.device,
+    )
+
+
 __all__ = [
+    "MropeQuery",
     "apply_bailing_mrope_interleave",
     "apply_bailing_mrope_interleave_reference",
+    "plan_bailing_mrope_interleave",
+    "warmup_bailing_mrope_interleave",
     "bailing_mrope_axis_map",
     "bailing_mrope_cos_sin",
 ]

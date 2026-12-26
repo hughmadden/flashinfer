@@ -14,9 +14,10 @@ Supported (MG) shapes:
   * DSV4 dual-cache (extra/indexed tokens): topk in {128, 512} (BF16-QK) or
     {1024, 2048} (FP8-QK), heads % 8 == 0, using the same head
     partitioning, and pbs_extra in {2, 64}.
-  * GLM_NSA: topk in {512, 1024, 2048}
-  * GLM_NEXT: topk in {512, 1024, 2048, 2051, 2112}; 2112 is an
-    alignment-only container whose per-row ``topk_length`` remains 2051.
+  * GLM_NSA / GLM_NEXT: topk in {512, 1024, 2048, 2051, 2112}; 2051 is the
+    C4-pooled 512*4+3 selection width (used by GLM_NEXT and Ling-3.3-Flash
+    GLM_NSA), and 2112 is an alignment-only container whose per-row
+    ``topk_length`` remains 2051.
 Anything else (other topk, unsupported heads, GLM dual, etc.) raises ValueError.
 DSV4 + GLM DECODE kernels are untouched and stay byte-identical.
 """
@@ -634,16 +635,14 @@ def run_unified_prefill(
     #   paired 32-head prefix -> MG_N_HG=2
     #   optional 16-head tail -> MG_N_HG=1
     #   optional 8-head tail  -> MG_N_HG=1 + VALID_HPB=8
-    # topk in {512,1024,2048}.
+    # topk in {512,1024,2048,2051,2112}.
     _mg_glm = (
         _mg_enabled
         and not has_extra
         and is_glm_model_type(model_type)
         and scale_format == ScaleFormat.ARBITRARY_FP32
     )
-    glm_topk_supported = topk in (512, 1024, 2048) or (
-        model_type == ModelType.GLM_NEXT and topk in (2051, 2112)
-    )
+    glm_topk_supported = topk in (512, 1024, 2048, 2051, 2112)
     if _mg_glm and glm_topk_supported:
         return _run_partitioned_mg(
             compute_mode=ComputeMode.FP8,
@@ -660,9 +659,7 @@ def run_unified_prefill(
         and is_glm_model_type(model_type)
         and scale_format == ScaleFormat.NVFP4_E4M3
     )
-    nvfp4_topk_supported = topk in (128, 512, 1024, 2048) or (
-        model_type == ModelType.GLM_NEXT and topk in (2051, 2112)
-    )
+    nvfp4_topk_supported = topk in (128, 512, 1024, 2048, 2051, 2112)
     if _mg_nvfp4 and nvfp4_topk_supported:
         return _run_partitioned_mg(
             compute_mode=ComputeMode.BF16,
@@ -752,9 +749,7 @@ def run_unified_prefill(
         "(BF16-QK, heads%8==0); "
         "DSV4 dual-cache topk in {128, 512} (BF16-QK) or topk in {1024, 2048} "
         "(FP8-QK), heads%8==0, pbs_extra in {2, 64}; "
-        "GLM_NSA topk in {512, 1024, 2048}; GLM_NEXT topk in "
-        "{512, 1024, 2048, 2051, 2112}; "
-        "NVFP4 (GLM-family, scale_format=2) topk in {128, 512, 1024, 2048}; "
-        "GLM_NEXT NVFP4 additionally topk in {2051, 2112}. "
+        "GLM_NSA/GLM_NEXT topk in {512, 1024, 2048, 2051, 2112}; "
+        "NVFP4 (GLM-family, scale_format=2) topk in {128, 512, 1024, 2048, 2051, 2112}. "
         "No decode-reuse fallback."
     )
