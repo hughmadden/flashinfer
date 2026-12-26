@@ -395,17 +395,24 @@ def _get_workspace_dir_name() -> pathlib.Path:
 FLASHINFER_WORKSPACE_DIR: pathlib.Path = _get_workspace_dir_name()
 FLASHINFER_JIT_DIR: pathlib.Path = FLASHINFER_WORKSPACE_DIR / "cached_ops"
 FLASHINFER_GEN_SRC_DIR: pathlib.Path = FLASHINFER_WORKSPACE_DIR / "generated"
-FLASHINFER_DATA: pathlib.Path = _package_root / "data"
-FLASHINFER_INCLUDE_DIR: pathlib.Path = _package_root / "data" / "include"
-FLASHINFER_CSRC_DIR: pathlib.Path = _package_root / "data" / "csrc"
-# FLASHINFER_SRC_DIR = _package_root / "data" / "src"
+if (_package_root / "data" / "csrc").is_dir():
+    FLASHINFER_DATA: pathlib.Path = _package_root / "data"
+    _third_party_root: pathlib.Path = FLASHINFER_DATA
+else:
+    # Uninstalled source checkout via PYTHONPATH: csrc/ and include/ live at repo root
+    # and vendored headers live under 3rdparty/.
+    FLASHINFER_DATA = _package_root.parent
+    _third_party_root = _package_root.parent / "3rdparty"
+FLASHINFER_INCLUDE_DIR: pathlib.Path = FLASHINFER_DATA / "include"
+FLASHINFER_CSRC_DIR: pathlib.Path = FLASHINFER_DATA / "csrc"
+# FLASHINFER_SRC_DIR = FLASHINFER_DATA / "src"
 CUTLASS_INCLUDE_DIRS: list[pathlib.Path] = [
-    _package_root / "data" / "cutlass" / "include",
-    _package_root / "data" / "cutlass" / "tools" / "util" / "include",
+    _third_party_root / "cutlass" / "include",
+    _third_party_root / "cutlass" / "tools" / "util" / "include",
 ]
-SPDLOG_INCLUDE_DIR: pathlib.Path = _package_root / "data" / "spdlog" / "include"
+SPDLOG_INCLUDE_DIR: pathlib.Path = _third_party_root / "spdlog" / "include"
 CCCL_INCLUDE_DIRS: list[pathlib.Path] = [
-    _package_root / "data" / "cccl" / "cub",
-    _package_root / "data" / "cccl" / "libcudacxx" / "include",
-    _package_root / "data" / "cccl" / "thrust",
+    _third_party_root / "cccl" / "cub",
+    _third_party_root / "cccl" / "libcudacxx" / "include",
+    _third_party_root / "cccl" / "thrust",
 ]

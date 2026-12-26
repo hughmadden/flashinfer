@@ -68,6 +68,7 @@ from b12x._lib.intrinsics.math import rcp_approx_ftz
 from b12x._lib.intrinsics.reduction import warp_reduce
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
 from b12x._lib.program_cache import register_program_cache
+from b12x._lib.sm80_pipeline import target_arch_major_minor, target_is_pre_hopper
 from b12x._lib.utils.device import current_cuda_stream
 from b12x._lib.utils.pointers import make_ptr
 
@@ -2002,7 +2003,7 @@ class _SelectedPositionPagedForwardKernel:
         )
         tiled_mma_qk = self._tiled_mma_qk()
         tiled_mma_pv = self._tiled_mma_pv()
-        self.kernel(
+        launch = self.kernel(
             query,
             key_cache,
             value_cache,
@@ -2028,12 +2029,20 @@ class _SelectedPositionPagedForwardKernel:
             probability_layout,
             tiled_mma_qk,
             tiled_mma_pv,
-        ).launch(
-            grid=(rows, self.kv_heads, splits),
-            block=(self.threads, 1, 1),
-            cluster=(1, 1, 1),
-            stream=stream,
         )
+        if const_expr(target_is_pre_hopper()):
+            launch.launch(
+                grid=(rows, self.kv_heads, splits),
+                block=(self.threads, 1, 1),
+                stream=stream,
+            )
+        else:
+            launch.launch(
+                grid=(rows, self.kv_heads, splits),
+                block=(self.threads, 1, 1),
+                cluster=(1, 1, 1),
+                stream=stream,
+            )
 
     @cute.jit
     def _mma_selected_tile(
@@ -2428,6 +2437,8 @@ class _SelectedPositionPagedForwardKernel:
 
             n_warp = score_coordinates[0, 0][1] // Int32(8)
             is_group_leader = (score_coordinates[0, 0][1] % Int32(8)) == Int32(0)
+            arch_major, arch_minor = target_arch_major_minor()
+            target_arch = arch_major * 10 + arch_minor
             for m in cutlass.range_constexpr(cute.size(score_mn.shape[0])):
                 if const_expr(cute.size(score_mn.shape[1]) == 2):
                     if const_expr(is_first):
@@ -2435,11 +2446,21 @@ class _SelectedPositionPagedForwardKernel:
                             Float32(score_mn[m, 0]), Float32(score_mn[m, 1])
                         )
                     else:
-                        warp_max = fmax(
-                            Float32(softmax.row_max[m]),
-                            Float32(score_mn[m, 0]),
-                            Float32(score_mn[m, 1]),
-                        )
+                        if const_expr(target_arch < 100):
+                            # SM89 libNVVM lacks the 3-arg nvvm.fmax intrinsic.
+                            warp_max = fmax(
+                                Float32(softmax.row_max[m]),
+                                fmax(
+                                    Float32(score_mn[m, 0]),
+                                    Float32(score_mn[m, 1]),
+                                ),
+                            )
+                        else:
+                            warp_max = fmax(
+                                Float32(softmax.row_max[m]),
+                                Float32(score_mn[m, 0]),
+                                Float32(score_mn[m, 1]),
+                            )
                 else:
                     acc_row = score_mn[m, None].load()
                     warp_max = cute_ops.fmax_reduce(
@@ -2447,7 +2468,7 @@ class _SelectedPositionPagedForwardKernel:
                         init_val=(
                             softmax.row_max[m] if const_expr(not is_first) else None
                         ),
-                        arch=120,
+                        arch=target_arch,
                     )
                 warp_max = cute.arch.warp_reduction_max(warp_max, threads_in_group=4)
                 if is_group_leader:
@@ -2503,7 +2524,7 @@ class _SelectedPositionPagedForwardKernel:
                 scale_m = Float32(1.0)
                 if const_expr(is_first):
                     softmax.row_sum[m] = cute_ops.fadd_reduce(
-                        acc_row_exp, init_val=None, arch=120
+                        acc_row_exp, init_val=None, arch=target_arch
                     )
                 else:
                     scale_m = cute.math.exp2(
@@ -2513,7 +2534,7 @@ class _SelectedPositionPagedForwardKernel:
                     softmax.row_sum[m] = cute_ops.fadd_reduce(
                         acc_row_exp,
                         init_val=softmax.row_sum[m] * scale_m,
-                        arch=120,
+                        arch=target_arch,
                     )
                 score_mn[m, None].store(acc_row_exp)
                 for n in cutlass.range_constexpr(cute.size(score_mn.shape[1])):
@@ -2805,10 +2826,11 @@ class _SelectedPositionPagedForwardKernel:
         score_scale = Float32(softmax_scale * Float32(_LOG2_E))
         if const_expr(self.kv_is_fp8 and not self.kv_is_fp8_block128):
             score_scale *= k_scale
+        arch_major, arch_minor = target_arch_major_minor()
         softmax = Softmax.create(
             score_scale,
             cute.size(score_mn_layout.shape[0]),
-            arch=120,
+            arch=arch_major * 10 + arch_minor,
         )
         softmax.reset()
 

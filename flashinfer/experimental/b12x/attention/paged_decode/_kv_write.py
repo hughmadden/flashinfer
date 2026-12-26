@@ -24,6 +24,7 @@ from __future__ import annotations
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
+from b12x._lib.sm80_pipeline import target_is_pre_hopper
 from cutlass import Float32, Int32, Uint8, Uint32, const_expr
 from cutlass.cutlass_dsl import Int64
 
@@ -267,8 +268,9 @@ class PagedKVWriteKernel:
                         is_key[i],
                         dst_sf,
                     )
-        cute.arch.sync_threads()
-        cute.arch.griddepcontrol_launch_dependents()
+        if const_expr(not target_is_pre_hopper()):
+            cute.arch.sync_threads()
+            cute.arch.griddepcontrol_launch_dependents()
 
     def _load(self, src: Int64):
         """This thread's source vector: 8 BF16 values, or 16 for FP8 / NVFP4."""
