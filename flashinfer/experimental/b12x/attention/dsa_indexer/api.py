@@ -353,6 +353,9 @@ def bind(
         raise ValueError(
             "request_ids must be contiguous 1-D torch.int32 matching q_fp8 rows on the plan device"
         )
+    from .kernel import _validate_index_k_cache_layout
+
+    _validate_index_k_cache_layout(index_k_cache)
     runtime = state.bind(
         scratch=scratch,
         real_page_table=page_table,

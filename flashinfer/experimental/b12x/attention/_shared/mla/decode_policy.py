@@ -185,6 +185,30 @@ def wave_balanced_num_splits(
     return (num_chunks + chunks_per_block - 1) // chunks_per_block
 
 
+def batch_invariant_wave_balanced_num_splits(
+    *, num_chunks: int, num_tokens: int, h_blocks: int, sm_count: int
+) -> int:
+    """Return a batch-invariant wave-balanced split count within the 3-wave ceiling.
+
+    Keeps per-token split arithmetic invariant across the 1..8-row decode batch
+    regime, then shrinks smoothly with the remaining 3-wave CTA budget for
+    larger batches (and stays unsplit direct-output above the 3-wave ceiling).
+    """
+    sm = max(int(sm_count), 1)
+    heads = max(1, int(h_blocks))
+    rows = max(1, int(num_tokens))
+    if (rows * heads + sm - 1) // sm > MLA_CEIL_WAVES_MAX:
+        return 1
+    base_splits = wave_balanced_num_splits(
+        num_chunks=num_chunks,
+        per_token_head=heads,
+        sm_count=sm,
+    )
+    pinned_batch = max(rows, 8)
+    max_splits_by_budget = max(1, (MLA_CEIL_WAVES_MAX * sm) // (pinned_batch * heads))
+    return min(base_splits, max_splits_by_budget)
+
+
 __all__ = [
     "DSV4_H8_MAX_CHUNKS",
     "DSV4_H16_H8_CTA_LIMIT",
@@ -195,6 +219,7 @@ __all__ = [
     "MLA_SM120_DSV4_H16_NATIVE_ENV",
     "MLA_SM120_GLM_H8_NATIVE_ENV",
     "MLA_SM120_NUM_SPLITS_ENV",
+    "batch_invariant_wave_balanced_num_splits",
     "dsv4_h16_auto",
     "dsv4_spark_short_gather_num_splits",
     "env_dsv4_h16_native_mode",

@@ -22,9 +22,9 @@ from b12x.preparation._efficiency import (
 from .._shared.mla.decode_policy import (
     DSV4_H8_MAX_CHUNKS,
     MLA_CAND_WINDOW,
+    batch_invariant_wave_balanced_num_splits,
     dsv4_h16_auto,
     dsv4_spark_short_gather_num_splits,
-    wave_balanced_num_splits,
 )
 from .._shared.mla.traits import ModelType
 
@@ -229,9 +229,10 @@ def _heuristic_num_splits(
     if preferred is not None:
         splits = max(1, int(preferred))
     elif sm_count is not None and sm_count > 0:
-        splits = wave_balanced_num_splits(
+        splits = batch_invariant_wave_balanced_num_splits(
             num_chunks=num_chunks,
-            per_token_head=rows * h_blocks,
+            num_tokens=rows,
+            h_blocks=h_blocks,
             sm_count=sm_count,
         )
     else:

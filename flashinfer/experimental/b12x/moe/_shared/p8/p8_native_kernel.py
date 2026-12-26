@@ -494,8 +494,8 @@ def _build_arm(spec: P8ProgramSpec, key: tuple) -> _CompiledArm:
             or kernel._use_grouped_m16_1plane()
             or kernel._use_grouped_m64_prefill()
         )
-        and not kernel.external_full_route_plan
-        and kernel.split_phase_launch != 2
+        and not getattr(kernel, "external_full_route_plan", False)
+        and getattr(kernel, "split_phase_launch", 0) != 2
     )
     attach_dynamic_cooperative_meta(
         compiled,
@@ -510,7 +510,9 @@ def _build_arm(spec: P8ProgramSpec, key: tuple) -> _CompiledArm:
             mac=mac,
             fp16_route_output=fp16_route,
             uses_cooperative_frontend=uses_coop,
-            external_materialized_fc1=bool(kernel.external_materialized_fc1),
+            external_materialized_fc1=bool(
+                getattr(kernel, "external_materialized_fc1", False)
+            ),
         ),
         compiled,
     )

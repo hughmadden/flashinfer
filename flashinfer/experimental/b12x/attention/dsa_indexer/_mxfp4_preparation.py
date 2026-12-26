@@ -27,6 +27,7 @@ from b12x.preparation import FrozenMapping
 from ._mxfp4_tuning import (
     effective_device_sms,
     is_sm89_device,
+    mxfp4_k_pool_evict_threshold_bytes,
     resolve_mxfp4_serial_merge,
     sm89_dsa_f16_mma_enabled,
 )
@@ -1025,6 +1026,9 @@ def _compile_multiquery_dense(
     prefilter = dsa_hier_prefilter_enabled()
     long_ctx_uncap = dsa_small_group_long_ctx_uncap_enabled()
     eff_sms = int(facts.get("effective_sms", 0) or 0)
+    k_pool_evict_threshold_bytes = int(
+        facts.get("k_pool_evict_threshold_bytes", 96 << 20)
+    )
     # For q_tile >= 10 (heads <= 32), prefer pack4b (carry_cap=1664 at
     # q_tile=11, 2-tile BAR.SYNC skip, 1x STS.32) whenever max_cta_span <= 65536
     # (up to 256K raw context at ctas=2), and fall back cleanly to carry5b
@@ -1058,6 +1062,7 @@ def _compile_multiquery_dense(
         long_ctx_uncap=long_ctx_uncap,
         sm89_hoist=is_sm89,
         sm89_f16_mma=sm89_f16_mma,
+        k_pool_evict_threshold_bytes=k_pool_evict_threshold_bytes,
         **pack4b_kw,
         **({"sm_count": eff_sms} if eff_sms > 0 else {}),
     )
@@ -1113,6 +1118,7 @@ def _compile_multiquery_dense(
         *(("kload_batch",) if obj.kload_batch else ()),
         *(("blk1024_kpref_batch",) if obj.blk1024_kpref_batch else ()),
         *(("const_evict_false",) if obj.const_evict_false else ()),
+        ("k_evict_bytes", int(k_pool_evict_threshold_bytes)),
         *(("nat_align",) if use_nat_align else ()),
         *(("fast_index",) if obj.fast_index else ()),
         *(("prune_dead_b2",) if obj.prune_dead_batch2 else ()),
@@ -1143,7 +1149,7 @@ def _compile_multiquery_dense(
         Int32(1),
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
-            "attention.indexer.mxfp4_multiquery_local", 22, local_spec_key
+            "attention.indexer.mxfp4_multiquery_local", 23, local_spec_key
         ),
     )
     merge = None
@@ -1187,6 +1193,9 @@ def _compile_multiquery_hierarchical(
         dsa_small_group_long_ctx_uncap_enabled,
     )
 
+    k_pool_evict_threshold_bytes = int(
+        facts.get("k_pool_evict_threshold_bytes", 96 << 20)
+    )
     min_keys_per_cta = dsa_indexer_min_keys_per_cta()
     split2 = dsa_hier_merge_split2_enabled()
     ballot_emit = dsa_hier_merge_ballot_emit_enabled()
@@ -1215,6 +1224,7 @@ def _compile_multiquery_hierarchical(
         force_newest=force_newest,
         has_force_newest_rows=has_force_newest_rows,
         emit_block_outputs=emit_block_outputs,
+        k_pool_evict_threshold_bytes=k_pool_evict_threshold_bytes,
     )
     dtypes = (
         Uint8,
@@ -1246,6 +1256,7 @@ def _compile_multiquery_hierarchical(
         bool(obj.long_ctx_uncap),
         bool(obj.specialize_pool_vec_aligned),
         bool(obj.hoist_qs_scales),
+        ("k_evict_bytes", int(k_pool_evict_threshold_bytes)),
         *(("hier_port_w309",) if obj.hier_port_w309 else ()),
         *(("cut_f32",) if obj.cut_f32 else ()),
         *(("force_newest", False) if not obj.force_newest else ()),
@@ -1278,7 +1289,7 @@ def _compile_multiquery_hierarchical(
             Int32(1),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "attention.indexer.mxfp4_mq_hier_local", 20, local_spec_key
+                "attention.indexer.mxfp4_mq_hier_local", 21, local_spec_key
             ),
         )
     else:
@@ -1296,7 +1307,7 @@ def _compile_multiquery_hierarchical(
             Int32(1),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "attention.indexer.mxfp4_mq_hier_local", 20, local_spec_key
+                "attention.indexer.mxfp4_mq_hier_local", 21, local_spec_key
             ),
         )
     if obj.emit_block_outputs or obj.has_force_newest_rows:
@@ -1511,6 +1522,10 @@ def compile_fused_mxfp4(query_payload, config_payload, ordinal):
         "constructor": FrozenMapping(kwargs),
         "effective_sms": eff_sms,
         "dedup_rows": True,
+        "k_pool_evict_threshold_bytes": mxfp4_k_pool_evict_threshold_bytes(
+            detected, respect_env=True
+        ),
+        "max_rows": query.max_q_rows,
         "hierarchical": bool(query.candidate_topk_blocks),
         "multiquery_dense": mq_dense,
         "multiquery_hierarchical": mq_hier,

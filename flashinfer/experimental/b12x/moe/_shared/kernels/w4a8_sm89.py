@@ -8,7 +8,7 @@ scales and CSF-expanded scales) with zero row/column padding so TP8
 Two regimes share the exact same weight/scale representation and contract:
 
 * **Decode / verify** (``num_tokens <= B12X_SM89_MOE_PREFILL_THRESHOLD``,
-  default 96): adapted from the proven 95.5%-BW swap-AB SM89 kernel.
+  default 256): adapted from the proven 95.5%-BW swap-AB SM89 kernel.
   - FC1: one CTA per ``(32 intermediate cols, 16-route group, k_split)`` with
     4 warps/CTA, 2-stage K32 register software pipelining, and inter-CTA
     ``k_split=2`` (for ``M <= 8``, lock-free L2 partial handoff, 95% SM fill
@@ -19,9 +19,10 @@ Two regimes share the exact same weight/scale representation and contract:
     K-split for larger K, writing ordered FP32 route partials.
   - Top-K reduction: deterministic ascending-slot FP32 weighted sum to BF16/FP16
     (or raw unweighted route outputs when ``output_layout == "routes"``).
-  - Controlled by ``B12X_SM89_MOE_MMA=f16|fp8`` (default ``f16``: exact
-    ``cvt.rn.f16x2.e4m3x2`` + 2x ``mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32``
-    + FP32 UE8M0 scale promotion).
+  - Controlled by ``B12X_SM89_MOE_MMA=f16|fp8`` (default ``fp8``: E2M1→E4M3
+    fragment relabeling + ``mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32``
+    (``_mma_m16n8k32_f32_e4m3``) + FP32 UE8M0 scale promotion; ``f16`` uses exact
+    ``cvt.rn.f16x2.e4m3x2`` + 2x ``mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32``).
 
 * **Prefill** (``num_tokens > B12X_SM89_MOE_PREFILL_THRESHOLD``): tiled 2D
   grouped GEMM (``BM=64, BN=64, BK=32``, 3-stage ``Sm80CpAsyncPipeline`` into
@@ -1407,25 +1408,37 @@ def _mma_m16n8k32_f32_e4m3(
     )
 
 
+def _ue8m0_bits_to_f32(bits: Uint32) -> Float32:
+    """Decode UE8M0 exponent bits: 0 -> 2^-127 subnormal, 255 -> qNaN."""
+    # ``bits`` is the 8-bit exponent already placed in IEEE exponent bits.
+    # Values 0 and 255 need bit 22 set: 0 becomes 0x00400000 (2^-127) and
+    # 255 becomes 0x7FC00000 (qNaN); 1..254 are plain b << 23.
+    is_zero = (bits - Uint32(1)) >> Uint32(31)
+    is_ff = ((bits ^ Uint32(0x7F800000)) - Uint32(1)) >> Uint32(31)
+    return u32_as_f32(bits | ((is_zero | is_ff) << Uint32(22)))
+
+
 def _ue8m0_byte_value(word: Uint32, byte: int) -> Float32:
-    """2^(b - 127) for UE8M0 byte ``byte`` of ``word`` in 2 bit-exact INT ops."""
+    """2^(b - 127) for UE8M0 byte ``byte`` of ``word`` (0 -> 2^-127, 255 -> NaN)."""
     if byte == 0:
-        return u32_as_f32((word & Uint32(255)) << Uint32(23))
-    if byte == 1:
-        return u32_as_f32((word << Uint32(15)) & Uint32(0x7F800000))
-    if byte == 2:
-        return u32_as_f32((word << Uint32(7)) & Uint32(0x7F800000))
-    return u32_as_f32((word >> Uint32(1)) & Uint32(0x7F800000))
+        bits = (word & Uint32(255)) << Uint32(23)
+    elif byte == 1:
+        bits = (word << Uint32(15)) & Uint32(0x7F800000)
+    elif byte == 2:
+        bits = (word << Uint32(7)) & Uint32(0x7F800000)
+    else:
+        bits = (word >> Uint32(1)) & Uint32(0x7F800000)
+    return _ue8m0_bits_to_f32(bits)
 
 
 def _ue8m0_u8_to_f32(byte_val: Uint32) -> Float32:
-    return u32_as_f32((byte_val & Uint32(255)) << Uint32(23))
+    return _ue8m0_bits_to_f32((byte_val & Uint32(255)) << Uint32(23))
 
 
 def _ue8m0_dyn_byte_value(word: Uint32, byte_idx: Int32) -> Float32:
     """2^(b - 127) for runtime byte index ``byte_idx`` in 0..3 of ``word``."""
     shift = (byte_idx.to(Uint32) & Uint32(3)) << Uint32(3)
-    return u32_as_f32(((word >> shift) & Uint32(255)) << Uint32(23))
+    return _ue8m0_bits_to_f32(((word >> shift) & Uint32(255)) << Uint32(23))
 
 
 def _relabel_a(a_lo: Uint32, a_hi: Uint32):
@@ -4103,7 +4116,7 @@ class _Sm89DecodeFc1Kernel:
                 row = Int32(2) * c + Int32(i)
                 q_pack = Uint32(0)
                 if row < rows:
-                    byte = Uint32(0)
+                    byte = Uint32(127)
                     inverse = Float32(0.0)
                     if amax > Float32(0.0):
                         _, byte = pow2_ceil_ue8m0(
@@ -4147,7 +4160,7 @@ class _Sm89DecodeFc1Kernel:
                     amax = fmax_f32(amax, _shfl_xor_f32(amax, mask))
                 row = Int32(2) * c + Int32(i)
                 if row < rows:
-                    byte = Uint32(0)
+                    byte = Uint32(127)
                     inverse = Float32(0.0)
                     if amax > Float32(0.0):
                         _, byte = pow2_ceil_ue8m0(
@@ -4416,7 +4429,7 @@ class _Sm89DecodeFc1Kernel:
                         amax = fmax_f32(amax, _shfl_xor_f32(amax, mask))
                     row = Int32(8 * n) + Int32(2) * c + Int32(i)
                     if row < rows:
-                        byte = Uint32(0)
+                        byte = Uint32(127)
                         inverse = Float32(0.0)
                         if amax > Float32(0.0):
                             _, byte = pow2_ceil_ue8m0(
@@ -8849,7 +8862,7 @@ class _Sm89PrefillFc1Kernel:
                                         + (row * Int32(2) + Int32(1)) * Int32(4)
                                     )
                                     amax = fmax_f32(a0_m, a1_m)
-                                    byte = Uint32(0)
+                                    byte = Uint32(127)
                                     inverse = Float32(0.0)
                                     if amax > Float32(0.0):
                                         _, byte = pow2_ceil_ue8m0(
@@ -9110,7 +9123,7 @@ class _Sm89PrefillFc1Kernel:
                                     )
                                 row = warp_r0 + Int32(8 * n) + Int32(2) * c + Int32(i)
                                 if row < rows:
-                                    byte = Uint32(0)
+                                    byte = Uint32(127)
                                     inverse = Float32(0.0)
                                     if amax > Float32(0.0):
                                         _, byte = pow2_ceil_ue8m0(
@@ -11048,7 +11061,7 @@ class _Sm89PrefillFc1V2Kernel:
                                         * Int32(4)
                                     )
                                     amax = fmax_f32(a0_m, a1_m)
-                                    byte = Uint32(0)
+                                    byte = Uint32(127)
                                     inverse = Float32(0.0)
                                     if amax > Float32(0.0):
                                         _, byte = pow2_ceil_ue8m0(
@@ -11147,7 +11160,7 @@ class _Sm89PrefillFc1V2Kernel:
                                         * Int32(4)
                                     )
                                     amax = fmax_f32(a0_m, a1_m)
-                                    byte = Uint32(0)
+                                    byte = Uint32(127)
                                     inverse = Float32(0.0)
                                     if amax > Float32(0.0):
                                         _, byte = pow2_ceil_ue8m0(
@@ -11932,7 +11945,7 @@ class _Sm89PrefillFc1Bn96Kernel:
                                     * Int32(4)
                                 )
                                 amax = fmax_f32(a0_m, a1_m)
-                                byte = Uint32(0)
+                                byte = Uint32(127)
                                 inverse = Float32(0.0)
                                 if amax > Float32(0.0):
                                     _, byte = pow2_ceil_ue8m0(
@@ -13572,7 +13585,7 @@ class _Sm89PrefillFc1V3Kernel:
                                     + (row * Int32(2) + Int32(1)) * Int32(4)
                                 )
                                 amax = fmax_f32(a0_m, a1_m)
-                                byte = Uint32(0)
+                                byte = Uint32(127)
                                 inverse = Float32(0.0)
                                 if amax > Float32(0.0):
                                     _, byte = pow2_ceil_ue8m0(
@@ -14768,7 +14781,7 @@ class _Sm89PrefillFc1V4Kernel:
                                     + (row * Int32(2) + Int32(1)) * Int32(4)
                                 )
                                 amax = fmax_f32(a0_m, a1_m)
-                                byte = Uint32(0)
+                                byte = Uint32(127)
                                 inverse = Float32(0.0)
                                 if amax > Float32(0.0):
                                     _, byte = pow2_ceil_ue8m0(

@@ -616,8 +616,9 @@ def _pow2_product_f32(ea: Int32, eb: Int32, *, loc=None, ip=None) -> Float32:
 def _ue8m0_byte_to_f32(word: Uint32, step: int, *, loc=None, ip=None) -> Float32:
     """Extract UE8M0 byte ``step`` (0..3) from ``word`` as exact FP32 power of 2.
 
-    Maps ``e == 0`` to ``2^-127`` (``0x00400000``) and ``1 <= e <= 254`` to
-    ``2^(e - 127)`` (``e << 23``). Hoisting this once per ``mt``/``nt`` per K32
+    Maps ``e == 0`` to ``2^-127`` (``0x00400000``), ``1 <= e <= 254`` to
+    ``2^(e - 127)`` (``e << 23``), and ``e == 255`` to NaN (``0x7FC00000``).
+    Hoisting this once per ``mt``/``nt`` per K32
     substep lets the inner MMA loop compute exact power-of-2 products with a
     single FP32 ``mul.rn.f32`` instead of 7 INT32 instructions per output element.
     """
@@ -626,11 +627,13 @@ def _ue8m0_byte_to_f32(word: Uint32, step: int, *, loc=None, ip=None) -> Float32
         llvm.inline_asm(
             T.f32(),
             [Uint32(word).ir_value(loc=loc, ip=ip)],
-            "{ .reg .pred p0; .reg .b32 e, bits; "
+            "{ .reg .pred p0, pnan; .reg .b32 e, bits; "
             f"bfe.u32 e, $1, {bit_pos}, 8; "
             "setp.eq.u32 p0, e, 0; "
+            "setp.eq.u32 pnan, e, 255; "
             "shl.b32 bits, e, 23; "
             "selp.b32 bits, 0x00400000, bits, p0; "
+            "selp.b32 bits, 0x7FC00000, bits, pnan; "
             "mov.b32 $0, bits; }",
             "=f,r",
             has_side_effects=False,
@@ -644,13 +647,13 @@ def _ue8m0_byte_to_f32(word: Uint32, step: int, *, loc=None, ip=None) -> Float32
 
 @dsl_user_op
 def _ue8m0_byte_to_f32_fast(word: Uint32, step: int, *, loc=None, ip=None) -> Float32:
-    """Predicate-free 3-op bit-exact UE8M0 byte decode (``e == 0 -> 2^-127``).
+    """Bit-exact UE8M0 byte decode (``0 -> 2^-127``, ``255 -> NaN``).
 
     For any 8-bit unsigned exponent ``e`` shifted to IEEE-754 exponent bits
     ``23..30`` (masked with ``0x7f800000``), ``e == 0`` yields ``0`` while all
-    ``e >= 1`` yield ``>= 0x00800000 > 0x00400000``. Thus ``max.u32(bits, 0x00400000)``
-    is bit-identical to ``setp/selp`` across all 256 byte values with 25% fewer
-    INT32 instructions and zero predicate registers.
+    ``e >= 1`` yield ``>= 0x00800000 > 0x00400000``, so ``max.u32(bits,
+    0x00400000)`` handles byte 0 bit-identically to ``setp/selp``. Byte 255
+    (``0x7f800000``) is mapped to qNaN (``0x7fc00000``) to match DSA/DMA.
     """
     st = int(step)
     if st == 0:
@@ -665,10 +668,12 @@ def _ue8m0_byte_to_f32_fast(word: Uint32, step: int, *, loc=None, ip=None) -> Fl
         llvm.inline_asm(
             T.f32(),
             [Uint32(word).ir_value(loc=loc, ip=ip)],
-            "{ .reg .u32 bits; "
+            "{ .reg .u32 bits; .reg .pred p_ff; "
             f"{shift_op} "
             "and.b32 bits, bits, 0x7f800000; "
             "max.u32 bits, bits, 0x00400000; "
+            "setp.eq.u32 p_ff, bits, 0x7f800000; "
+            "selp.b32 bits, 0x7fc00000, bits, p_ff; "
             "mov.b32 $0, bits; }",
             "=f,r",
             has_side_effects=False,

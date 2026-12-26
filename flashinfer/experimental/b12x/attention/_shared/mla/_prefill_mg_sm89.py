@@ -158,6 +158,13 @@ def _gather_dsv41_mg(
         if (dsv41_fp8 and kv_smem_stride == 528)
         else (528 if (dsv41_swa or kv_smem_stride >= 544) else 288)
     )
+    # Upper bound on logical KV slots: ceil(cache_bytes / block_stride) pages.
+    slot_capacity = Int64(0)
+    if stride_kv_block > Int64(0):
+        cache_pages = (
+            Int64(kv_cache_u8.shape[0]) + stride_kv_block - Int64(1)
+        ) // stride_kv_block
+        slot_capacity = cache_pages * Int64(pbs_const)
     if cutlass.const_expr(
         not dsv41_fp8 and not (sm89_w13d and io_threads == 64 and bi == 64)
     ):
@@ -170,7 +177,8 @@ def _gather_dsv41_mg(
                     idx_raw = Int32(topk_indices[g_start + entry])
                 source_tag = Uint32(2)
                 if idx_raw >= Int32(0):
-                    source_tag = Uint32(1 if dsv41_swa else 0)
+                    if Int64(idx_raw) < slot_capacity:
+                        source_tag = Uint32(1 if dsv41_swa else 0)
                 st_shared_u32(
                     kv_fp8_dst_addr + entry * Int32(kv_smem_stride) + _tag_off,
                     source_tag,
@@ -204,6 +212,8 @@ def _gather_dsv41_mg(
         my_idx = Int32(-1)
         if io_lane < tile_valid:
             my_idx = Int32(topk_indices[g_start + io_lane])
+            if Int64(my_idx) >= slot_capacity:
+                my_idx = Int32(-1)
         io_warp_base = io_lane & Int32(-32)
         sub_row = (io_lane & Int32(31)) >> Int32(3)
         for _p in cutlass.range_constexpr(8):
@@ -211,25 +221,27 @@ def _gather_dsv41_mg(
             entry = io_warp_base + src_lane
             idx_raw = Int32(cute.arch.shuffle_sync(my_idx, src_lane))
             if idx_raw >= Int32(0):
-                if cutlass.const_expr(_pbs_pow2):
-                    block_idx = idx_raw >> Int32(_pbs_shift)
-                    local_idx = idx_raw & Int32(_pbs_mask)
-                else:
-                    block_idx = idx_raw // page_block_size
-                    local_idx = idx_raw - block_idx * page_block_size
-                data_base_off = (
-                    Int64(block_idx) * stride_kv_block + Int64(local_idx) * _ios
-                )
-                cp_async_copy_row_bytes_sm89(
-                    kv_fp8_dst_addr + entry * Int32(kv_smem_stride),
-                    get_ptr_as_int64(kv_cache_u8, data_base_off),
-                    _sub,
-                    copy_bytes=_nope_const,
-                    threads_per_row=_tpr,
-                )
+                if Int64(idx_raw) < slot_capacity:
+                    if cutlass.const_expr(_pbs_pow2):
+                        block_idx = idx_raw >> Int32(_pbs_shift)
+                        local_idx = idx_raw & Int32(_pbs_mask)
+                    else:
+                        block_idx = idx_raw // page_block_size
+                        local_idx = idx_raw - block_idx * page_block_size
+                    data_base_off = (
+                        Int64(block_idx) * stride_kv_block + Int64(local_idx) * _ios
+                    )
+                    cp_async_copy_row_bytes_sm89(
+                        kv_fp8_dst_addr + entry * Int32(kv_smem_stride),
+                        get_ptr_as_int64(kv_cache_u8, data_base_off),
+                        _sub,
+                        copy_bytes=_nope_const,
+                        threads_per_row=_tpr,
+                    )
         source_tag = Uint32(2)
         if my_idx >= Int32(0):
-            source_tag = Uint32(1 if dsv41_swa else 0)
+            if Int64(my_idx) < slot_capacity:
+                source_tag = Uint32(1 if dsv41_swa else 0)
         st_shared_u32(
             kv_fp8_dst_addr + io_lane * Int32(kv_smem_stride) + _tag_off,
             source_tag,
@@ -270,25 +282,29 @@ def _gather_dsv41_mg(
                 idx_raw = Int32(topk_indices[cand_pos])
             if cutlass.const_expr(dsv41):
                 if idx_raw >= Int32(0):
-                    if cutlass.const_expr(_pbs_pow2):
-                        block_idx = idx_raw >> Int32(_pbs_shift)
-                        local_idx = idx_raw & Int32(_pbs_mask)
-                    else:
-                        block_idx = idx_raw // page_block_size
-                        local_idx = idx_raw - block_idx * page_block_size
-                    data_base_off = (
-                        Int64(block_idx) * stride_kv_block + Int64(local_idx) * _ios
-                    )
-                    cp_async_copy_row_bytes_sm89(
-                        kv_fp8_dst_addr + entry * Int32(kv_smem_stride),
-                        get_ptr_as_int64(kv_cache_u8, data_base_off),
-                        _sub,
-                        copy_bytes=_nope_const,
-                        threads_per_row=_tpr,
-                    )
+                    if Int64(idx_raw) < slot_capacity:
+                        if cutlass.const_expr(_pbs_pow2):
+                            block_idx = idx_raw >> Int32(_pbs_shift)
+                            local_idx = idx_raw & Int32(_pbs_mask)
+                        else:
+                            block_idx = idx_raw // page_block_size
+                            local_idx = idx_raw - block_idx * page_block_size
+                        data_base_off = (
+                            Int64(block_idx) * stride_kv_block
+                            + Int64(local_idx) * _ios
+                        )
+                        cp_async_copy_row_bytes_sm89(
+                            kv_fp8_dst_addr + entry * Int32(kv_smem_stride),
+                            get_ptr_as_int64(kv_cache_u8, data_base_off),
+                            _sub,
+                            copy_bytes=_nope_const,
+                            threads_per_row=_tpr,
+                        )
             else:
                 idx = idx_raw
                 if idx < Int32(0):
+                    idx = Int32(0)
+                if Int64(idx_raw) >= slot_capacity:
                     idx = Int32(0)
                 if cutlass.const_expr(_pbs_pow2):
                     block_idx = idx >> Int32(_pbs_shift)
@@ -325,13 +341,16 @@ def _gather_dsv41_mg(
                     tag_idx_raw = Int32(topk_indices[g_start + entry])
                 source_tag = Uint32(2)
                 if tag_idx_raw >= Int32(0):
-                    source_tag = Uint32(1 if dsv41_swa else 0)
+                    if Int64(tag_idx_raw) < slot_capacity:
+                        source_tag = Uint32(1 if dsv41_swa else 0)
                 st_shared_u32(
                     kv_fp8_dst_addr + entry * Int32(kv_smem_stride) + _tag_off,
                     source_tag,
                 )
                 metadata_idx = tag_idx_raw
                 if metadata_idx < Int32(0):
+                    metadata_idx = Int32(0)
+                if Int64(metadata_idx) >= slot_capacity:
                     metadata_idx = Int32(0)
                 if cutlass.const_expr(_pbs_pow2):
                     metadata_block = metadata_idx >> Int32(_pbs_shift)
@@ -345,68 +364,13 @@ def _gather_dsv41_mg(
                     + Int64(metadata_local) * _ios,
                     ratio_dst_addr + entry * Int32(ratio_stride),
                     kv_sc_dst_addr + entry * Int32(8),
-                    tag_idx_raw >= Int32(0),
+                    (tag_idx_raw >= Int32(0))
+                    & (Int64(tag_idx_raw) < slot_capacity),
                     swa=dsv41_swa,
                 )
             eo_sm89 += Int32(io_threads)
         fence_acq_rel_cta()
     cp_async_mbar_arrive_noinc_ptr(full_mbar_ptr)
-
-
-@cute.jit
-def s3_mask_and_scale_global_mg2(
-    qk0,
-    qk1,
-    index_base_ptr: Int64,
-    warp_first_cand: Int32,
-    split_cand_start: Int32,
-    split_cand_end: Int32,
-    section_len: Int32,
-    sm_scale_log2: Float32,
-    lane: Int32,
-    *,
-    n_hg: cutlass.Constexpr = 2,
-):
-    """Fused 2-head-group S3: loads each global candidate index once."""
-    tid = lane & Int32(3)
-    c0 = warp_first_cand + tid * Int32(2)
-    c1 = c0 + Int32(1)
-    abs_c0 = c0 + split_cand_start
-    abs_c1 = c1 + split_cand_start
-
-    idx0 = Int32(-1)
-    if abs_c0 < section_len:
-        idx0 = _ld_global_index_i32(index_base_ptr, c0)
-    idx1 = Int32(-1)
-    if abs_c1 < section_len:
-        idx1 = _ld_global_index_i32(index_base_ptr, c1)
-
-    mask0 = abs_c0 >= split_cand_end or idx0 < Int32(0)
-    mask1 = abs_c1 >= split_cand_end or idx1 < Int32(0)
-
-    if mask0:
-        qk0[0] = Float32(-1.0e30)
-        qk0[2] = Float32(-1.0e30)
-        if cutlass.const_expr(n_hg == 2):
-            qk1[0] = Float32(-1.0e30)
-            qk1[2] = Float32(-1.0e30)
-    if mask1:
-        qk0[1] = Float32(-1.0e30)
-        qk0[3] = Float32(-1.0e30)
-        if cutlass.const_expr(n_hg == 2):
-            qk1[1] = Float32(-1.0e30)
-            qk1[3] = Float32(-1.0e30)
-
-    qk0[0] = qk0[0] * sm_scale_log2
-    qk0[1] = qk0[1] * sm_scale_log2
-    qk0[2] = qk0[2] * sm_scale_log2
-    qk0[3] = qk0[3] * sm_scale_log2
-    if cutlass.const_expr(n_hg == 2):
-        qk1[0] = qk1[0] * sm_scale_log2
-        qk1[1] = qk1[1] * sm_scale_log2
-        qk1[2] = qk1[2] * sm_scale_log2
-        qk1[3] = qk1[3] * sm_scale_log2
-    return qk0, qk1
 
 
 @cute.jit
@@ -2014,7 +1978,10 @@ def _run_dsv41_bf16_tile(
         n_hg=n_hg,
         sm89_w13d=sm89_w13d,
     )
-    if cutlass.const_expr(target_is_pre_hopper() and sm89_w13d):
+    if cutlass.const_expr(target_is_pre_hopper()):
+        # Both W13D settings sanitize the candidate index (range + slot
+        # capacity) into the SMEM source tag in _gather_dsv41_mg. Mask from
+        # that tag so positive OOB indices cannot remain in softmax.
         qk0, qk1 = s3_mask_and_scale_smem_tag_mg2(
             qk0,
             qk1,
@@ -2024,19 +1991,6 @@ def _run_dsv41_bf16_tile(
             lane,
             kv_smem_stride=(560 if swa else 304),
             tag_off=(528 if swa else 288),
-            n_hg=n_hg,
-        )
-    elif cutlass.const_expr(target_is_pre_hopper()):
-        qk0, qk1 = s3_mask_and_scale_global_mg2(
-            qk0,
-            qk1,
-            index_base_ptr,
-            warp_first_cand,
-            split_cand_start,
-            split_cand_end,
-            sec_len_now,
-            sm_scale_log2,
-            lane,
             n_hg=n_hg,
         )
     else:
@@ -4766,31 +4720,17 @@ class Sm89PrefillMGKernel:
                                 valid_hpb=self.valid_hpb,
                             )
                     if cutlass.const_expr(sm89_dsv41_fp8_qk):
-                        if cutlass.const_expr(self.sm89_w13d):
-                            qk0, qk1 = s3_mask_and_scale_smem_tag_mg2(
-                                qk0,
-                                qk1,
-                                kv_fp8_b,
-                                warp_first_cand,
-                                sm_scale_log2,
-                                lane,
-                                kv_smem_stride=L.kv_smem_stride,
-                                tag_off=512,
-                                n_hg=n_hg,
-                            )
-                        else:
-                            qk0, qk1 = s3_mask_and_scale_global_mg2(
-                                qk0,
-                                qk1,
-                                index_base_ptr,
-                                warp_first_cand,
-                                split_cand_start,
-                                split_cand_end,
-                                sec_len_now,
-                                sm_scale_log2,
-                                lane,
-                                n_hg=n_hg,
-                            )
+                        qk0, qk1 = s3_mask_and_scale_smem_tag_mg2(
+                            qk0,
+                            qk1,
+                            kv_fp8_b,
+                            warp_first_cand,
+                            sm_scale_log2,
+                            lane,
+                            kv_smem_stride=L.kv_smem_stride,
+                            tag_off=512,
+                            n_hg=n_hg,
+                        )
                     elif cutlass.const_expr(fast_glm_arb):
                         qk0, qk1, glm_ks0, glm_ks1 = s3_mask_and_scale_global_glm_mg2(
                             qk0,

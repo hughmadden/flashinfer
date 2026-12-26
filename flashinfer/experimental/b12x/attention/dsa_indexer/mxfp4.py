@@ -59,7 +59,11 @@ from b12x._lib.utils.device import (
     require_min_compute_sms,
 )
 from b12x._lib.utils.pointers import make_ptr
-from ._mxfp4_tuning import SM89_DSA_F16_MMA_ENV, sm89_dsa_f16_mma_enabled
+from ._mxfp4_tuning import (
+    SM89_DSA_F16_MMA_ENV,
+    k_pool_evict_predicate,
+    sm89_dsa_f16_mma_enabled,
+)
 
 MXFP4_INDEX_PAGE_SIZE = 64
 MXFP4_INDEX_PAGE_BYTES = 64 * 68
@@ -78,6 +82,24 @@ def index_mxfp4_page_bytes(page_size: int = MXFP4_INDEX_PAGE_SIZE) -> int:
 
 def _ptr(tensor, dtype):
     return make_ptr(dtype, tensor.data_ptr(), cute.AddressSpace.gmem, assumed_align=1)
+
+
+@dsl_user_op
+def _isnan_f32_u32(value: Float32, *, loc=None, ip=None) -> Uint32:
+    """Return 1 when ``value`` is NaN, else 0 (PTX setp.nan.f32)."""
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [Float32(value).ir_value(loc=loc, ip=ip)],
+            "{ .reg .pred p; setp.nan.f32 p, $1, $1; selp.u32 $0, 1, 0, p; }",
+            "=r,f",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
 
 
 @cute.jit
@@ -194,9 +216,26 @@ class _Quantize:
         )
         amax = fmax_f32(amax, cute.arch.shuffle_sync_bfly(amax, offset=1))
         amax = fmax_f32(amax, cute.arch.shuffle_sync_bfly(amax, offset=2))
-        amax = fmax_f32(amax, Float32(6.0 * 2.0**-126))
-        _, sf = pow2_ceil_ue8m0(amax * Float32(1.0 / 6.0))
-        inv_sf = ue8m0_to_output_scale(sf)
+        nan_flag = (
+            _isnan_f32_u32(v0) | _isnan_f32_u32(v1)
+            | _isnan_f32_u32(v2) | _isnan_f32_u32(v3)
+            | _isnan_f32_u32(v4) | _isnan_f32_u32(v5)
+            | _isnan_f32_u32(v6) | _isnan_f32_u32(v7)
+        )
+        nan_flag = nan_flag | cute.arch.shuffle_sync_bfly(nan_flag, offset=1)
+        nan_flag = nan_flag | cute.arch.shuffle_sync_bfly(nan_flag, offset=2)
+        amax = fmax_f32(amax, Float32(6.0 * 2.0**-127))
+        raw_scale = amax * Float32(1.0 / 6.0)
+        if nan_flag != Uint32(0):
+            sf = Uint32(0xFF)
+            inv_sf = Float32(1.0)
+        elif raw_scale <= Float32(2.0**-127):
+            # OCP MX minimum UE8M0 scale: byte 0 == 2^-127.
+            sf = Uint32(0)
+            inv_sf = Float32(2.0**127)
+        else:
+            _, sf = pow2_ceil_ue8m0(raw_scale)
+            inv_sf = ue8m0_to_output_scale(sf)
         packed = _pack_e2m1x8(
             v0 * inv_sf,
             v1 * inv_sf,
@@ -375,9 +414,26 @@ class _QuantizeWithRope:
         )
         amax = fmax_f32(amax, cute.arch.shuffle_sync_bfly(amax, offset=1))
         amax = fmax_f32(amax, cute.arch.shuffle_sync_bfly(amax, offset=2))
-        amax = fmax_f32(amax, Float32(6.0 * 2.0**-126))
-        _, sf = pow2_ceil_ue8m0(amax * Float32(1.0 / 6.0))
-        inv_sf = ue8m0_to_output_scale(sf)
+        nan_flag = (
+            _isnan_f32_u32(v0) | _isnan_f32_u32(v1)
+            | _isnan_f32_u32(v2) | _isnan_f32_u32(v3)
+            | _isnan_f32_u32(v4) | _isnan_f32_u32(v5)
+            | _isnan_f32_u32(v6) | _isnan_f32_u32(v7)
+        )
+        nan_flag = nan_flag | cute.arch.shuffle_sync_bfly(nan_flag, offset=1)
+        nan_flag = nan_flag | cute.arch.shuffle_sync_bfly(nan_flag, offset=2)
+        amax = fmax_f32(amax, Float32(6.0 * 2.0**-127))
+        raw_scale = amax * Float32(1.0 / 6.0)
+        if nan_flag != Uint32(0):
+            sf = Uint32(0xFF)
+            inv_sf = Float32(1.0)
+        elif raw_scale <= Float32(2.0**-127):
+            # OCP MX minimum UE8M0 scale: byte 0 == 2^-127.
+            sf = Uint32(0)
+            inv_sf = Float32(2.0**127)
+        else:
+            _, sf = pow2_ceil_ue8m0(raw_scale)
+            inv_sf = ue8m0_to_output_scale(sf)
         packed = _pack_e2m1x8(
             v0 * inv_sf,
             v1 * inv_sf,
@@ -802,10 +858,10 @@ def _mxfp4_mma_sm89(
 
     Each E2M1 value is an exact multiple of 0.5 in [-6, 6], so every product is
     an integer multiple of 0.25 in [-36, 36] and any 32-term sum lies in
-    [-1152, 1152] (never overflowing FP16's 65,504 max and bit-exact in FP16 for
-    |sum| <= 256). When ``use_f16_mma`` is enabled (default ON via
-    ``B12X_SM89_DSA_F16_MMA=1``), runs full-rate FP16-accum ``mma.m16n8k32.f16.e4m3``
-    (2x Tensor Core throughput); ``=0`` reverts to exact FP32 accumulation.
+    [-1152, 1152] (never overflowing FP16's 65,504 max but bit-exact in FP16 only
+    for |sum| <= 256). By default exact FP32-accum ``mma.m16n8k32.f32.e4m3`` is
+    used; set ``B12X_SM89_DSA_F16_MMA=1`` to opt into the faster approximate
+    FP16-accum ``mma.m16n8k32.f16.e4m3`` path (2x Tensor Core throughput).
     """
     eff_f16 = (
         sm89_dsa_f16_mma_enabled() if use_f16_mma is None else bool(use_f16_mma)
@@ -4835,6 +4891,7 @@ class MultiQueryFusedMXFP4:
         blk1024_kpref_batch: bool = True,
         sm89_hoist: bool | None = None,
         sm89_f16_mma: bool | None = None,
+        k_pool_evict_threshold_bytes: int | None = None,
     ):
         if heads < 1 or heads > 64 or 64 % heads:
             raise ValueError("MXFP4 heads must divide 64")
@@ -4842,6 +4899,13 @@ class MultiQueryFusedMXFP4:
             raise ValueError("MXFP4 page_size must be a positive multiple of eight")
         if not 1 <= ctas < 2**31:
             raise ValueError("invalid multiquery CTA count")
+        if k_pool_evict_threshold_bytes is None:
+            k_pool_evict_threshold_bytes = 96 << 20
+        elif (
+            isinstance(k_pool_evict_threshold_bytes, bool)
+            or int(k_pool_evict_threshold_bytes) <= 0
+        ):
+            raise ValueError("k_pool_evict_threshold_bytes must be positive")
         if q_tile not in _MULTIQUERY_VALID_Q_TILES:
             raise ValueError(
                 f"multiquery q_tile must be in {_MULTIQUERY_VALID_Q_TILES}"
@@ -5042,6 +5106,7 @@ class MultiQueryFusedMXFP4:
             and self.q_tile >= 8
             and not self.k_prefetch
         )
+        self.k_pool_evict_threshold_bytes = int(k_pool_evict_threshold_bytes)
 
     def local_compile_key(self) -> tuple:
         """Return complete compile cache key including Wave 30.8/30.9 prefill toggles."""
@@ -5064,6 +5129,7 @@ class MultiQueryFusedMXFP4:
             bool(self.cut_f32),
             bool(self.exact_2wave),
             bool(self.const_evict_false),
+            ("k_evict_bytes", int(self.k_pool_evict_threshold_bytes)),
             int(self.sm_count) if (self.exact_2wave or self.exact_nwave) else 0,
             *(("fast_index",) if self.fast_index else ()),
             *(("prune_dead_b2",) if self.prune_dead_batch2 else ()),
@@ -6192,11 +6258,14 @@ class MultiQueryFusedMXFP4:
 
                 cute.arch.sync_threads()
 
-                # P1 / DN29-4: Stream-evict K (.cs) when there is no cross-group
-                # L2 reuse (num_groups <= 2) OR the aggregate distinct-request K
-                # footprint exceeds ~96 MiB of SM120's 128 MiB L2 cache
-                # (e.g. C=16 128K = 16 * 8.9 MiB = 142.6 MiB > 96 MiB, while
-                # shared-page-table prefill keeps k_pool_groups=1 for L2 reuse).
+                # P1 / DN29-4 (experimental): Stream-evict K (.cs) when there is
+                # no cross-group L2 reuse (num_groups <= 2) OR the aggregate
+                # distinct-request K footprint exceeds the configured L2-derived
+                # budget (96 MiB on 128 MiB SM120; proposed 18 MiB on 24 MiB
+                # SM121 GB10), while shared-page-table prefill keeps
+                # k_pool_groups=1 for L2 reuse. q_tile >= 8 defaults to
+                # const_evict_false and bypasses the threshold. GPU A/B
+                # qualification against 96 MiB is still required.
                 shared_page_table = (page_row_stride == Int64(0)) & (
                     request_mode == Int32(0)
                 )
@@ -6208,11 +6277,11 @@ class MultiQueryFusedMXFP4:
                         if shared_page_table
                         else Int64(cutlass.max(num_requests, Int32(1)))
                     )
-                    evict_k = (
-                        (num_groups <= Int32(2)) & (max_extent > Int32(16384))
-                    ) | (
-                        k_pool_groups * Int64(max_extent) * Int64(68)
-                        > Int64(96 * 1024 * 1024)
+                    evict_k = k_pool_evict_predicate(
+                        num_groups,
+                        Int64(max_extent),
+                        k_pool_groups,
+                        Int64(self.k_pool_evict_threshold_bytes),
                     )
                 total_tiles16 = (max_extent + Int32(15)) // Int32(16)
                 begin = Int32(

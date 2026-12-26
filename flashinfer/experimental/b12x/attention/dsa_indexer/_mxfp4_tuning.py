@@ -24,13 +24,16 @@ def sm89_dsa_fused_residency2_enabled() -> bool:
 
 
 def sm89_dsa_f16_mma_enabled() -> bool:
-    """Enable full-rate FP16-accum FP8 MMA (`mma.m16n8k32.f16.e4m3`) on SM89 (default ON).
+    """Enable full-rate FP16-accum FP8 MMA (`mma.m16n8k32.f16.e4m3`) on SM89 (default OFF).
 
-    Set ``B12X_SM89_DSA_F16_MMA=0`` to revert to exact FP32-accum ``mma.m16n8k32.f32.e4m3``.
+    FP16 accumulation is bit-exact only for |K32 sum| <= 256 while E2M1 x E2M1
+    products can reach 1152, so the default path keeps exact FP32-accum
+    ``mma.m16n8k32.f32.e4m3`` parity. Set ``B12X_SM89_DSA_F16_MMA=1`` to opt into
+    the faster approximate FP16-accum path.
     """
     raw = os.environ.get(SM89_DSA_F16_MMA_ENV)
     if raw is None:
-        return True
+        return False
     norm = raw.strip().lower()
     if norm in ("", "1", "true", "on", "yes"):
         return True
@@ -208,6 +211,175 @@ def is_sm89_device(device) -> bool:
     return device_compute_capability(device) == (8, 9)
 
 
+# Experimental DSA K-pool streaming policy (opt-in A/B gate via
+# B12X_DSA_K_POOL_L2_THRESHOLD). The L2-derived threshold is a hypothetical
+# cache-residency model until A/B measurements on target silicon compare it
+# with the historical 96 MiB bound; do not treat it as a performance-qualified
+# default.
+K_POOL_EVICT_POLICY_STATUS = "experimental"
+K_POOL_EVICT_THRESHOLD_ENV = "B12X_DSA_K_POOL_L2_THRESHOLD"
+
+# Known L2 capacities for DSA streaming-eviction planning when a probe is
+# unavailable (for example inside an offline compile worker whose synthetic
+# device properties omit L2_cache_size).
+_KNOWN_L2_CACHE_BYTES = {
+    (8, 9): 72 << 20,  # Ada AD102 (54 MiB = 3/4 L2)
+    (12, 1): 24 << 20,  # NVIDIA GB10 / SM121 (18 MiB = 3/4 L2)
+    (12, 0): 128 << 20,  # SM120 reference (96 MiB = 3/4 L2)
+}
+_DEFAULT_K_POOL_THRESHOLD_BYTES = 96 << 20
+
+
+def _probe_l2_cache_bytes(device) -> int | None:
+    """Resolve an explicit or probed positive L2 cache size via #681 l2 utils."""
+    from b12x._lib.utils.l2 import (
+        _extract_capability_and_l2,
+        _parse_cuda_ordinal,
+        _query_cuda_l2_cache_bytes,
+        resolve_l2_cache_bytes,
+    )
+
+    if device is not None:
+        _, dev_l2, _ = _extract_capability_and_l2(device)
+        if dev_l2 is not None and int(dev_l2) > 0:
+            return int(dev_l2)
+        explicit_l2 = getattr(device, "l2_cache_bytes", None)
+        if explicit_l2 is not None and int(explicit_l2) > 0:
+            return int(explicit_l2)
+        is_cuda, ordinal = _parse_cuda_ordinal(device)
+        if is_cuda:
+            queried_l2, _ = _query_cuda_l2_cache_bytes(ordinal)
+            if queried_l2 is not None and int(queried_l2) > 0:
+                return int(queried_l2)
+            return None
+        return None
+    try:
+        import torch
+
+        if not torch.cuda.is_available():
+            return None
+        resolved = resolve_l2_cache_bytes(None)
+        return int(resolved) if resolved and int(resolved) > 0 else None
+    except Exception:
+        return None
+
+
+def mxfp4_k_pool_evict_threshold_bytes(
+    device=None,
+    *,
+    compute_capability: tuple[int, int] | None = None,
+    l2_cache_bytes: int | None = None,
+    respect_env: bool = False,
+) -> int:
+    """Return the experimental DSA K-pool (.cs) streaming threshold for a device's L2 budget.
+
+    The historical SM120 bound was 96 MiB on a 128 MiB L2 (3/4 of L2). This
+    policy derives the same fraction for other architectures (for example
+    24 MiB SM121 GB10 -> 18 MiB, 72 MiB SM89 AD102 -> 54 MiB) via
+    ``resolve_l2_cache_bytes`` and caps unknown architectures at the legacy
+    96 MiB bound. When ``respect_env=True`` (used by preparation), the
+    L2-derived threshold is opt-in A/B-gated via ``B12X_DSA_K_POOL_L2_THRESHOLD``
+    (unset/0/off/legacy -> 96 MiB; auto/1/on -> 3/4 L2; or explicit positive
+    byte count). The threshold is experimental: no GPU A/B measurement has
+    established that 18 MiB outperforms 96 MiB on SM121.
+    """
+    if respect_env:
+        raw = os.environ.get(K_POOL_EVICT_THRESHOLD_ENV, "").strip().lower()
+        if raw in ("", "0", "off", "false", "no", "legacy"):
+            return _DEFAULT_K_POOL_THRESHOLD_BYTES
+        if raw not in ("auto", "1", "on", "true", "yes"):
+            try:
+                explicit = int(raw)
+            except ValueError as exc:
+                raise ValueError(
+                    f"invalid {K_POOL_EVICT_THRESHOLD_ENV} value: {raw!r}; "
+                    "expected off/auto or positive integer bytes"
+                ) from exc
+            if explicit <= 0:
+                raise ValueError(
+                    f"{K_POOL_EVICT_THRESHOLD_ENV} must be positive, got {explicit}"
+                )
+            return explicit
+    if l2_cache_bytes is None or int(l2_cache_bytes) <= 0:
+        l2_cache_bytes = _probe_l2_cache_bytes(device)
+    if compute_capability is None:
+        identity = getattr(device, "identity", device)
+        compute_capability = getattr(identity, "compute_capability", None)
+        if compute_capability is None:
+            compute_capability = getattr(device, "compute_capability", None)
+    if l2_cache_bytes is None and compute_capability is not None:
+        l2_cache_bytes = _KNOWN_L2_CACHE_BYTES.get(
+            (int(compute_capability[0]), int(compute_capability[1]))
+        )
+    if l2_cache_bytes is None or int(l2_cache_bytes) <= 0:
+        return _DEFAULT_K_POOL_THRESHOLD_BYTES
+    threshold = max(1, int(l2_cache_bytes) * 3 // 4)
+    return min(_DEFAULT_K_POOL_THRESHOLD_BYTES, threshold)
+
+
+def k_pool_evict_predicate(
+    num_groups,
+    max_extent,
+    k_pool_groups,
+    threshold_bytes,
+):
+    """Evaluate the experimental K-pool streaming predicate shared by both kernels.
+
+    Called by ``MultiQueryFusedMXFP4`` and ``MultiQueryHierarchicalMXFP4`` with
+    runtime CuTeDSL values during tracing, and by CPU boundary tests with Python
+    integers, so tested and executed decision logic stay identical. The policy
+    remains experimental pending GPU A/B qualification.
+    """
+    return ((num_groups <= 2) & (max_extent > 16384)) | (
+        k_pool_groups * max_extent * 68 > threshold_bytes
+    )
+
+
+def mxfp4_k_pool_evict_decision(
+    *,
+    family: str,
+    threshold_bytes: int,
+    num_groups: int,
+    max_extent: int,
+    max_requests: int = 1,
+    shared_page_table: bool = False,
+    const_evict_false: bool = False,
+) -> bool:
+    """Model the per-launch DSA K-pool streaming decision for CPU boundary tests.
+
+    Delegates to :func:`k_pool_evict_predicate`, the predicate shared with
+    ``MultiQueryFusedMXFP4`` (``family="dense"``) and
+    ``MultiQueryHierarchicalMXFP4`` (``family="hierarchical"``). Dense kernels
+    with ``q_tile >= 8`` default to ``const_evict_false=True`` and therefore
+    skip the L2 threshold entirely. Dense footprint accounts for the distinct
+    request count (or one shared page-table pool); hierarchical footprint
+    accounts for packed query groups. This policy is experimental pending GPU
+    A/B qualification on both kernel families.
+    """
+    if family not in ("dense", "hierarchical"):
+        raise ValueError(f"unsupported K-pool kernel family: {family!r}")
+    if isinstance(threshold_bytes, bool) or int(threshold_bytes) <= 0:
+        raise ValueError("threshold_bytes must be positive")
+    if int(num_groups) < 0 or int(max_extent) < 0 or int(max_requests) < 0:
+        raise ValueError("K-pool decision counters must be nonnegative")
+    if family == "dense" and const_evict_false:
+        return False
+    if shared_page_table:
+        pool_groups = 1
+    elif family == "dense":
+        pool_groups = max(int(max_requests), 1)
+    else:
+        pool_groups = int(num_groups)
+    return bool(
+        k_pool_evict_predicate(
+            int(num_groups),
+            int(max_extent),
+            pool_groups,
+            int(threshold_bytes),
+        )
+    )
+
+
 def _sm121_multiwave_prefill_q_tile(rows: int, sms: int, width: int) -> int:
     """Select the wave-cost-minimal multi-wave dense MXFP4 prefill q_tile on SM121 (H <= 32).
 
@@ -232,6 +404,38 @@ def _sm121_multiwave_prefill_q_tile(rows: int, sms: int, width: int) -> int:
     )[0]
 
 
+def _target_device_ordinal(device) -> int | None:
+    """Resolve the CUDA ordinal identified by a device, detected device, or identity wrapper."""
+    if device is None:
+        return None
+    if isinstance(device, int) and not isinstance(device, bool):
+        return int(device) if device >= 0 else None
+    ordinal = getattr(device, "ordinal", None)
+    if ordinal is not None:
+        return int(ordinal) if int(ordinal) >= 0 else None
+    candidate = getattr(device, "device", None)
+    if candidate is not None:
+        device = candidate
+    device_type = getattr(device, "type", None)
+    if device_type is not None:
+        if device_type != "cuda":
+            return None
+        index = getattr(device, "index", None)
+        return int(index) if index is not None and int(index) >= 0 else None
+    if isinstance(device, str):
+        try:
+            import torch
+
+            resolved = torch.device(device)
+        except Exception:
+            return None
+        if resolved.type != "cuda":
+            return None
+        index = resolved.index
+        return int(index) if index is not None and int(index) >= 0 else None
+    return None
+
+
 def effective_device_sms(query, device) -> int:
     """Resolve the single authoritative cooperative SM budget for a DSA query."""
     identity = getattr(device, "identity", device)
@@ -246,7 +450,7 @@ def effective_device_sms(query, device) -> int:
     if available_sms is None:
         raise ValueError("effective SM count requires a device identity")
     return effective_cooperative_sms(
-        None,
+        _target_device_ordinal(device),
         int(getattr(query, "reserve_sms", 0)),
         available_sms=available_sms,
     )

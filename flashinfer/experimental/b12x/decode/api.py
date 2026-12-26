@@ -103,8 +103,8 @@ def is_supported(
         dev = torch.device(device)
     if dev.type != "cuda":
         return False
-    major, _ = torch.cuda.get_device_capability(dev)
-    if major < 12:
+    cap = torch.cuda.get_device_capability(dev)
+    if cap not in ((12, 0), (12, 1)):
         return False
     try:
         validate_decode_geometry(

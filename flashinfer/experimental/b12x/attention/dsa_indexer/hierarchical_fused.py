@@ -31,6 +31,7 @@ from b12x._lib.intrinsics.memory import (
 from b12x._lib.intrinsics.packed import f32_to_raw_bits
 from b12x._lib.intrinsics.sync import threadfence
 from .fused_indexer import _mxfp4_order_small_output, _mxfp4_radix_select
+from ._mxfp4_tuning import k_pool_evict_predicate
 from .mxfp4 import (
     _DSA_INDEXER_SMALL_GROUP_EFF_CTA_CAP,
     _DSA_INDEXER_SMALL_GROUP_LONG_CTX_CTA_CAP,
@@ -1571,6 +1572,7 @@ class MultiQueryHierarchicalMXFP4:
         force_newest: bool = True,
         has_force_newest_rows: bool = False,
         emit_block_outputs: bool = False,
+        k_pool_evict_threshold_bytes: int | None = None,
     ):
         if heads < 1 or heads > 64 or 64 % heads:
             raise ValueError("MXFP4 heads must divide 64")
@@ -1578,6 +1580,13 @@ class MultiQueryHierarchicalMXFP4:
             raise ValueError("MXFP4 page_size must be a positive multiple of eight")
         if not 1 <= ctas < 2**31:
             raise ValueError("invalid multiquery hierarchical CTA count")
+        if k_pool_evict_threshold_bytes is None:
+            k_pool_evict_threshold_bytes = 96 << 20
+        elif (
+            isinstance(k_pool_evict_threshold_bytes, bool)
+            or int(k_pool_evict_threshold_bytes) <= 0
+        ):
+            raise ValueError("k_pool_evict_threshold_bytes must be positive")
         if q_tile not in _MULTIQUERY_VALID_Q_TILES:
             raise ValueError(
                 f"multiquery q_tile must be in {_MULTIQUERY_VALID_Q_TILES}"
@@ -1675,6 +1684,7 @@ class MultiQueryHierarchicalMXFP4:
         self.force_newest = bool(force_newest)
         self.has_force_newest_rows = bool(has_force_newest_rows)
         self.emit_block_outputs = bool(emit_block_outputs)
+        self.k_pool_evict_threshold_bytes = int(k_pool_evict_threshold_bytes)
 
     @cute.jit
     def _load_k_token_words(
@@ -2470,16 +2480,21 @@ class MultiQueryHierarchicalMXFP4:
 
                 cute.arch.sync_threads()
 
-                # P1 / DN29-4: Stream-evict K (.cs) when there is no cross-group
-                # L2 reuse (num_groups <= 2) OR the aggregate distinct-request K
-                # footprint exceeds ~96 MiB (e.g. C=16 128K = 142.6 MiB > 96 MiB).
+                # P1 / DN29-4 (experimental): Stream-evict K (.cs) when there is
+                # no cross-group L2 reuse (num_groups <= 2) OR the aggregate
+                # packed-query-group K footprint exceeds the configured
+                # L2-derived budget (96 MiB on 128 MiB SM120; proposed 18 MiB on
+                # 24 MiB SM121 GB10). GPU A/B qualification against 96 MiB is
+                # still required.
                 shared_page_table = (page_row_stride == Int64(0)) & (
                     request_mode == Int32(0)
                 )
                 k_pool_groups = Int64(1) if shared_page_table else Int64(num_groups)
-                evict_k = ((num_groups <= Int32(2)) & (max_extent > Int32(16384))) | (
-                    k_pool_groups * Int64(max_extent) * Int64(68)
-                    > Int64(96 * 1024 * 1024)
+                evict_k = k_pool_evict_predicate(
+                    num_groups,
+                    Int64(max_extent),
+                    k_pool_groups,
+                    Int64(self.k_pool_evict_threshold_bytes),
                 )
                 # Align K-split boundaries to 64 keys (8 blocks = 128-bit store)
                 # whenever each partition covers >= 64 keys so all dynamic splits

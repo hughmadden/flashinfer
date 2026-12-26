@@ -99,6 +99,7 @@ from .decode_policy import (
     MLA_SM120_DSV4_H16_NATIVE_ENV as _MLA_SM120_DSV4_H16_NATIVE_ENV,
     MLA_SM120_GLM_H8_NATIVE_ENV as _MLA_SM120_GLM_H8_NATIVE_ENV,
     MLA_SM120_NUM_SPLITS_ENV as _MLA_SM120_NUM_SPLITS_ENV,
+    batch_invariant_wave_balanced_num_splits as _batch_invariant_wave_balanced_num_splits,
     dsv4_h16_auto as _dsv4_h16_auto,
     dsv4_spark_short_gather_num_splits as _dsv4_spark_short_gather_num_splits,
     env_dsv4_h16_native_mode as _env_dsv4_h16_native_mode,
@@ -609,6 +610,13 @@ def _io_issue_gather_dsv41_sm89(
     )
     _MAP_SHIFT = mapping_page_size.bit_length() - 1
     _MAP_MASK = mapping_page_size - 1
+    # Upper bound on logical KV slots: ceil(cache_bytes / block_stride) pages.
+    slot_capacity = Int64(0)
+    if stride_kv_block > Int64(0):
+        cache_pages = (
+            Int64(kv_cache_u8.shape[0]) + stride_kv_block - Int64(1)
+        ) // stride_kv_block
+        slot_capacity = cache_pages * Int64(pbs_const)
 
     iters_1 = (bi + io_threads - 1) // io_threads
     staged_idxs = []
@@ -641,6 +649,9 @@ def _io_issue_gather_dsv41_sm89(
                                     slot = pid * Int64(mapping_page_size) + page_off
                                 if slot <= Int64(2147483647):
                                     idx_raw = Int32(slot)
+            if idx_raw >= Int32(0):
+                if Int64(idx_raw) >= slot_capacity:
+                    idx_raw = Int32(-1)
             token_idx_view[entry] = idx_raw
         staged_idxs.append(idx_raw)
 
@@ -657,22 +668,23 @@ def _io_issue_gather_dsv41_sm89(
         if entry2 < Int32(bi):
             idx_copy = Int32(token_idx_view[entry2])
             if idx_copy >= Int32(0):
-                if cutlass.const_expr(_PBS_POW2):
-                    blk2 = idx_copy >> Int32(_PBS_SHIFT)
-                    loc2 = idx_copy & Int32(_PBS_MASK)
-                else:
-                    blk2 = idx_copy // Int32(pbs_const)
-                    loc2 = idx_copy - blk2 * Int32(pbs_const)
-                data_off = Int64(blk2) * stride_kv_block + Int64(loc2) * Int64(
-                    _RECORD_BYTES
-                )
-                cp_async_copy_row_bytes_sm89(
-                    kv_fp8_dst_addr + entry2 * Int32(kv_smem_stride),
-                    get_ptr_as_int64(kv_cache_u8, data_off),
-                    _sub,
-                    copy_bytes=_COPY_BYTES,
-                    threads_per_row=_tpr,
-                )
+                if Int64(idx_copy) < slot_capacity:
+                    if cutlass.const_expr(_PBS_POW2):
+                        blk2 = idx_copy >> Int32(_PBS_SHIFT)
+                        loc2 = idx_copy & Int32(_PBS_MASK)
+                    else:
+                        blk2 = idx_copy // Int32(pbs_const)
+                        loc2 = idx_copy - blk2 * Int32(pbs_const)
+                    data_off = Int64(blk2) * stride_kv_block + Int64(loc2) * Int64(
+                        _RECORD_BYTES
+                    )
+                    cp_async_copy_row_bytes_sm89(
+                        kv_fp8_dst_addr + entry2 * Int32(kv_smem_stride),
+                        get_ptr_as_int64(kv_cache_u8, data_off),
+                        _sub,
+                        copy_bytes=_COPY_BYTES,
+                        threads_per_row=_tpr,
+                    )
 
     for p3 in cutlass.range_constexpr(iters_1):
         entry3 = Int32(p3 * io_threads) + io_lane
@@ -741,7 +753,9 @@ def plan_unified_decode_splits(
     chunks_per_block heuristic to an ACTIVE block count
     ``num_splits_eff = ceil(num_chunks / cpb*)``. Our CTA owns a chunk-RANGE, so
     OUR ``num_splits`` directly IS that active count -- we port the same
-    CEIL_WAVES_MAX=3 tail-gap search (see ``_wave_balanced_num_splits``).
+    CEIL_WAVES_MAX=3 tail-gap search (see ``_wave_balanced_num_splits``).  The
+    wave-balanced choice is evaluated from the per-token head-block count (not
+    ``num_tokens``) so the split count and merge arithmetic are batch-invariant.
 
     Override precedence (highest first):
       1. ``forced_num_splits`` (explicit caller arg -- multi-split numeric checks).
@@ -780,10 +794,13 @@ def plan_unified_decode_splits(
         elif preferred_num_splits is not None:
             num_splits = max(1, int(preferred_num_splits))
         elif sm_count and sm_count > 0:
-            num_splits = _wave_balanced_num_splits(
+            # Keep per-token split arithmetic batch-invariant across 1..8 rows
+            # via the shared decode_policy helper so tuning and runtime match.
+            num_splits = _batch_invariant_wave_balanced_num_splits(
                 num_chunks=num_chunks,
-                per_token_head=max(1, int(num_tokens)) * max(1, int(h_blocks)),
-                sm_count=int(sm_count),
+                num_tokens=num_tokens,
+                h_blocks=h_blocks,
+                sm_count=sm_count,
             )
         else:
             num_splits = 1

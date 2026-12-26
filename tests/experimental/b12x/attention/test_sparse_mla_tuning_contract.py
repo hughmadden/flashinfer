@@ -371,11 +371,11 @@ def test_sm121_40_44_48_and_green_context_get_tailored_defaults_and_candidates()
     defaults = {
         dev: TUNING.configure(glm_q, device=dev).default.num_splits for dev in devices
     }
-    assert defaults[SM121_GC32] == 4
-    assert defaults[SM121_40] == 5
-    assert defaults[SM121_44] == 11
-    assert defaults[SM121_48] == 6
-    assert defaults[SM120_188] == 16
+    assert defaults[SM121_GC32] == 6
+    assert defaults[SM121_40] == 7
+    assert defaults[SM121_44] == 8
+    assert defaults[SM121_48] == 9
+    assert defaults[SM120_188] == 32
     for dev in devices:
         choices = [cfg for _, cfg in TUNING.choices(glm_q, dev)]
         assert len(choices) <= 5
@@ -659,7 +659,7 @@ def test_env_num_splits_and_dsv4_h16_overrides_take_effect_on_prepared_decode(
     base_decl = sparse_mla.plan(dsv4_caps)
     base_key = TUNING.encode_query(base_decl.query)
     base_default = TUNING.configure(base_decl.query, device=SM121_48).default
-    assert base_default == SparseMlaConfig(num_splits=6, dsv4_heads_per_block=16)
+    assert base_default == SparseMlaConfig(num_splits=9, dsv4_heads_per_block=16)
 
     # Pin num_splits=1 via B12X_MLA_SM120_NUM_SPLITS=1 under autotune_effort="off" and "default".
     monkeypatch.setenv("B12X_MLA_SM120_NUM_SPLITS", "1")
@@ -1050,7 +1050,7 @@ def test_tuning_import_is_host_only_without_cutlass_and_clean_fingerprint() -> N
         "    slot_dtype=None, prefill_mg_enabled=True, max_chunks_per_row=64,\n"
         ")\n"
         "assert t.TUNING.default_config(q, sm121) == t.SparseMlaConfig(\n"
-        "    num_splits=6, dsv4_heads_per_block=16\n"
+        "    num_splits=9, dsv4_heads_per_block=16\n"
         ")\n"
         "assert t.TUNING.source_fingerprint\n"
         "b12x_root = Path(t.__file__).resolve().parents[2]\n"
