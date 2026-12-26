@@ -9696,6 +9696,7 @@ def _prepare_w8a8_from_mxfp8_source(
     num_experts: int,
     hidden_size: int,
     intermediate_size: int,
+    allocate=None,
 ):
     """Prepare MXFP8 experts and resolve their dynamic-launch views.
 
@@ -9747,6 +9748,7 @@ def _prepare_w8a8_from_mxfp8_source(
         hidden_size=hidden_size,
         intermediate_size=intermediate_size,
         activation=activation,
+        allocate=allocate,
     )
     # Geometry and pointer resolution happen here, once per prepared layer;
     # the launch path reads launch_views directly.
@@ -10221,6 +10223,7 @@ def prepare_b12x_fp4_moe_weights(
             num_experts=plan.num_experts,
             hidden_size=plan.hidden_size,
             intermediate_size=plan.intermediate_size,
+            allocate=allocate,
         )
         representation = _PreparedWeightRepresentation(
             quant_mode="w8a8_mx",
