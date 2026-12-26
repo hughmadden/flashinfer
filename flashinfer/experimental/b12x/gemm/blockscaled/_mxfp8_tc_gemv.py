@@ -2130,11 +2130,17 @@ def compile_mxfp8_tc_gemv(
     cache_hint: str = "stream",
     w11a: bool | None = None,
     w12d: bool | None = None,
+    sm_count: int | None = None,
 ):
     """Compile MXFP8 TC-GEMV; set ``rhs_prefetch_ready=True`` only for pre-launch-immutable RHS."""
     is_sm89 = target_is_pre_hopper()
     if int(split_k) < 0:
-        num_ctas = mxfp8_tc_gemv_streamk_ctas(split_k, _mxfp8_device_sm_count(ordinal))
+        eff_sm_count = (
+            int(sm_count)
+            if sm_count is not None
+            else _mxfp8_device_sm_count(ordinal)
+        )
+        num_ctas = mxfp8_tc_gemv_streamk_ctas(split_k, eff_sm_count)
         return compile_mxfp8_streamk_tc_gemv(
             ordinal,
             n,
@@ -2492,11 +2498,17 @@ def compile_mxfp8_tc_gemv_rope(
     cache_hint: str = "stream",
     w11a: bool | None = None,
     w12d: bool | None = None,
+    sm_count: int | None = None,
 ):
     """Compile fused-RoPE MXFP8 TC-GEMV; set ``rhs_prefetch_ready=True`` only for pre-launch-immutable RHS."""
     is_sm89 = target_is_pre_hopper()
     if int(split_k) < 0:
-        num_ctas = mxfp8_tc_gemv_streamk_ctas(split_k, _mxfp8_device_sm_count(ordinal))
+        eff_sm_count = (
+            int(sm_count)
+            if sm_count is not None
+            else _mxfp8_device_sm_count(ordinal)
+        )
+        num_ctas = mxfp8_tc_gemv_streamk_ctas(split_k, eff_sm_count)
         return compile_mxfp8_streamk_tc_gemv_rope(
             ordinal,
             n,
@@ -7032,6 +7044,7 @@ def _compile_mxfp8_streamk_tc_gemv_cached(
         )
 
     run.use_dsmem = False
+    run.num_ctas = num_ctas
     return attach_programs(run, raw)
 
 
@@ -7248,6 +7261,7 @@ def _compile_mxfp8_streamk_tc_gemv_rope_cached(
         )
 
     run.use_dsmem = False
+    run.num_ctas = num_ctas
     return attach_programs(run, raw)
 
 

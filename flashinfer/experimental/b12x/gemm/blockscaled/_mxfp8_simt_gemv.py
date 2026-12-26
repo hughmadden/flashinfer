@@ -64,6 +64,17 @@ from ._mxfp8_tc_gemv import (
 MXFP8_SIMT_GEMV_MAX_ROWS = 16
 
 
+def mxfp8_simt_gemv_persistent_flags_enabled() -> bool:
+    """Return True when MXFP8 SIMT Stream-K supports per-call self-resetting zero flags.
+
+    The kernel self-resets ``flags[tile] = 0`` via ``st.global.release.gpu.u32``
+    before exit, so binding a dedicated per-call pre-zeroed flags buffer eliminates
+    per-launch ``zero_u32_async`` (``cudaMemsetAsync``) graph nodes without aliasing
+    across concurrent calls sharing a ``Plan(shared=True)``.
+    """
+    return True
+
+
 def _fadd(a, b):
     return a + b
 

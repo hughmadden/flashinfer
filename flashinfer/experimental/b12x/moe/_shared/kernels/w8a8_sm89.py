@@ -64,6 +64,7 @@ from b12x._lib.intrinsics.memory import (
 from b12x._lib.intrinsics.mma import f16_mma_m16n8k16_f32
 from b12x._lib.program_cache import program_cache
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
+from b12x._lib.sm89_fp8 import _ue8m0_byte_to_f32_fast
 from b12x._lib.utils.device import current_cuda_stream, get_active_sm_count
 from b12x._lib.utils.pointers import make_ptr
 from b12x.moe._shared.mxfp8_sidecars import validate_mxfp8_sidecars
@@ -304,39 +305,8 @@ def sm89_w8a8_decode_fc2_bn(
 
 
 # ---------------------------------------------------------------------------
-# PTX Helpers (UE8M0 Fast Decode, Shared u16, cp.async, Promoted MMA)
+# PTX Helpers (Shared u16, cp.async, Promoted MMA)
 # ---------------------------------------------------------------------------
-
-
-@dsl_user_op
-def _ue8m0_byte_to_f32_fast(word: Uint32, step: int, *, loc=None, ip=None) -> Float32:
-    """Predicate-free 3-op bit-exact UE8M0 byte decode (e==0 -> 2^-127, 1..254 -> 2^(e-127))."""
-    st = int(step)
-    if st == 0:
-        shift_op = "shl.b32 bits, $1, 23;"
-    elif st == 1:
-        shift_op = "shl.b32 bits, $1, 15;"
-    elif st == 2:
-        shift_op = "shl.b32 bits, $1, 7;"
-    else:
-        shift_op = "shr.u32 bits, $1, 1;"
-    return Float32(
-        llvm.inline_asm(
-            T.f32(),
-            [Uint32(word).ir_value(loc=loc, ip=ip)],
-            "{ .reg .u32 bits; "
-            f"{shift_op} "
-            "and.b32 bits, bits, 0x7f800000; "
-            "max.u32 bits, bits, 0x00400000; "
-            "mov.b32 $0, bits; }",
-            "=f,r",
-            has_side_effects=False,
-            is_align_stack=False,
-            asm_dialect=llvm.AsmDialect.AD_ATT,
-            loc=loc,
-            ip=ip,
-        )
-    )
 
 
 @dsl_user_op
@@ -741,7 +711,8 @@ class _Sm89W8A8DecodeFc1Kernel:
             row = Int32(2) * c + Int32(i)
             q_pack = Uint32(0)
             if row < rows:
-                byte = Uint32(0)
+                # Neutral UE8M0 scale 127 (2^0 = 1.0) for all-zero blocks (OCP MX).
+                byte = Uint32(127)
                 inverse = Float32(0.0)
                 if amax > Float32(0.0):
                     _, byte = pow2_ceil_ue8m0(amax * Float32(1.0 / FLOAT8_E4M3_MAX))
@@ -2488,7 +2459,8 @@ class _Sm89W8A8PrefillFc1Kernel:
                         # Reduce amax across the 4 lanes c=0..3 (32 elements of row r_abs).
                         amax = fmax_f32(amax, _shfl_xor_f32(amax, 1))
                         amax = fmax_f32(amax, _shfl_xor_f32(amax, 2))
-                        byte = Uint32(0)
+                        # Neutral UE8M0 scale 127 (2^0 = 1.0) for all-zero blocks (OCP MX).
+                        byte = Uint32(127)
                         inverse = Float32(0.0)
                         if r_abs < rows and amax > Float32(0.0):
                             _, byte = pow2_ceil_ue8m0(

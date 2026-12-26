@@ -337,6 +337,7 @@ def compile_packed(
                         config.tile_n or 16,
                         rhs_prefetch_ready=query.rhs_prefetch_ready,
                         use_dsmem=config.tc_gemv_dsmem,
+                        sm_count=sm_count,
                     )
                 return {
                     "gemm": gemm,
@@ -353,8 +354,8 @@ def compile_packed(
                             query.out_features,
                             query.in_features,
                             query.padded_in_features,
-                            rows_per_tile=config.tile_m,
-                            cols_per_tile=config.tile_n,
+                            rows_per_tile=config.tile_m or 8,
+                            cols_per_tile=config.tile_n or 2,
                             block_threads=(config.mma_warps or 4) * 32,
                             num_ctas=num_ctas,
                         ),
@@ -368,8 +369,8 @@ def compile_packed(
                         query.out_features,
                         query.in_features,
                         query.padded_in_features,
-                        rows_per_tile=config.tile_m,
-                        cols_per_cta=config.tile_n,
+                        rows_per_tile=config.tile_m or 8,
+                        cols_per_cta=config.tile_n or 1,
                         block_threads=(config.mma_warps or 2) * 32,
                     ),
                     **activation_program,
@@ -722,11 +723,11 @@ def _projection_workspace_bytes(query, config, device):
 
                 sms = 114 if device is None else device.sm_count
                 return mxfp8_simt_streamk_workspace_bytes(
-                    config.tile_m,
+                    config.tile_m or 8,
                     query.out_features,
                     query.in_features,
                     abs(config.split_k) * sms,
-                    cols_per_tile=config.tile_n,
+                    cols_per_tile=config.tile_n or 2,
                 )
             return 0
         slices = effective_a16_config(query, config)[2]
@@ -869,9 +870,19 @@ class _PackedExecutionState:
             if not nvfp4_tc_gemv_persistent_flags_enabled():
                 return None
         elif self.query.recipe == "mxfp8":
-            from ._mxfp8_tc_gemv import mxfp8_tc_gemv_persistent_flags_enabled
+            if self.config.a16_backend == "simt_gemv":
+                from ._mxfp8_simt_gemv import (
+                    mxfp8_simt_gemv_persistent_flags_enabled,
+                )
 
-            if not mxfp8_tc_gemv_persistent_flags_enabled():
+                if not mxfp8_simt_gemv_persistent_flags_enabled():
+                    return None
+            elif self.config.a16_backend == "tc_gemv":
+                from ._mxfp8_tc_gemv import mxfp8_tc_gemv_persistent_flags_enabled
+
+                if not mxfp8_tc_gemv_persistent_flags_enabled():
+                    return None
+            else:
                 return None
         else:
             return None
@@ -933,6 +944,7 @@ class _PackedExecutionState:
         compare=False,
         repr=False,
     )
+    device_sm_count: int | None = None
 
     @property
     def owned_nbytes(self) -> int:
@@ -1720,7 +1732,7 @@ def _plan_bf16(query: BlockscaledQuery, *, invocation=FrozenMapping(), override=
                     query.out_features,
                     query.in_features,
                     abs(int(config.split_k)) * int(device.identity.sm_count),
-                    cols_per_tile=config.tile_n,
+                    cols_per_tile=config.tile_n or 2,
                 )
             else:
                 from ._mxfp8_tc_gemv import mxfp8_tc_gemv_flags_bytes
@@ -1761,6 +1773,7 @@ def _plan_bf16(query: BlockscaledQuery, *, invocation=FrozenMapping(), override=
                 if existing is not None
                 else _module__lib_dense_gemm_buffers._OwnedWorkspace()
             ),
+            device_sm_count=int(device.identity.sm_count),
         )
 
     return Plan(
@@ -1886,6 +1899,7 @@ def _fixed_lowering(query, device):
             out_features=query.out_features,
             padded_in_features=query.padded_in_features,
             sm_count=device.identity.sm_count,
+            capability=device.identity.compute_capability,
         )
         recipe = "block_fp8" if use_block else "tensor_fp8"
     expected_m = query.expected_m

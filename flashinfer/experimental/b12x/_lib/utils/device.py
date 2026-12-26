@@ -754,11 +754,17 @@ def capture_kernel_sm_scope(
 def _offline_compile_active() -> bool:
     if os.environ.get("B12X_OFFLINE_COMPILE_DEVICE_ORDINAL"):
         return True
-    compiler = sys.modules.get("b12x._lib.compiler")
-    return bool(
-        compiler is not None
-        and getattr(compiler, "_OFFLINE_COMPILE_DEVICE_ORDINAL", None) is not None
-    )
+    for mod_name in (
+        "b12x._lib.compiler",
+        "flashinfer.experimental.b12x._lib.compiler",
+    ):
+        compiler = sys.modules.get(mod_name)
+        if (
+            compiler is not None
+            and getattr(compiler, "_OFFLINE_COMPILE_DEVICE_ORDINAL", None) is not None
+        ):
+            return True
+    return False
 
 
 def _compile_only_launches_active() -> bool:

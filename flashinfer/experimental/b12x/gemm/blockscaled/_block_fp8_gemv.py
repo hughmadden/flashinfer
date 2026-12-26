@@ -33,7 +33,11 @@ from b12x._lib.intrinsics.memory import (
 from b12x._lib.intrinsics.mma import mxfp8_mma_m16n8k32_f32_e4m3
 from b12x._lib.program_cache import program_cache
 from b12x._lib.sm80_pipeline import target_arch_major_minor
-from b12x._lib.utils.device import cuda_stream_from_int_or_current, current_cuda_stream
+from b12x._lib.utils.device import (
+    _offline_compile_active,
+    cuda_stream_from_int_or_current,
+    current_cuda_stream,
+)
 from b12x._lib.utils.pointers import make_ptr
 from b12x.gemm.bf16_gemv._kernel import _flat
 
@@ -49,8 +53,15 @@ _TYPES = (Uint8, Float32, Uint8, Float32, BFloat16)
 _ALIGN = (16, 4, 16, 4, 2)
 
 
-def supports(rows: int, out_features: int, in_features: int) -> bool:
+def supports(
+    rows: int,
+    out_features: int,
+    in_features: int,
+    capability: tuple[int, int] | None = None,
+) -> bool:
     """True when the GEMV serves ``rows`` x ``in_features`` -> ``out_features``."""
+    if capability is not None and tuple(capability) not in ((12, 0), (12, 1)):
+        return False
     return (
         1 <= rows <= MAX_ROWS
         and in_features > 0
@@ -228,8 +239,24 @@ _KERNEL_VERSION = 3
 _ALIGN_A32 = (16, 4, 32, 4, 2)
 
 
-@program_cache(scope="preparation")
+def _require_sm12x_capability(ordinal: int) -> None:
+    if _offline_compile_active() or not torch.cuda.is_available():
+        capability = target_arch_major_minor()
+    else:
+        capability = tuple(torch.cuda.get_device_capability(int(ordinal)))
+    if capability not in ((12, 0), (12, 1)):
+        raise ValueError("BlockFP8Gemv requires SM120 or SM121")
+
+
+def _block_fp8_gemv_context_key(ordinal: int, n: int, k: int):
+    del n, k
+    _require_sm12x_capability(ordinal)
+    return ()
+
+
+@program_cache(scope="preparation", context_key=_block_fp8_gemv_context_key)
 def compile_block_fp8_gemv(ordinal: int, n: int, k: int):
+    _require_sm12x_capability(ordinal)
     fake_a16 = tuple(
         make_ptr(dtype, 16, cute.AddressSpace.gmem, assumed_align=align)
         for dtype, align in zip(_TYPES, _ALIGN, strict=True)

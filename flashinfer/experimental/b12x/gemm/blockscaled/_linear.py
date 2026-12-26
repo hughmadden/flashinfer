@@ -331,11 +331,13 @@ def _use_block_fp8_recipe(
     out_features: int,
     padded_in_features: int,
     sm_count: int,
+    capability: tuple[int, int] | None = None,
 ) -> bool:
     """Select the measured degenerate K128 recipe for aligned decode GEMMs."""
 
     return (
-        live_m <= 8
+        (capability is None or tuple(capability) in ((12, 0), (12, 1)))
+        and live_m <= 8
         and expected_m <= 8
         and out_features % 128 == 0
         and padded_in_features % 128 == 0

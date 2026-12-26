@@ -132,3 +132,60 @@ def test_t072_w4a8_ue8m0_byte0_and_fc1_zero_scale(monkeypatch):
 def test_t072_gpu_w4a8_fc1_fc2_differential_gpu_required():
     """GPU_REQUIRED placeholder marker only; intentionally fails if unskipped."""
     raise AssertionError("GPU_REQUIRED: FC1/FC2 W4A8 differential not implemented")
+
+
+def test_w2a_p1_03_w8a8_sm89_neutral_127_and_qnan_ue8m0_import():
+    """W2A-P1-03: w8a8_sm89 uses neutral UE8M0 127 in both FC1 epilogues and imports qNaN-safe decode."""
+    from b12x._lib import sm89_fp8
+    from b12x.moe._shared.kernels import w8a8_sm89
+
+    # w8a8_sm89 must reuse sm89_fp8._ue8m0_byte_to_f32_fast (0xFF -> qNaN, 0x00 -> 2^-127)
+    # rather than defining a local duplicate lacking 0xFF -> qNaN mapping.
+    assert w8a8_sm89._ue8m0_byte_to_f32_fast is sm89_fp8._ue8m0_byte_to_f32_fast
+
+    w8a8_path = Path(w8a8_sm89.__file__)
+    w8a8_tree = ast.parse(w8a8_path.read_text(encoding="utf-8"))
+    local_defs = [
+        node.name
+        for node in ast.walk(w8a8_tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and node.name == "_ue8m0_byte_to_f32_fast"
+    ]
+    assert local_defs == [], f"unexpected duplicate _ue8m0_byte_to_f32_fast in {w8a8_path}"
+
+    # Verify the imported sm89_fp8 implementation maps 0xFF -> qNaN (0x7fc00000) and 0 -> 0x00400000.
+    sm89_fp8_tree = ast.parse(Path(sm89_fp8.__file__).read_text(encoding="utf-8"))
+    decode_src = next(
+        ast.unparse(node)
+        for node in ast.walk(sm89_fp8_tree)
+        if isinstance(node, ast.FunctionDef) and node.name == "_ue8m0_byte_to_f32_fast"
+    )
+    assert "0x00400000" in decode_src
+    assert "0x7f800000" in decode_src
+    assert "0x7fc00000" in decode_src
+
+    # Verify EVERY FC1 epilogue in w8a8_sm89 (decode + prefill) initializes byte = Uint32(127)
+    # and overwrites only under amax > Float32(0.0).
+    epilogue_hits = 0
+    for node in ast.walk(w8a8_tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            src = ast.unparse(node)
+            if "pow2_ceil_ue8m0" not in src:
+                continue
+            epilogue_hits += 1
+            init_127 = any(
+                isinstance(sub, ast.Assign)
+                and any(isinstance(t, ast.Name) and t.id == "byte" for t in sub.targets)
+                and "Uint32(127)" in ast.unparse(sub.value)
+                for sub in ast.walk(node)
+            )
+            init_0 = any(
+                isinstance(sub, ast.Assign)
+                and any(isinstance(t, ast.Name) and t.id == "byte" for t in sub.targets)
+                and "Uint32(0)" in ast.unparse(sub.value)
+                for sub in ast.walk(node)
+            )
+            assert init_127 and not init_0, (
+                f"{node.name} must initialize byte = Uint32(127) (not 0) for zero-amax blocks"
+            )
+    assert epilogue_hits == 2, f"expected 2 FC1 epilogues in w8a8_sm89, found {epilogue_hits}"

@@ -156,13 +156,23 @@ _PARTIAL_STRIDE = 32
 def _cluster_ar_context_key(ordinal, hidden, *_args, **kwargs):
     # Discovery closures and worker objects cannot be admitted on a live device.
     # Re-enter the factory on the launch device even without planning eviction.
-    return _is_sm89_device(int(ordinal)), planning(), _offline_compile_active()
+    offline = _offline_compile_active()
+    return (
+        _is_sm89_device(int(ordinal)),
+        planning(),
+        offline,
+        target_arch_major_minor() if offline else None,
+    )
 
 
 def _is_sm89_device(ordinal: int) -> bool:
-    if not torch.cuda.is_available():
+    if _offline_compile_active() or not torch.cuda.is_available():
         # Offline lowering chooses a target, not a physical launch device.
-        return target_arch_major_minor() == (8, 9)
+        capability = target_arch_major_minor()
+        if _offline_compile_active() or os.environ.get("CUTE_DSL_ARCH"):
+            if capability not in ((8, 9), (12, 0), (12, 1)):
+                raise ValueError("split-lagged mHC requires SM89, SM120 or SM121")
+        return capability == (8, 9)
     capability = torch.cuda.get_device_capability(ordinal)
     if capability not in ((8, 9), (12, 0), (12, 1)):
         raise ValueError("split-lagged mHC requires SM89, SM120 or SM121")
@@ -3296,8 +3306,9 @@ def _readonly_fn_cache_context_key(
     # Accepted to match compile_readonly_fn_sinkhorn's signature for program_cache;
     # wait_pdl and has_done_flag are hashed via kwargs in functools._make_key and KernelCompileSpec.
     del wait_pdl, has_done_flag
+    offline = _offline_compile_active()
     if _is_sm89_device(int(ordinal)):
-        return ("sm89", _sm89_adaptive_projection())
+        return ("sm89", _sm89_adaptive_projection(), offline)
     for name, grid, steps in (
         ("m8_grid_ctas", m8_grid_ctas, m8_k_steps),
         ("wide_grid_ctas", wide_grid_ctas, ro_k_steps),
@@ -3327,6 +3338,8 @@ def _readonly_fn_cache_context_key(
         if wide_grid_ctas is not None
         else mhc_ro_k_steps(hidden, k_steps=ro_k_steps),
         sm_count,
+        offline,
+        target_arch_major_minor() if offline else None,
     )
 
 

@@ -3010,3 +3010,59 @@ def test_split_lagged_sm_scaled_cluster_and_fused_m18_default_gpu() -> None:
     torch.testing.assert_close(pre_f, pre_r, rtol=1e-5, atol=1e-5)
     torch.testing.assert_close(post_f, post_r, rtol=1e-5, atol=1e-5)
     torch.testing.assert_close(comb_f, comb_r, rtol=1e-5, atol=1e-5)
+
+
+def test_w2a_p2_03_offline_compile_active_and_split_lagged_sm89_detection(monkeypatch):
+    """W2A-P2-03: offline SM89 targeting overrides live SM120 GPU and keys mHC caches."""
+    import sys
+    from types import SimpleNamespace
+    from cutlass.cutlass_dsl import CuTeDSL
+
+    from b12x._lib.utils import device as device_utils
+    from b12x.norm.mhc import _split_lagged as sl
+
+    # 1. _offline_compile_active() detects flashinfer.experimental.b12x._lib.compiler too.
+    monkeypatch.delenv("B12X_OFFLINE_COMPILE_DEVICE_ORDINAL", raising=False)
+    monkeypatch.setitem(
+        sys.modules,
+        "b12x._lib.compiler",
+        SimpleNamespace(_OFFLINE_COMPILE_DEVICE_ORDINAL=None),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "flashinfer.experimental.b12x._lib.compiler",
+        SimpleNamespace(_OFFLINE_COMPILE_DEVICE_ORDINAL=0),
+    )
+    assert device_utils._offline_compile_active() is True
+
+    monkeypatch.setitem(
+        sys.modules,
+        "flashinfer.experimental.b12x._lib.compiler",
+        SimpleNamespace(_OFFLINE_COMPILE_DEVICE_ORDINAL=None),
+    )
+    assert device_utils._offline_compile_active() is False
+
+    # 2. Live SM120 GPU + offline SM89 target: _is_sm89_device must honor CUTE_DSL_ARCH=sm_89.
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _ord=0: (12, 0))
+    monkeypatch.setenv("CUTE_DSL_ARCH", "sm_89")
+    monkeypatch.setattr(CuTeDSL._get_dsl().envar, "arch", "sm_89")
+
+    monkeypatch.setattr(sl, "_offline_compile_active", lambda: False)
+    assert sl._is_sm89_device(0) is False
+    monkeypatch.setattr(sl, "_available_sm_count", lambda _ord: 188)
+    ar_live = sl._cluster_ar_context_key(0, 5120)
+    ro_live = sl._readonly_fn_cache_context_key(0, 5120, 1e-20, 1e-6, 20)
+
+    monkeypatch.setattr(sl, "_offline_compile_active", lambda: True)
+    assert sl._is_sm89_device(0) is True
+    ar_off_sm89 = sl._cluster_ar_context_key(0, 5120)
+    ro_off_sm89 = sl._readonly_fn_cache_context_key(0, 5120, 1e-20, 1e-6, 20)
+    assert ar_off_sm89 != ar_live
+    assert ro_off_sm89 != ro_live
+
+    # Offline target validation rejects unsupported architectures.
+    monkeypatch.setenv("CUTE_DSL_ARCH", "sm_80")
+    monkeypatch.setattr(CuTeDSL._get_dsl().envar, "arch", "sm_80")
+    with pytest.raises(ValueError, match="SM89, SM120 or SM121"):
+        sl._is_sm89_device(0)

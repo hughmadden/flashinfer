@@ -290,3 +290,78 @@ def test_block_fp8_gemv_live_rows_reuse_one_compiled_callable():
                 )
                 program(lhs, lhs_scale, rhs, rhs_scale, out)
                 _assert_rounded(out, _reference(lhs, lhs_scale, rhs, rhs_scale))
+
+
+def test_w2a_p2_01_sm89_guards_compile_and_tensor_fp8_recipe(monkeypatch):
+    """W2A-P2-01: SM89 rejects compile_block_fp8_gemv and preserves tensor_fp8 even at sm_count=48."""
+    from types import SimpleNamespace
+    from cutlass.cutlass_dsl import CuTeDSL
+
+    from b12x.gemm.blockscaled._linear import _use_block_fp8_recipe
+    from b12x.gemm.blockscaled._preparation import _fixed_lowering
+    from b12x.preparation import DeviceIdentity
+
+    # 1. supports() honors optional capability guard.
+    assert _block_fp8_gemv.supports(4, 1024, 128, capability=(12, 0)) is True
+    assert _block_fp8_gemv.supports(4, 1024, 128, capability=(12, 1)) is True
+    assert _block_fp8_gemv.supports(4, 1024, 128, capability=(8, 9)) is False
+
+    # 2. _use_block_fp8_recipe gates promotion on capability in ((12, 0), (12, 1)) or None.
+    common = dict(
+        live_m=4,
+        expected_m=4,
+        out_features=1024,
+        padded_in_features=1024,
+        sm_count=48,
+    )
+    assert _use_block_fp8_recipe(**common, capability=(8, 9)) is False
+    assert _use_block_fp8_recipe(**common, capability=(12, 1)) is True
+    assert _use_block_fp8_recipe(**common, capability=None) is True
+
+    # 3. _fixed_lowering preserves recipe="tensor_fp8" on SM89 with sm_count=48.
+    query = FixedBlockscaledQuery(
+        recipe="tensor_fp8",
+        call_kind="serialized",
+        max_rows=4,
+        in_features=1024,
+        padded_in_features=1024,
+        out_features=1024,
+        input_dtype="float8_e4m3fn",
+        output_dtype="bfloat16",
+        expected_m=4,
+        alpha_mode="unit",
+    )
+    sm89_48 = SimpleNamespace(
+        ordinal=0,
+        identity=DeviceIdentity("nvidia", (8, 9), 48, "SM89-48"),
+    )
+    captured = {}
+
+    def fake_configured_lowering(inner, cfg, dev):
+        captured["recipe"] = inner.recipe
+        return SimpleNamespace(recipe=inner.recipe)
+
+    import b12x.gemm._preparation as dense_prep
+    import b12x.gemm._tuning as dense_tuning
+
+    monkeypatch.setattr(dense_prep, "_configured_lowering", fake_configured_lowering)
+    monkeypatch.setattr(
+        dense_tuning,
+        "TUNING",
+        SimpleNamespace(default_config=lambda *_a, **_kw: None),
+    )
+
+    lowering, use_block = _fixed_lowering(query, sm89_48)
+    assert use_block is False
+    assert lowering.recipe == "tensor_fp8"
+    assert captured["recipe"] == "tensor_fp8"
+
+    # 4. compile_block_fp8_gemv fails closed on sm_89 (both outside and inside PreparationProgramCache).
+    monkeypatch.setenv("CUTE_DSL_ARCH", "sm_89")
+    monkeypatch.setattr(CuTeDSL._get_dsl().envar, "arch", "sm_89")
+    monkeypatch.setattr(_block_fp8_gemv, "_offline_compile_active", lambda: True)
+    with pytest.raises(ValueError, match="BlockFP8Gemv requires SM120 or SM121"):
+        _block_fp8_gemv.compile_block_fp8_gemv(0, 1024, 128)
+    with PreparationProgramCache().activate():
+        with pytest.raises(ValueError, match="BlockFP8Gemv requires SM120 or SM121"):
+            _block_fp8_gemv.compile_block_fp8_gemv(0, 1024, 128)

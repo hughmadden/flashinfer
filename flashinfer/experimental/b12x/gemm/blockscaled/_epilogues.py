@@ -607,6 +607,16 @@ def prepare_tc_gemv_rope(
     device = state.device
     if flags is not None and flags.device != device:
         raise ValueError("packed flags must reside on the prepared device")
+    planned_sm_count = getattr(state, "device_sm_count", None)
+    eff_sm_count = (
+        int(planned_sm_count)
+        if planned_sm_count is not None
+        else (
+            int(get_active_sm_count(device))
+            if config.split_k is not None and config.split_k < 0
+            else None
+        )
+    )
     runner = compile_mxfp8_tc_gemv_rope(
         int(device.index or 0),
         query.out_features,
@@ -620,6 +630,7 @@ def prepare_tc_gemv_rope(
         rope_dim=rope_dim,
         rhs_prefetch_ready=resolved_rhs_prefetch,
         use_dsmem=config.tc_gemv_dsmem,
+        sm_count=eff_sm_count,
     )
     load_programs(runner)
     tc_flags = None
@@ -632,12 +643,17 @@ def prepare_tc_gemv_rope(
         )
 
         if mxfp8_tc_gemv_persistent_flags_enabled():
+            flags_sm_count = (
+                eff_sm_count
+                if eff_sm_count is not None
+                else int(get_active_sm_count(device))
+            )
             raw_flags = mxfp8_tc_gemv_flags_bytes(
                 query.out_features,
                 config.split_k,
                 config.tile_n or 16,
                 active_k=query.in_features,
-                sm_count=get_active_sm_count(device),
+                sm_count=flags_sm_count,
             )
             if raw_flags > 0:
                 tc_flags_bytes = max(
