@@ -69,8 +69,8 @@ def test_materialization_does_not_consume_a_shared_program_dictionary(monkeypatc
         hca_names = ("hca-0",)
         device = torch.device("cuda:0")
 
-        def _prepare_resources(self, dtypes, *, padded_gather):
-            assert dtypes == (torch.bfloat16,) and padded_gather
+        def _prepare_scratch(self, *, padded_gather):
+            assert padded_gather
 
     monkeypatch.setattr(roce_oneshot, "RoceOneshotAllReduce", Runtime)
     query = RoceQuery(

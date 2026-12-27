@@ -104,8 +104,8 @@ def _query(
 
 
 def test_tuning_contract_versions_and_config_roundtrip() -> None:
-    assert TUNING.config_schema_version == 40
-    assert TUNING.candidate_contract_version == 94
+    assert TUNING.config_schema_version == 41
+    assert TUNING.candidate_contract_version == 95
 
     base = MoeDecodeConfig(
         "dynamic", "triton", None, dynamic_tile_m=128, dynamic_route_mode="grouped"
@@ -114,15 +114,19 @@ def test_tuning_contract_versions_and_config_roundtrip() -> None:
     assert base.w4a8_p2_group_n == 8
     assert base.micro_fc1_coalesced is None
     assert base.nvfp4_decode_tc_fc1_warps is None
+    assert base.exl3_decode_max_m == 32
+    assert base.exl3_mxfp8_prefill_min_m == 513
     assert MoeDecodeConfig.from_config(FrozenMapping(base.to_dict())) == base
 
-    # Legacy payloads omitting the four optional fields decode to canonical defaults.
+    # Legacy payloads omitting optional fields decode to canonical defaults.
     legacy_payload = dict(base.to_dict())
     for key in (
         "w4a8_p1_group_n",
         "w4a8_p2_group_n",
         "micro_fc1_coalesced",
         "nvfp4_decode_tc_fc1_warps",
+        "exl3_decode_max_m",
+        "exl3_mxfp8_prefill_min_m",
     ):
         del legacy_payload[key]
     assert MoeDecodeConfig.from_config(FrozenMapping(legacy_payload)) == base
@@ -134,6 +138,8 @@ def test_tuning_contract_versions_and_config_roundtrip() -> None:
         w4a8_p2_group_n=16,
         micro_fc1_coalesced=True,
         nvfp4_decode_tc_fc1_warps=4,
+        exl3_decode_max_m=64,
+        exl3_mxfp8_prefill_min_m=256,
     )
     assert MoeDecodeConfig.from_config(FrozenMapping(custom.to_dict())) == custom
 

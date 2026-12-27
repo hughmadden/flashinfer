@@ -10,6 +10,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 
 from b12x.preparation import (
+    AutotuneEffort,
     CollectiveBucket,
     CollectiveGrid,
     FrozenMapping,
@@ -18,6 +19,7 @@ from b12x.preparation import (
     ParameterSpace,
     TuningContract,
 )
+from b12x.preparation._efficiency import capture_autotune_effort
 
 
 HUB_SPOKE_SURFACES = (
@@ -176,7 +178,22 @@ def _default_config(query: RoceHubSpokeQuery, _device) -> RoceHubSpokeConfig:
     )
 
 
-def _parameters(query: RoceHubSpokeQuery, _device) -> ParameterSpace:
+def _parameters(query: RoceHubSpokeQuery, device) -> ParameterSpace:
+    effort = capture_autotune_effort()
+    if effort is AutotuneEffort.OFF:
+        default = _default_config(query, device)
+        return ParameterSpace.create(
+            HUB_SPOKE_TUNING.knobs,
+            values={
+                "backend": (default.backend,),
+                "copy_threads": (default.copy_threads,),
+                "copy_blocks": (default.copy_blocks,),
+                "rail_mode": (default.rail_mode,),
+                "poll_backoff_ns": (default.poll_backoff_ns,),
+                "transfer_path": (default.transfer_path,),
+            },
+            autotune_effort=effort,
+        )
     return ParameterSpace.create(
         HUB_SPOKE_TUNING.knobs,
         values={
@@ -187,15 +204,16 @@ def _parameters(query: RoceHubSpokeQuery, _device) -> ParameterSpace:
             "poll_backoff_ns": POLL_BACKOFF_NS_CANDIDATES,
             "transfer_path": _allowed_transfer_paths(query),
         },
+        autotune_effort=effort,
     )
 
 
 def _collective_signature(query: RoceHubSpokeQuery) -> dict[str, object]:
-    """Isolate collective cache records by link, rail, peer set, and payload identity."""
+    """Isolate collective cache records by link, rail, rank-ordered peers, and payload."""
     return {
         "topology": query.topology,
         "world_size": query.world_size,
-        "peer_identities": query.peer_identities,
+        "peer_identities": tuple(query.peer_identities),
         "hca_count": query.hca_count,
         "link_speed_gbps": query.link_speed_gbps,
         "traffic_class": query.traffic_class,
@@ -212,15 +230,16 @@ def _collective_bucket(query: RoceHubSpokeQuery) -> CollectiveBucket:
     band = PAYLOAD_TOKEN_BUCKETS.index((low, high)) if (low, high) in PAYLOAD_TOKEN_BUCKETS else len(PAYLOAD_TOKEN_BUCKETS)
     return CollectiveBucket(
         identity={
-            "version": 1,
+            "version": 2,
             "topology": query.topology,
             "world_size": query.world_size,
-            "peer_identities": query.peer_identities,
+            "peer_identities": tuple(query.peer_identities),
             "hca_count": query.hca_count,
             "link_speed_gbps": query.link_speed_gbps,
             "traffic_class": query.traffic_class,
             "surface": query.surface,
             "dtype": str(query.call.get("dtype", "bfloat16")),
+            "bytes_per_token": bytes_per_token,
             "token_band": [low, high],
         },
         size_bytes=query.payload_bytes,
@@ -248,8 +267,8 @@ def _encode_query(query: RoceHubSpokeQuery) -> dict[str, object]:
 
 HUB_SPOKE_TUNING = TuningContract(
     component_id="comm.roce_hub_spoke",
-    query_schema_version=1,
-    config_schema_version=1,
+    query_schema_version=23,
+    config_schema_version=23,
     query_fields=frozenset(RoceHubSpokeQuery.__dataclass_fields__),
     config_fields=frozenset(RoceHubSpokeConfig.__dataclass_fields__),
     encode_query=_encode_query,

@@ -958,6 +958,8 @@ class _TPCoreWorkspacePlan:
     projection_mixed_trellis: bool = False
     exl3_roofline: bool = False
     exl3_prefill_mode: str = "w2a16"
+    exl3_decode_max_m: int = 32
+    exl3_mxfp8_prefill_min_m: int = 513
     trellis_bits: int | float = 3
     trellis_tile_config: tuple[int, int, int, int] | None = None
     trellis_pair_kinds: frozenset[str] | None = None
@@ -1068,6 +1070,8 @@ class TPMoEScratchCaps:
     nrv2_rescale_scales: bool = False
     exl3_roofline: bool | None = None
     exl3_prefill_mode: str | None = None
+    exl3_decode_max_m: int | None = None
+    exl3_mxfp8_prefill_min_m: int | None = None
     # TrellisMX: the largest m the small-M arm serves for this variant (0: the
     # grouped arm serves every m). Its buffers are part of the arena when it
     # does, bind carves them out of the caller's buffer, and the binding carries
@@ -1198,12 +1202,30 @@ class TPMoEScratchCaps:
 
             object.__setattr__(self, "exl3_prefill_mode", exl3_roofline_prefill_mode())
         else:
-            mode = str(self.exl3_prefill_mode).strip().lower()
-            if mode not in ("w2a16", "mxfp8"):
-                raise ValueError(
-                    f"exl3_prefill_mode must be 'w2a16' or 'mxfp8', got {mode!r}"
-                )
-            object.__setattr__(self, "exl3_prefill_mode", mode)
+            from b12x.moe._shared.kernels.exl3_roofline_launch import (
+                normalize_exl3_prefill_mode,
+            )
+
+            object.__setattr__(
+                self,
+                "exl3_prefill_mode",
+                normalize_exl3_prefill_mode(self.exl3_prefill_mode),
+            )
+        from b12x.moe._shared.kernels.exl3_roofline_launch import _validate_thresholds
+
+        dec_max = (
+            self.decode_config.exl3_decode_max_m
+            if self.exl3_decode_max_m is None
+            else self.exl3_decode_max_m
+        )
+        mxfp8_min = (
+            self.decode_config.exl3_mxfp8_prefill_min_m
+            if self.exl3_mxfp8_prefill_min_m is None
+            else self.exl3_mxfp8_prefill_min_m
+        )
+        dec_max, mxfp8_min = _validate_thresholds(dec_max, mxfp8_min)
+        object.__setattr__(self, "exl3_decode_max_m", dec_max)
+        object.__setattr__(self, "exl3_mxfp8_prefill_min_m", mxfp8_min)
         object.__setattr__(self, "frozen", bool(self.frozen))
 
     @property
@@ -5801,6 +5823,8 @@ def _plan_core_workspace(
     projection_mixed_trellis: bool = False,
     exl3_roofline: bool | None = None,
     exl3_prefill_mode: str | None = None,
+    exl3_decode_max_m: int = 32,
+    exl3_mxfp8_prefill_min_m: int = 513,
     w4a16_fast_math: bool = True,
     w4a16_a4_prefill_terms: int | None = None,
     apply_router_weight_on_input: bool = False,
@@ -6042,6 +6066,7 @@ def _plan_core_workspace(
         if full_rotation and not projection_mixed_trellis:
             from b12x.moe._shared.kernels.exl3_roofline_launch import (
                 exl3_roofline_eligible,
+                exl3_roofline_launch_spec,
                 exl3_roofline_prefill_mode,
                 exl3_roofline_scratch_geometry,
             )
@@ -6074,13 +6099,25 @@ def _plan_core_workspace(
                 routed_capacity = max(int(routed_rows), 1)
                 topk = max(int(num_topk), 1)
                 token_capacity = (routed_capacity + topk - 1) // topk
-                max_slots, max_blks, _, inter_words = exl3_roofline_scratch_geometry(
+                spec = exl3_roofline_launch_spec(
                     capacity_tokens=token_capacity,
                     top_k=topk,
                     hidden_size=int(k),
                     intermediate_size=int(n),
                     num_experts=route_E,
                     prefill_mode=resolved_prefill_mode,
+                    decode_max_m=exl3_decode_max_m,
+                    mxfp8_prefill_min_m=exl3_mxfp8_prefill_min_m,
+                )
+                max_slots, max_blks, _, inter_words = exl3_roofline_scratch_geometry(
+                    capacity_tokens=spec.capacity_tokens,
+                    top_k=spec.top_k,
+                    hidden_size=spec.hidden_size,
+                    intermediate_size=spec.intermediate_size,
+                    num_experts=spec.num_experts,
+                    prefill_mode=spec.prefill_mode,
+                    decode_max_m=spec.decode_max_m,
+                    mxfp8_prefill_min_m=spec.mxfp8_prefill_min_m,
                 )
                 tensor_specs = (
                     _TensorAllocSpec(
@@ -6131,12 +6168,14 @@ def _plan_core_workspace(
                     full_rotation=True,
                     projection_mixed_trellis=False,
                     exl3_roofline=True,
-                    exl3_prefill_mode=resolved_prefill_mode,
+                    exl3_prefill_mode=spec.prefill_mode,
+                    exl3_decode_max_m=spec.decode_max_m,
+                    exl3_mxfp8_prefill_min_m=spec.mxfp8_prefill_min_m,
                     trellis_bits=trellis_bits,
                     trellis_tile_config=trellis_tile_config,
                     trellis_codebook=trellis_codebook,
                     intermediate_hadamard=True,
-                    route_block_size_m=64 if token_capacity > 32 else 8,
+                    route_block_size_m=64 if token_capacity > spec.decode_max_m else 8,
                     tensor_specs=tensor_specs,
                 )
         routed_capacity = max(int(routed_rows), 1)
@@ -12532,6 +12571,8 @@ def plan_tp_moe_arena_layout(
     w4a16_a4_prefill_terms: int | None = None,
     exl3_roofline: bool | None = None,
     exl3_prefill_mode: str | None = None,
+    exl3_decode_max_m: int | None = None,
+    exl3_mxfp8_prefill_min_m: int | None = None,
     smallm_tokens: int = 0,
     prequantized_input: bool = False,
     decode_config: MoeDecodeConfig,
@@ -12663,6 +12704,16 @@ def plan_tp_moe_arena_layout(
             projection_mixed_trellis=_uses_projection_mixed_trellis(weight_plan),
             exl3_roofline=exl3_roofline,
             exl3_prefill_mode=exl3_prefill_mode,
+            exl3_decode_max_m=(
+                decode_config.exl3_decode_max_m
+                if exl3_decode_max_m is None
+                else exl3_decode_max_m
+            ),
+            exl3_mxfp8_prefill_min_m=(
+                decode_config.exl3_mxfp8_prefill_min_m
+                if exl3_mxfp8_prefill_min_m is None
+                else exl3_mxfp8_prefill_min_m
+            ),
             w4a16_fast_math=w4a16_fast_math,
             w4a16_a4_prefill_terms=w4a16_a4_prefill_terms,
             apply_router_weight_on_input=apply_router_weight_on_input,
@@ -13313,6 +13364,8 @@ def _plan_exl3_roofline_launches(
         trellis_bits=core_plan.trellis_bits,
         prefill_mode=core_plan.exl3_prefill_mode,
         device=core_plan.device,
+        decode_max_m=core_plan.exl3_decode_max_m,
+        mxfp8_prefill_min_m=core_plan.exl3_mxfp8_prefill_min_m,
     )
 
 
@@ -13337,6 +13390,7 @@ def _bind_exl3_roofline_from_views(
         Exl3RooflineBuffers,
         Exl3RooflineLaunches,
         lut_e4m3_direct_table,
+        verify_exl3_roofline_intermediate_capacity,
     )
 
     core_plan = scratch_plan._core_workspace_plan
@@ -13420,6 +13474,17 @@ def _bind_exl3_roofline_from_views(
     launches = scratch_plan._exl3_roofline_launches
     if not isinstance(launches, Exl3RooflineLaunches):
         raise RuntimeError("EXL3 roofline launches were not compiled")
+    if (
+        launches.prefill_mode != core_plan.exl3_prefill_mode
+        or launches.decode_max_m != core_plan.exl3_decode_max_m
+        or launches.mxfp8_prefill_min_m != core_plan.exl3_mxfp8_prefill_min_m
+    ):
+        raise ValueError(
+            "EXL3 roofline launches differ from planned precision mode or thresholds"
+        )
+    verify_exl3_roofline_intermediate_capacity(
+        launches, tensors["intermediate_u32"], m=capacity_tokens
+    )
 
     if output is None:
         output_tensor = tensors["full_rotation_output"][:m]
@@ -13707,6 +13772,8 @@ def _plan_tp_moe_arena_layout_from_caps(
         ),
         exl3_roofline=caps.exl3_roofline,
         exl3_prefill_mode=caps.exl3_prefill_mode,
+        exl3_decode_max_m=caps.exl3_decode_max_m,
+        exl3_mxfp8_prefill_min_m=caps.exl3_mxfp8_prefill_min_m,
         smallm_tokens=int(caps.smallm_tokens),
         prequantized_input=caps.prequantized_input,
         decode_config=caps.decode_config,
@@ -13793,6 +13860,8 @@ def plan_tp_moe_scratch(
         projection_mixed_trellis=_uses_projection_mixed_trellis(caps.weight_plan),
         exl3_roofline=caps.exl3_roofline,
         exl3_prefill_mode=caps.exl3_prefill_mode,
+        exl3_decode_max_m=caps.exl3_decode_max_m,
+        exl3_mxfp8_prefill_min_m=caps.exl3_mxfp8_prefill_min_m,
         w4a16_fast_math=caps.w4a16_fast_math,
         w4a16_a4_prefill_terms=(
             caps.w4a16_a4_prefill_terms if caps.w4a16_a4_prefill_enabled else None
@@ -14495,6 +14564,8 @@ def materialize_tp_moe_arena_workspaces(
             projection_mixed_trellis=_uses_projection_mixed_trellis(weight_plan),
             exl3_roofline=False,
             exl3_prefill_mode=caps.exl3_prefill_mode,
+            exl3_decode_max_m=caps.exl3_decode_max_m,
+            exl3_mxfp8_prefill_min_m=caps.exl3_mxfp8_prefill_min_m,
             w4a16_fast_math=caps.w4a16_fast_math,
             w4a16_a4_prefill_terms=(
                 caps.w4a16_a4_prefill_terms if caps.w4a16_a4_prefill_enabled else None

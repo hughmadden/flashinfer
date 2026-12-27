@@ -1235,6 +1235,19 @@ class RoceOneshotAllReduce:
         counter_class = int(blocks).bit_length() - 1
         return self._ring2_stage2_counter_base + 4 * counter_class
 
+    def _selected_threads(self, prepared: object) -> int:
+        selected = getattr(prepared, "selected_config", None)
+        if selected is not None and getattr(selected, "threads", None) is not None:
+            return int(selected.threads)
+        return int(self._threads)
+
+    def _prepare_scratch(self, *, padded_gather: bool = False) -> None:
+        """Allocate alignment and optional padded-gather scratch without resolving launchers."""
+        with torch.cuda.device(self.device):
+            self._aligned_scratch(0, self._region[:PACK_BYTES])
+            if padded_gather:
+                self._gather_scratch(PACK_BYTES)
+
     def _prepare_resources(
         self,
         dtypes: Sequence[torch.dtype] = (torch.bfloat16,),
@@ -1278,9 +1291,7 @@ class RoceOneshotAllReduce:
             _allgather_cute.get_launcher(*self._gather_launcher_key())
             if self.max_varlen_bytes:
                 _varlen_cute.get_launcher(*self._varlen_launcher_key())
-            self._aligned_scratch(0, self._region[:PACK_BYTES])
-            if padded_gather:
-                self._gather_scratch(PACK_BYTES)
+        self._prepare_scratch(padded_gather=padded_gather)
 
     # -- execution ----------------------------------------------------------------
 
@@ -1364,7 +1375,33 @@ class RoceOneshotAllReduce:
                 ring2_eligible = ring2_launcher is not None and self._can_use_ring2(
                     inp.dtype, nbytes
                 )
-                if self._uses_pipe(nbytes, ring2_eligible=ring2_eligible):
+                selected_cfg = getattr(prepared, "selected_config", None)
+                if selected_cfg is not None:
+                    selected_alg = selected_cfg.algorithm
+                    if selected_alg == "twoshot":
+                        if (
+                            self.pipe_bytes <= 0
+                            or nbytes > self.pipe_bytes
+                            or inp.data_ptr() % PACK_BYTES != 0
+                            or out.data_ptr() % PACK_BYTES != 0
+                            or (addend is not None and addend.data_ptr() % PACK_BYTES != 0)
+                        ):
+                            raise ValueError(
+                                "selected RoCE twoshot algorithm is ineligible for this call"
+                            )
+                        use_pipe = True
+                    elif selected_alg == "oneshot":
+                        if nbytes > self.max_size:
+                            raise ValueError(
+                                "selected RoCE oneshot algorithm exceeds max_size"
+                            )
+                        use_pipe = False
+                    else:
+                        raise ValueError(f"unsupported RoCE algorithm {selected_alg!r}")
+                else:
+                    use_pipe = self._uses_pipe(nbytes, ring2_eligible=ring2_eligible)
+                selected_threads = self._selected_threads(prepared)
+                if use_pipe:
                     self._launch_twoshot(
                         inp, out, nbytes, prepared, capturing, addend=addend
                     )
@@ -1438,7 +1475,7 @@ class RoceOneshotAllReduce:
                         else self._aligned_scratch(1, out)
                     )
                     grid_blocks = _grid_blocks(
-                        nbytes // PACK_BYTES, self._threads, self._blocks
+                        nbytes // PACK_BYTES, selected_threads, self._blocks
                     )
                     stage_counter, tail_counter = self._counter_addresses(grid_blocks)
                     launcher(
@@ -2123,6 +2160,7 @@ class RoceOneshotAllReduce:
                         nbytes,
                         row_packs,
                         gate_address=gate_address,
+                        threads=self._selected_threads(prepared),
                     )
                     self._mark_stream(capturing)
                     return out
@@ -2141,6 +2179,7 @@ class RoceOneshotAllReduce:
                     padded,
                     padded // PACK_BYTES,
                     gate_address=gate_address,
+                    threads=self._selected_threads(prepared),
                 )
                 stacked = (
                     gathered.view(self.world_size, padded)[:, :nbytes]
@@ -2189,13 +2228,15 @@ class RoceOneshotAllReduce:
         row_packs: int,
         *,
         gate_address: int = 0,
+        threads: int | None = None,
     ) -> None:
         """Launch an already prepared all-gather kernel."""
         # Same size-aware geometry as the all-reduce: a small shard (top-k
         # values and ids, MTP logits) launches a few blocks instead of the
         # full grid, and each power-of-two grid has its own arrival counters
         # so gathers and reductions of any size may interleave in one graph.
-        grid_blocks = _grid_blocks(nbytes // PACK_BYTES, self._threads, self._blocks)
+        launch_threads = self._threads if threads is None else int(threads)
+        grid_blocks = _grid_blocks(nbytes // PACK_BYTES, launch_threads, self._blocks)
         stage_counter, tail_counter = self._counter_addresses(grid_blocks)
         launcher(
             input_address,

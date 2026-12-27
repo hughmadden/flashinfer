@@ -202,6 +202,11 @@ TUNING_COMPONENTS = (
         variant="default",
     ),
     KernelTuningRegistration(
+        op_qualname="comm.roce_hub_spoke",
+        contract_ref="b12x.comm.roce._hub_spoke_tuning:HUB_SPOKE_TUNING",
+        variant="default",
+    ),
+    KernelTuningRegistration(
         op_qualname="gemm.bf12_csr_gemv",
         contract_ref="b12x.gemm.bf12_csr_gemv._tuning:TUNING",
         variant="default",

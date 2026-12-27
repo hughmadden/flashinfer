@@ -345,6 +345,20 @@ def _query(
         )
     has_nvfp4 = "nvfp4" in quant_modes
     has_dynamic = any(mode != "w4a16" for mode in quant_modes)
+    numerical_recipe = invocation.get("numerical_recipe")
+    if (
+        numerical_recipe is None
+        and controls.get("exl3_roofline")
+        and plan.source_format in ("b12x_trellis", "exl3")
+        and bool(plan.intermediate_hadamard)
+    ):
+        from b12x.moe._shared.kernels.exl3_roofline_launch import (
+            exl3_numerical_policy,
+        )
+
+        numerical_recipe = exl3_numerical_policy(
+            str(controls.get("exl3_prefill_mode", "w2a16"))
+        )
     return MoeDecodeQuery(
         quant_mode=quant_mode,
         quant_modes=quant_modes,
@@ -377,7 +391,7 @@ def _query(
         w4a16_scale_format=plan.w4a16_scale_format,
         w4a16_block_size_m=invocation.get("w4a16_block_size_m"),
         fast_math=bool(invocation.get("fast_math", True)),
-        numerical_recipe=invocation.get("numerical_recipe"),
+        numerical_recipe=numerical_recipe,
         controls=controls,
         shared_input_scales=(
             has_nvfp4 and experts._impl.can_share_input(input_scales_static=True)
@@ -465,6 +479,20 @@ def _program_query_payload(query: MoeDecodeQuery) -> dict[str, object]:
 def _decode_query(payload) -> MoeDecodeQuery:
     values = dict(payload)
     values["controls"] = FrozenMapping(values["controls"])
+    numerical_recipe = invocation.get("numerical_recipe")
+    if (
+        numerical_recipe is None
+        and controls.get("exl3_roofline")
+        and plan.source_format in ("b12x_trellis", "exl3")
+        and bool(plan.intermediate_hadamard)
+    ):
+        from b12x.moe._shared.kernels.exl3_roofline_launch import (
+            exl3_numerical_policy,
+        )
+
+        numerical_recipe = exl3_numerical_policy(
+            str(controls.get("exl3_prefill_mode", "w2a16"))
+        )
     return MoeDecodeQuery(**values)
 
 
@@ -560,6 +588,8 @@ def _lower_caps(
         ),
         exl3_roofline=bool(query.controls.get("exl3_roofline", True)),
         exl3_prefill_mode=str(query.controls.get("exl3_prefill_mode", "w2a16")),
+        exl3_decode_max_m=int(config.exl3_decode_max_m),
+        exl3_mxfp8_prefill_min_m=int(config.exl3_mxfp8_prefill_min_m),
         swiglu_beta=_decode_scalar(query.swiglu_beta),
         prequantized_input=query.prequantized_input,
         reserve_sms=query.reserve_sms,

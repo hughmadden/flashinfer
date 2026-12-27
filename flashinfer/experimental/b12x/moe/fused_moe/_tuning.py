@@ -194,6 +194,8 @@ class MoeDecodeConfig:
     packed_m32: bool = False
     w4a8_p1_group_n: int = 12
     w4a8_p2_group_n: int = 8
+    exl3_decode_max_m: int = 32
+    exl3_mxfp8_prefill_min_m: int = 513
 
     @classmethod
     def from_config(cls, payload: FrozenMapping) -> "MoeDecodeConfig":
@@ -233,6 +235,8 @@ class MoeDecodeConfig:
                 "packed_m32",
                 "w4a8_p1_group_n",
                 "w4a8_p2_group_n",
+                "exl3_decode_max_m",
+                "exl3_mxfp8_prefill_min_m",
             }
             != expected
         ):
@@ -348,6 +352,19 @@ class MoeDecodeConfig:
             raise TypeError("w4a8_p2_group_n must be an integer")
         if w4a8_p2_group_n not in _W4A8_P2_VALID_GROUP_N:
             raise ValueError(f"w4a8_p2_group_n must be one of {_W4A8_P2_VALID_GROUP_N}")
+        exl3_decode_max_m = payload.get("exl3_decode_max_m", 32)
+        if type(exl3_decode_max_m) is not int:
+            raise TypeError("exl3_decode_max_m must be an integer")
+        exl3_mxfp8_prefill_min_m = payload.get("exl3_mxfp8_prefill_min_m", 513)
+        if type(exl3_mxfp8_prefill_min_m) is not int:
+            raise TypeError("exl3_mxfp8_prefill_min_m must be an integer")
+        if exl3_decode_max_m < 1:
+            raise ValueError(f"exl3_decode_max_m must be >= 1, got {exl3_decode_max_m!r}")
+        if exl3_mxfp8_prefill_min_m <= exl3_decode_max_m:
+            raise ValueError(
+                f"exl3_mxfp8_prefill_min_m ({exl3_mxfp8_prefill_min_m}) must exceed "
+                f"exl3_decode_max_m ({exl3_decode_max_m})"
+            )
         return cls(
             backend=backend,
             route_planner=route_planner,
@@ -380,6 +397,8 @@ class MoeDecodeConfig:
             packed_m32=packed_m32,
             w4a8_p1_group_n=w4a8_p1_group_n,
             w4a8_p2_group_n=w4a8_p2_group_n,
+            exl3_decode_max_m=exl3_decode_max_m,
+            exl3_mxfp8_prefill_min_m=exl3_mxfp8_prefill_min_m,
         )
 
     def to_dict(self) -> dict[str, object]:
@@ -415,6 +434,8 @@ class MoeDecodeConfig:
             "packed_m32": self.packed_m32,
             "w4a8_p1_group_n": self.w4a8_p1_group_n,
             "w4a8_p2_group_n": self.w4a8_p2_group_n,
+            "exl3_decode_max_m": self.exl3_decode_max_m,
+            "exl3_mxfp8_prefill_min_m": self.exl3_mxfp8_prefill_min_m,
         }
 
 
@@ -424,6 +445,8 @@ class MoeDecodeConfig:
 _W4A16_MOE_TILES = ((128, 64), (64, 128), (128, 128), (64, 256))
 _W4A8_P1_VALID_GROUP_N: tuple[int, ...] = (4, 6, 12)
 _W4A8_P2_VALID_GROUP_N: tuple[int, ...] = (4, 8, 10, 16, 20, 40)
+_EXL3_ROOFLINE_DECODE_MAX_M_CANDIDATES: tuple[int, ...] = (32, 64)
+_EXL3_ROOFLINE_MXFP8_PREFILL_MIN_M_CANDIDATES: tuple[int, ...] = (256, 513)
 _NVFP4_DECODE_TC_FC1_WARPS: tuple[int, ...] = (1, 2, 4, 5, 6, 8)
 _COMPACT_MICRO_COALESCED_MAX_TOKENS = 170
 _COMPACT_MICRO_COALESCED_MAX_PAIRS = 1024
@@ -578,6 +601,46 @@ def _validate_w4a16_launch(query, config):
             )
 
 
+def _exl3_roofline_hadamard_tunable(query: MoeDecodeQuery) -> bool:
+    """Whether an integer-bit intermediate-Hadamard query satisfies EXL3 roofline invariants."""
+    route_experts = query.route_num_experts or query.num_experts
+    return bool(
+        query.source_format in ("b12x_trellis", "exl3")
+        and (query.quant_mode == "w4a16" or "w4a16" in query.quant_modes)
+        and bool(query.intermediate_hadamard)
+        and query.trellis_codebook == "lut_e4m3"
+        and type(query.trellis_bits) is int
+        and query.trellis_bits == 2
+        and query.trellis_rate_granularity in (None, "uniform")
+        and not query.trellis_pair_kinds
+        and query.activation == "situ"
+        and query.swiglu_limit is None
+        and not query.swiglu_clamp_after_silu
+        and query.io_dtype == "bfloat16"
+        and query.hidden_size > 0
+        and query.hidden_size % 512 == 0
+        and query.intermediate_size > 0
+        and query.intermediate_size % 128 == 0
+        and int(route_experts) == int(query.num_experts)
+        and not query.apply_router_weight_on_input
+        and not query.collect_activation_amax
+        and bool(query.fast_math)
+        and not query.deterministic_output
+        and query.w4a16_weight_layout in (None, "trellis_t256")
+        and query.w4a16_scale_format in (None, "e4m3_k32")
+        and bool(query.controls.get("exl3_roofline", True))
+    )
+
+
+def _exl3_query_prefill_mode(query: MoeDecodeQuery) -> str:
+    from b12x.moe._shared.kernels.exl3_roofline_launch import (
+        normalize_exl3_prefill_mode,
+    )
+
+    raw = query.controls.get("exl3_prefill_mode", "w2a16")
+    return normalize_exl3_prefill_mode(raw)
+
+
 def _validate_query(query: MoeDecodeQuery, _device: DeviceIdentity | None) -> None:
     if not isinstance(query, MoeDecodeQuery):
         raise TypeError("query must be MoeDecodeQuery")
@@ -623,6 +686,15 @@ def _validate_query(query: MoeDecodeQuery, _device: DeviceIdentity | None) -> No
         query.numerical_recipe, str
     ):
         raise TypeError("MoE numerical_recipe must be a string or null")
+    if "exl3_prefill_mode" in query.controls:
+        exl3_mode = _exl3_query_prefill_mode(query)
+        if query.numerical_recipe in ("exl3_roofline_w2a16", "exl3_roofline_mxfp8"):
+            expected_policy = f"exl3_roofline_{exl3_mode}"
+            if query.numerical_recipe != expected_policy:
+                raise ValueError(
+                    f"exl3_prefill_mode={exl3_mode!r} conflicts with "
+                    f"numerical_recipe={query.numerical_recipe!r}"
+                )
     if "w4a16_small_m_occupancy" in query.controls:
         occ = query.controls["w4a16_small_m_occupancy"]
         if type(occ) is not int:
@@ -1586,6 +1658,43 @@ def validate_moe_decode_config(
         raise TypeError("w4a16_small_m_occupancy must be an integer")
     if config.w4a16_small_m_occupancy not in (1, 2):
         raise ValueError("w4a16_small_m_occupancy must be 1 or 2")
+    if type(config.exl3_decode_max_m) is not int:
+        raise TypeError("exl3_decode_max_m must be an integer")
+    if type(config.exl3_mxfp8_prefill_min_m) is not int:
+        raise TypeError("exl3_mxfp8_prefill_min_m must be an integer")
+    if config.exl3_decode_max_m < 1:
+        raise ValueError(
+            f"exl3_decode_max_m must be >= 1, got {config.exl3_decode_max_m!r}"
+        )
+    if config.exl3_mxfp8_prefill_min_m <= config.exl3_decode_max_m:
+        raise ValueError(
+            f"exl3_mxfp8_prefill_min_m ({config.exl3_mxfp8_prefill_min_m}) must exceed "
+            f"exl3_decode_max_m ({config.exl3_decode_max_m})"
+        )
+    is_exl3_roofline = _exl3_roofline_hadamard_tunable(query)
+    if not is_exl3_roofline:
+        if (config.exl3_decode_max_m, config.exl3_mxfp8_prefill_min_m) != (32, 513):
+            raise ValueError(
+                "EXL3 roofline thresholds require an eligible integer-bit "
+                "intermediate_hadamard lut_e4m3 query"
+            )
+    else:
+        if config.exl3_decode_max_m not in _EXL3_ROOFLINE_DECODE_MAX_M_CANDIDATES:
+            raise ValueError(
+                f"exl3_decode_max_m must be one of {_EXL3_ROOFLINE_DECODE_MAX_M_CANDIDATES}"
+            )
+        if config.exl3_mxfp8_prefill_min_m not in _EXL3_ROOFLINE_MXFP8_PREFILL_MIN_M_CANDIDATES:
+            raise ValueError(
+                f"exl3_mxfp8_prefill_min_m must be one of "
+                f"{_EXL3_ROOFLINE_MXFP8_PREFILL_MIN_M_CANDIDATES}"
+            )
+        if (
+            _exl3_query_prefill_mode(query) != "mxfp8"
+            and config.exl3_mxfp8_prefill_min_m != 513
+        ):
+            raise ValueError(
+                "exl3_mxfp8_prefill_min_m tuning requires exl3_prefill_mode='mxfp8'"
+            )
     if config.w4a16_small_m_occupancy == 2:
         if not _w4a16_small_m_occupancy_eligible(query, config):
             raise ValueError(
@@ -3169,6 +3278,43 @@ def _tuning_parameters(query, device):
             },
             autotune_effort=query.autotune_effort,
         )
+    if _exl3_roofline_hadamard_tunable(query):
+        exl3_mode = _exl3_query_prefill_mode(query)
+        dec_values = (
+            _EXL3_ROOFLINE_DECODE_MAX_M_CANDIDATES
+            if query.num_tokens > 32
+            else (32,)
+        )
+        mxfp8_values = (
+            _EXL3_ROOFLINE_MXFP8_PREFILL_MIN_M_CANDIDATES
+            if exl3_mode == "mxfp8" and query.num_tokens >= 256
+            else (513,)
+        )
+        if AutotuneEffort(query.autotune_effort) is AutotuneEffort.OFF:
+            dec_values = (32,)
+            mxfp8_values = (513,)
+        return ParameterSpace.create(
+            TUNING.knobs,
+            values={
+                "backend": ("w4a16",),
+                "route_planner": ("internal",),
+                "max_active_clusters": (None,),
+                "csf_inline_scales": (False,),
+                "w4a16_route_mode": ("packed",),
+                "w4a16_tile_config": (None,),
+                "w4a16_packed_schedule": ("fused",),
+                "w4a16_block_size_m": (None,),
+                "w4a16_pipeline_stages": (None,),
+                "w4a16_fc1_pipeline_stages": (None,),
+                "w4a16_small_m_occupancy": (1,),
+                "exl3_decode_max_m": dec_values,
+                "exl3_mxfp8_prefill_min_m": mxfp8_values,
+            },
+            predicates=(
+                lambda p: p["exl3_mxfp8_prefill_min_m"] > p["exl3_decode_max_m"],
+            ),
+            autotune_effort=query.autotune_effort,
+        )
     launch_query = query
     if query.quant_mode == "multi":
         non_a16 = tuple(mode for mode in query.quant_modes if mode != "w4a16")
@@ -4088,7 +4234,7 @@ NVFP4_PREFILL_DIRECT_POOL_TUNING = replace(
 TUNING = TuningContract(
     component_id="moe.decode",
     query_schema_version=34,
-    config_schema_version=40,
+    config_schema_version=41,
     query_fields=frozenset(MoeDecodeQuery.__dataclass_fields__),
     config_fields=frozenset(MoeDecodeConfig.__dataclass_fields__),
     encode_query=MoeDecodeQuery.to_dict,
@@ -4097,7 +4243,7 @@ TUNING = TuningContract(
     validate_query=_validate_query,
     validate_config=validate_moe_decode_config,
     default_config=_default_config,
-    candidate_contract_version=94,
+    candidate_contract_version=95,
     knobs=(
         Knob(
             name="backend",
@@ -4308,6 +4454,20 @@ TUNING = TuningContract(
             binding=ParameterBinding.COMPILE,
             when=FrozenMapping({"backend": "w4a16"}),
             otherwise=1,
+        ),
+        Knob(
+            name="exl3_decode_max_m",
+            values=(32,),
+            binding=ParameterBinding.COMPILE,
+            when=FrozenMapping({"backend": "w4a16"}),
+            otherwise=32,
+        ),
+        Knob(
+            name="exl3_mxfp8_prefill_min_m",
+            values=(513,),
+            binding=ParameterBinding.COMPILE,
+            when=FrozenMapping({"backend": "w4a16"}),
+            otherwise=513,
         ),
     ),
     materialize=_materialize_tuning,

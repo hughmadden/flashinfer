@@ -11,6 +11,8 @@ from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
 from b12x.preparation import FrozenMapping, MemoryRequirements, Plan, PreparedCall
 
+from ._hub_spoke_preparation import plan_hub_spoke
+from ._hub_spoke_tuning import RoceHubSpokeQuery
 from ._tuning import RoceConfig, RoceQuery, TUNING
 
 
@@ -26,6 +28,15 @@ def _ring_scatter_gather_operations(*, include_rsag: bool = False) -> tuple[str,
     if include_rsag:
         return OPERATIONS
     return tuple(op for op in OPERATIONS if op != "ring_rsag")
+
+
+def _compile_config_dict(config: RoceConfig) -> dict[str, object]:
+    """Return compile-binding fields only so runtime knobs preserve compile keys."""
+    return {
+        "backend": config.backend,
+        "threads": config.threads,
+        "algorithm": config.algorithm,
+    }
 
 
 def _dtypes(query: RoceQuery) -> tuple[torch.dtype, ...]:
@@ -54,6 +65,8 @@ def compile_roce(payload, ordinal: int, config: dict | None = None):
     query = RoceQuery(**dict(payload))
     setup = query.setup
     threads = int(setup["threads"]) if config is None else int(config["threads"])
+    selected_algorithm = None if config is None else str(config.get("algorithm", "oneshot"))
+    need_pipe = config is None or query.surface != "AllReduce.all_reduce" or selected_algorithm == "twoshot"
     common = (
         query.world_size,
         query.rank,
@@ -76,7 +89,7 @@ def compile_roce(payload, ordinal: int, config: dict | None = None):
                     )
         programs["gather"] = _allgather_cute.get_launcher(*common)
         max_chunks = int(setup.get("pipe_chunks", 0))
-        if max_chunks:
+        if max_chunks and need_pipe:
             for dtype in _dtypes(query):
                 programs[("twoshot", dtype)] = _twoshot_cute.get_launcher(
                     _DTYPE_NAMES[dtype],
@@ -280,13 +293,181 @@ def prepared_varlen_call(
     return PreparedCall(run=lambda: state.all_gather_varlen(source, counts, out=out))
 
 
+def _roce_benchmark_call(query: RoceQuery):
+    """Build a plan-owned representative collective benchmark when shape/size is declared."""
+    raw_dtypes = _dtypes(query)
+    dtype = raw_dtypes[0]
+    raw_shape = query.call.get("shape")
+    raw_bytes = query.call.get("payload_bytes")
+    if raw_shape is not None:
+        shape = tuple(int(dim) for dim in raw_shape)
+    elif raw_bytes is not None:
+        nbytes = int(raw_bytes)
+        if nbytes <= 0 or nbytes % dtype.itemsize != 0:
+            raise ValueError(
+                f"RoCE benchmark payload_bytes ({nbytes}) must be a positive multiple of {dtype} itemsize ({dtype.itemsize})"
+            )
+        numel = nbytes // dtype.itemsize
+        if query.surface == "AllReduce.reduce_scatter":
+            if numel % query.world_size != 0:
+                raise ValueError(
+                    "RoCE reduce_scatter benchmark requires elements divisible by world_size"
+                )
+            shape = (query.world_size, numel // query.world_size)
+        else:
+            shape = (numel,)
+    else:
+        return None
+
+    surface = query.surface
+    rank = query.rank
+    world_size = query.world_size
+
+    def _build(state: object) -> PreparedCall:
+        if not isinstance(state, _PreparedRoce):
+            raise TypeError("RoCE benchmark callback requires materialized runtime state")
+        device = state.runtime.device
+        fill_value = float(rank + 1)
+        expected_sum = float(world_size * (world_size + 1) // 2)
+
+        if surface == "AllReduce.all_reduce":
+            inp = torch.empty(shape, dtype=dtype, device=device)
+            out = torch.empty_like(inp)
+
+            def _produce() -> None:
+                inp.fill_(fill_value)
+
+            def _reset() -> None:
+                out.zero_()
+
+            def _validate() -> None:
+                if out.shape != inp.shape or out.dtype != inp.dtype:
+                    raise AssertionError("RoCE all_reduce output shape/dtype mismatch")
+                if out.is_floating_point() and not bool(torch.isfinite(out).all()):
+                    raise AssertionError("RoCE all_reduce output contains non-finite values")
+                expected = torch.full_like(out, expected_sum, dtype=torch.float32)
+                if not torch.allclose(out.float(), expected, rtol=1e-2, atol=1e-2):
+                    raise AssertionError(
+                        f"RoCE all_reduce benchmark sum mismatch; expected {expected_sum}"
+                    )
+
+            return PreparedCall(
+                run=lambda: state.all_reduce(inp, out=out),
+                output=out,
+                produce=_produce,
+                reset=_reset,
+                validate=_validate,
+            )
+
+        if surface in ("AllReduce.all_gather", "AllReduce.gather_shards"):
+            inp = torch.empty(shape, dtype=dtype, device=device)
+            out_shape = (shape[0] * world_size, *shape[1:])
+            out = torch.empty(out_shape, dtype=dtype, device=device)
+            runner = (
+                (lambda: state.all_gather(inp, out=out))
+                if surface == "AllReduce.all_gather"
+                else (lambda: state.gather_shards(inp, out=out))
+            )
+
+            def _produce() -> None:
+                inp.fill_(fill_value)
+
+            def _reset() -> None:
+                out.zero_()
+
+            def _validate() -> None:
+                if tuple(out.shape) != out_shape or out.dtype != inp.dtype:
+                    raise AssertionError(f"{surface} output shape/dtype mismatch")
+                for src_rank in range(world_size):
+                    shard = out[src_rank * shape[0] : (src_rank + 1) * shape[0]]
+                    expected = torch.full_like(shard, float(src_rank + 1), dtype=torch.float32)
+                    if not torch.allclose(shard.float(), expected, rtol=1e-2, atol=1e-2):
+                        raise AssertionError(f"{surface} shard mismatch for rank {src_rank}")
+
+            return PreparedCall(
+                run=runner,
+                output=out,
+                produce=_produce,
+                reset=_reset,
+                validate=_validate,
+            )
+
+        if surface == "AllReduce.reduce_scatter":
+            if shape[0] % world_size != 0:
+                raise ValueError("RoCE reduce_scatter requires dim 0 divisible by world_size")
+            inp = torch.empty(shape, dtype=dtype, device=device)
+            out_shape = (shape[0] // world_size, *shape[1:])
+            out = torch.empty(out_shape, dtype=dtype, device=device)
+
+            def _produce() -> None:
+                inp.fill_(fill_value)
+
+            def _reset() -> None:
+                out.zero_()
+
+            def _validate() -> None:
+                if tuple(out.shape) != out_shape or out.dtype != inp.dtype:
+                    raise AssertionError("RoCE reduce_scatter output shape/dtype mismatch")
+                expected = torch.full_like(out, expected_sum, dtype=torch.float32)
+                if not torch.allclose(out.float(), expected, rtol=1e-2, atol=1e-2):
+                    raise AssertionError(
+                        f"RoCE reduce_scatter sum mismatch; expected {expected_sum}"
+                    )
+
+            return PreparedCall(
+                run=lambda: state.reduce_scatter(inp, out=out),
+                output=out,
+                produce=_produce,
+                reset=_reset,
+                validate=_validate,
+            )
+
+        # AllReduce.all_gather_varlen
+        source = torch.empty(shape, dtype=dtype, device=device)
+        nbytes = source.numel() * source.element_size()
+        counts = torch.full((world_size,), nbytes, dtype=torch.int64, device=device)
+        out = torch.empty((world_size, nbytes), dtype=torch.uint8, device=device)
+
+        def _produce() -> None:
+            source.fill_(fill_value)
+            counts.fill_(nbytes)
+
+        def _reset() -> None:
+            out.zero_()
+
+        def _validate() -> None:
+            if tuple(out.shape) != (world_size, nbytes):
+                raise AssertionError("RoCE all_gather_varlen output shape mismatch")
+            for src_rank in range(world_size):
+                row = out[src_rank].view(dtype)
+                expected = torch.full_like(row, float(src_rank + 1), dtype=torch.float32)
+                if not torch.allclose(row.float(), expected, rtol=1e-2, atol=1e-2):
+                    raise AssertionError(
+                        f"RoCE all_gather_varlen row mismatch for rank {src_rank}"
+                    )
+
+        return PreparedCall(
+            run=lambda: state.all_gather_varlen(source, counts, out=out),
+            output=out,
+            produce=_produce,
+            reset=_reset,
+            validate=_validate,
+        )
+
+    return _build
+
+
 def plan(
-    query: RoceQuery,
+    query: RoceQuery | RoceHubSpokeQuery,
     *,
     runtime,
     invocation: FrozenMapping = FrozenMapping(),
     override=None,
 ) -> Plan:
+    if isinstance(query, RoceHubSpokeQuery):
+        return plan_hub_spoke(
+            query, runtime=runtime, invocation=invocation, override=override
+        )
     from .roce_oneshot import RoceOneshotAllReduce
 
     if not isinstance(query, RoceQuery) or not isinstance(
@@ -310,20 +491,20 @@ def plan(
             CompileJob.DEVICE_ORDINAL,
         ]
         if isinstance(config, RoceConfig):
-            job_args.append(TUNING.encode_config(config))
+            job_args.append(_compile_config_dict(config))
         return (CompileJob.create(*job_args),)
 
     def materialize(selection, device):
         selected_cfg = selection.config if selection is not None else None
         if isinstance(selected_cfg, RoceConfig):
             programs = compile_roce(
-                payload, device.ordinal, TUNING.encode_config(selected_cfg)
+                payload, device.ordinal, _compile_config_dict(selected_cfg)
             )
         else:
             programs = compile_roce(payload, device.ordinal)
         load_programs(programs)
         gather = programs["gather"]
-        runtime._prepare_resources(_dtypes(query), padded_gather=True)
+        runtime._prepare_scratch(padded_gather=True)
         return _PreparedRoce(
             runtime,
             {
@@ -365,6 +546,7 @@ def plan(
         _compile_jobs=jobs,
         _memory_requirements=lambda config, device: MemoryRequirements(),
         _materialize=materialize,
+        _benchmark_call=_roce_benchmark_call(query),
         _device=runtime.device,
     )
 
@@ -377,13 +559,48 @@ def query_from_runtime(
     topology,
     peer_hosts,
     hca_names=None,
+    link_speed_gbps: int | None = None,
+    traffic_class: int | None = None,
 ):
     """Build the RoCE query for an established runtime; ``hca_count`` is the runtime's rail count."""
+    if traffic_class is None:
+        proxy = getattr(runtime, "_proxy", None)
+        tc_val = getattr(proxy, "traffic_class", None)
+        if tc_val is None:
+            tc_val = getattr(runtime, "traffic_class", None)
+    else:
+        if isinstance(traffic_class, bool) or not isinstance(traffic_class, int) or not 0 <= traffic_class <= 255:
+            raise ValueError(f"traffic_class must be an int in 0..255, got {traffic_class!r}")
+        tc_val = traffic_class
+    if tc_val is not None:
+        if isinstance(tc_val, bool) or not isinstance(tc_val, int) or not 0 <= tc_val <= 255:
+            raise ValueError(f"runtime traffic_class must be an int in 0..255, got {tc_val!r}")
+
+    if link_speed_gbps is None:
+        ls_val = getattr(runtime, "link_speed_gbps", None)
+    else:
+        if isinstance(link_speed_gbps, bool) or not isinstance(link_speed_gbps, int) or link_speed_gbps <= 0:
+            raise ValueError(f"link_speed_gbps must be a positive int, got {link_speed_gbps!r}")
+        ls_val = link_speed_gbps
+    if ls_val is not None:
+        if isinstance(ls_val, bool) or not isinstance(ls_val, int) or ls_val <= 0:
+            raise ValueError(f"runtime link_speed_gbps must be a positive int, got {ls_val!r}")
+
+    raw_pipe_threshold = getattr(runtime, "pipe_threshold", None)
+    pipe_threshold = (
+        int(raw_pipe_threshold)
+        if raw_pipe_threshold is not None and int(raw_pipe_threshold) > 0
+        else None
+    )
+    raw_max_size = getattr(runtime, "max_size", None)
     setup = {
         "threads": runtime._threads,
         "slots": runtime._layout.slots,
         "flag_stride": runtime._layout.flag_stride,
         "hca_count": runtime.rail_count,
+        "max_size": None if raw_max_size is None else int(raw_max_size),
+        "pipe_bytes": int(runtime.pipe_bytes),
+        "pipe_threshold": pipe_threshold,
         # Chunk-flag capacity of the two-shot path; 0 when the runtime has none.
         "pipe_chunks": runtime._layout.max_chunks if runtime.pipe_bytes else 0,
         # Chunk-flag capacity of the variable-length all-gather; 0 without one.
@@ -394,6 +611,9 @@ def query_from_runtime(
         "ring2": bool(
             runtime.world_size == 4 and runtime.ring and not runtime.ring_open
         ),
+        # Preserve None when unknown so unknown metadata never collides with 0.
+        "link_speed_gbps": ls_val,
+        "traffic_class": tc_val,
     }
     if getattr(runtime, "ring_rs_ag", False):
         setup["ring_rs_ag"] = True

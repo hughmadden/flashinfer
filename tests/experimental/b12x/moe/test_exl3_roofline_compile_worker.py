@@ -120,6 +120,9 @@ def _make_fake_cuda_tensor(shape, dtype):
         def zero_(self):
             return self
 
+        def numel(self):
+            return self._t.numel()
+
     return _FakeCudaTensor(backing)
 
 
@@ -137,13 +140,17 @@ def test_launch_exl3_roofline_clamps_runtime_sms_and_split_k(monkeypatch):
     # At 48 SMs: split_k = min(4, 48 // 16) = 3.
     # Clamped to 40 SMs: split_k = min(4, 40 // 16) = 2.
     rpl = SimpleNamespace(max_packed_routes=1024, max_route_blocks=64)
-    launches = SimpleNamespace(
+    launches = erl.Exl3RooflineLaunches(
+        capacity_tokens=513,
         hidden_size=H,
         intermediate_size=I,
         num_experts=E,
         top_k=K,
-        sms=48,
+        trellis_bits=2,
         prefill_mode="mxfp8",
+        sms=48,
+        decode_max_m=32,
+        mxfp8_prefill_min_m=513,
         c_in_fp16=_rec("in_fp16"),
         c_in_mxfp8=_rec("in_mxfp8"),
         c_out_bf16=_rec("out_bf16"),
@@ -159,7 +166,18 @@ def test_launch_exl3_roofline_clamps_runtime_sms_and_split_k(monkeypatch):
         c_pre_fc2=_rec("pre_fc2"),
         c_mx_fc1=_rec("mx_fc1"),
         c_mx_fc2=_rec("mx_fc2"),
-        select_route_pack=lambda _m, _bs: rpl,
+        rp_launches_8=((32, rpl),),
+        rp_launches_64=((513, rpl),),
+    )
+    _, _, _, inter_words = erl.exl3_roofline_scratch_geometry(
+        capacity_tokens=513,
+        top_k=K,
+        hidden_size=H,
+        intermediate_size=I,
+        num_experts=E,
+        prefill_mode="mxfp8",
+        decode_max_m=32,
+        mxfp8_prefill_min_m=513,
     )
     buffers = SimpleNamespace(
         y_rot_bf16=_make_fake_cuda_tensor((513, H), torch.bfloat16),
@@ -168,7 +186,7 @@ def test_launch_exl3_roofline_clamps_runtime_sms_and_split_k(monkeypatch):
         fc1_accum_f32=_make_fake_cuda_tensor((4096,), torch.float32),
         w13_u32=_make_fake_cuda_tensor((16,), torch.uint32),
         w2_u32=_make_fake_cuda_tensor((16,), torch.uint32),
-        intermediate_u32=_make_fake_cuda_tensor((16,), torch.uint32),
+        intermediate_u32=_make_fake_cuda_tensor((inter_words,), torch.uint32),
         block_expert_ids=_make_fake_cuda_tensor((64,), torch.int32),
         packed_route_indices=_make_fake_cuda_tensor((1024,), torch.int32),
         packed_route_count=_make_fake_cuda_tensor((1,), torch.int32),
