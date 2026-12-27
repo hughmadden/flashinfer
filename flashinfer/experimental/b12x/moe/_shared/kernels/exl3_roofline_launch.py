@@ -123,6 +123,18 @@ def exl3_roofline_eligible(
     )
 
 
+def _validate_thresholds(decode_max_m: int, mxfp8_prefill_min_m: int) -> tuple[int, int]:
+    dec = int(decode_max_m)
+    mxfp8_min = int(mxfp8_prefill_min_m)
+    if dec < 1:
+        raise ValueError(f"decode_max_m must be >= 1, got {decode_max_m!r}")
+    if mxfp8_min <= dec:
+        raise ValueError(
+            f"mxfp8_prefill_min_m ({mxfp8_min}) must exceed decode_max_m ({dec})"
+        )
+    return dec, mxfp8_min
+
+
 def exl3_roofline_scratch_geometry(
     *,
     capacity_tokens: int,
@@ -131,18 +143,23 @@ def exl3_roofline_scratch_geometry(
     intermediate_size: int,
     num_experts: int,
     prefill_mode: str,
+    decode_max_m: int = _DECODE_MAX_M,
+    mxfp8_prefill_min_m: int = _MXFP8_PREFILL_MIN_M,
 ) -> tuple[int, int, int, int]:
     """Compute (max_slots, max_blks, max_slots_64, inter_u32_words) for one capacity."""
+    decode_max_m, mxfp8_prefill_min_m = _validate_thresholds(
+        decode_max_m, mxfp8_prefill_min_m
+    )
     cap_m = max(int(capacity_tokens), 1)
     top_k = max(int(top_k), 1)
     I = int(intermediate_size)
     E = int(num_experts)
 
-    dec_m = min(cap_m, _DECODE_MAX_M)
+    dec_m = min(cap_m, decode_max_m)
     _, max_slots_8, max_blks_8 = route_pack_capacity(
         dec_m * top_k, 8, E, topk=top_k, bucket_tokens=False
     )
-    if cap_m > _DECODE_MAX_M:
+    if cap_m > decode_max_m:
         _, max_slots_64, max_blks_64 = route_pack_capacity(
             cap_m * top_k, 64, E, topk=top_k, bucket_tokens=False
         )
@@ -154,12 +171,12 @@ def exl3_roofline_scratch_geometry(
 
     # Decode intermediate_f16: [dec_m * top_k, I] fp16 -> dec_m * top_k * (I // 2) u32
     inter_words = dec_m * top_k * (I // 2)
-    if cap_m > _DECODE_MAX_M:
+    if cap_m > decode_max_m:
         if prefill_mode == "w2a16":
             inter_words = max(inter_words, int(max_slots_64) * (I // 2))
         else:
-            # 33..512 uses W2A16 prefill; >512 uses MXFP8 prefill.
-            w2a16_pre_m = min(cap_m, _MXFP8_PREFILL_MIN_M - 1)
+            # (decode_max_m..mxfp8_prefill_min_m - 1) uses W2A16 prefill; >= mxfp8_prefill_min_m uses MXFP8.
+            w2a16_pre_m = min(cap_m, mxfp8_prefill_min_m - 1)
             _, w2a16_slots_64, _ = route_pack_capacity(
                 w2a16_pre_m * top_k, 64, E, topk=top_k, bucket_tokens=False
             )
@@ -200,6 +217,8 @@ class Exl3RooflineLaunches:
     c_mx_fc1: object | None = None
     c_mx_fc2: object | None = None
     direct_lut: torch.Tensor | None = None
+    decode_max_m: int = _DECODE_MAX_M
+    mxfp8_prefill_min_m: int = _MXFP8_PREFILL_MIN_M
 
     def carriers(self) -> tuple[object, ...]:
         items: list[object] = [
@@ -282,8 +301,13 @@ def compile_exl3_roofline_launches(
     trellis_bits: int,
     prefill_mode: str,
     device: torch.device,
+    decode_max_m: int = _DECODE_MAX_M,
+    mxfp8_prefill_min_m: int = _MXFP8_PREFILL_MIN_M,
 ) -> Exl3RooflineLaunches:
     """Precompile every CuTeDSL and Triton kernel reachable for this capacity."""
+    decode_max_m, mxfp8_prefill_min_m = _validate_thresholds(
+        decode_max_m, mxfp8_prefill_min_m
+    )
     if device.type != "cuda":
         raise RuntimeError("EXL3 roofline launch planning requires a CUDA device")
     if torch.cuda.get_device_capability(device)[0] != 12:
@@ -470,7 +494,7 @@ def compile_exl3_roofline_launches(
             dec_fc2_pk, "exl3.w2a16_dec16w_fc2_pk_n512_bf16", cutlass.BFloat16
         )
 
-        dec_cap = min(cap_m, _DECODE_MAX_M)
+        dec_cap = min(cap_m, decode_max_m)
         rp8_buckets = sorted({t for t in (4, 8, 16, 32) if t < dec_cap} | {dec_cap})
         rp_launches_8 = tuple(
             (
@@ -494,7 +518,7 @@ def compile_exl3_roofline_launches(
         c_mx_fc1 = None
         c_mx_fc2 = None
 
-        if cap_m > _DECODE_MAX_M:
+        if cap_m > decode_max_m:
             pre_fc1 = Exl3W2A16PrefillFC1Kernel16W(top_k=K, trellis_bits=bits, stages=3)
             pre_fc2 = Exl3W2A16PrefillFC2Kernel16W(top_k=K, trellis_bits=bits, stages=4)
             c_pre_fc1 = b12x_compile(
@@ -569,7 +593,7 @@ def compile_exl3_roofline_launches(
                 for t in rp64_buckets
             )
 
-            if cap_m >= _MXFP8_PREFILL_MIN_M and prefill_mode == "mxfp8":
+            if cap_m >= mxfp8_prefill_min_m and prefill_mode == "mxfp8":
                 in_mxfp8 = Exl3InputBoundaryKernel(hidden_size=H, mode="mxfp8")
                 mx_fc1 = Exl3MxFC1Kernel16W(top_k=K, trellis_bits=bits, stages=3)
                 mx_fc2 = Exl3MxFC2Kernel16W(
@@ -654,6 +678,8 @@ def compile_exl3_roofline_launches(
         trellis_bits=bits,
         prefill_mode=prefill_mode,
         sms=sms,
+        decode_max_m=decode_max_m,
+        mxfp8_prefill_min_m=mxfp8_prefill_min_m,
         c_in_fp16=c_in_fp16,
         c_out_bf16=c_out_bf16,
         c_out_f32=c_out_f32,
@@ -781,7 +807,7 @@ def run_exl3_roofline_moe(
         out_f32_kernel(y_rot_f32, buffers.down_svh, out_arg, 1, stream)
         return output[:1]
 
-    if m <= _DECODE_MAX_M:
+    if m <= launches.decode_max_m:
         a_u32 = buffers.x_rot_f16[:m].view(torch.uint32).reshape(-1)
         rpl = launches.select_route_pack(m, 8)
         pri = buffers.packed_route_indices[: rpl.max_packed_routes]
@@ -845,7 +871,7 @@ def run_exl3_roofline_moe(
     pri = buffers.packed_route_indices[: rpl.max_packed_routes]
     bei = buffers.block_expert_ids[: rpl.max_route_blocks]
 
-    if m >= _MXFP8_PREFILL_MIN_M and launches.prefill_mode == "mxfp8":
+    if m >= launches.mxfp8_prefill_min_m and launches.prefill_mode == "mxfp8":
         assert launches.c_in_mxfp8 is not None
         assert launches.c_mx_fc1 is not None
         assert launches.c_mx_fc2 is not None
