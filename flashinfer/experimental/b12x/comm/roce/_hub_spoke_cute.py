@@ -2760,7 +2760,10 @@ def get_hub_spoke_launchers(
 
         def _wrap(*args, grid_x: int = 1):
             launch_stream = current_cuda_stream()
-            require_min_compute_sms(int(grid_x), stream=launch_stream, owner=f"RoCE hub-spoke {tag}")
+            # Multi-CTA data kernels do not spin across CTAs (wait runs in a separate 1-CTA kernel
+            # and completion uses an atomic_add last-block epilogue), so grid_x may exceed SMs.
+            if not tag.endswith("_multi"):
+                require_min_compute_sms(int(grid_x), stream=launch_stream, owner=f"RoCE hub-spoke {tag}")
             raw(*args, launch_stream)
 
         return attach_programs(_wrap, raw)
