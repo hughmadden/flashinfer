@@ -852,38 +852,6 @@ def _build_cute_launch_classes():
         )
 
     @dsl_user_op
-    def st_global_v2_u32(
-        addr: Int64, v0: Uint32, v1: Uint32, *, loc=None, ip=None
-    ) -> None:
-        _asm(
-            None,
-            [
-                Int64(addr).ir_value(loc=loc, ip=ip),
-                Uint32(v0).ir_value(loc=loc, ip=ip),
-                Uint32(v1).ir_value(loc=loc, ip=ip),
-            ],
-            "st.global.v2.u32 [$0], {$1, $2};",
-            "l,r,r",
-            loc=loc,
-            ip=ip,
-        )
-
-    @dsl_user_op
-    def ld_relaxed_sys_v2_u32(addr: Int64, *, loc=None, ip=None):
-        result = _asm(
-            llvm.StructType.get_literal([T.i32(), T.i32()]),
-            [Int64(addr).ir_value(loc=loc, ip=ip)],
-            "ld.relaxed.sys.global.v2.u32 {$0, $1}, [$2];",
-            "=r,=r,l",
-            loc=loc,
-            ip=ip,
-        )
-        return (
-            Uint32(llvm.extractvalue(T.i32(), result, [0], loc=loc, ip=ip)),
-            Uint32(llvm.extractvalue(T.i32(), result, [1], loc=loc, ip=ip)),
-        )
-
-    @dsl_user_op
     def shfl_bfly_f32(val: Float32, offset: Int32, *, loc=None, ip=None) -> Float32:
         return Float32(
             _asm(
@@ -1220,69 +1188,93 @@ def _build_cute_launch_classes():
         index: Int32,
         stride: Int32,
     ) -> None:
-        # 4 threads per 32-element group (8 groups per warp, 8 elements/thread).
+        # 2 threads per 32-element group (16 groups per warp, 16 elements/thread).
         # Loop is warp-uniform so shfl.sync with 0xffffffff always has all 32 lanes active.
         n_groups = hidden_dim // Int32(FP8_GROUP_SIZE)
         total_groups = t_live * n_groups
         warp_lane = index & Int32(31)
-        grp_in_warp = warp_lane >> Int32(2)
-        sub = warp_lane & Int32(3)
-        half_base = warp_lane & Int32(16)
+        grp_in_warp = warp_lane >> Int32(1)
+        sub = warp_lane & Int32(1)
+        shfl_base = (warp_lane & Int32(3)) * Int32(8)
         warp_idx = index >> Int32(5)
         warp_stride = stride >> Int32(5)
-        warp_base_g = warp_idx * Int32(8)
+        warp_base_g = warp_idx * Int32(16)
         while warp_base_g < total_groups:
             gidx = warp_base_g + grp_in_warp
-            quad_base_g = warp_base_g + (grp_in_warp & Int32(4))
-            elem_off = Int64(gidx) * Int64(FP8_GROUP_SIZE) + Int64(sub) * Int64(8)
-            p0 = Uint32(0)
-            p1 = Uint32(0)
-            p2 = Uint32(0)
-            p3 = Uint32(0)
+            elem_off = Int64(gidx) * Int64(FP8_GROUP_SIZE) + Int64(sub) * Int64(16)
+            pa0 = Uint32(0)
+            pa1 = Uint32(0)
+            pa2 = Uint32(0)
+            pa3 = Uint32(0)
+            pb0 = Uint32(0)
+            pb1 = Uint32(0)
+            pb2 = Uint32(0)
+            pb3 = Uint32(0)
             amax = Float32(0.0)
             if gidx < total_groups:
-                p = ld_global_v4_u32(src_base + elem_off * Int64(2))
-                p0 = p[0]
-                p1 = p[1]
-                p2 = p[2]
-                p3 = p[3]
-                l0, h0 = unpack_bf16x2(p0)
+                pa = ld_global_v4_u32(src_base + elem_off * Int64(2))
+                pb = ld_global_v4_u32(src_base + elem_off * Int64(2) + Int64(16))
+                pa0 = pa[0]
+                pa1 = pa[1]
+                pa2 = pa[2]
+                pa3 = pa[3]
+                pb0 = pb[0]
+                pb1 = pb[1]
+                pb2 = pb[2]
+                pb3 = pb[3]
+                l0, h0 = unpack_bf16x2(pa0)
                 amax = f32_max(amax, f32_max(f32_abs(l0), f32_abs(h0)))
-                l1, h1 = unpack_bf16x2(p1)
+                l1, h1 = unpack_bf16x2(pa1)
                 amax = f32_max(amax, f32_max(f32_abs(l1), f32_abs(h1)))
-                l2, h2 = unpack_bf16x2(p2)
+                l2, h2 = unpack_bf16x2(pa2)
                 amax = f32_max(amax, f32_max(f32_abs(l2), f32_abs(h2)))
-                l3, h3 = unpack_bf16x2(p3)
+                l3, h3 = unpack_bf16x2(pa3)
                 amax = f32_max(amax, f32_max(f32_abs(l3), f32_abs(h3)))
+                l4, h4 = unpack_bf16x2(pb0)
+                amax = f32_max(amax, f32_max(f32_abs(l4), f32_abs(h4)))
+                l5, h5 = unpack_bf16x2(pb1)
+                amax = f32_max(amax, f32_max(f32_abs(l5), f32_abs(h5)))
+                l6, h6 = unpack_bf16x2(pb2)
+                amax = f32_max(amax, f32_max(f32_abs(l6), f32_abs(h6)))
+                l7, h7 = unpack_bf16x2(pb3)
+                amax = f32_max(amax, f32_max(f32_abs(l7), f32_abs(h7)))
             amax = f32_max(amax, shfl_bfly_f32(amax, Int32(1)))
-            amax = f32_max(amax, shfl_bfly_f32(amax, Int32(2)))
             scale_byte, inv_scale = _ue8m0_from_amax(amax)
             if gidx < total_groups:
-                out0 = Uint32(scale_bf16x2_to_e4m3x2(p0, inv_scale)) | (
-                    Uint32(scale_bf16x2_to_e4m3x2(p1, inv_scale)) << Uint32(16)
+                out0 = Uint32(scale_bf16x2_to_e4m3x2(pa0, inv_scale)) | (
+                    Uint32(scale_bf16x2_to_e4m3x2(pa1, inv_scale)) << Uint32(16)
                 )
-                out1 = Uint32(scale_bf16x2_to_e4m3x2(p2, inv_scale)) | (
-                    Uint32(scale_bf16x2_to_e4m3x2(p3, inv_scale)) << Uint32(16)
+                out1 = Uint32(scale_bf16x2_to_e4m3x2(pa2, inv_scale)) | (
+                    Uint32(scale_bf16x2_to_e4m3x2(pa3, inv_scale)) << Uint32(16)
                 )
-                st_global_v2_u32(dst_data_base + elem_off, out0, out1)
-            sb0 = shfl_idx_u32(scale_byte, half_base + Int32(0))
-            sb1 = shfl_idx_u32(scale_byte, half_base + Int32(4))
-            sb2 = shfl_idx_u32(scale_byte, half_base + Int32(8))
-            sb3 = shfl_idx_u32(scale_byte, half_base + Int32(12))
-            if quad_base_g + Int32(4) <= total_groups:
-                if warp_lane == half_base:
+                out2 = Uint32(scale_bf16x2_to_e4m3x2(pb0, inv_scale)) | (
+                    Uint32(scale_bf16x2_to_e4m3x2(pb1, inv_scale)) << Uint32(16)
+                )
+                out3 = Uint32(scale_bf16x2_to_e4m3x2(pb2, inv_scale)) | (
+                    Uint32(scale_bf16x2_to_e4m3x2(pb3, inv_scale)) << Uint32(16)
+                )
+                st_global_v4_u32(dst_data_base + elem_off, out0, out1, out2, out3)
+            sb0 = shfl_idx_u32(scale_byte, shfl_base + Int32(0))
+            sb1 = shfl_idx_u32(scale_byte, shfl_base + Int32(2))
+            sb2 = shfl_idx_u32(scale_byte, shfl_base + Int32(4))
+            sb3 = shfl_idx_u32(scale_byte, shfl_base + Int32(6))
+            if warp_base_g + Int32(16) <= total_groups:
+                if warp_lane < Int32(4):
                     packed_s = (
                         (sb0 & Uint32(0xFF))
                         | ((sb1 & Uint32(0xFF)) << Uint32(8))
                         | ((sb2 & Uint32(0xFF)) << Uint32(16))
                         | ((sb3 & Uint32(0xFF)) << Uint32(24))
                     )
-                    st_global_u32(dst_scale_base + Int64(quad_base_g), packed_s)
+                    st_global_u32(
+                        dst_scale_base + Int64(warp_base_g) + Int64(warp_lane) * Int64(4),
+                        packed_s,
+                    )
             else:
                 if sub == Int32(0):
                     if gidx < total_groups:
                         st_global_u8(dst_scale_base + Int64(gidx), scale_byte)
-            warp_base_g += warp_stride * Int32(8)
+            warp_base_g += warp_stride * Int32(16)
 
     @cute.jit
     def _unpack_fp8_groups_to_bf16(
@@ -1294,46 +1286,79 @@ def _build_cute_launch_classes():
         index: Int32,
         stride: Int32,
     ) -> None:
-        # 4 threads per 32-element group (8 groups per warp, 8 elements/thread).
+        # 2 threads per 32-element group (16 groups per warp, 16 elements/thread).
+        # Issue scale load and v4.u32 data load before any shfl.sync to hide PCIe latency.
         n_groups = hidden_dim // Int32(FP8_GROUP_SIZE)
         total_groups = t_live * n_groups
         warp_lane = index & Int32(31)
-        grp_in_warp = warp_lane >> Int32(2)
-        sub = warp_lane & Int32(3)
-        half_base = warp_lane & Int32(16)
-        grp_leader = warp_lane & Int32(28)
+        grp_in_warp = warp_lane >> Int32(1)
+        sub = warp_lane & Int32(1)
+        grp_leader = warp_lane & Int32(30)
+        scale_src_lane = grp_in_warp >> Int32(2)
+        scale_shift = Uint32((grp_in_warp & Int32(3)) * Int32(8))
         warp_idx = index >> Int32(5)
         warp_stride = stride >> Int32(5)
-        warp_base_g = warp_idx * Int32(8)
+        warp_base_g = warp_idx * Int32(16)
         while warp_base_g < total_groups:
             gidx = warp_base_g + grp_in_warp
-            quad_base_g = warp_base_g + (grp_in_warp & Int32(4))
-            elem_off = Int64(gidx) * Int64(FP8_GROUP_SIZE) + Int64(sub) * Int64(8)
-            s_word = Uint32(0)
-            if warp_lane == half_base:
-                if quad_base_g + Int32(4) <= total_groups:
-                    s_word = ld_relaxed_sys_u32(src_scale_base + Int64(quad_base_g))
-            packed_s = shfl_idx_u32(s_word, half_base)
-            tail_s = Uint32(0)
-            if quad_base_g + Int32(4) > total_groups:
-                if sub == Int32(0):
-                    if gidx < total_groups:
-                        tail_s = ld_relaxed_sys_u8(src_scale_base + Int64(gidx))
-            tail_s = shfl_idx_u32(tail_s, grp_leader)
-            s_byte = tail_s
-            if quad_base_g + Int32(4) <= total_groups:
-                s_byte = (packed_s >> Uint32((grp_in_warp & Int32(3)) * Int32(8))) & Uint32(0xFF)
-            scale = _ue8m0_to_scale(s_byte)
-            if gidx < total_groups:
-                q0, q1 = ld_relaxed_sys_v2_u32(src_data_base + elem_off)
-                f0, f1, f2, f3 = unpack_e4m3x4_to_f32x4(q0)
-                f4, f5, f6, f7 = unpack_e4m3x4_to_f32x4(q1)
+            elem_off = Int64(gidx) * Int64(FP8_GROUP_SIZE) + Int64(sub) * Int64(16)
+            if warp_base_g + Int32(16) <= total_groups:
+                s_word = Uint32(0)
+                if warp_lane < Int32(4):
+                    s_word = ld_relaxed_sys_u32(
+                        src_scale_base + Int64(warp_base_g) + Int64(warp_lane) * Int64(4)
+                    )
+                q = ld_relaxed_sys_v4_u32(src_data_base + elem_off)
+                packed_s = shfl_idx_u32(s_word, scale_src_lane)
+                s_byte = (packed_s >> scale_shift) & Uint32(0xFF)
+                scale = _ue8m0_to_scale(s_byte)
+                f0, f1, f2, f3 = unpack_e4m3x4_to_f32x4(q[0])
+                f4, f5, f6, f7 = unpack_e4m3x4_to_f32x4(q[1])
                 b0 = pack_f32x2_to_bf16x2(f0 * scale, f1 * scale)
                 b1 = pack_f32x2_to_bf16x2(f2 * scale, f3 * scale)
                 b2 = pack_f32x2_to_bf16x2(f4 * scale, f5 * scale)
                 b3 = pack_f32x2_to_bf16x2(f6 * scale, f7 * scale)
                 st_global_v4_u32(dst_base + elem_off * Int64(2), b0, b1, b2, b3)
-            warp_base_g += warp_stride * Int32(8)
+                f8, f9, f10, f11 = unpack_e4m3x4_to_f32x4(q[2])
+                f12, f13, f14, f15 = unpack_e4m3x4_to_f32x4(q[3])
+                b4 = pack_f32x2_to_bf16x2(f8 * scale, f9 * scale)
+                b5 = pack_f32x2_to_bf16x2(f10 * scale, f11 * scale)
+                b6 = pack_f32x2_to_bf16x2(f12 * scale, f13 * scale)
+                b7 = pack_f32x2_to_bf16x2(f14 * scale, f15 * scale)
+                st_global_v4_u32(dst_base + elem_off * Int64(2) + Int64(16), b4, b5, b6, b7)
+            else:
+                tail_s = Uint32(0)
+                q0 = Uint32(0)
+                q1 = Uint32(0)
+                q2 = Uint32(0)
+                q3 = Uint32(0)
+                if sub == Int32(0):
+                    if gidx < total_groups:
+                        tail_s = ld_relaxed_sys_u8(src_scale_base + Int64(gidx))
+                if gidx < total_groups:
+                    q = ld_relaxed_sys_v4_u32(src_data_base + elem_off)
+                    q0 = q[0]
+                    q1 = q[1]
+                    q2 = q[2]
+                    q3 = q[3]
+                s_byte = shfl_idx_u32(tail_s, grp_leader)
+                scale = _ue8m0_to_scale(s_byte)
+                if gidx < total_groups:
+                    f0, f1, f2, f3 = unpack_e4m3x4_to_f32x4(q0)
+                    f4, f5, f6, f7 = unpack_e4m3x4_to_f32x4(q1)
+                    b0 = pack_f32x2_to_bf16x2(f0 * scale, f1 * scale)
+                    b1 = pack_f32x2_to_bf16x2(f2 * scale, f3 * scale)
+                    b2 = pack_f32x2_to_bf16x2(f4 * scale, f5 * scale)
+                    b3 = pack_f32x2_to_bf16x2(f6 * scale, f7 * scale)
+                    st_global_v4_u32(dst_base + elem_off * Int64(2), b0, b1, b2, b3)
+                    f8, f9, f10, f11 = unpack_e4m3x4_to_f32x4(q2)
+                    f12, f13, f14, f15 = unpack_e4m3x4_to_f32x4(q3)
+                    b4 = pack_f32x2_to_bf16x2(f8 * scale, f9 * scale)
+                    b5 = pack_f32x2_to_bf16x2(f10 * scale, f11 * scale)
+                    b6 = pack_f32x2_to_bf16x2(f12 * scale, f13 * scale)
+                    b7 = pack_f32x2_to_bf16x2(f14 * scale, f15 * scale)
+                    st_global_v4_u32(dst_base + elem_off * Int64(2) + Int64(16), b4, b5, b6, b7)
+            warp_base_g += warp_stride * Int32(16)
 
     class _SendWaitLaunch:
         """1-CTA wait guarding local ``send_buf[slot]`` reuse via ``CTRL15_PIPE_DONE``."""
@@ -2382,76 +2407,192 @@ def _build_cute_launch_classes():
                             )
                             pidx += Int64(stride)
                     else:
-                        # 4 threads per 32-element group (8 groups/warp, 8 elements/thread).
+                        # 2 threads per 32-element group (16 groups/warp, 16 elements/thread).
+                        # Issue scale and v4.u32 data loads before shfl.sync to hide PCIe latency.
                         n_groups = hidden_dim // Int32(FP8_GROUP_SIZE)
                         total_groups = t_live * n_groups
                         scales_off = _align16(hidden_off + Int64(t_live) * Int64(hidden_dim))
                         warp_lane = index & Int32(31)
-                        grp_in_warp = warp_lane >> Int32(2)
-                        sub = warp_lane & Int32(3)
-                        half_base = warp_lane & Int32(16)
-                        grp_leader = warp_lane & Int32(28)
+                        grp_in_warp = warp_lane >> Int32(1)
+                        sub = warp_lane & Int32(1)
+                        grp_leader = warp_lane & Int32(30)
+                        scale_src_lane = grp_in_warp >> Int32(2)
+                        scale_shift = Uint32((grp_in_warp & Int32(3)) * Int32(8))
                         warp_idx = index >> Int32(5)
                         warp_stride = stride >> Int32(5)
-                        warp_base_g = warp_idx * Int32(8)
+                        warp_base_g = warp_idx * Int32(16)
                         while warp_base_g < total_groups:
                             gidx = warp_base_g + grp_in_warp
-                            quad_base_g = warp_base_g + (grp_in_warp & Int32(4))
-                            elem_off = Int64(gidx) * Int64(FP8_GROUP_SIZE) + Int64(sub) * Int64(8)
-                            acc = cute.make_rmem_tensor((8,), cutlass.Float32)
-                            for _p_idx in cutlass.range_constexpr(self._world_size - 1):
-                                peer = _p_idx + 1
-                                peer_slot = recv_base + (Int64(peer * ROCE_SLOTS) + slot) * slot_bytes
-                                s_word = Uint32(0)
-                                if warp_lane == half_base:
-                                    if quad_base_g + Int32(4) <= total_groups:
-                                        s_word = ld_relaxed_sys_u32(
-                                            peer_slot + scales_off + Int64(quad_base_g)
-                                        )
-                                packed_s = shfl_idx_u32(s_word, half_base)
-                                tail_s = Uint32(0)
-                                if quad_base_g + Int32(4) > total_groups:
+                            elem_off = Int64(gidx) * Int64(FP8_GROUP_SIZE) + Int64(sub) * Int64(16)
+                            if warp_base_g + Int32(16) <= total_groups:
+                                if cutlass.const_expr(self._world_size == 3):
+                                    p1_slot = recv_base + (Int64(ROCE_SLOTS) + slot) * slot_bytes
+                                    p2_slot = recv_base + (Int64(2 * ROCE_SLOTS) + slot) * slot_bytes
+                                    s1_word = Uint32(0)
+                                    s2_word = Uint32(0)
+                                    if warp_lane < Int32(4):
+                                        s_off = scales_off + Int64(warp_base_g) + Int64(warp_lane) * Int64(4)
+                                        s1_word = ld_relaxed_sys_u32(p1_slot + s_off)
+                                        s2_word = ld_relaxed_sys_u32(p2_slot + s_off)
+                                    q1 = ld_relaxed_sys_v4_u32(p1_slot + hidden_off + elem_off)
+                                    q2 = ld_relaxed_sys_v4_u32(p2_slot + hidden_off + elem_off)
+                                    packed_s1 = shfl_idx_u32(s1_word, scale_src_lane)
+                                    packed_s2 = shfl_idx_u32(s2_word, scale_src_lane)
+                                    scale1 = _ue8m0_to_scale((packed_s1 >> scale_shift) & Uint32(0xFF))
+                                    scale2 = _ue8m0_to_scale((packed_s2 >> scale_shift) & Uint32(0xFF))
+                                    a0, a1, a2, a3 = unpack_e4m3x4_to_f32x4(q1[0])
+                                    c0, c1, c2, c3 = unpack_e4m3x4_to_f32x4(q2[0])
+                                    b0 = pack_f32x2_to_bf16x2(a0 * scale1 + c0 * scale2, a1 * scale1 + c1 * scale2)
+                                    b1 = pack_f32x2_to_bf16x2(a2 * scale1 + c2 * scale2, a3 * scale1 + c3 * scale2)
+                                    a4, a5, a6, a7 = unpack_e4m3x4_to_f32x4(q1[1])
+                                    c4, c5, c6, c7 = unpack_e4m3x4_to_f32x4(q2[1])
+                                    b2 = pack_f32x2_to_bf16x2(a4 * scale1 + c4 * scale2, a5 * scale1 + c5 * scale2)
+                                    b3 = pack_f32x2_to_bf16x2(a6 * scale1 + c6 * scale2, a7 * scale1 + c7 * scale2)
+                                    st_global_v4_u32(out_addr + elem_off * Int64(2), b0, b1, b2, b3)
+                                    a8, a9, a10, a11 = unpack_e4m3x4_to_f32x4(q1[2])
+                                    c8, c9, c10, c11 = unpack_e4m3x4_to_f32x4(q2[2])
+                                    b4 = pack_f32x2_to_bf16x2(a8 * scale1 + c8 * scale2, a9 * scale1 + c9 * scale2)
+                                    b5 = pack_f32x2_to_bf16x2(a10 * scale1 + c10 * scale2, a11 * scale1 + c11 * scale2)
+                                    a12, a13, a14, a15 = unpack_e4m3x4_to_f32x4(q1[3])
+                                    c12, c13, c14, c15 = unpack_e4m3x4_to_f32x4(q2[3])
+                                    b6 = pack_f32x2_to_bf16x2(a12 * scale1 + c12 * scale2, a13 * scale1 + c13 * scale2)
+                                    b7 = pack_f32x2_to_bf16x2(a14 * scale1 + c14 * scale2, a15 * scale1 + c15 * scale2)
+                                    st_global_v4_u32(out_addr + elem_off * Int64(2) + Int64(16), b4, b5, b6, b7)
+                                else:
+                                    acc = cute.make_rmem_tensor((16,), cutlass.Float32)
+                                    for _p_idx in cutlass.range_constexpr(self._world_size - 1):
+                                        peer = _p_idx + 1
+                                        peer_slot = recv_base + (Int64(peer * ROCE_SLOTS) + slot) * slot_bytes
+                                        s_word = Uint32(0)
+                                        if warp_lane < Int32(4):
+                                            s_word = ld_relaxed_sys_u32(
+                                                peer_slot + scales_off + Int64(warp_base_g) + Int64(warp_lane) * Int64(4)
+                                            )
+                                        q = ld_relaxed_sys_v4_u32(peer_slot + hidden_off + elem_off)
+                                        packed_s = shfl_idx_u32(s_word, scale_src_lane)
+                                        scale = _ue8m0_to_scale((packed_s >> scale_shift) & Uint32(0xFF))
+                                        f0, f1, f2, f3 = unpack_e4m3x4_to_f32x4(q[0])
+                                        f4, f5, f6, f7 = unpack_e4m3x4_to_f32x4(q[1])
+                                        f8, f9, f10, f11 = unpack_e4m3x4_to_f32x4(q[2])
+                                        f12, f13, f14, f15 = unpack_e4m3x4_to_f32x4(q[3])
+                                        if cutlass.const_expr(peer == 1):
+                                            acc[0] = f0 * scale
+                                            acc[1] = f1 * scale
+                                            acc[2] = f2 * scale
+                                            acc[3] = f3 * scale
+                                            acc[4] = f4 * scale
+                                            acc[5] = f5 * scale
+                                            acc[6] = f6 * scale
+                                            acc[7] = f7 * scale
+                                            acc[8] = f8 * scale
+                                            acc[9] = f9 * scale
+                                            acc[10] = f10 * scale
+                                            acc[11] = f11 * scale
+                                            acc[12] = f12 * scale
+                                            acc[13] = f13 * scale
+                                            acc[14] = f14 * scale
+                                            acc[15] = f15 * scale
+                                        else:
+                                            acc[0] = acc[0] + f0 * scale
+                                            acc[1] = acc[1] + f1 * scale
+                                            acc[2] = acc[2] + f2 * scale
+                                            acc[3] = acc[3] + f3 * scale
+                                            acc[4] = acc[4] + f4 * scale
+                                            acc[5] = acc[5] + f5 * scale
+                                            acc[6] = acc[6] + f6 * scale
+                                            acc[7] = acc[7] + f7 * scale
+                                            acc[8] = acc[8] + f8 * scale
+                                            acc[9] = acc[9] + f9 * scale
+                                            acc[10] = acc[10] + f10 * scale
+                                            acc[11] = acc[11] + f11 * scale
+                                            acc[12] = acc[12] + f12 * scale
+                                            acc[13] = acc[13] + f13 * scale
+                                            acc[14] = acc[14] + f14 * scale
+                                            acc[15] = acc[15] + f15 * scale
+                                    b0 = pack_f32x2_to_bf16x2(acc[0], acc[1])
+                                    b1 = pack_f32x2_to_bf16x2(acc[2], acc[3])
+                                    b2 = pack_f32x2_to_bf16x2(acc[4], acc[5])
+                                    b3 = pack_f32x2_to_bf16x2(acc[6], acc[7])
+                                    st_global_v4_u32(out_addr + elem_off * Int64(2), b0, b1, b2, b3)
+                                    b4 = pack_f32x2_to_bf16x2(acc[8], acc[9])
+                                    b5 = pack_f32x2_to_bf16x2(acc[10], acc[11])
+                                    b6 = pack_f32x2_to_bf16x2(acc[12], acc[13])
+                                    b7 = pack_f32x2_to_bf16x2(acc[14], acc[15])
+                                    st_global_v4_u32(out_addr + elem_off * Int64(2) + Int64(16), b4, b5, b6, b7)
+                            else:
+                                acc = cute.make_rmem_tensor((16,), cutlass.Float32)
+                                for _p_idx in cutlass.range_constexpr(self._world_size - 1):
+                                    peer = _p_idx + 1
+                                    peer_slot = recv_base + (Int64(peer * ROCE_SLOTS) + slot) * slot_bytes
+                                    tail_s = Uint32(0)
+                                    q0 = Uint32(0)
+                                    q1 = Uint32(0)
+                                    q2 = Uint32(0)
+                                    q3 = Uint32(0)
                                     if sub == Int32(0):
                                         if gidx < total_groups:
                                             tail_s = ld_relaxed_sys_u8(
                                                 peer_slot + scales_off + Int64(gidx)
                                             )
-                                tail_s = shfl_idx_u32(tail_s, grp_leader)
-                                s_byte = tail_s
-                                if quad_base_g + Int32(4) <= total_groups:
-                                    s_byte = (
-                                        packed_s >> Uint32((grp_in_warp & Int32(3)) * Int32(8))
-                                    ) & Uint32(0xFF)
-                                scale = _ue8m0_to_scale(s_byte)
+                                    if gidx < total_groups:
+                                        q = ld_relaxed_sys_v4_u32(peer_slot + hidden_off + elem_off)
+                                        q0 = q[0]
+                                        q1 = q[1]
+                                        q2 = q[2]
+                                        q3 = q[3]
+                                    s_byte = shfl_idx_u32(tail_s, grp_leader)
+                                    scale = _ue8m0_to_scale(s_byte)
+                                    if gidx < total_groups:
+                                        f0, f1, f2, f3 = unpack_e4m3x4_to_f32x4(q0)
+                                        f4, f5, f6, f7 = unpack_e4m3x4_to_f32x4(q1)
+                                        f8, f9, f10, f11 = unpack_e4m3x4_to_f32x4(q2)
+                                        f12, f13, f14, f15 = unpack_e4m3x4_to_f32x4(q3)
+                                        if cutlass.const_expr(peer == 1):
+                                            acc[0] = f0 * scale
+                                            acc[1] = f1 * scale
+                                            acc[2] = f2 * scale
+                                            acc[3] = f3 * scale
+                                            acc[4] = f4 * scale
+                                            acc[5] = f5 * scale
+                                            acc[6] = f6 * scale
+                                            acc[7] = f7 * scale
+                                            acc[8] = f8 * scale
+                                            acc[9] = f9 * scale
+                                            acc[10] = f10 * scale
+                                            acc[11] = f11 * scale
+                                            acc[12] = f12 * scale
+                                            acc[13] = f13 * scale
+                                            acc[14] = f14 * scale
+                                            acc[15] = f15 * scale
+                                        else:
+                                            acc[0] = acc[0] + f0 * scale
+                                            acc[1] = acc[1] + f1 * scale
+                                            acc[2] = acc[2] + f2 * scale
+                                            acc[3] = acc[3] + f3 * scale
+                                            acc[4] = acc[4] + f4 * scale
+                                            acc[5] = acc[5] + f5 * scale
+                                            acc[6] = acc[6] + f6 * scale
+                                            acc[7] = acc[7] + f7 * scale
+                                            acc[8] = acc[8] + f8 * scale
+                                            acc[9] = acc[9] + f9 * scale
+                                            acc[10] = acc[10] + f10 * scale
+                                            acc[11] = acc[11] + f11 * scale
+                                            acc[12] = acc[12] + f12 * scale
+                                            acc[13] = acc[13] + f13 * scale
+                                            acc[14] = acc[14] + f14 * scale
+                                            acc[15] = acc[15] + f15 * scale
                                 if gidx < total_groups:
-                                    q0, q1 = ld_relaxed_sys_v2_u32(peer_slot + hidden_off + elem_off)
-                                    f0, f1, f2, f3 = unpack_e4m3x4_to_f32x4(q0)
-                                    f4, f5, f6, f7 = unpack_e4m3x4_to_f32x4(q1)
-                                    if cutlass.const_expr(peer == 1):
-                                        acc[0] = f0 * scale
-                                        acc[1] = f1 * scale
-                                        acc[2] = f2 * scale
-                                        acc[3] = f3 * scale
-                                        acc[4] = f4 * scale
-                                        acc[5] = f5 * scale
-                                        acc[6] = f6 * scale
-                                        acc[7] = f7 * scale
-                                    else:
-                                        acc[0] = acc[0] + f0 * scale
-                                        acc[1] = acc[1] + f1 * scale
-                                        acc[2] = acc[2] + f2 * scale
-                                        acc[3] = acc[3] + f3 * scale
-                                        acc[4] = acc[4] + f4 * scale
-                                        acc[5] = acc[5] + f5 * scale
-                                        acc[6] = acc[6] + f6 * scale
-                                        acc[7] = acc[7] + f7 * scale
-                            if gidx < total_groups:
-                                b0 = pack_f32x2_to_bf16x2(acc[0], acc[1])
-                                b1 = pack_f32x2_to_bf16x2(acc[2], acc[3])
-                                b2 = pack_f32x2_to_bf16x2(acc[4], acc[5])
-                                b3 = pack_f32x2_to_bf16x2(acc[6], acc[7])
-                                st_global_v4_u32(out_addr + elem_off * Int64(2), b0, b1, b2, b3)
-                            warp_base_g += warp_stride * Int32(8)
+                                    b0 = pack_f32x2_to_bf16x2(acc[0], acc[1])
+                                    b1 = pack_f32x2_to_bf16x2(acc[2], acc[3])
+                                    b2 = pack_f32x2_to_bf16x2(acc[4], acc[5])
+                                    b3 = pack_f32x2_to_bf16x2(acc[6], acc[7])
+                                    st_global_v4_u32(out_addr + elem_off * Int64(2), b0, b1, b2, b3)
+                                    b4 = pack_f32x2_to_bf16x2(acc[8], acc[9])
+                                    b5 = pack_f32x2_to_bf16x2(acc[10], acc[11])
+                                    b6 = pack_f32x2_to_bf16x2(acc[12], acc[13])
+                                    b7 = pack_f32x2_to_bf16x2(acc[14], acc[15])
+                                    st_global_v4_u32(out_addr + elem_off * Int64(2) + Int64(16), b4, b5, b6, b7)
+                            warp_base_g += warp_stride * Int32(16)
 
                 # Zero-fill [t_live .. bucket_tokens)
                 if bucket_tokens > t_live:
