@@ -479,20 +479,6 @@ def _program_query_payload(query: MoeDecodeQuery) -> dict[str, object]:
 def _decode_query(payload) -> MoeDecodeQuery:
     values = dict(payload)
     values["controls"] = FrozenMapping(values["controls"])
-    numerical_recipe = invocation.get("numerical_recipe")
-    if (
-        numerical_recipe is None
-        and controls.get("exl3_roofline")
-        and plan.source_format in ("b12x_trellis", "exl3")
-        and bool(plan.intermediate_hadamard)
-    ):
-        from b12x.moe._shared.kernels.exl3_roofline_launch import (
-            exl3_numerical_policy,
-        )
-
-        numerical_recipe = exl3_numerical_policy(
-            str(controls.get("exl3_prefill_mode", "w2a16"))
-        )
     return MoeDecodeQuery(**values)
 
 
