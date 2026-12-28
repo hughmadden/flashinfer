@@ -32,6 +32,7 @@ COPY_BLOCKS_CANDIDATES = (1, 2, 4, 8)
 RAIL_MODES = ("single_rail", "dual_stripe")
 POLL_BACKOFF_NS_CANDIDATES = (0, 32, 64, 128)
 TRANSFER_PATHS = ("sm_copy",)
+WIRE_DTYPES = ("bf16", "fp8")
 
 # Coarse token-regime intervals matching decode, verify, short prefill, and bulk prefill.
 PAYLOAD_TOKEN_BUCKETS: tuple[tuple[int, int], ...] = (
@@ -70,6 +71,7 @@ class RoceHubSpokeConfig:
     rail_mode: str = "single_rail"
     poll_backoff_ns: int = 0
     transfer_path: str = "sm_copy"
+    wire_dtype: str = "bf16"
 
     @classmethod
     def from_config(cls, payload: FrozenMapping) -> "RoceHubSpokeConfig":
@@ -127,6 +129,26 @@ def _allowed_transfer_paths(query: RoceHubSpokeQuery) -> tuple[str, ...]:
     return TRANSFER_PATHS
 
 
+def _allowed_wire_dtypes(query: RoceHubSpokeQuery) -> tuple[str, ...]:
+    explicit = query.call.get("wire_dtypes")
+    if explicit is not None:
+        items = tuple(str(x) for x in explicit)
+        if not items or any(x not in WIRE_DTYPES for x in items):
+            raise ValueError(
+                f"call.wire_dtypes must be a non-empty subset of {WIRE_DTYPES}, got {explicit!r}"
+            )
+        return items
+    single = query.call.get("wire_dtype")
+    if single is not None:
+        val = str(single)
+        if val not in WIRE_DTYPES:
+            raise ValueError(f"call.wire_dtype must be one of {WIRE_DTYPES}, got {single!r}")
+        return (val,)
+    if bool(query.setup.get("tune_wire_dtype", False)):
+        return WIRE_DTYPES
+    return ("bf16",)
+
+
 def _validate_config(
     query: RoceHubSpokeQuery, config: RoceHubSpokeConfig, _device
 ) -> None:
@@ -155,6 +177,10 @@ def _validate_config(
         raise ValueError(
             f"transfer_path {config.transfer_path!r} is unavailable in this build"
         )
+    if config.wire_dtype not in _allowed_wire_dtypes(query):
+        raise ValueError(
+            f"wire_dtype {config.wire_dtype!r} is ineligible for this query"
+        )
 
 
 def _default_config(query: RoceHubSpokeQuery, _device) -> RoceHubSpokeConfig:
@@ -168,6 +194,10 @@ def _default_config(query: RoceHubSpokeQuery, _device) -> RoceHubSpokeConfig:
     rail = "dual_stripe" if query.hca_count >= 2 else "single_rail"
     if str(setup.get("rail_mode", "")) in _allowed_rails(query):
         rail = str(setup["rail_mode"])
+    allowed_wire = _allowed_wire_dtypes(query)
+    wire = str(setup.get("wire_dtype", allowed_wire[0]))
+    if wire not in allowed_wire:
+        wire = allowed_wire[0]
     return RoceHubSpokeConfig(
         backend="native",
         copy_threads=threads,
@@ -175,6 +205,7 @@ def _default_config(query: RoceHubSpokeQuery, _device) -> RoceHubSpokeConfig:
         rail_mode=rail,
         poll_backoff_ns=0,
         transfer_path="sm_copy",
+        wire_dtype=wire,
     )
 
 
@@ -191,6 +222,7 @@ def _parameters(query: RoceHubSpokeQuery, device) -> ParameterSpace:
                 "rail_mode": (default.rail_mode,),
                 "poll_backoff_ns": (default.poll_backoff_ns,),
                 "transfer_path": (default.transfer_path,),
+                "wire_dtype": (default.wire_dtype,),
             },
             autotune_effort=effort,
         )
@@ -203,6 +235,7 @@ def _parameters(query: RoceHubSpokeQuery, device) -> ParameterSpace:
             "rail_mode": _allowed_rails(query),
             "poll_backoff_ns": POLL_BACKOFF_NS_CANDIDATES,
             "transfer_path": _allowed_transfer_paths(query),
+            "wire_dtype": _allowed_wire_dtypes(query),
         },
         autotune_effort=effort,
     )
@@ -284,6 +317,7 @@ HUB_SPOKE_TUNING = TuningContract(
         Knob(name="rail_mode", values=None, binding=ParameterBinding.RUNTIME),
         Knob(name="poll_backoff_ns", values=POLL_BACKOFF_NS_CANDIDATES, binding=ParameterBinding.RUNTIME),
         Knob(name="transfer_path", values=None, binding=ParameterBinding.COMPILE),
+        Knob(name="wire_dtype", values=None, binding=ParameterBinding.COMPILE),
     ),
     parameters=_parameters,
     collective_signature=_collective_signature,
@@ -302,4 +336,5 @@ __all__ = [
     "RoceHubSpokeConfig",
     "RoceHubSpokeQuery",
     "TRANSFER_PATHS",
+    "WIRE_DTYPES",
 ]

@@ -38,6 +38,7 @@ def _compile_config_dict(config: RoceHubSpokeConfig) -> dict[str, object]:
         "backend": config.backend,
         "copy_threads": config.copy_threads,
         "transfer_path": config.transfer_path,
+        "wire_dtype": config.wire_dtype,
     }
 
 
@@ -58,8 +59,10 @@ class _HubSpokeProgramCarrier:
 
 @program_cache(scope="preparation")
 def compile_hub_spoke(payload, ordinal: int, compile_config: dict):
-    """Describe the compiled artifact identity for one hub-and-spoke configuration."""
+    """Compile real CuTe launchers when CUDA is available; otherwise emit a ProgramKey carrier."""
     query = RoceHubSpokeQuery(**dict(payload))
+    wire_dtype = str(compile_config.get("wire_dtype", "bf16"))
+    copy_threads = int(compile_config["copy_threads"])
     key_material = {
         "surface": query.surface,
         "world_size": query.world_size,
@@ -68,9 +71,23 @@ def compile_hub_spoke(payload, ordinal: int, compile_config: dict):
         "dtype": str(query.call.get("dtype", "bfloat16")),
         "ordinal": int(ordinal),
         "backend": str(compile_config["backend"]),
-        "copy_threads": int(compile_config["copy_threads"]),
+        "copy_threads": copy_threads,
         "transfer_path": str(compile_config["transfer_path"]),
+        "wire_dtype": wire_dtype,
     }
+    if torch.cuda.is_available() and bool(query.setup.get("compile_cute", True)):
+        from ._hub_spoke_cute import get_hub_spoke_launchers
+
+        with torch.cuda.device(ordinal):
+            launchers = get_hub_spoke_launchers(
+                query.world_size,
+                query.rank,
+                query.hca_count,
+                copy_threads,
+                wire_dtype,
+                int(ordinal),
+            )
+        return {query.surface: launchers}
     digest = hashlib.sha256(
         json.dumps(key_material, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()[:24]
