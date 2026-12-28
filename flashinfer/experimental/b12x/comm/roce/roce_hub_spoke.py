@@ -171,7 +171,8 @@ class RoceHubSpokeRuntime:
         core_storage: Any = None,
         proxy_factory: Callable[..., Any] | None = None,
         copy_threads: int = 256,
-        copy_blocks: int = 4,
+        copy_blocks: int = 8,
+        copy_blocks_schedule: Sequence[tuple[int, int]] | None = None,
         poll_backoff_ns: int = 0,
         rail_mode: str | None = None,
         spin_limit: int = DEFAULT_SPIN_LIMIT,
@@ -196,6 +197,9 @@ class RoceHubSpokeRuntime:
             raise ValueError(f"copy_threads must be in {COPY_THREADS_CANDIDATES}, got {copy_threads}")
         if int(copy_blocks) not in COPY_BLOCKS_CANDIDATES:
             raise ValueError(f"copy_blocks must be in {COPY_BLOCKS_CANDIDATES}, got {copy_blocks}")
+        self.copy_blocks_schedule: tuple[tuple[int, int], ...] | None = (
+            self._normalize_copy_blocks_schedule(copy_blocks_schedule)
+        )
         if int(poll_backoff_ns) not in POLL_BACKOFF_NS_CANDIDATES:
             raise ValueError(
                 f"poll_backoff_ns must be in {POLL_BACKOFF_NS_CANDIDATES}, got {poll_backoff_ns}"
@@ -502,6 +506,37 @@ class RoceHubSpokeRuntime:
             raise ValueError("num_valid_tokens must be contiguous")
         return int(num_valid_tokens.data_ptr())
 
+    @staticmethod
+    def _normalize_copy_blocks_schedule(
+        schedule: Sequence[tuple[int, int]] | None,
+    ) -> tuple[tuple[int, int], ...] | None:
+        if schedule is None:
+            return None
+        entries: list[tuple[int, int]] = []
+        for item in schedule:
+            if len(item) != 2:
+                raise ValueError(f"copy_blocks_schedule entries must be (max_tokens, blocks), got {item!r}")
+            thresh, blocks = int(item[0]), int(item[1])
+            if thresh <= 0:
+                raise ValueError(f"copy_blocks_schedule threshold must be positive, got {thresh}")
+            if blocks not in COPY_BLOCKS_CANDIDATES:
+                raise ValueError(
+                    f"copy_blocks_schedule blocks must be in {COPY_BLOCKS_CANDIDATES}, got {blocks}"
+                )
+            entries.append((thresh, blocks))
+        if not entries:
+            raise ValueError("copy_blocks_schedule must be non-empty when provided")
+        return tuple(sorted(entries, key=lambda pair: pair[0]))
+
+    def _resolve_copy_blocks(self, bucket_tokens: int | None) -> int:
+        if self.copy_blocks_schedule is None or bucket_tokens is None:
+            return self.selected_config.copy_blocks
+        tokens = int(bucket_tokens)
+        for threshold, blocks in self.copy_blocks_schedule:
+            if tokens <= threshold:
+                return blocks
+        return self.copy_blocks_schedule[-1][1]
+
     def _validate_scatter_inputs(
         self, hidden: torch.Tensor, topk_ids: torch.Tensor, topk_weights: torch.Tensor
     ) -> None:
@@ -576,7 +611,8 @@ class RoceHubSpokeRuntime:
                     self.spin_limit,
                     cfg.poll_backoff_ns,
                 )
-                if cfg.copy_blocks == 1:
+                cb = self._resolve_copy_blocks(int(hidden.shape[0]))
+                if cb == 1:
                     launchers.hub_scatter_single(*args)
                 else:
                     launchers.send_wait(
@@ -587,7 +623,7 @@ class RoceHubSpokeRuntime:
                         self.spin_limit,
                         cfg.poll_backoff_ns,
                     )
-                    launchers.hub_scatter_multi(*args, grid_x=cfg.copy_blocks)
+                    launchers.hub_scatter_multi(*args, grid_x=cb)
             return seq_handle
 
     def finish_gather(
@@ -637,7 +673,8 @@ class RoceHubSpokeRuntime:
                     self.spin_limit,
                     cfg.poll_backoff_ns,
                 )
-                if cfg.copy_blocks == 1:
+                cb = self._resolve_copy_blocks(bucket)
+                if cb == 1:
                     launchers.hub_gather_single(*args)
                 else:
                     launchers.hub_gather_wait(
@@ -652,7 +689,7 @@ class RoceHubSpokeRuntime:
                         self.spin_limit,
                         cfg.poll_backoff_ns,
                     )
-                    launchers.hub_gather_multi(*args, grid_x=cfg.copy_blocks)
+                    launchers.hub_gather_multi(*args, grid_x=cb)
             return out
 
     def scatter_gather(
@@ -740,7 +777,8 @@ class RoceHubSpokeRuntime:
                     self.spin_limit,
                     cfg.poll_backoff_ns,
                 )
-                if cfg.copy_blocks == 1:
+                cb = self._resolve_copy_blocks(token_limit)
+                if cb == 1:
                     launchers.peer_recv_single(*args)
                 else:
                     launchers.peer_recv_wait(
@@ -756,7 +794,7 @@ class RoceHubSpokeRuntime:
                         self.spin_limit,
                         cfg.poll_backoff_ns,
                     )
-                    launchers.peer_recv_multi(*args, grid_x=cfg.copy_blocks)
+                    launchers.peer_recv_multi(*args, grid_x=cb)
             return hidden_out, topk_ids_out, topk_weights_out, num_valid_tokens_out
 
     def peer_gather_send(
@@ -805,7 +843,8 @@ class RoceHubSpokeRuntime:
                     self.spin_limit,
                     cfg.poll_backoff_ns,
                 )
-                if cfg.copy_blocks == 1:
+                cb = self._resolve_copy_blocks(int(partial_out.shape[0]))
+                if cb == 1:
                     launchers.peer_gather_send_single(*args)
                 else:
                     launchers.send_wait(
@@ -816,7 +855,7 @@ class RoceHubSpokeRuntime:
                         self.spin_limit,
                         cfg.poll_backoff_ns,
                     )
-                    launchers.peer_gather_send_multi(*args, grid_x=cfg.copy_blocks)
+                    launchers.peer_gather_send_multi(*args, grid_x=cb)
             return seq_handle
 
     # -- plan_hub_spoke surface -----------------------------------------------
@@ -916,6 +955,11 @@ class RoceHubSpokeRuntime:
             "routes": [[list(link) for link in links] for links in self.routes],
             "peer_layouts": [dict(pl) for pl in self.peer_layouts],
             "config": asdict(self.selected_config),
+            **(
+                {"copy_blocks_schedule": [list(pair) for pair in self.copy_blocks_schedule]}
+                if self.copy_blocks_schedule is not None
+                else {}
+            ),
         }
 
     def export_roce_spec(self) -> dict[str, Any]:
@@ -948,6 +992,11 @@ class RoceHubSpokeRuntime:
             "lanes": self.lanes,
             "traffic_class": self.traffic_class,
             "config": asdict(self.selected_config),
+            **(
+                {"copy_blocks_schedule": [list(pair) for pair in self.copy_blocks_schedule]}
+                if self.copy_blocks_schedule is not None
+                else {}
+            ),
         }
         if self._proxy is not None and callable(getattr(self._proxy, "stats", None)):
             info.update(self._proxy.stats())

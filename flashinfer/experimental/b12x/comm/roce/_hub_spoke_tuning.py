@@ -28,7 +28,7 @@ HUB_SPOKE_SURFACES = (
 )
 
 COPY_THREADS_CANDIDATES = (128, 256, 512)
-COPY_BLOCKS_CANDIDATES = (1, 2, 4, 8)
+COPY_BLOCKS_CANDIDATES = (1, 2, 4, 8, 16, 32)
 RAIL_MODES = ("single_rail", "dual_stripe")
 POLL_BACKOFF_NS_CANDIDATES = (0, 32, 64, 128)
 TRANSFER_PATHS = ("sm_copy",)
@@ -67,7 +67,7 @@ class RoceHubSpokeConfig:
 
     backend: str = "native"
     copy_threads: int = 256
-    copy_blocks: int = 4
+    copy_blocks: int = 8
     rail_mode: str = "single_rail"
     poll_backoff_ns: int = 0
     transfer_path: str = "sm_copy"
@@ -188,9 +188,9 @@ def _default_config(query: RoceHubSpokeQuery, _device) -> RoceHubSpokeConfig:
     threads = int(setup.get("copy_threads", 256))
     if threads not in COPY_THREADS_CANDIDATES:
         threads = 256
-    blocks = int(setup.get("copy_blocks", 4))
+    blocks = int(setup.get("copy_blocks", 8))
     if blocks not in COPY_BLOCKS_CANDIDATES:
-        blocks = 4
+        blocks = 8
     rail = "dual_stripe" if query.hca_count >= 2 else "single_rail"
     if str(setup.get("rail_mode", "")) in _allowed_rails(query):
         rail = str(setup["rail_mode"])
