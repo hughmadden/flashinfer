@@ -1285,7 +1285,7 @@ def _build_cute_launch_classes():
                 if poisoned != Uint64(0):
                     st_release_gpu_u64(failed_ptr, Uint64(1))
                 else:
-                    seq = ld_relaxed_gpu_u64(seq_ptr)
+                    seq = ld_relaxed_gpu_u64(seq_ptr) + Uint64(1)
                     abort_addr = ctrl_base + Int64(CTRL16_PROXY_ABORT)
                     if ld_acquire_sys_u64(abort_addr) != Uint64(0):
                         _record_error(
@@ -1414,7 +1414,7 @@ def _build_cute_launch_classes():
             tidx, _, _ = cute.arch.thread_idx()
             bidx, _, _ = cute.arch.block_idx()
             gdim, _, _ = cute.arch.grid_dim()
-            seq = ld_relaxed_gpu_u64(seq_ptr)
+            seq = ld_relaxed_gpu_u64(seq_ptr) + Uint64(1)
             slot = Int64(seq & Uint64(1))
             send_slot = send_base + slot * slot_bytes
 
@@ -1554,7 +1554,7 @@ def _build_cute_launch_classes():
                         )
                         fence_sc_sys()
                         st_release_sys_u64(ctrl_base + Int64(CTRL15_SEQ), seq)
-                        st_release_gpu_u64(seq_ptr, seq + Uint64(1))
+                        st_release_gpu_u64(seq_ptr, seq)
 
     class _PeerRecvWaitLaunch:
         """1-CTA wait polling all ``n_rail`` flags for ``(src=0, slot)`` + abort word."""
@@ -1613,7 +1613,7 @@ def _build_cute_launch_classes():
                 if ld_relaxed_gpu_u64(poison_ptr) != Uint64(0):
                     st_release_gpu_u64(failed_ptr, Uint64(1))
                 else:
-                    seq = ld_relaxed_gpu_u64(seq_ptr)
+                    seq = ld_relaxed_gpu_u64(seq_ptr) + Uint64(1)
                     slot = Int64(seq & Uint64(1))
                     abort_addr = ctrl_base + Int64(CTRL16_PROXY_ABORT)
                     err = Uint32(0)
@@ -1735,7 +1735,7 @@ def _build_cute_launch_classes():
             tidx, _, _ = cute.arch.thread_idx()
             bidx, _, _ = cute.arch.block_idx()
             gdim, _, _ = cute.arch.grid_dim()
-            seq = ld_relaxed_gpu_u64(seq_ptr)
+            seq = ld_relaxed_gpu_u64(seq_ptr) + Uint64(1)
             slot = Int64(seq & Uint64(1))
             recv_slot = recv_base + slot * slot_bytes
 
@@ -1840,7 +1840,7 @@ def _build_cute_launch_classes():
                             ctrl_base + Int64(CTRL15_CREDIT) + Int64(self._rank * 8),
                             seq,
                         )
-                        st_release_gpu_u64(seq_ptr, seq + Uint64(1))
+                        st_release_gpu_u64(seq_ptr, seq)
 
     class _PeerGatherSendLaunch:
         """Pack peer partial output into ``send_buf[slot]`` and ring ``CTRL15_SEQ``."""
@@ -1918,7 +1918,7 @@ def _build_cute_launch_classes():
             tidx, _, _ = cute.arch.thread_idx()
             bidx, _, _ = cute.arch.block_idx()
             gdim, _, _ = cute.arch.grid_dim()
-            seq = ld_relaxed_gpu_u64(seq_ptr)
+            seq = ld_relaxed_gpu_u64(seq_ptr) + Uint64(1)
             slot = Int64(seq & Uint64(1))
             send_slot = send_base + slot * slot_bytes
 
@@ -2039,7 +2039,7 @@ def _build_cute_launch_classes():
                         )
                         fence_sc_sys()
                         st_release_sys_u64(ctrl_base + Int64(CTRL15_SEQ), seq)
-                        st_release_gpu_u64(seq_ptr, seq + Uint64(1))
+                        st_release_gpu_u64(seq_ptr, seq)
 
     class _HubGatherWaitLaunch:
         """1-CTA wait polling all ``n_rail`` flags from every peer ``p in 1..world-1``."""
@@ -2095,7 +2095,7 @@ def _build_cute_launch_classes():
                 if ld_relaxed_gpu_u64(poison_ptr) != Uint64(0):
                     st_release_gpu_u64(failed_ptr, Uint64(1))
                 else:
-                    seq = ld_relaxed_gpu_u64(seq_ptr)
+                    seq = ld_relaxed_gpu_u64(seq_ptr) + Uint64(1)
                     slot = Int64(seq & Uint64(1))
                     abort_addr = ctrl_base + Int64(CTRL16_PROXY_ABORT)
                     err = Uint32(0)
@@ -2211,7 +2211,7 @@ def _build_cute_launch_classes():
             tidx, _, _ = cute.arch.thread_idx()
             bidx, _, _ = cute.arch.block_idx()
             gdim, _, _ = cute.arch.grid_dim()
-            seq = ld_relaxed_gpu_u64(seq_ptr)
+            seq = ld_relaxed_gpu_u64(seq_ptr) + Uint64(1)
             slot = Int64(seq & Uint64(1))
 
             if cutlass.const_expr(self._inline_wait):
@@ -2382,7 +2382,7 @@ def _build_cute_launch_classes():
                     if last:
                         fence_sc_sys()
                         st_release_sys_u64(ctrl_base + Int64(CTRL15_CREDIT), seq)
-                        st_release_gpu_u64(seq_ptr, seq + Uint64(1))
+                        st_release_gpu_u64(seq_ptr, seq)
 
     return (
         c,

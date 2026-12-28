@@ -352,15 +352,23 @@ def test_roce_hub_spoke_runtime_contract_with_mock_proxy():
     assert hub_proxies[0].init_kwargs["star"] is True
     assert hub_proxies[0].init_kwargs["traffic_class"] == 42
     assert storage.transports == [hub] and len(storage.host_regions) == 1
-    assert int(hub._scatter_seq.item()) == 1
-    assert int(hub._gather_seq.item()) == 1
-    assert int(peer._scatter_seq.item()) == 1
-    assert int(peer._gather_seq.item()) == 1
+    assert int(hub._scatter_seq.item()) == 0
+    assert int(hub._gather_seq.item()) == 0
+    assert int(peer._scatter_seq.item()) == 0
+    assert int(peer._gather_seq.item()) == 0
 
     spec = hub.export_roce_spec()
     assert spec == hub.roce_spec() == hub.native_description()
     assert spec["proxy_abi"] == 16 and spec["star"] is True and spec["hub_rank"] == 0
     assert spec["scatter_seq"]["nbytes"] == 8 and spec["gather_seq"]["nbytes"] == 8
+    counters_lo = spec["counters"]["address"]
+    counters_hi = counters_lo + spec["counters"]["nbytes"]
+    assert counters_lo <= spec["scatter_seq"]["address"]
+    assert spec["scatter_seq"]["address"] + 8 <= counters_hi
+    assert counters_lo <= spec["gather_seq"]["address"]
+    assert spec["gather_seq"]["address"] + 8 <= counters_hi
+    with hub.capture():
+        pass
     assert spec["ctrl_bytes"] == 8192 and spec["traffic_class"] == 42
     assert len(spec["peer_layouts"]) == 3
 

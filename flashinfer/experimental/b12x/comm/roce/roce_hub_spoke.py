@@ -1,9 +1,10 @@
 """ABI-16 hub-and-spoke RoCE transport runtime.
 
 Owns the pinned host/device staging region (registered with ``core_storage``
-when supplied), persistent GPU-side monotonic ``u64`` sequence counters
-(``_scatter_seq``, ``_gather_seq`` starting at ``1``), and an ABI-16 star
-proxy constructed via ``proxy_factory``.
+when supplied), persistent GPU-side zero-based monotonic ``u64`` completed-epoch
+counters (``_scatter_seq``, ``_gather_seq`` inside ``_state_buf``; ``0`` means
+next wire sequence is ``1``), and an ABI-16 star proxy constructed via
+``proxy_factory``.
 
 Hub (``rank == 0``) calls ``begin_scatter`` / ``finish_gather`` (or
 ``scatter_gather``).  Compute peers (``rank in 1..world_size-1``) call
@@ -64,6 +65,8 @@ _STATE_SCATTER_STAGE_CTR_OFF = 56
 _STATE_RECV_TAIL_CTR_OFF = 60
 _STATE_GATHER_SEND_STAGE_CTR_OFF = 64
 _STATE_GATHER_REDUCE_TAIL_CTR_OFF = 68
+_STATE_SCATTER_EPOCH_OFF = 72
+_STATE_GATHER_EPOCH_OFF = 80
 _STATE_BUF_BYTES = 128
 
 
@@ -234,12 +237,18 @@ class RoceHubSpokeRuntime:
         self._ctrl_u64_np = self._ctrl_u64.numpy()
         self._ctrl_u32_np = self._ctrl_u32.numpy()
 
-        # Persistent GPU-side monotonic u64 sequence counters starting at 1.
+        # Persistent GPU-side zero-based monotonic u64 completed-epoch counters
+        # stored inside ``_state_buf`` so zeroing ``counters`` on export/restore
+        # resets cleanly to next wire sequence 1.
         seq_device = self.device if (self.device.type == "cuda" and torch.cuda.is_available()) else torch.device("cpu")
         with _device_context(self.device):
-            self._scatter_seq = torch.ones((1,), dtype=torch.uint64, device=seq_device)
-            self._gather_seq = torch.ones((1,), dtype=torch.uint64, device=seq_device)
             self._state_buf = torch.zeros((_STATE_BUF_BYTES,), dtype=torch.uint8, device=seq_device)
+            self._scatter_seq = self._state_buf[
+                _STATE_SCATTER_EPOCH_OFF : _STATE_SCATTER_EPOCH_OFF + 8
+            ].view(torch.uint64)
+            self._gather_seq = self._state_buf[
+                _STATE_GATHER_EPOCH_OFF : _STATE_GATHER_EPOCH_OFF + 8
+            ].view(torch.uint64)
 
         self._host_scatter_seq = 1
         self._host_gather_seq = 1
@@ -869,6 +878,11 @@ class RoceHubSpokeRuntime:
     def native_description(self) -> dict[str, Any]:
         """Alias of ``roce_spec()`` matching ``RoceOneshotAllReduce``."""
         return self.roce_spec()
+
+    @contextlib.contextmanager
+    def capture(self, stream: Any = None):
+        """CUDA-graph capture context hook (no-op; ABI-16 kernels read live GPU epochs)."""
+        yield
 
     def stats(self) -> dict[str, Any]:
         info: dict[str, Any] = {
