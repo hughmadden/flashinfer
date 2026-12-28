@@ -852,6 +852,70 @@ def _build_cute_launch_classes():
         )
 
     @dsl_user_op
+    def st_global_v2_u32(
+        addr: Int64, v0: Uint32, v1: Uint32, *, loc=None, ip=None
+    ) -> None:
+        _asm(
+            None,
+            [
+                Int64(addr).ir_value(loc=loc, ip=ip),
+                Uint32(v0).ir_value(loc=loc, ip=ip),
+                Uint32(v1).ir_value(loc=loc, ip=ip),
+            ],
+            "st.global.v2.u32 [$0], {$1, $2};",
+            "l,r,r",
+            loc=loc,
+            ip=ip,
+        )
+
+    @dsl_user_op
+    def ld_relaxed_sys_v2_u32(addr: Int64, *, loc=None, ip=None):
+        result = _asm(
+            llvm.StructType.get_literal([T.i32(), T.i32()]),
+            [Int64(addr).ir_value(loc=loc, ip=ip)],
+            "ld.relaxed.sys.global.v2.u32 {$0, $1}, [$2];",
+            "=r,=r,l",
+            loc=loc,
+            ip=ip,
+        )
+        return (
+            Uint32(llvm.extractvalue(T.i32(), result, [0], loc=loc, ip=ip)),
+            Uint32(llvm.extractvalue(T.i32(), result, [1], loc=loc, ip=ip)),
+        )
+
+    @dsl_user_op
+    def shfl_bfly_f32(val: Float32, offset: Int32, *, loc=None, ip=None) -> Float32:
+        return Float32(
+            _asm(
+                T.f32(),
+                [
+                    Float32(val).ir_value(loc=loc, ip=ip),
+                    Int32(offset).ir_value(loc=loc, ip=ip),
+                ],
+                "shfl.sync.bfly.b32 $0, $1, $2, 0x1f, 0xffffffff;",
+                "=f,f,r",
+                loc=loc,
+                ip=ip,
+            )
+        )
+
+    @dsl_user_op
+    def shfl_idx_u32(val: Uint32, src_lane: Int32, *, loc=None, ip=None) -> Uint32:
+        return Uint32(
+            _asm(
+                T.i32(),
+                [
+                    Uint32(val).ir_value(loc=loc, ip=ip),
+                    Int32(src_lane).ir_value(loc=loc, ip=ip),
+                ],
+                "shfl.sync.idx.b32 $0, $1, $2, 0x1f, 0xffffffff;",
+                "=r,r,r",
+                loc=loc,
+                ip=ip,
+            )
+        )
+
+    @dsl_user_op
     def st_release_gpu_u32(addr: Int64, value: Uint32, *, loc=None, ip=None) -> None:
         _asm(
             None,
@@ -1156,58 +1220,69 @@ def _build_cute_launch_classes():
         index: Int32,
         stride: Int32,
     ) -> None:
+        # 4 threads per 32-element group (8 groups per warp, 8 elements/thread).
+        # Loop is warp-uniform so shfl.sync with 0xffffffff always has all 32 lanes active.
         n_groups = hidden_dim // Int32(FP8_GROUP_SIZE)
         total_groups = t_live * n_groups
-        gidx = index
-        while gidx < total_groups:
-            row = gidx // n_groups
-            grp = gidx - row * n_groups
-            src_grp = src_base + (Int64(row) * Int64(hidden_dim) + Int64(grp * FP8_GROUP_SIZE)) * Int64(2)
-            # Load 32 BF16 values as 4 x 16-byte packs (16 BF16x2 words).
-            p0 = ld_global_v4_u32(src_grp + Int64(0))
-            p1 = ld_global_v4_u32(src_grp + Int64(16))
-            p2 = ld_global_v4_u32(src_grp + Int64(32))
-            p3 = ld_global_v4_u32(src_grp + Int64(48))
+        warp_lane = index & Int32(31)
+        grp_in_warp = warp_lane >> Int32(2)
+        sub = warp_lane & Int32(3)
+        half_base = warp_lane & Int32(16)
+        warp_idx = index >> Int32(5)
+        warp_stride = stride >> Int32(5)
+        warp_base_g = warp_idx * Int32(8)
+        while warp_base_g < total_groups:
+            gidx = warp_base_g + grp_in_warp
+            quad_base_g = warp_base_g + (grp_in_warp & Int32(4))
+            elem_off = Int64(gidx) * Int64(FP8_GROUP_SIZE) + Int64(sub) * Int64(8)
+            p0 = Uint32(0)
+            p1 = Uint32(0)
+            p2 = Uint32(0)
+            p3 = Uint32(0)
             amax = Float32(0.0)
-            for w in cutlass.range_constexpr(4):
-                l0, h0 = unpack_bf16x2(p0[w])
+            if gidx < total_groups:
+                p = ld_global_v4_u32(src_base + elem_off * Int64(2))
+                p0 = p[0]
+                p1 = p[1]
+                p2 = p[2]
+                p3 = p[3]
+                l0, h0 = unpack_bf16x2(p0)
                 amax = f32_max(amax, f32_max(f32_abs(l0), f32_abs(h0)))
-                l1, h1 = unpack_bf16x2(p1[w])
+                l1, h1 = unpack_bf16x2(p1)
                 amax = f32_max(amax, f32_max(f32_abs(l1), f32_abs(h1)))
-                l2, h2 = unpack_bf16x2(p2[w])
+                l2, h2 = unpack_bf16x2(p2)
                 amax = f32_max(amax, f32_max(f32_abs(l2), f32_abs(h2)))
-                l3, h3 = unpack_bf16x2(p3[w])
+                l3, h3 = unpack_bf16x2(p3)
                 amax = f32_max(amax, f32_max(f32_abs(l3), f32_abs(h3)))
+            amax = f32_max(amax, shfl_bfly_f32(amax, Int32(1)))
+            amax = f32_max(amax, shfl_bfly_f32(amax, Int32(2)))
             scale_byte, inv_scale = _ue8m0_from_amax(amax)
-            out0 = Uint32(scale_bf16x2_to_e4m3x2(p0[0], inv_scale)) | (
-                Uint32(scale_bf16x2_to_e4m3x2(p0[1], inv_scale)) << Uint32(16)
-            )
-            out1 = Uint32(scale_bf16x2_to_e4m3x2(p0[2], inv_scale)) | (
-                Uint32(scale_bf16x2_to_e4m3x2(p0[3], inv_scale)) << Uint32(16)
-            )
-            out2 = Uint32(scale_bf16x2_to_e4m3x2(p1[0], inv_scale)) | (
-                Uint32(scale_bf16x2_to_e4m3x2(p1[1], inv_scale)) << Uint32(16)
-            )
-            out3 = Uint32(scale_bf16x2_to_e4m3x2(p1[2], inv_scale)) | (
-                Uint32(scale_bf16x2_to_e4m3x2(p1[3], inv_scale)) << Uint32(16)
-            )
-            out4 = Uint32(scale_bf16x2_to_e4m3x2(p2[0], inv_scale)) | (
-                Uint32(scale_bf16x2_to_e4m3x2(p2[1], inv_scale)) << Uint32(16)
-            )
-            out5 = Uint32(scale_bf16x2_to_e4m3x2(p2[2], inv_scale)) | (
-                Uint32(scale_bf16x2_to_e4m3x2(p2[3], inv_scale)) << Uint32(16)
-            )
-            out6 = Uint32(scale_bf16x2_to_e4m3x2(p3[0], inv_scale)) | (
-                Uint32(scale_bf16x2_to_e4m3x2(p3[1], inv_scale)) << Uint32(16)
-            )
-            out7 = Uint32(scale_bf16x2_to_e4m3x2(p3[2], inv_scale)) | (
-                Uint32(scale_bf16x2_to_e4m3x2(p3[3], inv_scale)) << Uint32(16)
-            )
-            dst_grp = dst_data_base + Int64(row) * Int64(hidden_dim) + Int64(grp * FP8_GROUP_SIZE)
-            st_global_v4_u32(dst_grp, out0, out1, out2, out3)
-            st_global_v4_u32(dst_grp + Int64(16), out4, out5, out6, out7)
-            st_global_u8(dst_scale_base + Int64(gidx), scale_byte)
-            gidx += stride
+            if gidx < total_groups:
+                out0 = Uint32(scale_bf16x2_to_e4m3x2(p0, inv_scale)) | (
+                    Uint32(scale_bf16x2_to_e4m3x2(p1, inv_scale)) << Uint32(16)
+                )
+                out1 = Uint32(scale_bf16x2_to_e4m3x2(p2, inv_scale)) | (
+                    Uint32(scale_bf16x2_to_e4m3x2(p3, inv_scale)) << Uint32(16)
+                )
+                st_global_v2_u32(dst_data_base + elem_off, out0, out1)
+            sb0 = shfl_idx_u32(scale_byte, half_base + Int32(0))
+            sb1 = shfl_idx_u32(scale_byte, half_base + Int32(4))
+            sb2 = shfl_idx_u32(scale_byte, half_base + Int32(8))
+            sb3 = shfl_idx_u32(scale_byte, half_base + Int32(12))
+            if quad_base_g + Int32(4) <= total_groups:
+                if warp_lane == half_base:
+                    packed_s = (
+                        (sb0 & Uint32(0xFF))
+                        | ((sb1 & Uint32(0xFF)) << Uint32(8))
+                        | ((sb2 & Uint32(0xFF)) << Uint32(16))
+                        | ((sb3 & Uint32(0xFF)) << Uint32(24))
+                    )
+                    st_global_u32(dst_scale_base + Int64(quad_base_g), packed_s)
+            else:
+                if sub == Int32(0):
+                    if gidx < total_groups:
+                        st_global_u8(dst_scale_base + Int64(gidx), scale_byte)
+            warp_base_g += warp_stride * Int32(8)
 
     @cute.jit
     def _unpack_fp8_groups_to_bf16(
@@ -1219,34 +1294,46 @@ def _build_cute_launch_classes():
         index: Int32,
         stride: Int32,
     ) -> None:
+        # 4 threads per 32-element group (8 groups per warp, 8 elements/thread).
         n_groups = hidden_dim // Int32(FP8_GROUP_SIZE)
         total_groups = t_live * n_groups
-        gidx = index
-        while gidx < total_groups:
-            row = gidx // n_groups
-            grp = gidx - row * n_groups
-            scale = _ue8m0_to_scale(ld_relaxed_sys_u8(src_scale_base + Int64(gidx)))
-            src_grp = src_data_base + Int64(row) * Int64(hidden_dim) + Int64(grp * FP8_GROUP_SIZE)
-            dst_grp = dst_base + (Int64(row) * Int64(hidden_dim) + Int64(grp * FP8_GROUP_SIZE)) * Int64(2)
-            q_lo = ld_relaxed_sys_v4_u32(src_grp)
-            q_hi = ld_relaxed_sys_v4_u32(src_grp + Int64(16))
-            for chunk in cutlass.range_constexpr(2):
-                qw = q_lo if chunk == 0 else q_hi
-                f0, f1, f2, f3 = unpack_e4m3x4_to_f32x4(qw[0])
-                f4, f5, f6, f7 = unpack_e4m3x4_to_f32x4(qw[1])
+        warp_lane = index & Int32(31)
+        grp_in_warp = warp_lane >> Int32(2)
+        sub = warp_lane & Int32(3)
+        half_base = warp_lane & Int32(16)
+        grp_leader = warp_lane & Int32(28)
+        warp_idx = index >> Int32(5)
+        warp_stride = stride >> Int32(5)
+        warp_base_g = warp_idx * Int32(8)
+        while warp_base_g < total_groups:
+            gidx = warp_base_g + grp_in_warp
+            quad_base_g = warp_base_g + (grp_in_warp & Int32(4))
+            elem_off = Int64(gidx) * Int64(FP8_GROUP_SIZE) + Int64(sub) * Int64(8)
+            s_word = Uint32(0)
+            if warp_lane == half_base:
+                if quad_base_g + Int32(4) <= total_groups:
+                    s_word = ld_relaxed_sys_u32(src_scale_base + Int64(quad_base_g))
+            packed_s = shfl_idx_u32(s_word, half_base)
+            tail_s = Uint32(0)
+            if quad_base_g + Int32(4) > total_groups:
+                if sub == Int32(0):
+                    if gidx < total_groups:
+                        tail_s = ld_relaxed_sys_u8(src_scale_base + Int64(gidx))
+            tail_s = shfl_idx_u32(tail_s, grp_leader)
+            s_byte = tail_s
+            if quad_base_g + Int32(4) <= total_groups:
+                s_byte = (packed_s >> Uint32((grp_in_warp & Int32(3)) * Int32(8))) & Uint32(0xFF)
+            scale = _ue8m0_to_scale(s_byte)
+            if gidx < total_groups:
+                q0, q1 = ld_relaxed_sys_v2_u32(src_data_base + elem_off)
+                f0, f1, f2, f3 = unpack_e4m3x4_to_f32x4(q0)
+                f4, f5, f6, f7 = unpack_e4m3x4_to_f32x4(q1)
                 b0 = pack_f32x2_to_bf16x2(f0 * scale, f1 * scale)
                 b1 = pack_f32x2_to_bf16x2(f2 * scale, f3 * scale)
                 b2 = pack_f32x2_to_bf16x2(f4 * scale, f5 * scale)
                 b3 = pack_f32x2_to_bf16x2(f6 * scale, f7 * scale)
-                st_global_v4_u32(dst_grp + Int64(chunk * 32), b0, b1, b2, b3)
-                g0, g1, g2, g3 = unpack_e4m3x4_to_f32x4(qw[2])
-                g4, g5, g6, g7 = unpack_e4m3x4_to_f32x4(qw[3])
-                c0 = pack_f32x2_to_bf16x2(g0 * scale, g1 * scale)
-                c1 = pack_f32x2_to_bf16x2(g2 * scale, g3 * scale)
-                c2 = pack_f32x2_to_bf16x2(g4 * scale, g5 * scale)
-                c3 = pack_f32x2_to_bf16x2(g6 * scale, g7 * scale)
-                st_global_v4_u32(dst_grp + Int64(chunk * 32 + 16), c0, c1, c2, c3)
-            gidx += stride
+                st_global_v4_u32(dst_base + elem_off * Int64(2), b0, b1, b2, b3)
+            warp_base_g += warp_stride * Int32(8)
 
     class _SendWaitLaunch:
         """1-CTA wait guarding local ``send_buf[slot]`` reuse via ``CTRL15_PIPE_DONE``."""
@@ -2295,66 +2382,76 @@ def _build_cute_launch_classes():
                             )
                             pidx += Int64(stride)
                     else:
+                        # 4 threads per 32-element group (8 groups/warp, 8 elements/thread).
                         n_groups = hidden_dim // Int32(FP8_GROUP_SIZE)
                         total_groups = t_live * n_groups
                         scales_off = _align16(hidden_off + Int64(t_live) * Int64(hidden_dim))
-                        gidx = index
-                        while gidx < total_groups:
-                            row = gidx // n_groups
-                            grp = gidx - row * n_groups
-                            acc = cute.make_rmem_tensor((FP8_GROUP_SIZE,), cutlass.Float32)
+                        warp_lane = index & Int32(31)
+                        grp_in_warp = warp_lane >> Int32(2)
+                        sub = warp_lane & Int32(3)
+                        half_base = warp_lane & Int32(16)
+                        grp_leader = warp_lane & Int32(28)
+                        warp_idx = index >> Int32(5)
+                        warp_stride = stride >> Int32(5)
+                        warp_base_g = warp_idx * Int32(8)
+                        while warp_base_g < total_groups:
+                            gidx = warp_base_g + grp_in_warp
+                            quad_base_g = warp_base_g + (grp_in_warp & Int32(4))
+                            elem_off = Int64(gidx) * Int64(FP8_GROUP_SIZE) + Int64(sub) * Int64(8)
+                            acc = cute.make_rmem_tensor((8,), cutlass.Float32)
                             for _p_idx in cutlass.range_constexpr(self._world_size - 1):
                                 peer = _p_idx + 1
                                 peer_slot = recv_base + (Int64(peer * ROCE_SLOTS) + slot) * slot_bytes
-                                scale = _ue8m0_to_scale(
-                                    ld_relaxed_sys_u8(peer_slot + scales_off + Int64(gidx))
-                                )
-                                grp_data = (
-                                    peer_slot
-                                    + hidden_off
-                                    + Int64(row) * Int64(hidden_dim)
-                                    + Int64(grp * FP8_GROUP_SIZE)
-                                )
-                                q_lo = ld_relaxed_sys_v4_u32(grp_data)
-                                q_hi = ld_relaxed_sys_v4_u32(grp_data + Int64(16))
-                                for w in cutlass.range_constexpr(4):
-                                    f0, f1, f2, f3 = unpack_e4m3x4_to_f32x4(q_lo[w])
-                                    base_i = w * 4
+                                s_word = Uint32(0)
+                                if warp_lane == half_base:
+                                    if quad_base_g + Int32(4) <= total_groups:
+                                        s_word = ld_relaxed_sys_u32(
+                                            peer_slot + scales_off + Int64(quad_base_g)
+                                        )
+                                packed_s = shfl_idx_u32(s_word, half_base)
+                                tail_s = Uint32(0)
+                                if quad_base_g + Int32(4) > total_groups:
+                                    if sub == Int32(0):
+                                        if gidx < total_groups:
+                                            tail_s = ld_relaxed_sys_u8(
+                                                peer_slot + scales_off + Int64(gidx)
+                                            )
+                                tail_s = shfl_idx_u32(tail_s, grp_leader)
+                                s_byte = tail_s
+                                if quad_base_g + Int32(4) <= total_groups:
+                                    s_byte = (
+                                        packed_s >> Uint32((grp_in_warp & Int32(3)) * Int32(8))
+                                    ) & Uint32(0xFF)
+                                scale = _ue8m0_to_scale(s_byte)
+                                if gidx < total_groups:
+                                    q0, q1 = ld_relaxed_sys_v2_u32(peer_slot + hidden_off + elem_off)
+                                    f0, f1, f2, f3 = unpack_e4m3x4_to_f32x4(q0)
+                                    f4, f5, f6, f7 = unpack_e4m3x4_to_f32x4(q1)
                                     if cutlass.const_expr(peer == 1):
-                                        acc[base_i] = f0 * scale
-                                        acc[base_i + 1] = f1 * scale
-                                        acc[base_i + 2] = f2 * scale
-                                        acc[base_i + 3] = f3 * scale
+                                        acc[0] = f0 * scale
+                                        acc[1] = f1 * scale
+                                        acc[2] = f2 * scale
+                                        acc[3] = f3 * scale
+                                        acc[4] = f4 * scale
+                                        acc[5] = f5 * scale
+                                        acc[6] = f6 * scale
+                                        acc[7] = f7 * scale
                                     else:
-                                        acc[base_i] = acc[base_i] + f0 * scale
-                                        acc[base_i + 1] = acc[base_i + 1] + f1 * scale
-                                        acc[base_i + 2] = acc[base_i + 2] + f2 * scale
-                                        acc[base_i + 3] = acc[base_i + 3] + f3 * scale
-                                    g0, g1, g2, g3 = unpack_e4m3x4_to_f32x4(q_hi[w])
-                                    base_hi = 16 + w * 4
-                                    if cutlass.const_expr(peer == 1):
-                                        acc[base_hi] = g0 * scale
-                                        acc[base_hi + 1] = g1 * scale
-                                        acc[base_hi + 2] = g2 * scale
-                                        acc[base_hi + 3] = g3 * scale
-                                    else:
-                                        acc[base_hi] = acc[base_hi] + g0 * scale
-                                        acc[base_hi + 1] = acc[base_hi + 1] + g1 * scale
-                                        acc[base_hi + 2] = acc[base_hi + 2] + g2 * scale
-                                        acc[base_hi + 3] = acc[base_hi + 3] + g3 * scale
-                            dst_grp = (
-                                out_addr
-                                + (Int64(row) * Int64(hidden_dim) + Int64(grp * FP8_GROUP_SIZE))
-                                * Int64(2)
-                            )
-                            for blk in cutlass.range_constexpr(4):
-                                bi = blk * 8
-                                b0 = pack_f32x2_to_bf16x2(acc[bi], acc[bi + 1])
-                                b1 = pack_f32x2_to_bf16x2(acc[bi + 2], acc[bi + 3])
-                                b2 = pack_f32x2_to_bf16x2(acc[bi + 4], acc[bi + 5])
-                                b3 = pack_f32x2_to_bf16x2(acc[bi + 6], acc[bi + 7])
-                                st_global_v4_u32(dst_grp + Int64(blk * 16), b0, b1, b2, b3)
-                            gidx += stride
+                                        acc[0] = acc[0] + f0 * scale
+                                        acc[1] = acc[1] + f1 * scale
+                                        acc[2] = acc[2] + f2 * scale
+                                        acc[3] = acc[3] + f3 * scale
+                                        acc[4] = acc[4] + f4 * scale
+                                        acc[5] = acc[5] + f5 * scale
+                                        acc[6] = acc[6] + f6 * scale
+                                        acc[7] = acc[7] + f7 * scale
+                            if gidx < total_groups:
+                                b0 = pack_f32x2_to_bf16x2(acc[0], acc[1])
+                                b1 = pack_f32x2_to_bf16x2(acc[2], acc[3])
+                                b2 = pack_f32x2_to_bf16x2(acc[4], acc[5])
+                                b3 = pack_f32x2_to_bf16x2(acc[6], acc[7])
+                                st_global_v4_u32(out_addr + elem_off * Int64(2), b0, b1, b2, b3)
+                            warp_base_g += warp_stride * Int32(8)
 
                 # Zero-fill [t_live .. bucket_tokens)
                 if bucket_tokens > t_live:
