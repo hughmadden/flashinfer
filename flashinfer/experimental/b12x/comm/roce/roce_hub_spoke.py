@@ -52,6 +52,7 @@ from ._hub_spoke_tuning import (
     RAIL_MODES,
     RoceHubSpokeConfig,
 )
+from ._routes import local_endpoints, plan_routes
 
 # Byte offsets within ``_state_buf`` (GPU-resident scratch words for CUDA-graph safety).
 _STATE_POISON_OFF = 0
@@ -104,6 +105,32 @@ def _star_routes(rank: int, world_size: int, rail_count: int) -> list[list[tuple
     else:
         routes[0] = [(r, r) for r in range(rail_count)]
     return routes
+
+
+def _plan_star_routes(
+    all_endpoints: Sequence[Sequence[Any]],
+    rank: int,
+    world_size: int,
+    rail_count: int,
+    *,
+    hub_rank: int = 0,
+) -> list[list[tuple[int, int]]]:
+    """Plan subnet-aware star routes, falling back to index pairing without endpoint metadata."""
+    if (
+        len(all_endpoints) == world_size
+        and all(bool(eps) for eps in all_endpoints)
+        and all(getattr(ep, "ipv4", None) is not None for eps in all_endpoints for ep in eps)
+    ):
+        planned = plan_routes(all_endpoints, rank, rail_count)
+        routes: list[list[tuple[int, int]]] = [[] for _ in range(world_size)]
+        if rank == hub_rank:
+            for peer in range(world_size):
+                if peer != hub_rank:
+                    routes[peer] = list(planned[peer])
+        else:
+            routes[hub_rank] = list(planned[hub_rank])
+        return routes
+    return _star_routes(rank, world_size, rail_count)
 
 
 def _resolve_stream_context(device: torch.device, stream: object):
@@ -352,11 +379,31 @@ class RoceHubSpokeRuntime:
             return
         blob = proxy.local_blob()
         local_layout = self.peer_layouts[self.rank]
-        gathered = _exchange_objects((blob, local_layout, self.hca_count), self.group, self.world_size)
+        local_eps: tuple[Any, ...] = ()
+        if self.hca_names:
+            try:
+                eps = local_endpoints(
+                    self.hca_names,
+                    self.gid_indices if self.gid_indices else 0,
+                )
+                if eps and all(getattr(ep, "ipv4", None) is not None for ep in eps):
+                    local_eps = tuple(eps)
+            except (OSError, ValueError, RuntimeError):
+                local_eps = ()
+        gathered = _exchange_objects(
+            (blob, local_layout, self.hca_count, local_eps), self.group, self.world_size
+        )
         blobs = [item[0] for item in gathered]
         self.peer_layouts = [dict(item[1]) for item in gathered]
         self.rail_count = min(self.rail_count, *(int(item[2]) for item in gathered))
-        self.routes = _star_routes(self.rank, self.world_size, self.rail_count)
+        all_endpoints = [tuple(item[3]) if len(item) >= 4 else () for item in gathered]
+        self.routes = _plan_star_routes(
+            all_endpoints,
+            self.rank,
+            self.world_size,
+            self.rail_count,
+            hub_rank=self.hub_rank,
+        )
         proxy.connect(blobs, self.routes)
         set_layouts = getattr(proxy, "set_peer_layouts", None)
         if callable(set_layouts):

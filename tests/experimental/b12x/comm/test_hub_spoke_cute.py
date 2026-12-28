@@ -478,3 +478,30 @@ def test_roce_hub_spoke_runtime_contract_with_mock_proxy():
     assert hub_proxies[0].closed is True
     peer.close()
     assert peer_proxies[0].closed is True
+
+
+def test_plan_star_routes_matches_subnets_with_asymmetric_hca_order():
+    import ipaddress
+
+    from b12x.comm.roce._routes import Endpoint
+    from b12x.comm.roce.roce_hub_spoke import _plan_star_routes
+
+    hub_eps = (
+        Endpoint("hca0", ipaddress.IPv4Interface("10.0.140.112/24"), "0000:c2:00", None, ()),
+        Endpoint("hca1", ipaddress.IPv4Interface("10.0.141.112/24"), "0000:c2:00", None, ()),
+    )
+    peer1_eps = (
+        Endpoint("p_b", ipaddress.IPv4Interface("10.0.141.1/24"), "0002:01:00", None, ()),
+        Endpoint("p_a", ipaddress.IPv4Interface("10.0.140.1/24"), "0000:01:00", None, ()),
+    )
+    peer2_eps = (
+        Endpoint("p_b", ipaddress.IPv4Interface("10.0.141.2/24"), "0002:01:00", None, ()),
+        Endpoint("p_a", ipaddress.IPv4Interface("10.0.140.2/24"), "0000:01:00", None, ()),
+    )
+    all_eps = (hub_eps, peer1_eps, peer2_eps)
+    r0 = _plan_star_routes(all_eps, 0, 3, 2, hub_rank=0)
+    r1 = _plan_star_routes(all_eps, 1, 3, 2, hub_rank=0)
+    r2 = _plan_star_routes(all_eps, 2, 3, 2, hub_rank=0)
+    assert r0[0] == [] and r0[1] == [(0, 1), (1, 0)] and r0[2] == [(0, 1), (1, 0)]
+    assert r1 == [[(1, 0), (0, 1)], [], []]
+    assert r2 == [[(1, 0), (0, 1)], [], []]
