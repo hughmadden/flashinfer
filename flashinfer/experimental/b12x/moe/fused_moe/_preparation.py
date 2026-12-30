@@ -227,6 +227,9 @@ def _control_snapshot(
         _FP32_TOPK_WEIGHTS,
         _w4a16_small_m_occupancy,
     )
+    from b12x.moe._shared.kernels.exl3_mul1_mxfp8_launch import (
+        exl3_mul1_mxfp8_enabled,
+    )
     from b12x.moe._shared.kernels.exl3_roofline_launch import (
         exl3_roofline_enabled,
         exl3_roofline_prefill_mode,
@@ -258,6 +261,7 @@ def _control_snapshot(
             "exl3_prefill_mode": exl3_roofline_prefill_mode()
             if roofline_on
             else "w2a16",
+            "w4a16_mul1_mxfp8": exl3_mul1_mxfp8_enabled(),
             "trellis_decode_table": trellis_decode_table(),
             "w4a16_small_m_occupancy": (
                 int(w4a16_small_m_occupancy_override)
@@ -1710,6 +1714,8 @@ def _program_carriers(
     launches.extend(item[-1] for item in scratch._mixed_trellis_launches)
     if getattr(scratch, "_exl3_roofline_launches", None) is not None:
         launches.extend(scratch._exl3_roofline_launches.carriers())
+    if getattr(scratch, "_exl3_mul1_mxfp8_launches", None) is not None:
+        launches.extend(scratch._exl3_mul1_mxfp8_launches.carriers())
     if scratch._prewarmed_route_pack_launches is not None:
         launches.extend(scratch._prewarmed_route_pack_launches.carriers())
     if sm89_launches is not None:
@@ -2023,6 +2029,7 @@ class _FusedMoePrograms:
     # the arm's first launch may be inside a capture.
     trellismx: tuple = ()
     sm89: object | None = None
+    exl3_mul1_mxfp8_launches: object | None = None
 
 
 @program_cache(scope="preparation")
@@ -2407,6 +2414,7 @@ def compile_fused_moe(
             compact,
             nvfp4_tc,
             launchers,
+            exl3_mul1_mxfp8_launches=scratch._exl3_mul1_mxfp8_launches,
             trellismx=trellismx,
             sm89=sm89,
         ),
@@ -3663,6 +3671,7 @@ def plan(
                 _prewarmed_topk_sum_launches=programs.topk_sum_launches,
                 _mixed_trellis_launches=programs.mixed_trellis_launches,
                 _exl3_roofline_launches=programs.exl3_roofline_launches,
+                _exl3_mul1_mxfp8_launches=programs.exl3_mul1_mxfp8_launches,
                 _prewarmed_route_pack_launches=programs.route_pack_launches,
             )
             launchers = list(programs.launchers)

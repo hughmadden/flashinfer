@@ -196,6 +196,7 @@ class MoeDecodeConfig:
     w4a8_p2_group_n: int = 8
     exl3_decode_max_m: int = 32
     exl3_mxfp8_prefill_min_m: int = 513
+    w4a16_mul1_mxfp8: bool = False
 
     @classmethod
     def from_config(cls, payload: FrozenMapping) -> "MoeDecodeConfig":
@@ -237,6 +238,7 @@ class MoeDecodeConfig:
                 "w4a8_p2_group_n",
                 "exl3_decode_max_m",
                 "exl3_mxfp8_prefill_min_m",
+                "w4a16_mul1_mxfp8",
             }
             != expected
         ):
@@ -365,6 +367,9 @@ class MoeDecodeConfig:
                 f"exl3_mxfp8_prefill_min_m ({exl3_mxfp8_prefill_min_m}) must exceed "
                 f"exl3_decode_max_m ({exl3_decode_max_m})"
             )
+        w4a16_mul1_mxfp8 = payload.get("w4a16_mul1_mxfp8", False)
+        if type(w4a16_mul1_mxfp8) is not bool:
+            raise TypeError("w4a16_mul1_mxfp8 must be a boolean")
         return cls(
             backend=backend,
             route_planner=route_planner,
@@ -399,6 +404,7 @@ class MoeDecodeConfig:
             w4a8_p2_group_n=w4a8_p2_group_n,
             exl3_decode_max_m=exl3_decode_max_m,
             exl3_mxfp8_prefill_min_m=exl3_mxfp8_prefill_min_m,
+            w4a16_mul1_mxfp8=w4a16_mul1_mxfp8,
         )
 
     def to_dict(self) -> dict[str, object]:
@@ -436,6 +442,7 @@ class MoeDecodeConfig:
             "w4a8_p2_group_n": self.w4a8_p2_group_n,
             "exl3_decode_max_m": self.exl3_decode_max_m,
             "exl3_mxfp8_prefill_min_m": self.exl3_mxfp8_prefill_min_m,
+            "w4a16_mul1_mxfp8": self.w4a16_mul1_mxfp8,
         }
 
 
@@ -601,6 +608,50 @@ def _validate_w4a16_launch(query, config):
             )
 
 
+def _exl3_mul1_mxfp8_tunable(
+    query: MoeDecodeQuery, device: DeviceIdentity | None = None
+) -> bool:
+    """Whether a uniform 2.5 bpw MUL1 Trellis query supports MXFP8 prefill."""
+    from b12x.moe._shared.kernels.exl3_mul1_mxfp8_launch import (
+        MUL1_MXFP8_MIN_TOKENS,
+    )
+
+    if device is not None and device.compute_capability[0] != 12:
+        return False
+    if isinstance(query.trellis_bits, bool) or query.trellis_bits is None:
+        return False
+    if float(query.trellis_bits) != 2.5:
+        return False
+    route_experts = query.route_num_experts or query.num_experts
+    return bool(
+        bool(query.controls.get("w4a16_mul1_mxfp8", True))
+        and query.num_tokens >= MUL1_MXFP8_MIN_TOKENS
+        and query.source_format in ("b12x_trellis", "exl3")
+        and (query.quant_mode == "w4a16" or "w4a16" in query.quant_modes)
+        and query.w4a16_weight_layout in (None, "trellis_t256")
+        and query.w4a16_block_size_m is None
+        and not query.intermediate_hadamard
+        and query.trellis_codebook == "mul1"
+        and query.trellis_rate_granularity in (None, "uniform")
+        and not query.trellis_pair_kinds
+        and query.activation == "silu"
+        and not query.swiglu_clamp_after_silu
+        and query.swiglu_alpha in (None, 1.0)
+        and query.swiglu_beta in (None, 0.0)
+        and query.io_dtype == "bfloat16"
+        and query.hidden_size > 0
+        and query.hidden_size % 128 == 0
+        and query.intermediate_size > 0
+        and query.intermediate_size % 128 == 0
+        and int(route_experts) == int(query.num_experts)
+        and query.output_layout == "token"
+        and not query.apply_router_weight_on_input
+        and not query.collect_activation_amax
+        and not query.deterministic_output
+        and bool(query.fast_math)
+    )
+
+
 def _exl3_roofline_hadamard_tunable(query: MoeDecodeQuery) -> bool:
     """Whether an integer-bit intermediate-Hadamard query satisfies EXL3 roofline invariants."""
     route_experts = query.route_num_experts or query.num_experts
@@ -704,6 +755,9 @@ def _validate_query(query: MoeDecodeQuery, _device: DeviceIdentity | None) -> No
     if "w4a16_small_m_occupancy_pinned" in query.controls:
         if type(query.controls["w4a16_small_m_occupancy_pinned"]) is not bool:
             raise TypeError("w4a16_small_m_occupancy_pinned must be boolean")
+    if "w4a16_mul1_mxfp8" in query.controls:
+        if type(query.controls["w4a16_mul1_mxfp8"]) is not bool:
+            raise TypeError("w4a16_mul1_mxfp8 must be boolean")
     if type(query.shared_input_scales) is not bool:
         raise TypeError("shared_input_scales must be boolean")
     if type(query.csf_inline_scales) is not bool:
@@ -1710,8 +1764,31 @@ def validate_moe_decode_config(
             raise ValueError(
                 "w4a16_small_m_occupancy=2 requires at most 3 pipeline stages"
             )
+    if type(config.w4a16_mul1_mxfp8) is not bool:
+        raise TypeError("w4a16_mul1_mxfp8 must be a boolean")
     _validate_relu2_direct_scope(query, config)
-    _validate_w4a16_launch(query, config)
+    if config.w4a16_mul1_mxfp8:
+        if not _exl3_mul1_mxfp8_tunable(query, _device):
+            raise ValueError(
+                "w4a16_mul1_mxfp8 requires an eligible SM12x 2.5 bpw MUL1 SiLU BF16 query "
+                "with num_tokens >= 512 and w4a16_block_size_m=None"
+            )
+        if (
+            config.backend != "w4a16"
+            or config.w4a16_route_mode != "packed"
+            or config.w4a16_tile_config is not None
+            or config.w4a16_block_size_m is not None
+            or config.w4a16_pipeline_stages is not None
+            or config.w4a16_fc1_pipeline_stages is not None
+            or config.w4a16_packed_schedule != "fused"
+            or config.w4a16_small_m_occupancy != 1
+        ):
+            raise ValueError(
+                "w4a16_mul1_mxfp8=True requires backend='w4a16', route_mode='packed', "
+                "tile/block/stage overrides set to None, schedule='fused', and occupancy=1"
+            )
+    else:
+        _validate_w4a16_launch(query, config)
     if type(config.micro_fc1_tile_n) is not int:
         raise TypeError("micro_fc1_tile_n must be an integer")
     if config.micro_fc1_tile_n not in (64, 128):
@@ -3381,6 +3458,12 @@ def _tuning_parameters(query, device):
             "w4a16_block_size_m": (None, *blocks),
             "w4a16_pipeline_stages": (None, 2, 3, 4, 5),
         }
+        if (
+            is_uniform_trellis
+            and _exl3_mul1_mxfp8_tunable(query, device)
+            and AutotuneEffort(query.autotune_effort) is not AutotuneEffort.OFF
+        ):
+            w4a16_values["w4a16_mul1_mxfp8"] = (False, True)
     if (
         query.source_format == "fp4_e8m0_k32"
         and query.io_dtype == "bfloat16"
@@ -3881,6 +3964,19 @@ def _tuning_parameters(query, device):
                     pinned_occ != 2
                     or p["w4a16_block_size_m"] != 8
                     or p["w4a16_small_m_occupancy"] == 2
+                )
+            ),
+            lambda p: (
+                not p["w4a16_mul1_mxfp8"]
+                or (
+                    p["backend"] == "w4a16"
+                    and p["w4a16_route_mode"] == "packed"
+                    and p["w4a16_tile_config"] is None
+                    and p["w4a16_block_size_m"] is None
+                    and p["w4a16_pipeline_stages"] is None
+                    and p["w4a16_fc1_pipeline_stages"] is None
+                    and p["w4a16_packed_schedule"] == "fused"
+                    and p["w4a16_small_m_occupancy"] == 1
                 )
             ),
             micro_grid_fits,
@@ -4468,6 +4564,13 @@ TUNING = TuningContract(
             binding=ParameterBinding.COMPILE,
             when=FrozenMapping({"backend": "w4a16"}),
             otherwise=513,
+        ),
+        Knob(
+            name="w4a16_mul1_mxfp8",
+            values=(False,),
+            binding=ParameterBinding.COMPILE,
+            when=FrozenMapping({"backend": "w4a16"}),
+            otherwise=False,
         ),
     ),
     materialize=_materialize_tuning,

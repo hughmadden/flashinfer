@@ -957,6 +957,7 @@ class _TPCoreWorkspacePlan:
     full_rotation: bool = False
     projection_mixed_trellis: bool = False
     exl3_roofline: bool = False
+    exl3_mul1_mxfp8: bool = False
     exl3_prefill_mode: str = "w2a16"
     exl3_decode_max_m: int = 32
     exl3_mxfp8_prefill_min_m: int = 513
@@ -1290,6 +1291,7 @@ class TPMoEScratchPlan:
         default=(), repr=False
     )
     _exl3_roofline_launches: object | None = field(default=None, repr=False)
+    _exl3_mul1_mxfp8_launches: object | None = field(default=None, repr=False)
     _prewarmed_route_pack_launches: object | None = field(default=None, repr=False)
 
     @property
@@ -1483,6 +1485,22 @@ class TPMoEScratchPlan:
             )
         if self._core_workspace_plan.exl3_roofline:
             return _bind_exl3_roofline_from_views(
+                scratch_plan=self,
+                tensors=tensors,
+                a=a,
+                experts=experts,
+                topk_weights=topk_weights,
+                topk_ids=topk_ids,
+                output=output,
+                input_scales_static=input_scales_static,
+                fast_math=fast_math,
+                activation_amax=activation_amax,
+                layer_idx=layer_idx,
+                route_expert_map=route_expert_map,
+                output_expert_map=output_expert_map,
+            )
+        if self._core_workspace_plan.exl3_mul1_mxfp8:
+            return _bind_exl3_mul1_mxfp8_from_views(
                 scratch_plan=self,
                 tensors=tensors,
                 a=a,
@@ -1791,6 +1809,8 @@ class TPMoEFP4Binding:
     mixed_trellis_buffers: object | None = None
     exl3_roofline_launches: object | None = None
     exl3_roofline_buffers: object | None = None
+    exl3_mul1_mxfp8_launches: object | None = None
+    exl3_mul1_mxfp8_buffers: object | None = None
     compiler_scratch: torch.Tensor | None = None
     compiler_a4_prefill: bool | None = None
     share_csf_sfb: bool = False
@@ -5825,6 +5845,7 @@ def _plan_core_workspace(
     exl3_prefill_mode: str | None = None,
     exl3_decode_max_m: int = 32,
     exl3_mxfp8_prefill_min_m: int = 513,
+    w4a16_mul1_mxfp8: bool = False,
     w4a16_fast_math: bool = True,
     w4a16_a4_prefill_terms: int | None = None,
     apply_router_weight_on_input: bool = False,
@@ -6178,6 +6199,108 @@ def _plan_core_workspace(
                     route_block_size_m=64 if token_capacity > spec.decode_max_m else 8,
                     tensor_specs=tensor_specs,
                 )
+            if w4a16_mul1_mxfp8:
+                from b12x.moe._shared.kernels.exl3_mul1_mxfp8_launch import (
+                    MUL1_MXFP8_TILE_M,
+                    exl3_mul1_mxfp8_eligible,
+                    exl3_mul1_mxfp8_scratch_geometry,
+                )
+
+                if not exl3_mul1_mxfp8_eligible(
+                    enabled=True,
+                    trellis_codebook=trellis_codebook,
+                    trellis_bits=trellis_bits,
+                    intermediate_hadamard=intermediate_hadamard,
+                    activation=activation,
+                    swiglu_clamp_after_silu=swiglu_clamp_after_silu,
+                    swiglu_alpha=swiglu_alpha,
+                    swiglu_beta=swiglu_beta,
+                    dtype=dtype,
+                    hidden_size=k,
+                    intermediate_size=n,
+                    weight_E=weight_E,
+                    route_E=route_E,
+                    apply_router_weight_on_input=apply_router_weight_on_input,
+                    collect_activation_amax=collect_activation_amax,
+                    raw_routes=raw_routes,
+                    fast_math=w4a16_fast_math,
+                    deterministic_output=raw_deterministic_output,
+                    device=device,
+                ):
+                    raise ValueError(
+                        "w4a16_mul1_mxfp8=True is ineligible for this MoE workspace"
+                    )
+                routed_capacity = max(int(routed_rows), 1)
+                topk = max(int(num_topk), 1)
+                token_capacity = (routed_capacity + topk - 1) // topk
+                (
+                    max_slots,
+                    max_blks,
+                    a_u32_words,
+                    a_sf_u32_words,
+                    inter_words,
+                ) = exl3_mul1_mxfp8_scratch_geometry(
+                    capacity_tokens=token_capacity,
+                    top_k=topk,
+                    hidden_size=int(k),
+                    intermediate_size=int(n),
+                    num_experts=route_E,
+                    tile_m=MUL1_MXFP8_TILE_M,
+                )
+                tensor_specs = (
+                    _TensorAllocSpec("a_gate_u32", (a_u32_words,), torch.uint32),
+                    _TensorAllocSpec(
+                        "a_gate_scales_u32", (a_sf_u32_words,), torch.uint32
+                    ),
+                    _TensorAllocSpec("a_up_u32", (a_u32_words,), torch.uint32),
+                    _TensorAllocSpec(
+                        "a_up_scales_u32", (a_sf_u32_words,), torch.uint32
+                    ),
+                    _TensorAllocSpec("intermediate_u32", (inter_words,), torch.uint32),
+                    _TensorAllocSpec("packed_route_indices", (max_slots,), torch.int32),
+                    _TensorAllocSpec("block_expert_ids", (max_blks,), torch.int32),
+                    _TensorAllocSpec("packed_route_count", (1,), torch.int32),
+                    _TensorAllocSpec("expert_offsets", (route_E + 1,), torch.int32),
+                    _TensorAllocSpec("expert_counts", (route_E,), torch.int32),
+                    _TensorAllocSpec(
+                        "full_rotation_output",
+                        (token_capacity, int(k)),
+                        torch.float32,
+                    ),
+                )
+                return _TPCoreWorkspacePlan(
+                    implementation="exl3_mul1_mxfp8",
+                    quant_mode=quant_mode,
+                    activation=activation,
+                    swiglu_limit=swiglu_limit,
+                    swiglu_clamp_after_silu=swiglu_clamp_after_silu,
+                    swiglu_alpha=swiglu_alpha,
+                    swiglu_beta=swiglu_beta,
+                    state_E=state_E,
+                    weight_E=weight_E,
+                    route_E=route_E,
+                    routed_rows=routed_capacity,
+                    max_rows=max(max_rows, routed_capacity),
+                    k=k,
+                    n=n,
+                    num_topk=num_topk,
+                    device=device,
+                    dtype=dtype,
+                    deterministic_output=False,
+                    full_rotation=True,
+                    projection_mixed_trellis=False,
+                    exl3_mul1_mxfp8=True,
+                    trellis_bits=trellis_bits,
+                    trellis_tile_config=None,
+                    trellis_codebook=trellis_codebook,
+                    intermediate_hadamard=False,
+                    route_block_size_m=MUL1_MXFP8_TILE_M,
+                    tensor_specs=tensor_specs,
+                )
+        elif w4a16_mul1_mxfp8:
+            raise ValueError(
+                "w4a16_mul1_mxfp8=True requires full-rotation uniform Trellis weights"
+            )
         routed_capacity = max(int(routed_rows), 1)
         fc1_cols = _activation_w1_rows(activation, int(n))
         route_slots_capacity = 1
@@ -12714,6 +12837,7 @@ def plan_tp_moe_arena_layout(
                 if exl3_mxfp8_prefill_min_m is None
                 else exl3_mxfp8_prefill_min_m
             ),
+            w4a16_mul1_mxfp8=bool(decode_config.w4a16_mul1_mxfp8),
             w4a16_fast_math=w4a16_fast_math,
             w4a16_a4_prefill_terms=w4a16_a4_prefill_terms,
             apply_router_weight_on_input=apply_router_weight_on_input,
@@ -12823,6 +12947,7 @@ def _plan_full_rotation_w4a16_launches(
         not core_plan.full_rotation
         or core_plan.projection_mixed_trellis
         or core_plan.exl3_roofline
+        or core_plan.exl3_mul1_mxfp8
     ):
         return (), ()
     if caps.quant_mode != "w4a16":
@@ -13561,6 +13686,217 @@ def _bind_exl3_roofline_from_views(
     )
 
 
+def _plan_exl3_mul1_mxfp8_launches(
+    *,
+    core_plan: _TPCoreWorkspacePlan,
+    capacity_tokens: int,
+):
+    """Precompile CuTeDSL and Triton kernels for EXL3 2.5 bpw MUL1 MXFP8."""
+    if not core_plan.exl3_mul1_mxfp8 or core_plan.device.type != "cuda":
+        return None
+    if not torch.cuda.is_available():
+        raise RuntimeError(
+            "CUDA must be available before planning EXL3 MUL1 MXFP8 MoE"
+        )
+    if torch.cuda.is_current_stream_capturing():
+        raise RuntimeError(
+            "EXL3 MUL1 MXFP8 launch planning cannot run during capture"
+        )
+
+    from b12x.moe._shared.kernels.exl3_mul1_mxfp8_launch import (
+        compile_exl3_mul1_mxfp8_launches,
+    )
+
+    return compile_exl3_mul1_mxfp8_launches(
+        capacity_tokens=max(int(capacity_tokens), 1),
+        hidden_size=core_plan.k,
+        intermediate_size=core_plan.n,
+        num_experts=core_plan.weight_E,
+        top_k=core_plan.num_topk,
+        swiglu_limit=core_plan.swiglu_limit,
+        device=core_plan.device,
+    )
+
+
+def _bind_exl3_mul1_mxfp8_from_views(
+    *,
+    scratch_plan: TPMoEScratchPlan,
+    tensors: Mapping[str, torch.Tensor],
+    a: torch.Tensor,
+    experts: B12XFP4ExpertWeights,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    output: torch.Tensor | None,
+    input_scales_static: bool,
+    fast_math: bool | None,
+    activation_amax: torch.Tensor | None,
+    layer_idx: int | None,
+    route_expert_map: torch.Tensor | None,
+    output_expert_map: torch.Tensor | None,
+) -> TPMoEFP4Binding:
+    """Bind canonical EXL3 2.5 bpw MUL1 weights to MXFP8 scratch views."""
+    from b12x.moe._shared.kernels.exl3_mul1_mxfp8_launch import (
+        Exl3Mul1MxBuffers,
+        Exl3Mul1MxLaunches,
+    )
+
+    core_plan = scratch_plan._core_workspace_plan
+    if not core_plan.exl3_mul1_mxfp8:
+        raise TypeError("scratch plan is not EXL3 MUL1 MXFP8")
+    if route_expert_map is not None or output_expert_map is not None:
+        raise NotImplementedError(
+            "EXL3 MUL1 MXFP8 does not support external expert maps"
+        )
+    if activation_amax is not None:
+        raise NotImplementedError("EXL3 MUL1 MXFP8 does not collect activation amax")
+    effective_fast_math = (
+        scratch_plan.caps.w4a16_fast_math if fast_math is None else bool(fast_math)
+    )
+    if not effective_fast_math:
+        raise NotImplementedError("EXL3 MUL1 MXFP8 requires fast_math=True")
+    if a.ndim != 2 or tuple(a.shape[1:]) != (core_plan.k,):
+        raise ValueError(
+            f"input must have shape [M,{core_plan.k}], got {tuple(a.shape)}"
+        )
+    m = int(a.shape[0])
+    capacity_tokens = core_plan.routed_rows // core_plan.num_topk
+    if m <= 0 or m > capacity_tokens:
+        raise ValueError(f"input rows must be in [1,{capacity_tokens}], got {m}")
+    expected_routes = (m, core_plan.num_topk)
+    if tuple(topk_weights.shape) != expected_routes:
+        raise ValueError(
+            f"topk_weights must have shape {expected_routes}, "
+            f"got {tuple(topk_weights.shape)}"
+        )
+    if tuple(topk_ids.shape) != expected_routes:
+        raise ValueError(
+            f"topk_ids must have shape {expected_routes}, got {tuple(topk_ids.shape)}"
+        )
+    for name, tensor, dtype in (
+        ("input", a, torch.bfloat16),
+        ("topk_weights", topk_weights, torch.float32),
+    ):
+        if tensor.dtype != dtype:
+            raise TypeError(f"{name} must be {dtype}, got {tensor.dtype}")
+        if tensor.device != a.device or not tensor.is_contiguous():
+            raise ValueError(f"{name} must be contiguous on {a.device}")
+    if topk_ids.dtype not in (torch.int32, torch.int64):
+        raise TypeError("topk_ids must be torch.int32 or torch.int64")
+    if topk_ids.device != a.device or not topk_ids.is_contiguous():
+        raise ValueError(f"topk_ids must be contiguous on {a.device}")
+    if int(a.data_ptr()) % 16:
+        raise ValueError("input must have at least 16-byte alignment")
+
+    prepared = experts.representation_for("w4a16")
+    if prepared.trellis is None or prepared.trellis.intermediate_hadamard:
+        raise TypeError(
+            "EXL3 MUL1 MXFP8 requires prepared non-intermediate-Hadamard Trellis weights"
+        )
+    if prepared.w13.device != a.device:
+        raise ValueError(
+            f"prepared weights must be on {a.device}, got {prepared.w13.device}"
+        )
+    e = core_plan.weight_E
+    h = core_plan.k
+    inter = core_plan.n
+    for name, tensor, expected_shape in (
+        ("gate_suh", prepared.gate_suh, (e, h)),
+        ("up_suh", prepared.up_suh, (e, h)),
+        ("down_svh", prepared.down_svh, (e, h)),
+        ("intermediate_rotations", prepared.intermediate_rotations, (e, 3 * inter)),
+    ):
+        if tensor is None:
+            raise ValueError(f"EXL3 MUL1 MXFP8 requires prepared {name}")
+        if (
+            tensor.dtype != torch.float16
+            or tensor.device != a.device
+            or not tensor.is_contiguous()
+            or tuple(tensor.shape) != expected_shape
+        ):
+            raise ValueError(
+                f"EXL3 MUL1 MXFP8 requires contiguous float16 {name}{expected_shape} "
+                f"on {a.device}, got {tensor.dtype}{tuple(tensor.shape)}"
+            )
+    w13_u32 = prepared.w13.view(torch.uint32).reshape(-1)
+    w2_u32 = prepared.w2.view(torch.uint32).reshape(-1)
+    expected_w13_u32 = 2 * e * (h // 16) * (inter // 16) * 20
+    expected_w2_u32 = e * (inter // 16) * (h // 16) * 20
+    if int(w13_u32.numel()) != expected_w13_u32:
+        raise ValueError(
+            f"EXL3 MUL1 MXFP8 w13 uint32 numel {w13_u32.numel()} != {expected_w13_u32}"
+        )
+    if int(w2_u32.numel()) != expected_w2_u32:
+        raise ValueError(
+            f"EXL3 MUL1 MXFP8 w2 uint32 numel {w2_u32.numel()} != {expected_w2_u32}"
+        )
+
+    launches = scratch_plan._exl3_mul1_mxfp8_launches
+    if not isinstance(launches, Exl3Mul1MxLaunches):
+        raise RuntimeError("EXL3 MUL1 MXFP8 launches were not compiled")
+
+    if output is None:
+        output_tensor = tensors["full_rotation_output"][:m]
+    else:
+        if (
+            output.device != a.device
+            or output.ndim != 2
+            or output.dtype not in (torch.bfloat16, torch.float32)
+            or tuple(output.shape) not in {(m, h), (capacity_tokens, h)}
+            or not output.is_contiguous()
+            or int(output.data_ptr()) % 16
+        ):
+            raise ValueError(
+                "EXL3 MUL1 MXFP8 output must be contiguous, 16-byte-aligned "
+                f"bf16/fp32[{m},{h}] on {a.device}"
+            )
+        output_tensor = output[:m]
+
+    buffers = Exl3Mul1MxBuffers(
+        a_gate_u32=tensors["a_gate_u32"],
+        a_gate_scales_u32=tensors["a_gate_scales_u32"],
+        a_up_u32=tensors["a_up_u32"],
+        a_up_scales_u32=tensors["a_up_scales_u32"],
+        intermediate_u32=tensors["intermediate_u32"],
+        packed_route_indices=tensors["packed_route_indices"],
+        block_expert_ids=tensors["block_expert_ids"],
+        packed_route_count=tensors["packed_route_count"],
+        expert_offsets=tensors["expert_offsets"],
+        expert_counts=tensors["expert_counts"],
+        w13_u32=w13_u32,
+        w2_u32=w2_u32,
+        gate_suh_u32=prepared.gate_suh.reshape(-1).view(torch.uint32),
+        up_suh_u32=prepared.up_suh.reshape(-1).view(torch.uint32),
+        intermediate_rotations=prepared.intermediate_rotations,
+        down_svh=prepared.down_svh,
+    )
+    return TPMoEFP4Binding(
+        a=a,
+        experts=experts,
+        topk_weights=topk_weights,
+        topk_ids=topk_ids,
+        implementation="exl3_mul1_mxfp8",
+        state_E=core_plan.state_E,
+        weight_E=core_plan.weight_E,
+        max_rows=core_plan.max_rows,
+        k=core_plan.k,
+        n=core_plan.n,
+        num_topk=core_plan.num_topk,
+        device=core_plan.device,
+        dtype=core_plan.dtype,
+        execution_plan=scratch_plan.launch_plan,
+        output=output_tensor,
+        input_scales_static=bool(input_scales_static),
+        fast_math=True,
+        quant_mode="w4a16",
+        decode_config=scratch_plan.caps.decode_config,
+        routed_rows_capacity=core_plan.routed_rows,
+        layer_idx=layer_idx,
+        route_block_size_m=core_plan.route_block_size_m,
+        exl3_mul1_mxfp8_launches=launches,
+        exl3_mul1_mxfp8_buffers=buffers,
+    )
+
+
 def _is_uniform_trellis_weight_plan(
     weight_plan: MoEWeightPreparationPlan,
     quant_mode: str,
@@ -13862,6 +14198,7 @@ def plan_tp_moe_scratch(
         exl3_prefill_mode=caps.exl3_prefill_mode,
         exl3_decode_max_m=caps.exl3_decode_max_m,
         exl3_mxfp8_prefill_min_m=caps.exl3_mxfp8_prefill_min_m,
+        w4a16_mul1_mxfp8=bool(caps.decode_config.w4a16_mul1_mxfp8),
         w4a16_fast_math=caps.w4a16_fast_math,
         w4a16_a4_prefill_terms=(
             caps.w4a16_a4_prefill_terms if caps.w4a16_a4_prefill_enabled else None
@@ -13893,17 +14230,23 @@ def plan_tp_moe_scratch(
             core_plan=core_workspace_plan,
             capacity_tokens=capacity_tokens,
         )
+        exl3_mul1_mxfp8_launches = _plan_exl3_mul1_mxfp8_launches(
+            core_plan=core_workspace_plan,
+            capacity_tokens=capacity_tokens,
+        )
     else:
         fused_launches = ()
         topk_sum_launches = ()
         mixed_trellis_launches = ()
         exl3_roofline_launches = None
+        exl3_mul1_mxfp8_launches = None
     route_pack_launches = None
     if (
         prewarm_launches
         and core_workspace_plan.full_rotation
         and not core_workspace_plan.projection_mixed_trellis
         and not core_workspace_plan.exl3_roofline
+        and not core_workspace_plan.exl3_mul1_mxfp8
         and core_workspace_plan.device.type == "cuda"
     ):
         from b12x.moe._shared.kernels.w4a16.route_pack import (
@@ -13939,6 +14282,7 @@ def plan_tp_moe_scratch(
         _prewarmed_topk_sum_launches=topk_sum_launches,
         _mixed_trellis_launches=mixed_trellis_launches,
         _exl3_roofline_launches=exl3_roofline_launches,
+        _exl3_mul1_mxfp8_launches=exl3_mul1_mxfp8_launches,
         _prewarmed_route_pack_launches=route_pack_launches,
     )
 
@@ -14566,6 +14910,7 @@ def materialize_tp_moe_arena_workspaces(
             exl3_prefill_mode=caps.exl3_prefill_mode,
             exl3_decode_max_m=caps.exl3_decode_max_m,
             exl3_mxfp8_prefill_min_m=caps.exl3_mxfp8_prefill_min_m,
+            w4a16_mul1_mxfp8=False,
             w4a16_fast_math=caps.w4a16_fast_math,
             w4a16_a4_prefill_terms=(
                 caps.w4a16_a4_prefill_terms if caps.w4a16_a4_prefill_enabled else None
@@ -20296,6 +20641,29 @@ def b12x_moe_fp4(
             output=_require_binding_field(binding, "output"),
             launches=exl3_launches,
             buffers=exl3_buffers,
+            route_expert_map=binding.route_expert_map,
+        )
+    if binding.implementation == "exl3_mul1_mxfp8":
+        from b12x.moe._shared.kernels.exl3_mul1_mxfp8_launch import (
+            Exl3Mul1MxBuffers,
+            Exl3Mul1MxLaunches,
+            run_exl3_mul1_mxfp8_moe,
+        )
+
+        mx_launches = binding.exl3_mul1_mxfp8_launches
+        mx_buffers = binding.exl3_mul1_mxfp8_buffers
+        if not isinstance(mx_launches, Exl3Mul1MxLaunches):
+            raise TypeError("EXL3 MUL1 MXFP8 binding is missing compiled launches")
+        if not isinstance(mx_buffers, Exl3Mul1MxBuffers):
+            raise TypeError("EXL3 MUL1 MXFP8 binding is missing scratch buffers")
+        _wait_pre_phase2_sync(binding, pre_phase2_event)
+        return run_exl3_mul1_mxfp8_moe(
+            a=binding.a,
+            topk_weights=binding.topk_weights,
+            topk_ids=binding.topk_ids,
+            output=_require_binding_field(binding, "output"),
+            launches=mx_launches,
+            buffers=mx_buffers,
             route_expert_map=binding.route_expert_map,
         )
     plan = binding.execution_plan

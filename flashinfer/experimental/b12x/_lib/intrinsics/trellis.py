@@ -88,7 +88,7 @@ def trellis_align_stream_u32x2(z0, z1, z2, shift, word_delta, *, loc=None, ip=No
 
 @dsl_user_op
 def packed_decode_trellis_mul1_e4m3_to_e4m3x8(
-    win_a, win_b, bits: int = 3, *, loc=None, ip=None
+    win_a, win_b, bits: int | float = 3, *, loc=None, ip=None
 ):
     """Decode eight MUL1-E4M3 trellis windows to two packed FP8 words.
 
@@ -98,15 +98,24 @@ def packed_decode_trellis_mul1_e4m3_to_e4m3x8(
     decoder, this primitive never widens the reconstructed values after the
     encoder-defined E4M3 rounding step.
 
-    ``bits`` is a trace-time specialization. ``lut_e4m3`` uses only K2/K3/K4,
-    whose four-window spans fit in each supplied 32-bit funnel window.
+    ``bits`` is a trace-time specialization supporting integer bitrates
+    ``(2, 3, 4)`` and half-bit rates ``(1.5, 2.5, 3.5)``, whose four-window
+    spans fit in each supplied 32-bit funnel window.
     """
+    from b12x.moe._shared.trellis_codebooks import is_half_bit_trellis
+
     try:
-        bits = normalize_trellis_bits(bits, allowed=(2, 3, 4))
+        bits = normalize_trellis_bits(bits, allowed=(1.5, 2, 2.5, 3, 3.5, 4))
     except ValueError as exc:
         raise ValueError(
-            f"unsupported MUL1-E4M3 trellis bitrate {bits!r}; expected 2, 3, or 4"
+            f"unsupported MUL1-E4M3 trellis bitrate {bits!r}; expected one of "
+            "(1.5, 2, 2.5, 3, 3.5, 4)"
         ) from exc
+    if is_half_bit_trellis(bits):
+        ka = int(bits)
+        b1, b2, b3 = ka + 1, 2 * ka + 1, 3 * ka + 2
+    else:
+        b1, b2, b3 = bits, 2 * bits, 3 * bits
     asm = """
         {
             .reg .b32 w0,w1,w2,w3,w4,w5,w6,w7;
@@ -152,9 +161,9 @@ def packed_decode_trellis_mul1_e4m3_to_e4m3x8(
         """
     asm = (
         asm.replace("__MUL1__", f"{_TRELLIS_MUL1:#010x}")
-        .replace("__B1__", str(bits))
-        .replace("__B2__", str(2 * bits))
-        .replace("__B3__", str(3 * bits))
+        .replace("__B1__", str(b1))
+        .replace("__B2__", str(b2))
+        .replace("__B3__", str(b3))
     )
     result = llvm.inline_asm(
         llvm.StructType.get_literal([T.i32(), T.i32()]),
