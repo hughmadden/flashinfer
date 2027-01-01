@@ -92,6 +92,7 @@ from b12x.moe.fused_moe._impl import (
     _launch_dynamic_topk_sum,
 )
 from b12x._lib.utils.device import (
+    cuda_device_context,
     current_cuda_stream,
     effective_cooperative_sms,
     get_hardware_info,
@@ -149,7 +150,7 @@ P8_PROGRAM_FACTORY = __name__ + ":compile_p8_programs"
 
 
 #: Compile-cache version of ``glm53.p8.native.tp`` arm programs.
-P8_NATIVE_COMPILE_VERSION = 51
+P8_NATIVE_COMPILE_VERSION = 52
 
 #: Maximum expert count supported by the 388-entry cooperative prefill SMEM
 #: routing headers (indices ``0..experts`` inclusive).
@@ -185,7 +186,7 @@ def _validate_p8_program_swiglu_limit(
 def _build_arm(spec: P8ProgramSpec, key: tuple) -> _CompiledArm:
     """Compile (or, while b12x plans compilations, describe) one arm."""
 
-    materialized, small_m, tile_m, rp2_stride, _, _ = key
+    materialized, small_m, tile_m, _, _, _ = key
     _validate_p8_program_experts(spec, small_m=bool(small_m))
     _validate_p8_program_swiglu_limit(spec, small_m=bool(small_m))
     if not materialized and spec.alphabet != "e4m3":
@@ -239,9 +240,9 @@ def _build_arm(spec: P8ProgramSpec, key: tuple) -> _CompiledArm:
         from b12x.moe._shared.p8.kernels.p8_down_remainder import enable_rowpack
 
         enable_rowpack(kernel, input_hop=spec.p8_input_rowpack)
-        # Keep high and residual carriers disjoint for every enabled row.
-        kernel.p8_input_rowpack_stride = rp2_stride
-        kernel.materialized_phase1_kernel.p8_input_rowpack_stride = rp2_stride
+        # Runtime rp2_stride is supplied per launch; keep default 192 as fallback.
+        kernel.p8_input_rowpack_stride = 192
+        kernel.materialized_phase1_kernel.p8_input_rowpack_stride = 192
     w13_csf_reader = None
     w2_csf_reader = None
     if spec.csf_inline_scales:
@@ -430,6 +431,7 @@ def _build_arm(spec: P8ProgramSpec, key: tuple) -> _CompiledArm:
         w13_expert_base_ptr=ptr(cutlass.Int64, 8, 8),
         w2_expert_base_ptr=ptr(cutlass.Int64, 8, 8),
         final_output_ptr=ptr(cutlass.BFloat16, 16),
+        rp2_stride=cutlass.Int32(192) if (spec.p8_input_rowpack and small_m) else None,
         # The compile spec is the JIT cache key and includes every specialized
         # field, especially stored rate, topology and epilogue dimensions. It
         # carries no tensor-parallel rank: no arm kernel receives one, so the
@@ -482,7 +484,7 @@ def _build_arm(spec: P8ProgramSpec, key: tuple) -> _CompiledArm:
             ("dx2_input_rowpack", int(spec.p8_input_rowpack and small_m)),
             (
                 "rp2_input_row_stride",
-                rp2_stride if spec.p8_input_rowpack and small_m else 0,
+                0,
             ),
             ("epi_par", int(spec.p8_epi_par and small_m)),
         ),
@@ -570,9 +572,14 @@ def compile_p8_programs(spec: P8ProgramSpec, tokens: int, ordinal: int):
             "compile_p8_programs declares only the programs of full-coupled "
             "deterministic runtimes"
         )
+    if isinstance(ordinal, bool) or not isinstance(ordinal, int) or ordinal < 0:
+        raise ValueError(
+            f"compile_p8_programs requires a non-negative integer ordinal, got {ordinal!r}"
+        )
+    device_ordinal = ordinal
     _validate_p8_program_experts(spec)
     _validate_p8_program_swiglu_limit(spec)
-    with torch.cuda.device(int(ordinal)):
+    with cuda_device_context(device_ordinal):
         arms = {}
         for rows in p8_capacity_launch_rows(spec, tokens):
             materialized, small_m = _select_arm(spec, rows)
@@ -1654,12 +1661,6 @@ class P8NativeTPMoE:
             (self.rp2_skip_input_clear and is_rp2)
             or (not self.debug_capture and (is_m16_1plane or is_m64_prefill))
         )
-        if not skip_all_clear:
-            clear_start = layout.region(INTERMEDIATE).offset if prepacked_input else 0
-            for offset, nbytes in p8_clear_spans(
-                layout, start=clear_start, skip=(ROUTE_OUTPUT,)
-            ):
-                arena.narrow(0, offset, nbytes).zero_()
         effective_sms = effective_cooperative_sms(self.device, reserve_sms)
         config_mac = 0 if config is None else config.mac
         noncoop_grouped = bool(is_m16_1plane or is_m64_prefill)
@@ -1679,82 +1680,104 @@ class P8NativeTPMoE:
         x_in = packed_a if x is None else x
         flat_ids = topk_ids.reshape(-1)
         flat_weights = topk_weights.reshape(-1)
-        launch_stream = current_cuda_stream()
-        require_dynamic_min_compute_sms(
-            arm.compiled,
-            max_active_clusters=launch_mac,
-            reserve_sms=0,
-            device=self.device,
-            stream=launch_stream,
-            owner="P8DynamicKernelBackend",
-            uses_cooperative_frontend=arm.uses_cooperative_frontend,
-            ctas_per_sm=1,
-            external_materialized_fc1=arm.external_materialized_fc1,
-        )
-        arm.compiled(
-            _gptr(cutlass.BFloat16, x_in),
-            _gptr(cutlass.Int32, flat_ids, 4),
-            _gptr(cutlass.Float32, flat_weights, 4),
-            _gptr(cutlass.Float4E2M1FN, packed_a),
-            _gptr(cutlass.Float8E4M3FN, scale_flat),
-            _gptr(cutlass.Uint8, packed_a),
-            _gptr(cutlass.Uint8, scale_flat),
-            _gptr(cutlass.Uint32, buffers[INTERMEDIATE]),
-            buffers["barrier_count"],
-            buffers["barrier_epoch"],
-            buffers["pair_head"],
-            buffers["producers_done"],
-            buffers["all_published"],
-            buffers["task_head"],
-            buffers["task_tail"],
-            _gptr(cutlass.Int32, buffers["task_ready"], 4),
-            _gptr(cutlass.Int32, buffers["task_expert"], 4),
-            _gptr(cutlass.Int32, buffers["task_m_tile"], 4),
-            _gptr(cutlass.Int32, buffers["task_slice_begin"], 4),
-            _gptr(cutlass.Int32, buffers["task_slice_count"], 4),
-            _gptr(cutlass.Int32, buffers["task_valid_rows"], 4),
-            _gptr(cutlass.Int32, buffers["tile_write_count"], 4),
-            self.w13_dummy,
-            _gptr(cutlass.Float8E4M3FN, self.sentinel),
-            self.w2_dummy,
-            _gptr(cutlass.Float8E4M3FN, self.sentinel),
-            _gptr(cutlass.Uint8, self.w13_scale_mx),
-            _gptr(cutlass.Uint8, self.w2_scale_mx),
-            _gptr(cutlass.Uint8, self.sentinel),
-            _gptr(cutlass.Uint8, self.sentinel),
-            _gptr(cutlass.Uint32, self.w13_stream),
-            _gptr(cutlass.Uint32, self.w13_sfb),
-            _gptr(cutlass.Uint32, self.w2_stream),
-            _gptr(cutlass.Uint32, self.w2_sfb),
-            buffers["row_counts"],
-            buffers["expert_write_rows"],
-            buffers["expert_tile_base"],
-            self.ones,
-            self.ones,
-            self.ones,
-            self.ones,
-            _gptr(cutlass.Float32, kernel_output),
-            _gptr(cutlass.Int32, buffers["token_map"], 4),
-            _gptr(cutlass.Float32, buffers["token_weights"], 4),
-            m,
-            m * self.topk,
-            m * self.topk,
-            layout.region("token_map").shape[0],
-            layout.region("task_ready").shape[0],
-            layout.region("tile_write_count").shape[0],
-            launch_mac,
-            0,
-            mode_flags,
-            0,
-            0,
-            launch_stream,
-            _gptr(cutlass.Uint8, self.zero_lut),
-            _gptr(cutlass.Float16, self.scale_component_packed),
-            expert_rate_ptr=_gptr(cutlass.Int32, self.expert_rate, 4),
-            w13_expert_base_ptr=_gptr(cutlass.Int64, self.w13_expert_base_upload, 8),
-            w2_expert_base_ptr=_gptr(cutlass.Int64, self.w2_expert_base, 8),
-            final_output_ptr=_gptr(cutlass.BFloat16, packed_a),
-        )
+        # effective_cooperative_sms already subtracted reserve_sms from launch_mac;
+        # pass -1 into the kernel when reserve_sms > 0 so external_materialized_fc1
+        # does not apply its -8 fallback on top, while forwarding the true reserve_sms
+        # floor into require_min_compute_sms.
+        kernel_reserve_sms = -1 if reserve_sms > 0 else 0
+        with cuda_device_context(self.device):
+            if not skip_all_clear:
+                clear_start = (
+                    layout.region(INTERMEDIATE).offset if prepacked_input else 0
+                )
+                for offset, nbytes in p8_clear_spans(
+                    layout, start=clear_start, skip=(ROUTE_OUTPUT,)
+                ):
+                    arena.narrow(0, offset, nbytes).zero_()
+            launch_stream = current_cuda_stream()
+            require_dynamic_min_compute_sms(
+                arm.compiled,
+                max_active_clusters=launch_mac,
+                reserve_sms=kernel_reserve_sms,
+                reserved_sms=reserve_sms,
+                device=self.device,
+                stream=launch_stream,
+                owner="P8DynamicKernelBackend",
+                uses_cooperative_frontend=arm.uses_cooperative_frontend,
+                ctas_per_sm=1,
+                external_materialized_fc1=arm.external_materialized_fc1,
+            )
+            arm.compiled(
+                _gptr(cutlass.BFloat16, x_in),
+                _gptr(cutlass.Int32, flat_ids, 4),
+                _gptr(cutlass.Float32, flat_weights, 4),
+                _gptr(cutlass.Float4E2M1FN, packed_a),
+                _gptr(cutlass.Float8E4M3FN, scale_flat),
+                _gptr(cutlass.Uint8, packed_a),
+                _gptr(cutlass.Uint8, scale_flat),
+                _gptr(cutlass.Uint32, buffers[INTERMEDIATE]),
+                buffers["barrier_count"],
+                buffers["barrier_epoch"],
+                buffers["pair_head"],
+                buffers["producers_done"],
+                buffers["all_published"],
+                buffers["task_head"],
+                buffers["task_tail"],
+                _gptr(cutlass.Int32, buffers["task_ready"], 4),
+                _gptr(cutlass.Int32, buffers["task_expert"], 4),
+                _gptr(cutlass.Int32, buffers["task_m_tile"], 4),
+                _gptr(cutlass.Int32, buffers["task_slice_begin"], 4),
+                _gptr(cutlass.Int32, buffers["task_slice_count"], 4),
+                _gptr(cutlass.Int32, buffers["task_valid_rows"], 4),
+                _gptr(cutlass.Int32, buffers["tile_write_count"], 4),
+                self.w13_dummy,
+                _gptr(cutlass.Float8E4M3FN, self.sentinel),
+                self.w2_dummy,
+                _gptr(cutlass.Float8E4M3FN, self.sentinel),
+                _gptr(cutlass.Uint8, self.w13_scale_mx),
+                _gptr(cutlass.Uint8, self.w2_scale_mx),
+                _gptr(cutlass.Uint8, self.sentinel),
+                _gptr(cutlass.Uint8, self.sentinel),
+                _gptr(cutlass.Uint32, self.w13_stream),
+                _gptr(cutlass.Uint32, self.w13_sfb),
+                _gptr(cutlass.Uint32, self.w2_stream),
+                _gptr(cutlass.Uint32, self.w2_sfb),
+                buffers["row_counts"],
+                buffers["expert_write_rows"],
+                buffers["expert_tile_base"],
+                self.ones,
+                self.ones,
+                self.ones,
+                self.ones,
+                _gptr(cutlass.Float32, kernel_output),
+                _gptr(cutlass.Int32, buffers["token_map"], 4),
+                _gptr(cutlass.Float32, buffers["token_weights"], 4),
+                m,
+                m * self.topk,
+                m * self.topk,
+                layout.region("token_map").shape[0],
+                layout.region("task_ready").shape[0],
+                layout.region("tile_write_count").shape[0],
+                launch_mac,
+                kernel_reserve_sms,
+                mode_flags,
+                0,
+                0,
+                launch_stream,
+                _gptr(cutlass.Uint8, self.zero_lut),
+                _gptr(cutlass.Float16, self.scale_component_packed),
+                expert_rate_ptr=_gptr(cutlass.Int32, self.expert_rate, 4),
+                w13_expert_base_ptr=_gptr(
+                    cutlass.Int64, self.w13_expert_base_upload, 8
+                ),
+                w2_expert_base_ptr=_gptr(cutlass.Int64, self.w2_expert_base, 8),
+                final_output_ptr=_gptr(cutlass.BFloat16, packed_a),
+                **(
+                    {"rp2_stride": int(spec.rp2_stride)}
+                    if (spec.p8_input_rowpack and small_m)
+                    else {}
+                ),
+            )
         return kernel_output, bool(arm.fp16_route_output)
 
     def _workspace(self, scratch, layout):
@@ -2034,12 +2057,13 @@ class P8NativeTPMoE:
                 clear_start = layout.region(INTERMEDIATE).offset
             else:
                 clear_start = 0
-            for offset, nbytes in p8_clear_spans(
-                layout,
-                start=clear_start,
-                skip=(ROUTE_OUTPUT,) if self.deterministic_output else (),
-            ):
-                arena.narrow(0, offset, nbytes).zero_()
+            with cuda_device_context(self.device):
+                for offset, nbytes in p8_clear_spans(
+                    layout,
+                    start=clear_start,
+                    skip=(ROUTE_OUTPUT,) if self.deterministic_output else (),
+                ):
+                    arena.narrow(0, offset, nbytes).zero_()
         buffers = {name: layout.view(arena, name) for name in layout.names()}
         packed_a = buffers["packed_a"]
         scale_flat = buffers["scale_flat"]
@@ -2094,111 +2118,125 @@ class P8NativeTPMoE:
                     f"P8 native launch requires contiguous {_expected_dtype} {_tbl_name} on "
                     f"{self.device}; got {_tbl.dtype} on {_tbl.device}"
                 )
-        launch_stream = current_cuda_stream()
-        require_dynamic_min_compute_sms(
-            arm.compiled,
-            max_active_clusters=launch_mac,
-            reserve_sms=0,
-            device=self.device,
-            stream=launch_stream,
-            owner="P8DynamicKernelBackend",
-            uses_cooperative_frontend=arm.uses_cooperative_frontend,
-            ctas_per_sm=1,
-            external_materialized_fc1=arm.external_materialized_fc1,
-        )
-        arm.compiled(
-            _gptr(cutlass.BFloat16, x),
-            _gptr(cutlass.Int32, flat_ids, 4),
-            _gptr(cutlass.Float32, flat_weights, 4),
-            _gptr(cutlass.Float4E2M1FN, packed_a),
-            _gptr(cutlass.Float8E4M3FN, scale_flat),
-            _gptr(cutlass.Uint8, packed_a),
-            _gptr(cutlass.Uint8, scale_flat),
-            _gptr(cutlass.Uint32, intermediate_u32),
-            barrier_count,
-            barrier_epoch,
-            pair_head,
-            producers_done,
-            all_published,
-            task_head,
-            task_tail,
-            _gptr(cutlass.Int32, task_ready, 4),
-            _gptr(cutlass.Int32, task_expert, 4),
-            _gptr(cutlass.Int32, task_m_tile, 4),
-            _gptr(cutlass.Int32, task_slice_begin, 4),
-            _gptr(cutlass.Int32, task_slice_count, 4),
-            _gptr(cutlass.Int32, task_valid_rows, 4),
-            _gptr(cutlass.Int32, tile_write_count, 4),
-            self.w13_dummy,
-            _gptr(cutlass.Float8E4M3FN, self.sentinel),
-            self.w2_dummy,
-            _gptr(cutlass.Float8E4M3FN, self.sentinel),
-            _gptr(cutlass.Uint8, self.w13_scale_mx),
-            _gptr(cutlass.Uint8, self.w2_scale_mx),
-            _gptr(cutlass.Uint8, self.sentinel),
-            _gptr(cutlass.Uint8, self.sentinel),
-            _gptr(cutlass.Uint32, self.w13_stream),
-            _gptr(cutlass.Uint32, self.w13_sfb),
-            _gptr(cutlass.Uint32, self.w2_stream),
-            _gptr(cutlass.Uint32, self.w2_sfb),
-            row_counts,
-            expert_write_rows,
-            expert_tile_base,
-            self.ones,
-            self.ones,
-            self.ones,
-            self.ones,
-            _gptr(
-                cutlass.Float32 if self.full_coupled else cutlass.BFloat16,
-                kernel_output,
-            ),
-            _gptr(cutlass.Int32, token_map, 4),
-            _gptr(cutlass.Float32, token_weights, 4),
-            m,
-            m * self.topk,
-            m * self.topk if self.deterministic_output else m,
-            # Padded rows, task capacity and physical tiles: the arena's
-            # extents, so a launch can never address outside its own regions.
-            layout.region("token_map").shape[0],
-            layout.region("task_ready").shape[0],
-            layout.region("tile_write_count").shape[0],
-            launch_mac,
-            0,
-            int(bool(skip_zero_scatter)),
-            0,
-            0,
-            launch_stream,
-            _gptr(cutlass.Uint8, self.zero_lut),
-            _gptr(cutlass.Float16, self.scale_component_packed),
-            expert_rate_ptr=_gptr(cutlass.Int32, self.expert_rate, 4),
-            w13_expert_base_ptr=_gptr(cutlass.Int64, self.w13_expert_base_upload, 8),
-            w2_expert_base_ptr=_gptr(cutlass.Int64, self.w2_expert_base, 8),
-            final_output_ptr=_gptr(cutlass.BFloat16, output),
-        )
-        if self.deterministic_output:
-            if self.full_coupled:
-                if not arm.fp16_route_output:
-                    reducer = self._compile_full_coupled_reducer(
-                        accumulate_output=bool(skip_zero_scatter)
+        # effective_cooperative_sms already subtracted reserve_sms from launch_mac;
+        # pass -1 into the kernel when reserve_sms > 0 so external_materialized_fc1
+        # does not apply its -8 fallback on top, while forwarding the true reserve_sms
+        # floor into require_min_compute_sms.
+        kernel_reserve_sms = -1 if reserve_sms > 0 else 0
+        with cuda_device_context(self.device):
+            launch_stream = current_cuda_stream()
+            require_dynamic_min_compute_sms(
+                arm.compiled,
+                max_active_clusters=launch_mac,
+                reserve_sms=kernel_reserve_sms,
+                reserved_sms=reserve_sms,
+                device=self.device,
+                stream=launch_stream,
+                owner="P8DynamicKernelBackend",
+                uses_cooperative_frontend=arm.uses_cooperative_frontend,
+                ctas_per_sm=1,
+                external_materialized_fc1=arm.external_materialized_fc1,
+            )
+            arm.compiled(
+                _gptr(cutlass.BFloat16, x),
+                _gptr(cutlass.Int32, flat_ids, 4),
+                _gptr(cutlass.Float32, flat_weights, 4),
+                _gptr(cutlass.Float4E2M1FN, packed_a),
+                _gptr(cutlass.Float8E4M3FN, scale_flat),
+                _gptr(cutlass.Uint8, packed_a),
+                _gptr(cutlass.Uint8, scale_flat),
+                _gptr(cutlass.Uint32, intermediate_u32),
+                barrier_count,
+                barrier_epoch,
+                pair_head,
+                producers_done,
+                all_published,
+                task_head,
+                task_tail,
+                _gptr(cutlass.Int32, task_ready, 4),
+                _gptr(cutlass.Int32, task_expert, 4),
+                _gptr(cutlass.Int32, task_m_tile, 4),
+                _gptr(cutlass.Int32, task_slice_begin, 4),
+                _gptr(cutlass.Int32, task_slice_count, 4),
+                _gptr(cutlass.Int32, task_valid_rows, 4),
+                _gptr(cutlass.Int32, tile_write_count, 4),
+                self.w13_dummy,
+                _gptr(cutlass.Float8E4M3FN, self.sentinel),
+                self.w2_dummy,
+                _gptr(cutlass.Float8E4M3FN, self.sentinel),
+                _gptr(cutlass.Uint8, self.w13_scale_mx),
+                _gptr(cutlass.Uint8, self.w2_scale_mx),
+                _gptr(cutlass.Uint8, self.sentinel),
+                _gptr(cutlass.Uint8, self.sentinel),
+                _gptr(cutlass.Uint32, self.w13_stream),
+                _gptr(cutlass.Uint32, self.w13_sfb),
+                _gptr(cutlass.Uint32, self.w2_stream),
+                _gptr(cutlass.Uint32, self.w2_sfb),
+                row_counts,
+                expert_write_rows,
+                expert_tile_base,
+                self.ones,
+                self.ones,
+                self.ones,
+                self.ones,
+                _gptr(
+                    cutlass.Float32 if self.full_coupled else cutlass.BFloat16,
+                    kernel_output,
+                ),
+                _gptr(cutlass.Int32, token_map, 4),
+                _gptr(cutlass.Float32, token_weights, 4),
+                m,
+                m * self.topk,
+                m * self.topk if self.deterministic_output else m,
+                # Padded rows, task capacity and physical tiles: the arena's
+                # extents, so a launch can never address outside its own regions.
+                layout.region("token_map").shape[0],
+                layout.region("task_ready").shape[0],
+                layout.region("tile_write_count").shape[0],
+                launch_mac,
+                kernel_reserve_sms,
+                int(bool(skip_zero_scatter)),
+                0,
+                0,
+                launch_stream,
+                _gptr(cutlass.Uint8, self.zero_lut),
+                _gptr(cutlass.Float16, self.scale_component_packed),
+                expert_rate_ptr=_gptr(cutlass.Int32, self.expert_rate, 4),
+                w13_expert_base_ptr=_gptr(
+                    cutlass.Int64, self.w13_expert_base_upload, 8
+                ),
+                w2_expert_base_ptr=_gptr(cutlass.Int64, self.w2_expert_base, 8),
+                final_output_ptr=_gptr(cutlass.BFloat16, output),
+                **(
+                    {"rp2_stride": int(spec.rp2_stride)}
+                    if (spec.p8_input_rowpack and small_m)
+                    else {}
+                ),
+            )
+            if self.deterministic_output:
+                if self.full_coupled:
+                    if not arm.fp16_route_output:
+                        reducer = self._compile_full_coupled_reducer(
+                            accumulate_output=bool(skip_zero_scatter)
+                        )
+                        reducer(
+                            _gptr(cutlass.Float32, kernel_output),
+                            _gptr(cutlass.Float32, flat_weights, 4),
+                            _gptr(cutlass.Int32, flat_ids, 4),
+                            _gptr(cutlass.BFloat16, output),
+                            m,
+                            launch_stream,
+                        )
+                else:
+                    _launch_dynamic_topk_sum(
+                        route_output=kernel_output,
+                        output=output,
+                        m=m,
+                        num_topk=self.topk,
+                        k=self.hidden,
+                        route_expert_ids=flat_ids,
+                        stream=launch_stream,
                     )
-                    reducer(
-                        _gptr(cutlass.Float32, kernel_output),
-                        _gptr(cutlass.Float32, flat_weights, 4),
-                        _gptr(cutlass.Int32, flat_ids, 4),
-                        _gptr(cutlass.BFloat16, output),
-                        m,
-                        current_cuda_stream(),
-                    )
-            else:
-                _launch_dynamic_topk_sum(
-                    route_output=kernel_output,
-                    output=output,
-                    m=m,
-                    num_topk=self.topk,
-                    k=self.hidden,
-                    route_expert_ids=flat_ids,
-                    stream=current_cuda_stream(),
-                )
         if self.debug_capture:
             self.debug_tensors = {
                 "packed_a": packed_a,

@@ -26,6 +26,7 @@ __all__ = [
     "P8ProgramSpec",
     "arm_capabilities",
     "arm_key",
+    "compile_launch_spec",
     "grouped_m32_uses_m16_1plane",
     "launch_spec",
     "p8_capacity_launch_rows",
@@ -285,6 +286,24 @@ def launch_spec(
     )
 
 
+def compile_launch_spec(
+    spec: P8ProgramSpec, config: P8LaunchConfig | None = None
+) -> P8ProgramSpec:
+    """Return the compile-canonical ``P8ProgramSpec`` for ``config``.
+
+    ``rp2_stride`` is passed as a runtime ``Int32`` scalar to the direct RP2
+    kernels, so distinct legal ``rp2_stride`` values share identical compiled
+    cubins. Canonicalize ``rp2_stride`` to a capacity-independent upper bound
+    exceeding ``P8_MAX_DIRECT_TOKENS * topk`` so ``CompileJob`` keys
+    deduplicate across ``rp2_stride`` candidates while ``select_arm``
+    validation stays satisfied for every legal direct capacity.
+    """
+
+    resolved = launch_spec(spec, config)
+    canonical_stride = default_rp2_stride(P8_MAX_DIRECT_TOKENS * int(resolved.topk))
+    return replace(resolved, rp2_stride=canonical_stride)
+
+
 def validate_direct_arm_request(
     *,
     rows: int,
@@ -452,10 +471,10 @@ def arm_key(
     """The identity of one compiled arm: what it is and its row geometry.
 
     The direct arm is one fixed-capacity arm: every enabled call uses one
-    direct-row geometry and one residual-carrier stride, and its FC1 schedule
-    is part of its identity. The grouped arm's program does not read the
-    small-M schedule, so those axes are zero there and one program serves every
-    launch-axis value.
+    direct-row geometry and its FC1 schedule is part of its identity, while
+    its residual-carrier stride is a runtime launch argument (slot 3 is 0).
+    The grouped arm's program does not read the small-M schedule, so those axes
+    are zero there and one program serves every launch-axis value.
     """
 
     selected_m = 1 if expected_m is None else int(expected_m)
@@ -498,14 +517,14 @@ def arm_key(
             0,
         )
     tile_m = spec.rp2_direct_tile_m or select_tile(1)[0]
-    # Fixed rather than per-token-count: the RP2 carrier pairs each direct
-    # row with a residual row a constant distance away, so one compiled arm
-    # serves every enabled row count.
+    # Fixed rather than per-token-count or per-rp2_stride: the direct RP2
+    # kernels take rp2_stride as a runtime Int32 argument, so one compiled arm
+    # serves every enabled row count and legal carrier stride.
     return (
         materialized,
         True,
         tile_m,
-        spec.rp2_stride,
+        0,
         spec.fc1_pipeline_stages,
         spec.fc1_warps,
     )
@@ -598,10 +617,9 @@ def p8_scratch_layout_for(spec: P8ProgramSpec, rows: int):
         grouped_scales=bool(spec.full_coupled and materialized and not small_m),
         deterministic_output=spec.deterministic_output,
         coupled=spec.full_coupled,
-        # Only the direct arm's RP2 prologue stages a residual carrier, and the
-        # arm carries the stride whether or not the launch configuration names
-        # it (``arm_key`` substitutes the serving one).
-        rp2_stride=key[3] if small_m and spec.p8_input_rowpack else 0,
+        # Only the direct arm's RP2 prologue stages a residual carrier; size
+        # the arena from the live launch spec's runtime rp2_stride.
+        rp2_stride=int(spec.rp2_stride) if small_m and spec.p8_input_rowpack else 0,
         fp16_route_output=fp16_route,
     )
 

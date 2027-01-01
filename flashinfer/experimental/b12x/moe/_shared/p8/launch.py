@@ -1,7 +1,8 @@
 """The launch configuration one P8 call runs with.
 
-The kernels accept their tile, residual-carrier stride, FC1 pipeline depth and
-warp count as parameters, and the resident-grid cap as a launch argument. One
+The kernels accept their tile, FC1 pipeline depth and warp count as
+compile-time parameters, and their residual-carrier stride and resident-grid
+cap as runtime launch arguments. One
 ``P8LaunchConfig`` fixes all of them, so a plan can race whole configurations
 the way it races the other b12x components' knobs, and the state that
 materializes the winner carries it into every call and every captured replay.
@@ -38,10 +39,9 @@ COMPILE_AXES = (
     "grouped_tile_m",
     "fc1_pipeline_stages",
     "fc1_warps",
-    "rp2_stride",
 )
 #: Axes read only at launch, so racing them compiles nothing new.
-RUNTIME_AXES = ("mac",)
+RUNTIME_AXES = ("rp2_stride", "mac")
 P8_LAUNCH_AXES = ("backend",) + COMPILE_AXES + RUNTIME_AXES
 _INT_AXES = tuple(name for name in P8_LAUNCH_AXES[1:] if name != "arm")
 

@@ -34,6 +34,7 @@ import torch
 # -- ABI-16 control-page and layout constants (matching abi.rs) ----------------
 
 ROCE_ABI_VERSION_16 = 16
+HUB_SPOKE_COMPILE_VERSION = 2
 ROCE_CTRL_BYTES = 8192
 ROCE_FLAG_STRIDE = 128
 ROCE_SLOTS = 2
@@ -1637,7 +1638,9 @@ def _build_cute_launch_classes():
                     last = Int32(gdim) == Int32(1)
                     if Int32(gdim) != Int32(1):
                         prior = atomic_add_relaxed_gpu_u32(stage_counter_ptr, Uint32(1))
-                        last = (prior + Uint32(1)) % Uint32(gdim) == Uint32(0)
+                        last = (prior + Uint32(1)) == Uint32(gdim)
+                        if last:
+                            st_release_gpu_u32(stage_counter_ptr, Uint32(0))
                     if last:
                         st_relaxed_sys_u32(
                             ctrl_base + Int64(CTRL16_HUB_RANK), Uint32(0)
@@ -1939,13 +1942,23 @@ def _build_cute_launch_classes():
                         st_global_u32(topk_weights_out_addr + off, w_w)
                         tidx_i += stride
 
+                max_topk = max_tokens * topk
+                mask_i = t_live * topk + index
+                while mask_i < max_topk:
+                    off = Int64(mask_i) * Int64(4)
+                    st_global_u32(topk_ids_out_addr + off, Uint32(0xFFFFFFFF))
+                    st_global_u32(topk_weights_out_addr + off, Uint32(0))
+                    mask_i += stride
+
                 fence_sc_gpu()
                 cute.arch.sync_threads()
                 if Int32(tidx) == Int32(0):
                     last = Int32(gdim) == Int32(1)
                     if Int32(gdim) != Int32(1):
                         prior = atomic_add_relaxed_gpu_u32(tail_counter_ptr, Uint32(1))
-                        last = (prior + Uint32(1)) % Uint32(gdim) == Uint32(0)
+                        last = (prior + Uint32(1)) == Uint32(gdim)
+                        if last:
+                            st_release_gpu_u32(tail_counter_ptr, Uint32(0))
                     if last:
                         fence_sc_sys()
                         st_release_sys_u64(
@@ -2130,7 +2143,9 @@ def _build_cute_launch_classes():
                     last = Int32(gdim) == Int32(1)
                     if Int32(gdim) != Int32(1):
                         prior = atomic_add_relaxed_gpu_u32(stage_counter_ptr, Uint32(1))
-                        last = (prior + Uint32(1)) % Uint32(gdim) == Uint32(0)
+                        last = (prior + Uint32(1)) == Uint32(gdim)
+                        if last:
+                            st_release_gpu_u32(stage_counter_ptr, Uint32(0))
                     if last:
                         st_relaxed_sys_u32(ctrl_base + Int64(CTRL16_HUB_RANK), Uint32(0))
                         st_relaxed_sys_u64(
@@ -2261,6 +2276,7 @@ def _build_cute_launch_classes():
         def __call__(
             self,
             out_addr: Int64,
+            addend_addr: Int64,
             max_tokens: Int32,
             bucket_tokens: Int32,
             hidden_dim: Int32,
@@ -2280,6 +2296,7 @@ def _build_cute_launch_classes():
         ) -> None:
             self.kernel(
                 out_addr,
+                addend_addr,
                 max_tokens,
                 bucket_tokens,
                 hidden_dim,
@@ -2305,6 +2322,7 @@ def _build_cute_launch_classes():
         def kernel(
             self,
             out_addr: Int64,
+            addend_addr: Int64,
             max_tokens: Int32,
             bucket_tokens: Int32,
             hidden_dim: Int32,
@@ -2399,6 +2417,12 @@ def _build_cute_launch_classes():
                                     else:
                                         acc[w * 2] = acc[w * 2] + lo
                                         acc[w * 2 + 1] = acc[w * 2 + 1] + hi
+                            if addend_addr != Int64(0):
+                                add_words = ld_global_v4_u32(addend_addr + off)
+                                for w in cutlass.range_constexpr(4):
+                                    alo, ahi = unpack_bf16x2(add_words[w])
+                                    acc[w * 2] = acc[w * 2] + alo
+                                    acc[w * 2 + 1] = acc[w * 2 + 1] + ahi
                             packed = cute.make_rmem_tensor((4,), cutlass.Uint32)
                             for w in cutlass.range_constexpr(4):
                                 packed[w] = pack_f32x2_to_bf16x2(acc[w * 2], acc[w * 2 + 1])
@@ -2442,21 +2466,52 @@ def _build_cute_launch_classes():
                                     scale2 = _ue8m0_to_scale((packed_s2 >> scale_shift) & Uint32(0xFF))
                                     a0, a1, a2, a3 = unpack_e4m3x4_to_f32x4(q1[0])
                                     c0, c1, c2, c3 = unpack_e4m3x4_to_f32x4(q2[0])
-                                    b0 = pack_f32x2_to_bf16x2(a0 * scale1 + c0 * scale2, a1 * scale1 + c1 * scale2)
-                                    b1 = pack_f32x2_to_bf16x2(a2 * scale1 + c2 * scale2, a3 * scale1 + c3 * scale2)
+                                    v0 = a0 * scale1 + c0 * scale2
+                                    v1 = a1 * scale1 + c1 * scale2
+                                    v2 = a2 * scale1 + c2 * scale2
+                                    v3 = a3 * scale1 + c3 * scale2
                                     a4, a5, a6, a7 = unpack_e4m3x4_to_f32x4(q1[1])
                                     c4, c5, c6, c7 = unpack_e4m3x4_to_f32x4(q2[1])
-                                    b2 = pack_f32x2_to_bf16x2(a4 * scale1 + c4 * scale2, a5 * scale1 + c5 * scale2)
-                                    b3 = pack_f32x2_to_bf16x2(a6 * scale1 + c6 * scale2, a7 * scale1 + c7 * scale2)
-                                    st_global_v4_u32(out_addr + elem_off * Int64(2), b0, b1, b2, b3)
+                                    v4 = a4 * scale1 + c4 * scale2
+                                    v5 = a5 * scale1 + c5 * scale2
+                                    v6 = a6 * scale1 + c6 * scale2
+                                    v7 = a7 * scale1 + c7 * scale2
                                     a8, a9, a10, a11 = unpack_e4m3x4_to_f32x4(q1[2])
                                     c8, c9, c10, c11 = unpack_e4m3x4_to_f32x4(q2[2])
-                                    b4 = pack_f32x2_to_bf16x2(a8 * scale1 + c8 * scale2, a9 * scale1 + c9 * scale2)
-                                    b5 = pack_f32x2_to_bf16x2(a10 * scale1 + c10 * scale2, a11 * scale1 + c11 * scale2)
+                                    v8 = a8 * scale1 + c8 * scale2
+                                    v9 = a9 * scale1 + c9 * scale2
+                                    v10 = a10 * scale1 + c10 * scale2
+                                    v11 = a11 * scale1 + c11 * scale2
                                     a12, a13, a14, a15 = unpack_e4m3x4_to_f32x4(q1[3])
                                     c12, c13, c14, c15 = unpack_e4m3x4_to_f32x4(q2[3])
-                                    b6 = pack_f32x2_to_bf16x2(a12 * scale1 + c12 * scale2, a13 * scale1 + c13 * scale2)
-                                    b7 = pack_f32x2_to_bf16x2(a14 * scale1 + c14 * scale2, a15 * scale1 + c15 * scale2)
+                                    v12 = a12 * scale1 + c12 * scale2
+                                    v13 = a13 * scale1 + c13 * scale2
+                                    v14 = a14 * scale1 + c14 * scale2
+                                    v15 = a15 * scale1 + c15 * scale2
+                                    if addend_addr != Int64(0):
+                                        aw0 = ld_global_v4_u32(addend_addr + elem_off * Int64(2))
+                                        aw1 = ld_global_v4_u32(addend_addr + elem_off * Int64(2) + Int64(16))
+                                        l0, h0 = unpack_bf16x2(aw0[0])
+                                        l1, h1 = unpack_bf16x2(aw0[1])
+                                        l2, h2 = unpack_bf16x2(aw0[2])
+                                        l3, h3 = unpack_bf16x2(aw0[3])
+                                        l4, h4 = unpack_bf16x2(aw1[0])
+                                        l5, h5 = unpack_bf16x2(aw1[1])
+                                        l6, h6 = unpack_bf16x2(aw1[2])
+                                        l7, h7 = unpack_bf16x2(aw1[3])
+                                        v0 += l0; v1 += h0; v2 += l1; v3 += h1
+                                        v4 += l2; v5 += h2; v6 += l3; v7 += h3
+                                        v8 += l4; v9 += h4; v10 += l5; v11 += h5
+                                        v12 += l6; v13 += h6; v14 += l7; v15 += h7
+                                    b0 = pack_f32x2_to_bf16x2(v0, v1)
+                                    b1 = pack_f32x2_to_bf16x2(v2, v3)
+                                    b2 = pack_f32x2_to_bf16x2(v4, v5)
+                                    b3 = pack_f32x2_to_bf16x2(v6, v7)
+                                    st_global_v4_u32(out_addr + elem_off * Int64(2), b0, b1, b2, b3)
+                                    b4 = pack_f32x2_to_bf16x2(v8, v9)
+                                    b5 = pack_f32x2_to_bf16x2(v10, v11)
+                                    b6 = pack_f32x2_to_bf16x2(v12, v13)
+                                    b7 = pack_f32x2_to_bf16x2(v14, v15)
                                     st_global_v4_u32(out_addr + elem_off * Int64(2) + Int64(16), b4, b5, b6, b7)
                                 else:
                                     acc = cute.make_rmem_tensor((16,), cutlass.Float32)
@@ -2509,6 +2564,16 @@ def _build_cute_launch_classes():
                                             acc[13] = acc[13] + f13 * scale
                                             acc[14] = acc[14] + f14 * scale
                                             acc[15] = acc[15] + f15 * scale
+                                    if addend_addr != Int64(0):
+                                        aw0 = ld_global_v4_u32(addend_addr + elem_off * Int64(2))
+                                        aw1 = ld_global_v4_u32(addend_addr + elem_off * Int64(2) + Int64(16))
+                                        for w in cutlass.range_constexpr(4):
+                                            alo, ahi = unpack_bf16x2(aw0[w])
+                                            acc[w * 2] = acc[w * 2] + alo
+                                            acc[w * 2 + 1] = acc[w * 2 + 1] + ahi
+                                            blo, bhi = unpack_bf16x2(aw1[w])
+                                            acc[8 + w * 2] = acc[8 + w * 2] + blo
+                                            acc[8 + w * 2 + 1] = acc[8 + w * 2 + 1] + bhi
                                     b0 = pack_f32x2_to_bf16x2(acc[0], acc[1])
                                     b1 = pack_f32x2_to_bf16x2(acc[2], acc[3])
                                     b2 = pack_f32x2_to_bf16x2(acc[4], acc[5])
@@ -2582,6 +2647,16 @@ def _build_cute_launch_classes():
                                             acc[14] = acc[14] + f14 * scale
                                             acc[15] = acc[15] + f15 * scale
                                 if gidx < total_groups:
+                                    if addend_addr != Int64(0):
+                                        aw0 = ld_global_v4_u32(addend_addr + elem_off * Int64(2))
+                                        aw1 = ld_global_v4_u32(addend_addr + elem_off * Int64(2) + Int64(16))
+                                        for w in cutlass.range_constexpr(4):
+                                            alo, ahi = unpack_bf16x2(aw0[w])
+                                            acc[w * 2] = acc[w * 2] + alo
+                                            acc[w * 2 + 1] = acc[w * 2 + 1] + ahi
+                                            blo, bhi = unpack_bf16x2(aw1[w])
+                                            acc[8 + w * 2] = acc[8 + w * 2] + blo
+                                            acc[8 + w * 2 + 1] = acc[8 + w * 2 + 1] + bhi
                                     b0 = pack_f32x2_to_bf16x2(acc[0], acc[1])
                                     b1 = pack_f32x2_to_bf16x2(acc[2], acc[3])
                                     b2 = pack_f32x2_to_bf16x2(acc[4], acc[5])
@@ -2594,20 +2669,25 @@ def _build_cute_launch_classes():
                                     st_global_v4_u32(out_addr + elem_off * Int64(2) + Int64(16), b4, b5, b6, b7)
                             warp_base_g += warp_stride * Int32(16)
 
-                # Zero-fill [t_live .. bucket_tokens)
+                # Zero-fill (or copy addend) for [t_live .. bucket_tokens)
                 if bucket_tokens > t_live:
                     row_bytes = Int64(hidden_dim) * Int64(2)
                     zero_start = (Int64(t_live) * row_bytes) // Int64(PACK_BYTES)
                     zero_end = (Int64(bucket_tokens) * row_bytes) // Int64(PACK_BYTES)
                     zidx = zero_start + Int64(index)
                     while zidx < zero_end:
-                        st_global_v4_u32(
-                            out_addr + zidx * Int64(PACK_BYTES),
-                            Uint32(0),
-                            Uint32(0),
-                            Uint32(0),
-                            Uint32(0),
-                        )
+                        z_off = zidx * Int64(PACK_BYTES)
+                        if addend_addr != Int64(0):
+                            aw = ld_global_v4_u32(addend_addr + z_off)
+                            st_global_v4_u32(out_addr + z_off, aw[0], aw[1], aw[2], aw[3])
+                        else:
+                            st_global_v4_u32(
+                                out_addr + z_off,
+                                Uint32(0),
+                                Uint32(0),
+                                Uint32(0),
+                                Uint32(0),
+                            )
                         zidx += Int64(stride)
 
                 fence_sc_gpu()
@@ -2616,7 +2696,9 @@ def _build_cute_launch_classes():
                     last = Int32(gdim) == Int32(1)
                     if Int32(gdim) != Int32(1):
                         prior = atomic_add_relaxed_gpu_u32(tail_counter_ptr, Uint32(1))
-                        last = (prior + Uint32(1)) % Uint32(gdim) == Uint32(0)
+                        last = (prior + Uint32(1)) == Uint32(gdim)
+                        if last:
+                            st_release_gpu_u32(tail_counter_ptr, Uint32(0))
                     if last:
                         fence_sc_sys()
                         st_release_sys_u64(ctrl_base + Int64(CTRL15_CREDIT), seq)
@@ -2744,7 +2826,15 @@ def get_hub_spoke_launchers(
     require_min_compute_sms = c["require_min_compute_sms"]
 
     role = "hub" if int(rank) == 0 else "peer"
-    cache_key = (role, int(world_size), int(rank), int(hca_count), int(threads), str(wire_dtype))
+    cache_key = (
+        role,
+        int(world_size),
+        int(rank),
+        int(hca_count),
+        int(threads),
+        str(wire_dtype),
+        HUB_SPOKE_COMPILE_VERSION,
+    )
     stream = current_cuda_stream()
 
     def _compile(tag: str, launch_obj, *sample_args):
@@ -2794,12 +2884,12 @@ def get_hub_spoke_launchers(
         gr_single_raw = _compile(
             "hub_gather_single",
             HubGatherReduceLaunch(world_size, hca_count, threads, wire_dtype, True),
-            16, 1, 1, 512, 16, 16, 16, 4096, 16, 16, 16, 16, 16, 1, 0, 1,
+            16, 0, 1, 1, 512, 16, 16, 16, 4096, 16, 16, 16, 16, 16, 1, 0, 1,
         )
         gr_multi_raw = _compile(
             "hub_gather_multi",
             HubGatherReduceLaunch(world_size, hca_count, threads, wire_dtype, False),
-            16, 1, 1, 512, 16, 16, 16, 4096, 16, 16, 16, 16, 16, 1, 0, 2,
+            16, 0, 1, 1, 512, 16, 16, 16, 4096, 16, 16, 16, 16, 16, 1, 0, 2,
         )
         bundle = HubSpokeLaunchers(
             role=role,
@@ -2876,6 +2966,7 @@ __all__ = [
     "ERROR_KIND_PROXY_ABORT",
     "ERROR_KIND_TIMEOUT",
     "FP8_GROUP_SIZE",
+    "HUB_SPOKE_COMPILE_VERSION",
     "HubSpokeLaunchers",
     "KIND_HUB_SPOKE_GATHER",
     "KIND_HUB_SPOKE_SCATTER",

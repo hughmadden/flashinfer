@@ -487,6 +487,7 @@ class P8DecodePrologueRP2Kernel:
         stream: cuda.CUstream,
         *,
         skip_input_prep: cutlass.Int32 | None = None,
+        rp2_stride: cutlass.Int32 | None = None,
     ):
         num_tokens = Int32(a_input.shape[0])
         h512_per_row = Int32(a_input.shape[1]) >> Int32(9)
@@ -494,6 +495,11 @@ class P8DecodePrologueRP2Kernel:
         if cutlass.const_expr(skip_input_prep is not None):
             if skip_input_prep != Int32(0):
                 grid_x = Int32(1)
+        stride_arg = (
+            rp2_stride
+            if cutlass.const_expr(rp2_stride is not None)
+            else Int32(self.rp2_stride)
+        )
         self.kernel(
             a_input,
             topk_ids,
@@ -508,6 +514,7 @@ class P8DecodePrologueRP2Kernel:
             fc1_work_counter,
             fc2_work_counter,
             intermediate_tiles,
+            stride_arg,
         ).launch(
             grid=(grid_x, 1, 1),
             block=[self.threads_per_cta, 1, 1],
@@ -532,6 +539,7 @@ class P8DecodePrologueRP2Kernel:
         fc1_work_counter: cute.Tensor,
         fc2_work_counter: cute.Tensor,
         intermediate_tiles: cutlass.Int32,
+        rp2_stride: cutlass.Int32,
     ):
         tidx, _, _ = cute.arch.thread_idx()
         bidx, _, _ = cute.arch.block_idx()
@@ -566,7 +574,6 @@ class P8DecodePrologueRP2Kernel:
             mx_blocks_per_row = hidden_cols >> Int32(5)
             words_per_row = hidden_cols >> Int32(2)
             scale_words_per_row = mx_blocks_per_row >> Int32(2)
-            rp2_stride = Int32(self.rp2_stride)
             quarter = warp_idx
             warp_smem = smem_base + quarter * Int32(512)
             col = h512 * Int32(512) + quarter * Int32(128) + lane * Int32(4)
@@ -1950,6 +1957,7 @@ class P8DynamicKernelBackend(MoEDynamicKernelBackend):
         expert_rate: cute.Tensor | None = None,
         w13_expert_base: cute.Tensor | None = None,
         w2_expert_base: cute.Tensor | None = None,
+        rp2_stride: cutlass.Int32 | None = None,
     ):
         effective_mac = max_active_clusters
         if cutlass.const_expr(reserve_sms is not None):
@@ -2005,6 +2013,7 @@ class P8DynamicKernelBackend(MoEDynamicKernelBackend):
                 gate_tile_cnt,
                 stream,
                 skip_input_prep=skip_input_prep,
+                rp2_stride=rp2_stride,
             )
             self.materialized_phase1_kernel(
                 packed_a_storage,
@@ -2029,6 +2038,7 @@ class P8DynamicKernelBackend(MoEDynamicKernelBackend):
                 effective_mac,
                 stream,
                 work_counter=task_head,
+                rp2_stride=rp2_stride,
             )
             self.materialized_phase2_kernel(
                 intermediate_u32,
@@ -2304,6 +2314,7 @@ class P8DynamicKernelBackend(MoEDynamicKernelBackend):
                 expert_rate=expert_rate,
                 w13_expert_base=w13_expert_base,
                 w2_expert_base=w2_expert_base,
+                rp2_stride=rp2_stride,
             )
 
     @cute.jit
@@ -2319,6 +2330,7 @@ class P8DynamicKernelBackend(MoEDynamicKernelBackend):
         flat_stride: Int32,
         num_tokens: Int32,
         mx_blocks_per_row: Int32,
+        rp2_stride: cutlass.Int32 | None = None,
     ):
         """Materialize the exact H512*suh->H128 input for the M1 owners."""
 
@@ -2464,11 +2476,12 @@ class P8DynamicKernelBackend(MoEDynamicKernelBackend):
                         for rp2_e in cutlass.range_constexpr(32):
                             rp2_max = fmax_f32(rp2_max, fabs_f32(rp2_lo[rp2_e]))
                         rp2_payload, rp2_byte = quantize_block_fp8_mx(rp2_lo, rp2_max)
-                        rp2_blk = (
-                            m1_blk_idx
-                            + Int32(getattr(self, "p8_input_rowpack_stride", 16))
-                            * mx_blocks_per_row
+                        stride_val = (
+                            rp2_stride
+                            if cutlass.const_expr(rp2_stride is not None)
+                            else Int32(getattr(self, "p8_input_rowpack_stride", 16))
                         )
+                        rp2_blk = m1_blk_idx + stride_val * mx_blocks_per_row
                         for rp2_pair in cutlass.range_constexpr(4):
                             rp2_packed = (
                                 Uint64(rp2_payload[rp2_pair * 2 + 1]) << Uint64(32)

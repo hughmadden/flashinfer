@@ -99,6 +99,7 @@ from b12x.moe._shared.p8.launch import (
 from b12x.moe._shared.p8.p8_coupled_scales import packed_boundary_views
 from b12x.moe._shared.p8.plan import (
     P8ProgramSpec,
+    compile_launch_spec,
     launch_spec,
     p8_capacity_scratch_nbytes,
     supports_grouped_m16_1plane,
@@ -599,7 +600,7 @@ class _P8Entry:
         return (
             CompileJob.create(
                 factory,
-                launch_spec(metadata, config),
+                compile_launch_spec(metadata, config),
                 int(tokens),
                 CompileJob.DEVICE_ORDINAL,
             ),
@@ -2173,7 +2174,7 @@ _P8_KNOBS = (
         binding=ParameterBinding.COMPILE,
     ),
     Knob(name="fc1_warps", values=(4,), binding=ParameterBinding.COMPILE),
-    Knob(name="rp2_stride", values=(192,), binding=ParameterBinding.COMPILE),
+    Knob(name="rp2_stride", values=(192,), binding=ParameterBinding.RUNTIME),
     Knob(name="mac", values=(0,), binding=ParameterBinding.RUNTIME),
 )
 
@@ -2855,7 +2856,7 @@ def plan_p8_execution(
             ordinal = device.ordinal
             programs = CompileJob.create(
                 factory,
-                launch_spec(spec, config),
+                compile_launch_spec(spec, config),
                 int(tokens),
                 CompileJob.DEVICE_ORDINAL if ordinal is None else int(ordinal),
             ).invoke()

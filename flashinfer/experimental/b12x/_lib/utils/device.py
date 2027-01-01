@@ -14,10 +14,9 @@
 
 """CUDA device capabilities and launch geometry."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import cuda.bindings.driver as cuda
 import cutlass
-import functools
 import os
 import sys
 import threading
@@ -29,6 +28,7 @@ _CAPTURE_MIN_COMPUTE_SMS_LOCAL = threading.local()
 _ACTIVE_SM_LIMIT_LOCK = threading.RLock()
 _ACTIVE_SM_LIMIT_STACKS: dict[int | None, list[int]] = {}
 _ACTIVE_SM_LIMIT_SNAPSHOT: dict[int | None, int] = {}
+_MAX_ACTIVE_CLUSTERS_CACHE: tuple[object | None, dict[int, int]] = (None, {})
 _TORCH_CURRENT_STREAM = torch.cuda.current_stream
 _TORCH_GET_DEVICE_PROPERTIES = torch.cuda.get_device_properties
 
@@ -957,10 +957,44 @@ def effective_cooperative_sms(
     return active_sms - reserve_sms
 
 
+def cuda_device_context(
+    device: torch.device | int | str | None,
+):
+    """Return ``torch.cuda.device(device)`` for CUDA devices when CUDA is available.
+
+    Returns ``nullcontext()`` when CUDA is unavailable or ``device`` is ``None``,
+    a boolean, a negative integer, or a non-CUDA device (including string names
+    such as ``"cpu"`` or ``"meta"``).
+    """
+    if device is None or isinstance(device, bool) or not torch.cuda.is_available():
+        return nullcontext()
+    if isinstance(device, int):
+        return torch.cuda.device(device) if device >= 0 else nullcontext()
+    dev = torch.device(device) if isinstance(device, str) else device
+    if isinstance(dev, torch.device) and dev.type == "cuda":
+        return torch.cuda.device(dev)
+    return nullcontext()
+
+
 @torch._dynamo.disable
-def current_cuda_stream() -> cuda.CUstream:
-    """Return the current Torch CUDA stream as a CUDA driver stream handle."""
-    return cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+def current_cuda_stream(
+    device: torch.device | int | str | None = None,
+) -> cuda.CUstream:
+    """Return the current Torch CUDA stream as a CUDA driver stream handle.
+
+    When ``device`` names a CUDA device (``torch.device``, non-negative integer
+    ordinal, or CUDA device string), resolves Torch's current stream on that
+    device instead of the ambient current CUDA device. ``None`` and non-CUDA
+    devices fall back to the ambient current stream.
+    """
+    if device is None or isinstance(device, bool):
+        return cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+    dev = torch.device(device) if isinstance(device, str) else device
+    if isinstance(dev, torch.device) and dev.type != "cuda":
+        return cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+    if isinstance(dev, int) and dev < 0:
+        return cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+    return cuda.CUstream(torch.cuda.current_stream(dev).cuda_stream)
 
 
 def cuda_stream_to_int(stream: object | None) -> int | None:
@@ -973,11 +1007,118 @@ def cuda_stream_to_int(stream: object | None) -> int | None:
     return int(stream)
 
 
-def cuda_stream_from_int_or_current(stream_int: int | None) -> cuda.CUstream:
+def cuda_stream_from_int_or_current(
+    stream_int: int | None,
+    device: torch.device | int | str | None = None,
+) -> cuda.CUstream:
     """Use a supplied raw CUDA stream handle, or fall back to Torch's current stream."""
     if stream_int is None:
-        return current_cuda_stream()
+        return current_cuda_stream(device)
     return cuda.CUstream(int(stream_int))
+
+
+def is_cuda_stream_capturing(
+    device: torch.device | int | str | None = None,
+    stream: object | None = None,
+) -> bool:
+    """Return whether ``device``'s current stream or ``stream`` is capturing a CUDA graph.
+
+    Scoping the capture query inside ``torch.cuda.device(device)`` avoids reading
+    another GPU's capture state in multi-device setups.  For real driver stream
+    handles (excluding small synthetic integer test stubs), also probes
+    ``cuStreamIsCapturing`` directly without switching Torch's active stream or
+    constructing ``ExternalStream``.
+    """
+    if device is None and isinstance(stream, torch.cuda.Stream):
+        dev: torch.device | None = stream.device
+    else:
+        dev = None if device is None else torch.device(device)
+    if dev is not None and dev.type != "cuda":
+        return False
+    if not torch.cuda.is_available():
+        return False
+
+    def _probe() -> bool:
+        if torch.cuda.is_current_stream_capturing():
+            return True
+        if stream is None:
+            return False
+        if not (
+            (isinstance(stream, (int, cuda.CUstream)) and not isinstance(stream, bool))
+            or getattr(stream, "cuda_stream", None) is not None
+        ):
+            return False
+        raw = cuda_stream_to_int(stream)
+        if raw is None:
+            return False
+        raw_int = int(raw)
+        # Skip small synthetic integer handles used by unit tests; permit real
+        # driver handles (>= 0x10000) and standard driver stream sentinels
+        # (0 default, 1 CU_STREAM_LEGACY, 2 CU_STREAM_PER_THREAD).
+        if raw_int not in (0, 1, _CU_STREAM_PER_THREAD) and raw_int < 0x10000:
+            return False
+        if not torch.cuda.is_initialized():
+            return False
+        try:
+            ctx_err, ctx = cuda.cuCtxGetCurrent()
+            if ctx_err != cuda.CUresult.CUDA_SUCCESS or ctx is None or int(ctx) == 0:
+                return False
+        except Exception:
+            return False
+        result, status = cuda.cuStreamIsCapturing(cuda.CUstream(raw_int))
+        if result == cuda.CUresult.CUDA_ERROR_STREAM_CAPTURE_IMPLICIT:
+            return True
+        return result == cuda.CUresult.CUDA_SUCCESS and int(status) != 0
+
+    if dev is not None:
+        with torch.cuda.device(dev):
+            return _probe()
+    return _probe()
+
+
+def record_stream_tensors(
+    tensors: tuple[torch.Tensor | None, ...] | list[torch.Tensor | None],
+    stream: object | None,
+    *,
+    device: torch.device | int | str | None = None,
+    caller_capturing: bool = False,
+    deduplicate_storage: bool = False,
+) -> None:
+    """Record ``tensors`` on ``stream`` unless the caller or target stream is capturing.
+
+    Does not skip when ``stream`` matches ``current_stream``: PyTorch's caching
+    allocator tracks each block's allocation stream and already no-ops in C++
+    when ``stream == block->stream``, whereas skipping on ``stream == current``
+    drops lifetime tracking for tensors allocated on another stream and launched
+    inside ``with torch.cuda.stream(side):``.
+    """
+    if stream is None or caller_capturing:
+        return
+    dev = None if device is None else torch.device(device)
+    if is_cuda_stream_capturing(dev, stream):
+        return
+    if isinstance(stream, int) and not isinstance(stream, bool):
+        if dev is None or dev.type != "cuda":
+            return
+        target_stream: object = (
+            torch.cuda.default_stream(dev)
+            if int(stream) == 0
+            else torch.cuda.ExternalStream(int(stream), device=dev)
+        )
+    else:
+        target_stream = stream
+    seen_storages: set[int] | None = set() if deduplicate_storage else None
+    for tensor in tensors:
+        if tensor is None:
+            continue
+        if seen_storages is not None:
+            if not tensor.is_cuda:
+                continue
+            storage_ptr = int(tensor.untyped_storage().data_ptr())
+            if storage_ptr in seen_storages:
+                continue
+            seen_storages.add(storage_ptr)
+        tensor.record_stream(target_stream)
 
 
 def zero_u32_async(
@@ -989,46 +1130,101 @@ def zero_u32_async(
     Uses ``cuMemsetD32Async`` directly so the memset captures cleanly into CUDA
     graphs and Helios native graph exports without launching a separate kernel.
     """
+    if tensor.device.type != "cuda":
+        raise ValueError(
+            f"zero_u32_async requires a CUDA tensor, got device {tensor.device}"
+        )
+    if tensor.element_size() != 4 or not tensor.is_contiguous():
+        raise ValueError("zero_u32_async requires a contiguous 32-bit tensor")
     nwords = int(tensor.numel())
     if nwords == 0:
         return
-    if tensor.element_size() != 4 or not tensor.is_contiguous():
-        raise ValueError("zero_u32_async requires a contiguous 32-bit tensor")
-    cu_stream = (
-        stream
-        if isinstance(stream, cuda.CUstream)
-        else cuda_stream_from_int_or_current(stream)
-    )
-    (err,) = cuda.cuMemsetD32Async(tensor.data_ptr(), 0, nwords, cu_stream)
+    with cuda_device_context(tensor.device):
+        cu_stream = (
+            stream
+            if isinstance(stream, cuda.CUstream)
+            else cuda_stream_from_int_or_current(stream, device=tensor.device)
+        )
+        (err,) = cuda.cuMemsetD32Async(tensor.data_ptr(), 0, nwords, cu_stream)
     if err != cuda.CUresult.CUDA_SUCCESS:
         raise RuntimeError(f"cuMemsetD32Async failed with {err}")
 
 
 def get_hardware_info() -> "cutlass.utils.HardwareInfo":
-    """Get cached HardwareInfo singleton.
-
-    HardwareInfo queries CUDA device capabilities, which can be expensive.
-    This function caches the singleton to avoid repeated queries.
-    """
+    """Reuse HardwareInfo while the current CUDA device is unchanged."""
     global _hardware_info_cache
-    if _hardware_info_cache is None:
-        _hardware_info_cache = cutlass.utils.HardwareInfo()
-    return _hardware_info_cache
+    ordinal = torch.cuda.current_device()
+    info = _hardware_info_cache
+    if info is None or info.device_id != ordinal:
+        info = cutlass.utils.HardwareInfo(device_id=ordinal)
+        _hardware_info_cache = info
+    return info
 
 
-@functools.cache
-def get_max_active_clusters(cluster_size: int) -> int:
-    """Get max active clusters for a given cluster size (cached).
+def _physical_max_active_clusters(cluster_size: int) -> int:
+    """Return the cached unpartitioned hardware max active clusters for ``cluster_size``."""
+    global _MAX_ACTIVE_CLUSTERS_CACHE
+    with _ACTIVE_SM_LIMIT_LOCK:
+        hw_info = get_hardware_info()
+        owner, cache = _MAX_ACTIVE_CLUSTERS_CACHE
+        if owner is not hw_info:
+            cache = {}
+            _MAX_ACTIVE_CLUSTERS_CACHE = (hw_info, cache)
+        clusters = cache.get(cluster_size)
+        if clusters is None:
+            clusters = int(hw_info.get_max_active_clusters(cluster_size))
+            cache[cluster_size] = clusters
+        return clusters
+
+
+@torch._dynamo.disable
+def get_max_active_clusters(
+    cluster_size: int,
+    device: torch.device | int | str | None = None,
+    *,
+    stream: object | None = None,
+) -> int:
+    """Get max active clusters for a given cluster size, respecting active SM caps.
 
     Args:
         cluster_size: Product of cluster_shape_mn dimensions.
+        device: Target CUDA device, defaulting to the current or offline device.
+        stream: Launch stream, defaulting to the target device's current stream.
 
     Returns:
-        Maximum number of active clusters supported by hardware.
+        Maximum number of active clusters bounded by hardware capability, any
+        active CUDA Green Context partition, and any :func:`limit_active_sm_count`
+        budget.
     """
+    if (
+        isinstance(cluster_size, bool)
+        or not isinstance(cluster_size, int)
+        or cluster_size <= 0
+    ):
+        raise ValueError(
+            f"cluster_size must be a positive integer, got {cluster_size!r}"
+        )
+    if device is None:
+        ordinal = _default_cuda_ordinal()
+        if ordinal is None:
+            _, ordinal = _normalize_cuda_device(None)
+    else:
+        dev, ordinal = _normalize_cuda_device(device)
+        if dev is None or dev.type != "cuda":
+            raise ValueError(f"expected a CUDA device, got {device!r}")
+        if ordinal is None:
+            ordinal = _default_cuda_ordinal()
     if cluster_size == 1:
-        # A one-CTA cluster is bounded exactly by the SM count. Avoid the
-        # CUTLASS occupancy probe, which requires a live CUDA context only to
-        # recover that same value.
-        return get_num_sm(torch.device("cuda"))
-    return get_hardware_info().get_max_active_clusters(cluster_size)
+        # A one-CTA cluster needs no CUTLASS occupancy probe or live CUDA context.
+        sm_device = (
+            torch.device("cuda", ordinal)
+            if ordinal is not None
+            else torch.device("cuda")
+        )
+        return clamp_sm_count(ordinal, get_num_sm(sm_device), stream=stream)
+    # CUTLASS probes occupancy in the current context. Cache only the raw result.
+    with torch.cuda.device(ordinal) if device is not None else nullcontext():
+        hw_clusters = _physical_max_active_clusters(cluster_size)
+    # Clamp in SM units before counting whole clusters that fit the partition.
+    hw_sms = hw_clusters * cluster_size
+    return clamp_sm_count(ordinal, hw_sms, stream=stream) // cluster_size

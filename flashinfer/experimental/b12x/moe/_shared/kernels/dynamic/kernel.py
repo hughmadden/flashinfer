@@ -267,6 +267,7 @@ def require_dynamic_min_compute_sms(
     *,
     max_active_clusters: int,
     reserve_sms: int | None = None,
+    reserved_sms: int | None = None,
     device=None,
     stream=None,
     owner: str = "MoEDynamicKernelBackend",
@@ -317,6 +318,7 @@ def require_dynamic_min_compute_sms(
         device=device,
         stream=stream,
         owner=owner,
+        reserve_sms=0 if reserved_sms is None else max(0, int(reserved_sms)),
     )
     return required_sms
 
@@ -2862,6 +2864,7 @@ class MoEDynamicKernelBackend:
         expert_rate: cute.Tensor | None = None,
         w13_expert_base: cute.Tensor | None = None,
         w2_expert_base: cute.Tensor | None = None,
+        rp2_stride: cutlass.Int32 | None = None,
         reserve_sms: cutlass.Int32 | None = None,
         skip_zero_scatter: cutlass.Int32 | None = None,
         a_row_stride_bytes: cutlass.Int32 | None = None,

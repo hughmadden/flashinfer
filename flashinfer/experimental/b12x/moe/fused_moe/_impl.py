@@ -16476,6 +16476,7 @@ class _DynamicMoEW4A8Launch:
         w13_expert_base_ptr: cute.Pointer | None = None,
         w2_expert_base_ptr: cute.Pointer | None = None,
         final_output_ptr: cute.Pointer | None = None,
+        rp2_stride: cutlass.Int32 | None = None,
     ):
         a_input = cute.make_tensor(
             a_ptr, layout=cute.make_layout((num_tokens, self._k), stride=(self._k, 1))
@@ -16799,6 +16800,7 @@ class _DynamicMoEW4A8Launch:
                 if cutlass.const_expr(w2_expert_base_ptr is not None)
                 else None
             ),
+            rp2_stride=rp2_stride,
         )
         if cutlass.const_expr(
             self._fp16_route_reducer is not None and final_output_ptr is not None

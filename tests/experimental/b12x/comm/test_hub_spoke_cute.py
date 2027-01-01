@@ -487,16 +487,16 @@ def test_plan_star_routes_matches_subnets_with_asymmetric_hca_order():
     from b12x.comm.roce.roce_hub_spoke import _plan_star_routes
 
     hub_eps = (
-        Endpoint("hca0", ipaddress.IPv4Interface("10.0.140.112/24"), "0000:c2:00", None, ()),
-        Endpoint("hca1", ipaddress.IPv4Interface("10.0.141.112/24"), "0000:c2:00", None, ()),
+        Endpoint("hca0", ipaddress.IPv4Interface("192.0.2.112/24"), "0000:c2:00", None, ()),
+        Endpoint("hca1", ipaddress.IPv4Interface("198.51.100.112/24"), "0000:c2:00", None, ()),
     )
     peer1_eps = (
-        Endpoint("p_b", ipaddress.IPv4Interface("10.0.141.1/24"), "0002:01:00", None, ()),
-        Endpoint("p_a", ipaddress.IPv4Interface("10.0.140.1/24"), "0000:01:00", None, ()),
+        Endpoint("p_b", ipaddress.IPv4Interface("198.51.100.1/24"), "0002:01:00", None, ()),
+        Endpoint("p_a", ipaddress.IPv4Interface("192.0.2.1/24"), "0000:01:00", None, ()),
     )
     peer2_eps = (
-        Endpoint("p_b", ipaddress.IPv4Interface("10.0.141.2/24"), "0002:01:00", None, ()),
-        Endpoint("p_a", ipaddress.IPv4Interface("10.0.140.2/24"), "0000:01:00", None, ()),
+        Endpoint("p_b", ipaddress.IPv4Interface("198.51.100.2/24"), "0002:01:00", None, ()),
+        Endpoint("p_a", ipaddress.IPv4Interface("192.0.2.2/24"), "0000:01:00", None, ()),
     )
     all_eps = (hub_eps, peer1_eps, peer2_eps)
     r0 = _plan_star_routes(all_eps, 0, 3, 2, hub_rank=0)
@@ -505,3 +505,68 @@ def test_plan_star_routes_matches_subnets_with_asymmetric_hca_order():
     assert r0[0] == [] and r0[1] == [(0, 1), (1, 0)] and r0[2] == [(0, 1), (1, 0)]
     assert r1 == [[(1, 0), (0, 1)], [], []]
     assert r2 == [[(1, 0), (0, 1)], [], []]
+
+
+def test_cross_cta_counters_reset_and_alternate_grids():
+    from pathlib import Path
+
+    from b12x.comm.roce import _hub_spoke_cute, _hub_spoke_p8_fused
+
+    assert _hub_spoke_cute.HUB_SPOKE_COMPILE_VERSION >= 2
+    assert _hub_spoke_p8_fused.P8_FUSED_WIRE_COMPILE_VERSION >= 4
+
+    cute_src = Path(_hub_spoke_cute.__file__).read_text(encoding="utf-8")
+    p8_src = Path(_hub_spoke_p8_fused.__file__).read_text(encoding="utf-8")
+    assert "% Uint32(gdim)" not in cute_src
+    assert "% Uint32(gd)" not in p8_src
+    assert cute_src.count("st_release_gpu_u32(") >= 4
+    assert p8_src.count("st_release_gpu_u32(") >= 2
+
+    hub_log: list[tuple] = []
+    hub = RoceHubSpokeRuntime(
+        None,
+        "cpu",
+        world_size=3,
+        rank=0,
+        hca_names=("hca-0", "hca-1"),
+        max_tokens=4096,
+        hidden_size=5120,
+        topk=6,
+        wire_dtype="fp8",
+        copy_blocks_schedule=((1, 16), (64, 32), (512, 64), (4096, 128)),
+        core_storage=_FakeCoreStorage(),
+        launcher_factory=lambda w, r, h, t, wd, d: _recording_launchers("hub", wd, t, hub_log),
+        proxy_factory=lambda **kw: _MockAbi16Proxy(**kw),
+    )
+    hub.prepare_hub_spoke(RoceHubSpokeConfig(wire_dtype="fp8", copy_threads=256, copy_blocks=16))
+    for bucket in (1, 16, 64, 512, 4096, 1):
+        h = torch.zeros((bucket, 5120), dtype=torch.bfloat16)
+        ids = torch.zeros((bucket, 6), dtype=torch.int32)
+        w = torch.zeros((bucket, 6), dtype=torch.float32)
+        hub.begin_scatter(h, ids, w)
+        hub.finish_gather(h, bucket_tokens=bucket)
+    scatter_grids = [entry[4]["grid_x"] for entry in hub_log if entry[0] == "hub_scatter_multi"]
+    gather_grids = [entry[4]["grid_x"] for entry in hub_log if entry[0] == "hub_gather_multi"]
+    assert scatter_grids == [16, 32, 32, 64, 128, 16]
+    assert gather_grids == [16, 32, 32, 64, 128, 16]
+
+    peer_log: list[tuple] = []
+    peer = RoceHubSpokeRuntime(
+        None,
+        "cpu",
+        world_size=3,
+        rank=1,
+        hca_names=("hca-0", "hca-1"),
+        max_tokens=4096,
+        hidden_size=5120,
+        topk=6,
+        wire_dtype="fp8",
+        core_storage=_FakeCoreStorage(),
+        launcher_factory=lambda w, r, h, t, wd, d: _recording_launchers("peer", wd, t, peer_log),
+        proxy_factory=lambda **kw: _MockAbi16Proxy(**kw),
+    )
+    peer.prepare_hub_spoke(RoceHubSpokeConfig(wire_dtype="fp8", copy_threads=256, copy_blocks=16))
+    p8_grids = [peer._resolve_p8_fused_grid(t, None) for t in (1, 4, 8, 16, 32, 16, 1)]
+    assert p8_grids == [10, 40, 80, 160, 192, 160, 10]
+    hub.close()
+    peer.close()

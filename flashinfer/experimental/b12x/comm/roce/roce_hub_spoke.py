@@ -152,6 +152,8 @@ class RoceHubSpokeRuntime:
     proxy_abi_version: int = ROCE_ABI_VERSION_16
     topology: str = "hub_spoke"
     hub_rank: int = 0
+    supports_gather_addend: bool = True
+    masks_invalid_routes: bool = True
 
     def __init__(
         self,
@@ -232,6 +234,7 @@ class RoceHubSpokeRuntime:
         self._closed = False
         self._proxy: Any = None
         self._launchers: HubSpokeLaunchers | None = None
+        self._p8_fused_launchers: Any = None
 
         self.hca_count = max(1, min(2, len(self.hca_names))) if self.hca_names else 1
         self.rail_count = self.hca_count
@@ -468,6 +471,199 @@ class RoceHubSpokeRuntime:
             )
         return self._launchers
 
+    def _ensure_p8_fused_launchers(self) -> Any:
+        if self.wire_dtype != "fp8":
+            raise RuntimeError(
+                f"fused P8 wire launchers require wire_dtype='fp8', got {self.wire_dtype!r}"
+            )
+        if self.rank == self.hub_rank:
+            raise RuntimeError("fused P8 wire launchers are for compute peers only")
+        if self._p8_fused_launchers is None:
+            from ._hub_spoke_p8_fused import get_p8_fused_launchers
+
+            with _device_context(self.device):
+                self._p8_fused_launchers = get_p8_fused_launchers(
+                    self.world_size,
+                    self.rank,
+                    self.hca_count,
+                    self.topk,
+                    self.device.index or 0,
+                )
+        return self._p8_fused_launchers
+
+    def _resolve_p8_fused_grid(self, token_limit: int, grid_x: int | None) -> int:
+        if grid_x is not None:
+            g = int(grid_x)
+            if g < 1:
+                raise ValueError(f"grid_x must be >= 1, got {grid_x}")
+            return g
+        blocks = max(1, int(token_limit) * max(1, self.hidden_size // 512))
+        return min(blocks, 192)
+
+    def peer_recv_p8_prepack(
+        self,
+        packed_a: torch.Tensor,
+        scale_flat: torch.Tensor,
+        gate_up_suh: torch.Tensor,
+        topk_ids_out: torch.Tensor,
+        topk_weights_out: torch.Tensor,
+        num_valid_tokens_out: torch.Tensor | None = None,
+        *,
+        input_mode: str = "rp2",
+        rp2_stride: int = 0,
+        layer_idx: int = 0,
+        max_tokens: int | None = None,
+        grid_x: int | None = None,
+        stream: object = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        """Peer-side fused FP8 receive -> P8 H512/suh/H128/MXFP8 prepack (zero BF16 round-trip)."""
+        del layer_idx
+        if input_mode not in ("rp2", "1plane"):
+            raise ValueError(f"input_mode must be 'rp2' or '1plane', got {input_mode!r}")
+        with self._lock:
+            self._assert_not_closed()
+            if self.rank == self.hub_rank:
+                raise RuntimeError(f"peer_recv_p8_prepack requires non-hub rank, got {self.rank}")
+            if self.wire_dtype != "fp8":
+                raise RuntimeError("peer_recv_p8_prepack requires wire_dtype='fp8'")
+            if topk_ids_out.dim() != 2 or topk_ids_out.dtype != torch.int32 or not topk_ids_out.is_contiguous():
+                raise ValueError("topk_ids_out must be a contiguous 2D int32 tensor")
+            if topk_weights_out.dim() != 2 or topk_weights_out.dtype != torch.float32 or not topk_weights_out.is_contiguous():
+                raise ValueError("topk_weights_out must be a contiguous 2D float32 tensor")
+            nv_out_addr = self._validate_num_valid(num_valid_tokens_out)
+            token_limit = (
+                self.max_tokens
+                if max_tokens is None
+                else min(int(max_tokens), int(topk_ids_out.shape[0]))
+            )
+            base_launchers = self._ensure_launchers()
+            fused = self._ensure_p8_fused_launchers()
+            cfg = self.selected_config
+            self._host_scatter_seq += 1
+
+            with _device_context(self.device), _resolve_stream_context(self.device, stream):
+                args = (
+                    int(packed_a.data_ptr()),
+                    int(scale_flat.data_ptr()),
+                    int(gate_up_suh.data_ptr()),
+                    int(rp2_stride),
+                    int(topk_ids_out.data_ptr()),
+                    int(topk_weights_out.data_ptr()),
+                    nv_out_addr,
+                    token_limit,
+                    self.hidden_size,
+                    self.topk,
+                    self._recv_base,
+                    self._flag_base,
+                    self._ctrl_base,
+                    self._slot_bytes,
+                    int(self._scatter_seq.data_ptr()),
+                    self._recv_tail_ctr_ptr,
+                    self._recv_failed_ptr,
+                    self._recv_tlive_ptr,
+                    self._poison_ptr,
+                    self.spin_limit,
+                    cfg.poll_backoff_ns,
+                )
+                gx = self._resolve_p8_fused_grid(token_limit, grid_x)
+                if gx == 1:
+                    fn = fused.peer_recv_p8_rp2_single if input_mode == "rp2" else fused.peer_recv_p8_1plane_single
+                    fn(*args)
+                else:
+                    base_launchers.peer_recv_wait(
+                        self._recv_base,
+                        self._flag_base,
+                        self._ctrl_base,
+                        self._slot_bytes,
+                        int(self._scatter_seq.data_ptr()),
+                        self._recv_failed_ptr,
+                        self._recv_tlive_ptr,
+                        nv_out_addr,
+                        self._poison_ptr,
+                        self.spin_limit,
+                        cfg.poll_backoff_ns,
+                    )
+                    fn = fused.peer_recv_p8_rp2_multi if input_mode == "rp2" else fused.peer_recv_p8_1plane_multi
+                    fn(*args, grid_x=gx)
+            return topk_ids_out, topk_weights_out, num_valid_tokens_out
+
+    def peer_gather_send_p8_coupled(
+        self,
+        route_output: torch.Tensor,
+        topk_ids: torch.Tensor,
+        topk_weights: torch.Tensor,
+        down_svh: torch.Tensor,
+        *,
+        fp16_route_output: bool = False,
+        num_experts: int,
+        num_valid_tokens: torch.Tensor | None = None,
+        layer_idx: int = 0,
+        max_tokens: int | None = None,
+        grid_x: int | None = None,
+        stream: object = None,
+    ) -> int:
+        """Peer-side fused P8 deterministic top-k/H512 reduction -> FP8 RoCE send."""
+        with self._lock:
+            self._assert_not_closed()
+            if self.rank == self.hub_rank:
+                raise RuntimeError(f"peer_gather_send_p8_coupled requires non-hub rank, got {self.rank}")
+            if self.wire_dtype != "fp8":
+                raise RuntimeError("peer_gather_send_p8_coupled requires wire_dtype='fp8'")
+            if topk_ids.dim() != 2 or topk_ids.dtype != torch.int32 or not topk_ids.is_contiguous():
+                raise ValueError("topk_ids must be a contiguous 2D int32 tensor")
+            if topk_weights.dim() != 2 or topk_weights.dtype != torch.float32 or not topk_weights.is_contiguous():
+                raise ValueError("topk_weights must be a contiguous 2D float32 tensor")
+            nv_addr = self._validate_num_valid(num_valid_tokens)
+            token_limit = (
+                int(topk_ids.shape[0])
+                if max_tokens is None
+                else min(int(max_tokens), int(topk_ids.shape[0]))
+            )
+            base_launchers = self._ensure_launchers()
+            fused = self._ensure_p8_fused_launchers()
+            cfg = self.selected_config
+            seq_handle = self._host_gather_seq
+            self._host_gather_seq += 1
+
+            with _device_context(self.device), _resolve_stream_context(self.device, stream):
+                args = (
+                    int(route_output.data_ptr()),
+                    int(topk_ids.data_ptr()),
+                    int(topk_weights.data_ptr()),
+                    int(down_svh.data_ptr()),
+                    int(num_experts),
+                    nv_addr,
+                    token_limit,
+                    self.max_tokens,
+                    self.hidden_size,
+                    int(layer_idx),
+                    self._send_base,
+                    self._ctrl_base,
+                    self._slot_bytes,
+                    int(self._gather_seq.data_ptr()),
+                    self._gather_send_stage_ctr_ptr,
+                    self._gather_send_failed_ptr,
+                    self._poison_ptr,
+                    self.spin_limit,
+                    cfg.poll_backoff_ns,
+                )
+                gx = self._resolve_p8_fused_grid(token_limit, grid_x)
+                if gx == 1:
+                    fn = fused.peer_gather_p8_fp16_single if fp16_route_output else fused.peer_gather_p8_fp32_single
+                    fn(*args)
+                else:
+                    base_launchers.send_wait(
+                        self._ctrl_base,
+                        int(self._gather_seq.data_ptr()),
+                        self._gather_send_failed_ptr,
+                        self._poison_ptr,
+                        self.spin_limit,
+                        cfg.poll_backoff_ns,
+                    )
+                    fn = fused.peer_gather_p8_fp16_multi if fp16_route_output else fused.peer_gather_p8_fp32_multi
+                    fn(*args, grid_x=gx)
+            return seq_handle
+
     def check_health(self) -> None:
         """Raise if the proxy failed, aborted, or a kernel wait timed out."""
         if self._closed:
@@ -630,12 +826,13 @@ class RoceHubSpokeRuntime:
         self,
         out: torch.Tensor,
         *,
+        addend: torch.Tensor | None = None,
         num_valid_tokens: torch.Tensor | None = None,
         layer_idx: int = 0,
         bucket_tokens: int | None = None,
         stream: object = None,
     ) -> torch.Tensor:
-        """Hub-side gather reduce: wait on peers, sum in FP32 to BF16, zero-fill tail, post credit."""
+        """Hub-side gather reduce: wait on peers, sum in FP32 (+optional addend) to BF16, zero-fill tail, post credit."""
         del layer_idx, num_valid_tokens  # authoritative t_live arrives in peer 1's packet header
         with self._lock:
             self._assert_not_closed()
@@ -647,6 +844,21 @@ class RoceHubSpokeRuntime:
                 raise ValueError(f"out hidden_size {out.shape[1]} != {self.hidden_size}")
             if int(out.data_ptr()) % PACK_BYTES != 0:
                 raise ValueError("out must be 16-byte aligned")
+            addend_ptr = 0
+            if addend is not None:
+                if (
+                    addend.dim() != 2
+                    or addend.dtype != torch.bfloat16
+                    or not addend.is_contiguous()
+                    or addend.shape != out.shape
+                    or addend.device != out.device
+                ):
+                    raise ValueError(
+                        "addend must be a contiguous 2D bfloat16 tensor matching out shape and device"
+                    )
+                if int(addend.data_ptr()) % PACK_BYTES != 0:
+                    raise ValueError("addend must be 16-byte aligned")
+                addend_ptr = int(addend.data_ptr())
             bucket = int(out.shape[0]) if bucket_tokens is None else int(bucket_tokens)
             if bucket < 0 or bucket > int(out.shape[0]):
                 raise ValueError(f"bucket_tokens {bucket} out of range for out rows {out.shape[0]}")
@@ -658,6 +870,7 @@ class RoceHubSpokeRuntime:
             with _device_context(self.device), _resolve_stream_context(self.device, stream):
                 args = (
                     int(out.data_ptr()),
+                    addend_ptr,
                     self.max_tokens,
                     bucket,
                     self.hidden_size,

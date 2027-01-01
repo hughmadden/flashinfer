@@ -350,12 +350,17 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
         self,
         num_routes: Int32,
         input_k128_tiles: Int32,
+        rp2_stride: Int32 | None = None,
     ) -> Int64:
         num_tokens = (num_routes + Int32(self.num_topk) - Int32(1)) // Int32(
             self.num_topk
         )
-        rp2_stride = Int32(int(getattr(self, "p8_input_rowpack_stride", 192)))
-        active_scale_bytes = Int64(rp2_stride + num_tokens) * Int64(
+        stride_val = (
+            rp2_stride
+            if cutlass.const_expr(rp2_stride is not None)
+            else Int32(int(getattr(self, "p8_input_rowpack_stride", 192)))
+        )
+        active_scale_bytes = Int64(stride_val + num_tokens) * Int64(
             input_k128_tiles * Int32(4)
         )
         aligned = ((active_scale_bytes + Int64(1023)) // Int64(1024)) * Int64(1024)
@@ -385,6 +390,7 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
         input_k128_tiles: Int32,
         allocated_scale_bytes: Int64,
         sm_budget: Int32 | None = None,
+        rp2_stride: Int32 | None = None,
     ) -> Int32:
         split_k = Int32(1)
         if cutlass.const_expr(self._split_k_supported()):
@@ -465,7 +471,7 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
                     cand = Int32(2)
             if cand > Int32(1):
                 partials_base = self._split_k_partials_base(
-                    num_routes, input_k128_tiles
+                    num_routes, input_k128_tiles, rp2_stride
                 )
                 need_bytes = partials_base + Int64(base_tasks * cand) * Int64(1024)
                 if need_bytes <= allocated_scale_bytes:
@@ -497,6 +503,7 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
         max_active_clusters: cutlass.Int32,
         stream: cuda.CUstream,
         work_counter: cute.Tensor | None = None,
+        rp2_stride: cutlass.Int32 | None = None,
     ):
         counter = expert_tile_base if work_counter is None else work_counter
         sm_budget = max_active_clusters
@@ -518,6 +525,7 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
                 input_k128_tiles,
                 allocated_scale_bytes,
                 sm_budget,
+                rp2_stride,
             )
             grid_z = base_tasks * split_k
             if cutlass.const_expr(self.num_warps == 4 and self.p8_pipeline_stages == 2):
@@ -557,6 +565,7 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
                 intermediate_tiles,
                 packed_w13_tiles,
                 sm_budget,
+                rp2_stride,
             ).launch(
                 grid=(1, 1, grid_z),
                 block=[self.threads_per_cta, 1, 1],
@@ -591,6 +600,7 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
                 intermediate_tiles,
                 packed_w13_tiles,
                 sm_budget,
+                rp2_stride,
             ).launch(
                 grid=(1, 1, grid_z),
                 block=[self.threads_per_cta, 1, 1],
@@ -783,6 +793,7 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
         task_tile: Int32 | None = None,
         task_gate_base: Int64 | None = None,
         task_up_base: Int64 | None = None,
+        rp2_stride: Int32 | None = None,
     ):
         stage = k64_slice % Int32(self.p8_pipeline_stages)
         stage_base = smem_base + stage * Int32(self.stage_bytes)
@@ -828,11 +839,14 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
                 sfa_base + (tid << Int32(2)), get_ptr_as_int64(scale_storage, sf_src)
             )
         if cutlass.const_expr(getattr(self, "p8_input_rowpack", False)):
-            # D-x2-RP2: stage x_lo (token row + 16) into A row 8 and its scale word into SFA row 8.
+            # D-x2-RP2: stage x_lo (token row + rp2_stride) into A row 8 and its scale word into SFA row 8.
+            stride_val = (
+                rp2_stride
+                if cutlass.const_expr(rp2_stride is not None)
+                else Int32(getattr(self, "p8_input_rowpack_stride", 16))
+            )
             if tid < Int32(4):
-                rp2_tok = cached_payload_tokens[0] + Int32(
-                    getattr(self, "p8_input_rowpack_stride", 16)
-                )
+                rp2_tok = cached_payload_tokens[0] + stride_val
                 rp2_src = (
                     rp2_tok * words_per_token
                     + k64_slice * Int32(16)
@@ -843,9 +857,7 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
                     get_ptr_as_int64(packed_a_u32, rp2_src),
                 )
             if tid == Int32(0):
-                rp2_stok = cached_scale_token + Int32(
-                    getattr(self, "p8_input_rowpack_stride", 16)
-                )
+                rp2_stok = cached_scale_token + stride_val
                 rp2_sf = rp2_stok * input_k128_tiles * Int32(4) + (
                     k64_slice >> Int32(1)
                 ) * Int32(4)
@@ -1034,6 +1046,7 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
         up_bounds_smem=None,
         csf_l2_policy=None,
         prefetch_bounds: cutlass.Constexpr = False,
+        rp2_stride: Int32 | None = None,
     ):
         grouped_rp2 = bool(
             getattr(self, "p8_grouped_rp2", False)
@@ -1148,10 +1161,13 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
                     get_ptr_as_int64(scale_storage, sf_src),
                 )
             if cutlass.const_expr(getattr(self, "p8_input_rowpack", False)):
+                stride_val = (
+                    rp2_stride
+                    if cutlass.const_expr(rp2_stride is not None)
+                    else Int32(getattr(self, "p8_input_rowpack_stride", 16))
+                )
                 if tid < Int32(4):
-                    rp2_tok = cached_payload_tokens[0] + Int32(
-                        getattr(self, "p8_input_rowpack_stride", 16)
-                    )
+                    rp2_tok = cached_payload_tokens[0] + stride_val
                     rp2_src = (
                         rp2_tok * words_per_token
                         + k64_slice * Int32(16)
@@ -1162,9 +1178,7 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
                         get_ptr_as_int64(packed_a_u32, rp2_src),
                     )
                 if tid == Int32(0):
-                    rp2_stok = cached_scale_token + Int32(
-                        getattr(self, "p8_input_rowpack_stride", 16)
-                    )
+                    rp2_stok = cached_scale_token + stride_val
                     rp2_sf = rp2_stok * input_k128_tiles * Int32(4) + (
                         k64_slice >> Int32(1)
                     ) * Int32(4)
@@ -1356,6 +1370,7 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
         rate_code_const: cutlass.Constexpr[int],
         rate_tile_u32: cutlass.Constexpr[int],
         valid_rows: Int32 = Int32(1),
+        rp2_stride: Int32 | None = None,
     ):
         tr_ia, tr_ib, tr_s2, tr_s2_b, tr_from_hi = (
             w4a8_trellis_lane_geom_fast_fixed_rate(lane, rate_code_const)
@@ -1469,6 +1484,7 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
             up_bounds_smem,
             csf_l2_policy,
             True,
+            rp2_stride,
         )
         cute.arch.cp_async_commit_group()
         csf_r0 = (warp_idx << Int32(5)) + q
@@ -1519,6 +1535,7 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
                     up_bounds_smem,
                     csf_l2_policy,
                     False,
+                    rp2_stride,
                 )
             cute.arch.cp_async_commit_group()
             cute.arch.cp_async_wait_group(1)
@@ -1590,6 +1607,7 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
                     up_bounds_smem,
                     csf_l2_policy,
                     False,
+                    rp2_stride,
                 )
             cute.arch.cp_async_commit_group()
             if cutlass.const_expr(eff_stages != 3):
@@ -2507,6 +2525,7 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
         split_k: Int32 = Int32(1),
         signal_pdl_before_epilogue: Int32 = Int32(0),
         partials_base: Int64 = Int64(65536),
+        rp2_stride: Int32 | None = None,
     ):
         grouped_compact = bool(
             getattr(self, "p8_grouped_rp2", False)
@@ -2540,7 +2559,11 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
                     else:
                         grouped_a_token = orig_r // Int32(self.num_topk)
         elif cutlass.const_expr(getattr(self, "p8_grouped_rp2", False)):
-            rp2_stride = Int32(int(getattr(self, "p8_input_rowpack_stride", 192)))
+            stride_val = (
+                rp2_stride
+                if cutlass.const_expr(rp2_stride is not None)
+                else Int32(int(getattr(self, "p8_input_rowpack_stride", 192)))
+            )
             tile_base = source_m_tile * Int32(16)
             if tid < Int32(64):
                 r_idx = (tid & Int32(31)) >> Int32(2)
@@ -2551,7 +2574,7 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
                     else:
                         tok = orig_r // Int32(self.num_topk)
                     if tid >= Int32(32):
-                        tok = tok + rp2_stride
+                        tok = tok + stride_val
                     grouped_a_token = tok
             elif tid < Int32(80):
                 r_idx = (tid - Int32(64)) & Int32(7)
@@ -2562,7 +2585,7 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
                     else:
                         tok = orig_r // Int32(self.num_topk)
                     if tid >= Int32(72):
-                        tok = tok + rp2_stride
+                        tok = tok + stride_val
                     grouped_a_token = tok
         warp_idx = warp_idx + subtile * Int32(self.num_warps)
         lane = tid & Int32(31)
@@ -2653,6 +2676,7 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
                     0,
                     16,
                     valid_rows,
+                    rp2_stride,
                 )
             elif rate_code == Int32(1):
                 self._run_k_loop_fixed_rate(
@@ -2684,6 +2708,7 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
                     1,
                     20,
                     valid_rows,
+                    rp2_stride,
                 )
             elif rate_code == Int32(2):
                 self._run_k_loop_fixed_rate(
@@ -2715,6 +2740,7 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
                     2,
                     24,
                     valid_rows,
+                    rp2_stride,
                 )
             else:
                 self._run_k_loop_fixed_rate(
@@ -2746,6 +2772,7 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
                     3,
                     32,
                     valid_rows,
+                    rp2_stride,
                 )
         else:
             self._stage_slice(
@@ -2771,6 +2798,7 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
                 task_tile_u32,
                 task_gate_base,
                 task_up_base,
+                rp2_stride,
             )
             cute.arch.cp_async_commit_group()
             if cutlass.const_expr(self.p8_pipeline_stages == 3):
@@ -2798,6 +2826,7 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
                         task_tile_u32,
                         task_gate_base,
                         task_up_base,
+                        rp2_stride,
                     )
                 cute.arch.cp_async_commit_group()
             k64_slice = k_start
@@ -2835,6 +2864,7 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
                         task_tile_u32,
                         task_gate_base,
                         task_up_base,
+                        rp2_stride,
                     )
                 cute.arch.cp_async_commit_group()
                 cute.arch.cp_async_wait_group(self.p8_pipeline_stages - 1)
@@ -4401,6 +4431,7 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
         intermediate_tiles: Int32,
         packed_w13_tiles: Int32,
         sm_budget: Int32,
+        rp2_stride: Int32 | None = None,
     ):
         tidx, _, _ = cute.arch.thread_idx()
         _, _, bidz = cute.arch.block_idx()
@@ -4530,13 +4561,16 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
                 * Int64(self.tile_m)
                 * Int64(input_k128_tiles * Int32(16))
             )
-            partials_base = self._split_k_partials_base(num_routes, input_k128_tiles)
+            partials_base = self._split_k_partials_base(
+                num_routes, input_k128_tiles, rp2_stride
+            )
             split_k = self._choose_split_k(
                 num_routes,
                 base_tasks,
                 input_k128_tiles,
                 allocated_scale_bytes,
                 sm_budget,
+                rp2_stride,
             )
             active_base_tasks = base_tasks
             if cutlass.const_expr(getattr(self, "p8_grouped_rp2", False)):
@@ -4629,6 +4663,7 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
                         split_k,
                         single_wave,
                         partials_base,
+                        rp2_stride,
                     )
                     if single_wave != Int32(0):
                         pdl_signaled = Int32(1)
@@ -4691,6 +4726,7 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
                         subtile,
                         expert_rate,
                         expert_base,
+                        rp2_stride=rp2_stride,
                     )
                 task += Int32(gdimz)
         if cutlass.const_expr(getattr(self, "p8_use_pdl", False)):
